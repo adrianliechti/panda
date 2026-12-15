@@ -136,7 +136,8 @@ func (o *Object) DefineAccessor(key Atom, get, set *Object, flags PropFlags) err
 // enumerable unless flags say otherwise) and returns the function.
 func (o *Object) DefineFunc(name string, length int, fn Func, flags PropFlags) *Object {
 	r := o.shape.rt
-	f := r.newHostFunc(name, length, fn)
+	var f *Object
+	r.inRealm(r.objectRealm(o), func() { f = r.newHostFunc(name, length, fn) })
 	r.setOwn(o, r.atoms.internGo(name), objVal(f), flags&propDefault)
 	r.protoChanged(o)
 	return f
@@ -147,12 +148,14 @@ func (o *Object) DefineFunc(name string, length int, fn Func, flags PropFlags) *
 func (o *Object) DefineGetter(name string, get, set Func, flags PropFlags) {
 	r := o.shape.rt
 	var g, s *Object
-	if get != nil {
-		g = r.newHostFunc("get "+name, 0, get)
-	}
-	if set != nil {
-		s = r.newHostFunc("set "+name, 1, set)
-	}
+	r.inRealm(r.objectRealm(o), func() {
+		if get != nil {
+			g = r.newHostFunc("get "+name, 0, get)
+		}
+		if set != nil {
+			s = r.newHostFunc("set "+name, 1, set)
+		}
+	})
 	r.setOwnAccessor(o, r.atoms.internGo(name), g, s, flags&(propEnumerable|propConfigurable))
 	r.protoChanged(o)
 }

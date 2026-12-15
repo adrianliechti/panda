@@ -337,3 +337,23 @@ func TestDOMExceptionPrototype(t *testing.T) {
 		}
 	}
 }
+
+func TestDefineFuncRealm(t *testing.T) {
+	rt := New()
+	a := rt.NewRealm()
+	a.RunScript("", "1")
+	b := rt.NewRealm()
+	cls := NewClass(ClassSpec{Name: "N"})
+	b.Install(cls)
+	p := b.Prototype(cls)
+	p.DefineFunc("t", 0, func(c *Call) (Value, error) { return Undefined, TypeError("y") }, FlagsDefault)
+	p.DefineFunc("d", 0, func(c *Call) (Value, error) { return Undefined, DOMException("NotFoundError", "z") }, FlagsDefault)
+	p.DefineGetter("g", func(c *Call) (Value, error) { return Undefined, TypeError("g") }, nil, FlagsDefault)
+	b.Global().DefineFunc("gf", 0, func(c *Call) (Value, error) { return Undefined, TypeError("x") }, FlagsDefault)
+	b.Global().Set("n", b.NewInstance(cls, nil).Value())
+	got := mustRun(t, b, `const r = []; for (const f of [() => n.t(), () => n.d(), () => n.g, () => gf()]) { try { f() } catch (e) { r.push(e instanceof Error && (e instanceof TypeError || e instanceof DOMException)) } }
+		r.push(Object.getPrototypeOf(n.t) === Function.prototype, Object.getPrototypeOf(gf) === Function.prototype); r.join()`).String()
+	if got != "true,true,true,true,true,true" {
+		t.Errorf("got %s", got)
+	}
+}

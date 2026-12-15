@@ -726,6 +726,13 @@ func (r *Runtime) getSubstitution(matched, str *String, position int, captures [
 // mappings for the common special cases.
 func (r *Runtime) caseConvert(s *String, upper bool) *String {
 	s.flatten()
+	if s.u == nil && len(s.a) == 1 {
+		ch := s.a[0]
+		if upper && ch >= 'a' && ch <= 'z' || !upper && ch >= 'A' && ch <= 'Z' {
+			return r.charString(uint16(ch ^ 0x20))
+		}
+		return s
+	}
 	if s.u == nil {
 		var t string
 		if upper {

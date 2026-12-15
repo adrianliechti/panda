@@ -429,6 +429,29 @@ func (b *stringBuilder) writeString(s *String) {
 	b.u = append(b.u, s.u...)
 }
 
+// writeRange appends s[i:j] without creating a substring.
+func (b *stringBuilder) writeRange(s *String, i, j int) {
+	if i >= j {
+		return
+	}
+	s.flatten()
+	if s.u == nil {
+		b.writeASCII(s.a[i:j])
+		return
+	}
+	b.toWide()
+	b.u = append(b.u, s.u[i:j]...)
+}
+
+// grow reserves room for n more code units (assuming ASCII).
+func (b *stringBuilder) grow(n int) {
+	if !b.wide && cap(b.a)-len(b.a) < n {
+		a := make([]byte, len(b.a), len(b.a)+n)
+		copy(a, b.a)
+		b.a = a
+	}
+}
+
 func (b *stringBuilder) len() int {
 	if b.wide {
 		return len(b.u)

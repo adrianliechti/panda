@@ -2,9 +2,14 @@
 // over UTF-16 code units, including Annex B web-compatibility syntax, the
 // u and v (unicodeSets) modes, named groups, lookbehind and modifiers.
 //
-// The pattern is parsed into a node tree that is compiled into
-// continuation-passing matcher closures (a backtracking engine following
-// the spec's Matcher semantics, §22.2.2).
+// The pattern is parsed into a node tree that is compiled (vm.go) into a
+// flat program for a backtracking VM with an explicit backtrack stack,
+// following the spec's Matcher semantics (§22.2.2). The compiler merges
+// literals, makes quantifiers possessive when their follower cannot overlap
+// them, and derives prefilters (literal prefix, first-unit bitmap, a
+// required literal, anchoring). A Regexp is immutable and may be shared
+// between goroutines; matching state lives in a reusable Machine, which
+// matches ASCII Go strings and UTF-16 slices without allocating.
 package regexp
 
 import (

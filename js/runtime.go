@@ -928,6 +928,23 @@ func (r *Runtime) enqueueJobIn(re *realm, fn func()) {
 	r.jobs = append(r.jobs, job{fn, re})
 }
 
+// objectRealm returns the realm an object was created in, as far as it can
+// be told: GetFunctionRealm for functions, else the realm whose
+// Object.prototype ends the object's prototype chain, else the current
+// realm.
+func (r *Runtime) objectRealm(o *Object) *realm {
+	if re := realmOf(o); re != nil {
+		return re
+	}
+	for depth := 0; o != nil && depth < 10000; depth++ {
+		if re, ok := o.internal.(*realm); ok {
+			return re
+		}
+		o = o.proto
+	}
+	return r.realm
+}
+
 // realmOf implements GetFunctionRealm (§7.3.24); nil for non-functions and
 // revoked proxies.
 func realmOf(o *Object) *realm {
