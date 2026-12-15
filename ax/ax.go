@@ -114,12 +114,9 @@ func (b *Builder) Tree() *Node {
 	return root
 }
 
-func (b *Builder) title() string {
-	if v, err := b.c.Evaluate("document.title"); err == nil {
-		return toStr(v)
-	}
-	return ""
-}
+// title is document.title, read in Go so it works on frozen pages and
+// pages with scripts disabled.
+func (b *Builder) title() string { return b.c.Title() }
 
 func (b *Builder) children(parent *Node, n *html.Node, hidden bool) {
 	kids := n.FirstChild
