@@ -92,12 +92,22 @@ func (r *Runtime) checkpoint() error {
 // value.
 func (re *Realm) RunScript(name, src string) (v Value, err error) {
 	r := re.rt
-	fc, err := r.compileScript(name, src, false)
+	var fc *funcCode
+	r.inRealm(re.in(), func() { fc, err = r.compileScript(name, src, false) })
 	if err != nil {
 		return Undefined, err
 	}
 	err = r.enter(re.in(), func() { v = r.runProgramCode(fc, r.globalThis()) })
 	return v, err
+}
+
+// inRealm runs fn with re as the current realm (no checkpoint, no error
+// handling: for code that cannot throw JavaScript exceptions).
+func (r *Runtime) inRealm(re *realm, fn func()) {
+	prev := r.realm
+	r.realm = re
+	defer func() { r.realm = prev }()
+	fn()
 }
 
 // Run runs a compiled script in the realm.
@@ -299,8 +309,20 @@ const (
 	SymbolAsyncDispose       Atom = symAsyncDispose
 )
 
-// EnqueueJob adds a microtask implemented in Go. A returned error is
-// reported like an exception thrown by a job.
+// EnqueueJob queues a microtask implemented in Go that runs in the realm
+// (CurrentRealm() during fn). A returned error is reported like an
+// exception thrown by a job.
+func (re *Realm) EnqueueJob(fn func() error) {
+	r := re.rt
+	r.enqueueJobIn(re.in(), func() {
+		if err := fn(); err != nil {
+			r.throwGoError(err)
+		}
+	})
+}
+
+// EnqueueJob adds a microtask implemented in Go, running in the current
+// realm. A returned error is reported like an exception thrown by a job.
 func (r *Runtime) EnqueueJob(fn func() error) {
 	r.enqueueJob(func() {
 		if err := fn(); err != nil {

@@ -92,7 +92,7 @@ func (c *Context) cssSetAdopted(root *html.Node, v goja.Value) {
 		s := c.cssSheetOf(item)
 		if s == nil {
 			if o, ok := item.(*goja.Object); ok {
-				if t := o.GetSymbol(goja.SymToStringTag); t != nil && t.String() == "CSSStyleSheet" {
+				if t := o.GetSymbol(goja.SymToStringTag); (t != nil && t.String() == "CSSStyleSheet") || c.foreignBrand(o) == "CSSStyleSheet" {
 					// another realm's sheet
 					sheets = append(sheets, &cssSheet{})
 					continue
@@ -325,6 +325,9 @@ func (c *Context) cssNatives() *goja.Object {
 		return vm.ToValue(false)
 	})
 	_ = p.Set("mediaMatches", func(call goja.FunctionCall) goja.Value {
+		if c.disposed { // a document that is gone has no viewport
+			return vm.ToValue(false)
+		}
 		return vm.ToValue(c.cssMediaMatches(cssParseMediaListText(argString(call, 0))))
 	})
 	_ = p.Set("mediaText", func(call goja.FunctionCall) goja.Value {
@@ -332,6 +335,11 @@ func (c *Context) cssNatives() *goja.Object {
 	})
 	_ = p.Set("computed", func(call goja.FunctionCall) goja.Value {
 		n := c.nodeArg(call.Argument(0))
+		if n == nil {
+			if v, ok := c.forwardGlobalCall(call, "getComputedStyle"); ok { // another realm's element (membrane.go)
+				return v
+			}
+		}
 		if n == nil || n.Type != html.ElementNode {
 			c.throwType("Failed to execute 'getComputedStyle' on 'Window': parameter 1 is not of type 'Element'.")
 		}

@@ -52,7 +52,9 @@ commands:
   eval           evaluate JavaScript in the page: panda eval URL 'document.title'
 
 The page is a URL (https:// is added if missing), a local HTML file, or -
-for HTML on stdin.
+for HTML on stdin. Reading commands snapshot the page shortly after
+DOMContentLoaded and then stop its scripts; for pages that render late use
+-until load, -until idle, -wait 2s or -wait-for SELECTOR.
 
 examples:
   panda md example.com
@@ -65,10 +67,10 @@ flags:
 `
 
 type options struct {
-	selector, waitFor, userAgent, viewport, logLevel, cpuProfile string
-	links, images, verbose                                       bool
-	wait, timeout                                                time.Duration
-	max                                                          int
+	selector, waitFor, until, userAgent, viewport, logLevel, cpuProfile string
+	links, images, verbose, noJS                                        bool
+	wait, timeout                                                       time.Duration
+	max                                                                 int
 }
 
 func main() {
@@ -139,7 +141,9 @@ func newFlags(o *options) *flag.FlagSet {
 	fs.BoolVar(&o.images, "images", false, "markdown: include images")
 	fs.IntVar(&o.max, "max", 0, "state: character budget (default 6000)")
 	fs.StringVar(&o.waitFor, "wait-for", "", "wait until an element matching this CSS selector exists")
+	fs.StringVar(&o.until, "until", "dcl", "when the page counts as loaded: dcl (DOMContentLoaded), load, or idle (network quiet too); then up to 500ms for scripts to render, unless idle")
 	fs.DurationVar(&o.wait, "wait", 0, "extra time to let the page run after loading, e.g. 2s")
+	fs.BoolVar(&o.noJS, "no-js", false, "do not run the page's JavaScript (fastest for server-rendered pages)")
 	fs.DurationVar(&o.timeout, "timeout", 30*time.Second, "navigation and wait timeout")
 	fs.StringVar(&o.userAgent, "user-agent", "", "user agent (default: panda.UserAgent, Chrome on macOS)")
 	fs.StringVar(&o.viewport, "viewport", "1440x900", "viewport size WxH")
@@ -186,13 +190,35 @@ func run(ctx context.Context, cmd string, pos []string, o options) (string, erro
 		Logger:            slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: lvl})),
 	})
 	defer b.Close()
-	s := agent.New(b, agent.Options{StateMax: o.max, NavigationWait: o.timeout, AllowFileURLs: true})
+	until := map[string]string{"dcl": "domcontentloaded", "domcontentloaded": "domcontentloaded", "load": "load", "idle": "idle"}[o.until]
+	if until == "" {
+		return "", fmt.Errorf("bad -until %q: want dcl, load or idle", o.until)
+	}
+	s := agent.New(b, agent.Options{
+		StateMax:       o.max,
+		NavigationWait: o.timeout,
+		WaitUntil:      until,
+		AllowFileURLs:  true,
+		// Reading commands take one snapshot of the page: stop the page's
+		// scripts once it has loaded (unless -wait/-wait-for give them
+		// more time), so ads and trackers don't delay the result.
+		StopScriptsAfterLoad: cmd != "eval" && until != "idle" && o.wait == 0 && o.waitFor == "",
+	})
+	if o.noJS {
+		if cmd == "eval" {
+			return "", errors.New("eval needs JavaScript: drop -no-js")
+		}
+		s.NewTab().Page.SetScriptsEnabled(false)
+	}
 	defer s.Close()
 
 	if err := open(ctx, s, pos[0], o); err != nil {
 		return "", err
 	}
 	t := s.Active()
+	if o.verbose {
+		defer func() { fmt.Fprintf(os.Stderr, "panda: %s done (%.2fs)\n", cmd, time.Since(start).Seconds()) }()
+	}
 
 	switch cmd {
 	case "markdown":
@@ -277,12 +303,14 @@ func pageURL(arg string) (string, error) {
 	return "https://" + arg, nil
 }
 
+var start = time.Now()
+
 func report(o options, res agent.Result) {
 	if !o.verbose {
 		return
 	}
 	if res.Summary != "" {
-		fmt.Fprintln(os.Stderr, "panda:", res.Summary)
+		fmt.Fprintf(os.Stderr, "panda: %s (%.2fs)\n", res.Summary, time.Since(start).Seconds())
 	}
 	for _, n := range res.Notes {
 		fmt.Fprintln(os.Stderr, "panda: note:", n)

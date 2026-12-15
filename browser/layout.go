@@ -21,12 +21,13 @@ const cellSize = 4
 
 type layoutState struct {
 	version int
+	shadows int // shadow roots (attaching one changes the flat tree)
 	index   map[*html.Node]int
 	order   []*html.Node
 }
 
 func (c *Context) layout() *layoutState {
-	if c.layoutCache != nil && c.layoutCache.version == c.mutationVersion {
+	if c.layoutCache != nil && c.layoutCache.version == c.mutationVersion && c.layoutCache.shadows == len(c.shadowRoots) {
 		return c.layoutCache
 	}
 	st := c.cssValidateCache() // once for the walk
@@ -34,22 +35,40 @@ func (c *Context) layout() *layoutState {
 	if st.layoutSize > size {
 		size = st.layoutSize + st.layoutSize/8 // (no growth while walking)
 	}
-	ls := &layoutState{version: c.mutationVersion, index: make(map[*html.Node]int, size), order: make([]*html.Node, 0, size)}
+	ls := &layoutState{version: c.mutationVersion, shadows: len(c.shadowRoots), index: make(map[*html.Node]int, size),
+		order: make([]*html.Node, 0, size)}
+	// The walk follows the flat tree: a shadow host's shadow tree instead
+	// of its children, which are rendered where their slots are; a slot's
+	// children are fallback content, rendered when nothing is assigned.
 	var walk func(n *html.Node)
+	visit := func(ch *html.Node) {
+		// the walk only reaches connected elements of rendered parents
+		if ch.Type != html.ElementNode || !c.renderedSelfIn(ch, true, st) {
+			return
+		}
+		if !isTag(ch, "html", "body") {
+			ls.index[ch] = len(ls.order)
+			ls.order = append(ls.order, ch)
+		}
+		walk(ch)
+	}
 	walk = func(n *html.Node) {
+		if root := c.shadowRoots[n]; root != nil {
+			for ch := root.FirstChild; ch != nil; ch = ch.NextSibling {
+				visit(ch)
+			}
+			return
+		}
+		if isSlot(n) && c.shadowHosts[rootOf(n)] != nil {
+			if assigned := c.slottables(n); len(assigned) > 0 {
+				for _, a := range assigned {
+					visit(a)
+				}
+				return
+			}
+		}
 		for ch := n.FirstChild; ch != nil; ch = ch.NextSibling {
-			// the walk only reaches connected elements of rendered parents
-			if ch.Type != html.ElementNode || !c.renderedSelfIn(ch, true, st) {
-				continue
-			}
-			if !isTag(ch, "html", "body") {
-				ls.index[ch] = len(ls.order)
-				ls.order = append(ls.order, ch)
-			}
-			walk(ch)
-			if root := c.shadowRoots[ch]; root != nil {
-				walk(root)
-			}
+			visit(ch)
 		}
 	}
 	walk(c.doc)
@@ -141,14 +160,24 @@ func (c *Context) isRendered(n *html.Node) bool {
 		return false
 	}
 	st := c.cssValidateCache() // once for the ancestors
+	// up the flat tree
 	for p := n; p != nil; {
 		if p.Type == html.ElementNode && !c.renderedSelfIn(p, true, st) {
 			return false
 		}
-		if p.Parent == nil {
-			p = c.shadowHosts[p]
-		} else {
-			p = p.Parent
+		par := p.Parent
+		switch {
+		case par == nil:
+			p = c.shadowHosts[p] // a shadow root: its host
+		case par.Type == html.ElementNode && c.shadowRoots[par] != nil:
+			// a shadow host's child: rendered where its slot is, if any
+			if p = c.assignedSlot(p); p == nil {
+				return false
+			}
+		case isSlot(par) && c.shadowHosts[rootOf(par)] != nil && len(c.slottables(par)) > 0:
+			return false // the fallback content of a slot that has assigned nodes
+		default:
+			p = par
 		}
 	}
 	return true

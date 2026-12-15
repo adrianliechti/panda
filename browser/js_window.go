@@ -130,6 +130,9 @@ func (c *Context) installWindow() {
 	})
 	_ = w.Set("setInterval", func(call goja.FunctionCall) goja.Value {
 		fn, d, args := timerArgs(call)
+		if c.liveIntervals >= maxLiveIntervals {
+			c.throwDOM("QuotaExceededError", "Failed to execute 'setInterval' on 'Window': too many active intervals.")
+		}
 		return vm.ToValue(c.addTimer(fn, d, true, args))
 	})
 	clear := func(call goja.FunctionCall) goja.Value {
@@ -441,7 +444,7 @@ func (c *Context) installHistory() {
 	c.historyState = goja.Null()
 	cl.getter("length", func(goja.Value) goja.Value {
 		if !c.fullyActive() {
-			return vm.ToValue(0)
+			c.throwDOM("SecurityError", "Failed to read the 'length' property from 'History': May not use a History object associated with a Document that is not fully active")
 		}
 		return vm.ToValue(len(c.histFor().entries))
 	})

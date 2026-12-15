@@ -54,6 +54,7 @@ type frameRealm struct {
 	listVersion int
 
 	initialBlank bool                    // the initial about:blank document of its frame
+	docURLs      map[*html.Node]string   // URLs of other documents of the realm (DOMParser's)
 	currentEvent goja.Value              // window.event
 	xoLocations  map[*frame]*goja.Object // cross-origin Location views
 	delayCount   int                     // child navigations delaying this document's load event
@@ -64,12 +65,13 @@ type frameRealm struct {
 	winProxies map[*frame]*goja.Object
 	winFrames  map[*goja.Object]*frame
 
-	tramp    goja.Callable
-	ops      []func()
-	factory  goja.Callable
-	hasFn    goja.Callable
-	fnProto  *goja.Object
-	toString goja.Callable
+	tramp       goja.Callable
+	objToString goja.Callable // Object.prototype.toString (foreignBrand)
+	ops         []func()
+	factory     goja.Callable
+	hasFn       goja.Callable
+	fnProto     *goja.Object
+	toString    goja.Callable
 }
 
 func (c *Context) fx() *frameRealm {
@@ -359,7 +361,7 @@ func (c *Context) makeProtoProxy(src *Context, o *goja.Object) goja.Value {
 }
 
 const funcFactorySrc = `'use strict'; (function (call, construct, isCtor) {
-  if (isCtor) return function () { return new.target ? construct(...arguments) : call(this, ...arguments); };
+  if (isCtor) return function () { return new.target ? construct(new.target, ...arguments) : call(this, ...arguments); };
   return ({ f() { return call(this, ...arguments); } }).f;
 })`
 
@@ -378,6 +380,12 @@ func (c *Context) makeFuncProxy(src *Context, target *goja.Object) goja.Value {
 	native := src.isNativeFunction(target)
 	vm := c.vm
 	callFn := vm.ToValue(func(call goja.FunctionCall) goja.Value {
+		// A function of a realm that is gone doesn't run when it is called
+		// back (a promise job, a task, an event): only this function and
+		// the factory's are on the stack then, not a script's.
+		if src.disposed && len(vm.CaptureCallStack(3, nil)) <= 2 {
+			return goja.Undefined()
+		}
 		this := src.importValue(c, call.Argument(0))
 		var args []goja.Value
 		if len(call.Arguments) > 1 {
@@ -398,9 +406,16 @@ func (c *Context) makeFuncProxy(src *Context, target *goja.Object) goja.Value {
 	var construct goja.Value = goja.Undefined()
 	if isCtor {
 		construct = vm.ToValue(func(call goja.FunctionCall) goja.Value {
-			args := src.importArgs(c, call.Arguments)
+			// new.target crosses too: a class of c extending the
+			// constructor (a custom element of c defined in src) gets its
+			// own prototype.
+			nt, _ := src.importValue(c, call.Argument(0)).(*goja.Object)
+			var args []goja.Value
+			if len(call.Arguments) > 1 {
+				args = src.importArgs(c, call.Arguments[1:])
+			}
 			pop := c.pushRealm(c)
-			res, err := ctor(nil, args...)
+			res, err := ctor(nt, args...)
 			pop()
 			if err != nil {
 				c.rethrow(src, err)
@@ -618,6 +633,416 @@ func (c *Context) forwardSet(this goja.Value, name string, val goja.Value) bool 
 		}
 	})
 	return true
+}
+
+// foreignNode returns the node behind a proxy of another realm's node, and
+// that realm (whose maps hold the node's state).
+func (c *Context) foreignNode(v goja.Value) (*Context, *html.Node) {
+	src, t := c.foreignTarget(v)
+	if t == nil || src.nodes == nil {
+		return nil, nil
+	}
+	if n := src.nodes[t]; n != nil {
+		return src, n
+	}
+	return nil, nil
+}
+
+// forwardGlobalCall answers a call of global function name of c, whose first
+// argument is another realm's node, with that realm's own global function
+// (getComputedStyle(el) with an iframe's element computes in the iframe).
+// ok is false when the argument is not another realm's node.
+func (c *Context) forwardGlobalCall(call goja.FunctionCall, name string) (goja.Value, bool) {
+	src, n := c.foreignNode(call.Argument(0))
+	if n == nil || src.window == nil {
+		return nil, false
+	}
+	args := src.importArgs(c, call.Arguments)
+	var res goja.Value
+	c.callIn(src, func() {
+		defer c.pushRealm(c)()
+		fn, ok := goja.AssertFunction(src.window.Get(name))
+		if !ok {
+			panic(src.vm.NewTypeError("Illegal invocation"))
+		}
+		v, err := fn(src.window, args...)
+		if err != nil {
+			panic(err)
+		}
+		res = v
+	})
+	return c.importValue(src, res), true
+}
+
+// setDocURL records the URL of a document d of c that is not c's own: u is
+// a URL string, or true for the URL of c's document (DOMParser's).
+func (c *Context) setDocURL(d *html.Node, u goja.Value) {
+	if d == nil || isNullish(u) || u == goja.Value(goja.Undefined()) {
+		return
+	}
+	s := u.String()
+	if b, ok := u.Export().(bool); ok {
+		if !b {
+			return
+		}
+		s = c.url.String()
+	}
+	r := c.fx()
+	if r.docURLs == nil {
+		r.docURLs = map[*html.Node]string{}
+	}
+	r.docURLs[d] = s
+}
+
+// foreignCall calls fn, a function of realm src, there with c's arguments
+// args (imported into src) and returns its result imported into c. A
+// throw is rethrown in c.
+func (c *Context) foreignCall(src *Context, fn goja.Value, args []goja.Value) (goja.Value, error) {
+	f, ok := goja.AssertFunction(fn)
+	if !ok {
+		return nil, errors.New("not a function")
+	}
+	in := src.importArgs(c, args)
+	var res goja.Value
+	c.callIn(src, func() {
+		defer c.pushRealm(c)()
+		v, err := f(goja.Undefined(), in...)
+		if err != nil {
+			panic(err)
+		}
+		res = v
+	})
+	return c.importValue(src, res), nil
+}
+
+// Nodes across realms. A node's wrapper and state (shadow root, form value,
+// adopted sheets...) stay in the realm that wrapped it, even once another
+// realm's tree takes it in: that realm is its home (pageFrames.homes), and
+// the other realms see it through the membrane. While any node lives in
+// another realm's tree, wrap() asks nodeHome before making a wrapper.
+
+// noteForeignNode records src as the home of n (another realm's node that a
+// native of c received).
+func (c *Context) noteForeignNode(src *Context, n *html.Node) {
+	pf := c.page.pf()
+	if pf.homes == nil {
+		pf.homes = map[*html.Node]*Context{}
+	}
+	pf.homes[n] = src
+}
+
+// nodeHome returns the realm, other than c, whose wrapper n must be seen
+// through: the home of n or of an ancestor, else the realm of the document
+// n is in. nil when c wraps n itself.
+func (c *Context) nodeHome(n *html.Node) *Context {
+	pf := c.page.pf()
+	if len(pf.homes) == 0 {
+		return nil
+	}
+	a := n
+	for ; ; a = a.Parent {
+		if h := pf.homes[a]; h != nil {
+			if h == c || h.disposed || h.vm == nil {
+				return nil
+			}
+			return h
+		}
+		if a.Parent == nil {
+			break
+		}
+	}
+	if a.Type == html.DocumentNode && a != c.doc && !c.fragments[a] {
+		return c.docContext(a)
+	}
+	return nil
+}
+
+// moveFromOtherRealm runs at the start of an insertion of n by c: another
+// realm's node leaves its tree there. The returned func runs once n is in
+// its new document (a shadow root drops the adopted sheets of its old one).
+func (c *Context) moveFromOtherRealm(n *html.Node) func() {
+	pf := c.page.pf()
+	src := pf.homes[n]
+	if src == nil || src == c || src.disposed || src.vm == nil {
+		return func() {}
+	}
+	if n.Parent != nil {
+		c.callIn(src, func() { src.removeNode(n) })
+	}
+	return func() { c.callIn(src, func() { src.dropOtherDocSheets(n) }) }
+}
+
+// dropOtherDocSheets removes from the shadow roots in n's subtree the
+// adopted sheets constructed for another document than theirs.
+func (c *Context) dropOtherDocSheets(n *html.Node) {
+	st := c.cssState()
+	walk := func(el *html.Node) bool {
+		sr := c.shadowRoots[el]
+		if sr == nil {
+			return true
+		}
+		a := st.adoptedArr[sr]
+		if a == nil {
+			return true
+		}
+		doc := c.ownerDocument(sr)
+		var keep []goja.Value
+		l := int(a.Get("length").ToInteger())
+		for i := 0; i < l; i++ {
+			v := a.Get(strconv.Itoa(i))
+			if s := c.cssSheetOf(v); s != nil && s.constructorDoc == doc {
+				keep = append(keep, v)
+			}
+		}
+		if len(keep) != l {
+			_ = a.Set("length", 0)
+			for i, v := range keep {
+				_ = a.Set(strconv.Itoa(i), v)
+			}
+			c.cssChanged()
+		}
+		return true
+	}
+	walk(n)
+	walkDescendants(n, walk)
+}
+
+// anyNodeParam is nodeParam accepting another realm's node too.
+func (c *Context) anyNodeParam(call goja.FunctionCall, i int, method, iface string) *html.Node {
+	if n := c.nodeArg(call.Argument(i)); n != nil {
+		return n
+	}
+	if _, n := c.foreignNode(call.Argument(i)); n != nil {
+		return n
+	}
+	return c.nodeParam(call, i, method, iface)
+}
+
+// docContext returns the live realm, other than c, whose document is d.
+func (c *Context) docContext(d *html.Node) *Context {
+	if c.page == nil {
+		return nil
+	}
+	if p := c.page.ctx; p != nil && p != c && p.doc == d && !p.disposed {
+		return p
+	}
+	for _, o := range c.page.frameContexts() {
+		if o != c && o.doc == d {
+			return o
+		}
+	}
+	return nil
+}
+
+// adoptForeignNode adopts the node n of realm src into the document d of c
+// (document.adoptNode with another realm's node). The node keeps its wrapper
+// and state in src, which records d as its node document.
+func (c *Context) adoptForeignNode(src *Context, n, d *html.Node) {
+	if src.isDocument(n) {
+		c.throwDOM("NotSupportedError", "The node provided is a document, which may not be adopted.")
+	}
+	if src.shadowHosts[n] != nil {
+		c.throwDOM("HierarchyRequestError", "The node provided is a shadow root, which may not be adopted.")
+	}
+	c.callIn(src, func() {
+		src.ceScope(func() {
+			src.removeNode(n)
+			src.adopt(n, d)
+			if d != src.doc {
+				src.nodeDocs[n] = d
+			} else {
+				delete(src.nodeDocs, n)
+			}
+		})
+	})
+}
+
+// installRealmHelpers adds the helpers the polyfills use about realms:
+//
+//   - N.realmGone(): whether this realm's document is gone (navigated away
+//     from or discarded): its APIs then stop doing work and calling back;
+//   - N.foreignBrand(v): the class of another realm's object as that realm
+//     sees it ("Blob", "MessagePort"...), or undefined for a value of ours;
+//   - N.forwardMethod(o, name, args): calls method name of another realm's
+//     object in that realm (a method of ours borrowed onto it);
+//   - N.foreignNative(o, name, ...args): calls that realm's own N[name] with
+//     the object behind o;
+//   - N.foreignBytes(v): a copy (ArrayBuffer) of the bytes of another realm's
+//     Blob or buffer source, or null.
+func (c *Context) installRealmHelpers(n *goja.Object) {
+	vm := c.vm
+	c.installFunctionSource()
+	_ = n.Set("realmGone", func(goja.FunctionCall) goja.Value { return vm.ToValue(c.disposed) })
+	_ = n.Set("foreignBrand", func(call goja.FunctionCall) goja.Value {
+		if b := c.foreignBrand(call.Argument(0)); b != "" {
+			return vm.ToValue(b)
+		}
+		return goja.Undefined()
+	})
+	_ = n.Set("forwardMethod", func(call goja.FunctionCall) goja.Value {
+		src, t := c.foreignTarget(call.Argument(0))
+		if t == nil {
+			panic(vm.NewTypeError("Illegal invocation"))
+		}
+		name := call.Argument(1).String()
+		var args []goja.Value
+		if o, ok := call.Argument(2).(*goja.Object); ok {
+			for i, l := 0, int(o.Get("length").ToInteger()); i < l; i++ {
+				args = append(args, o.Get(strconv.Itoa(i)))
+			}
+		}
+		args = src.importArgs(c, args)
+		var res goja.Value
+		c.callIn(src, func() {
+			defer c.pushRealm(c)()
+			fn, ok := goja.AssertFunction(t.Get(name))
+			if !ok {
+				panic(src.vm.NewTypeError("Illegal invocation"))
+			}
+			v, err := fn(t, args...)
+			if err != nil {
+				panic(err)
+			}
+			res = v
+		})
+		return c.importValue(src, res)
+	})
+	_ = n.Set("foreignNative", func(call goja.FunctionCall) goja.Value {
+		src, t := c.foreignTarget(call.Argument(0))
+		if t == nil || src.native == nil {
+			return goja.Undefined()
+		}
+		args := append([]goja.Value{t}, src.importArgs(c, call.Arguments[min(2, len(call.Arguments)):])...)
+		name := call.Argument(1).String()
+		var res goja.Value
+		c.callIn(src, func() {
+			fn, ok := goja.AssertFunction(src.native.Get(name))
+			if !ok {
+				return
+			}
+			v, err := fn(goja.Undefined(), args...)
+			if err != nil {
+				panic(err)
+			}
+			res = v
+		})
+		return c.importValue(src, res)
+	})
+	_ = n.Set("foreignBytes", func(call goja.FunctionCall) goja.Value {
+		if b, ok := c.foreignBytes(call.Argument(0)); ok {
+			return vm.ToValue(vm.NewArrayBuffer(b))
+		}
+		return goja.Null()
+	})
+}
+
+// installFunctionSource makes Function.prototype.toString give the source
+// of the function behind a proxy of another realm's function (not the
+// membrane's forwarding function).
+func (c *Context) installFunctionSource() {
+	vm := c.vm
+	fp := c.fx().functionPrototype(c)
+	if fp == nil {
+		return
+	}
+	orig, ok := goja.AssertFunction(fp.Get("toString"))
+	if !ok {
+		return
+	}
+	ts := vm.ToValue(func(call goja.FunctionCall) goja.Value {
+		if src, t := c.foreignTarget(call.This); t != nil && src.vm != nil {
+			if _, isFn := goja.AssertFunction(t); isFn {
+				var s goja.Value
+				c.callIn(src, func() {
+					if p := src.fx().functionPrototype(src); p != nil {
+						if f, ok := goja.AssertFunction(p.Get("toString")); ok {
+							v, err := f(t)
+							if err != nil {
+								panic(err)
+							}
+							s = v
+						}
+					}
+				})
+				if s != nil {
+					return vm.ToValue(s.String())
+				}
+			}
+		}
+		v, err := orig(call.This, call.Arguments...)
+		if err != nil {
+			panic(err)
+		}
+		return v
+	}).(*goja.Object)
+	_ = ts.DefineDataProperty("name", vm.ToValue("toString"), goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_TRUE)
+	_ = fp.DefineDataProperty("toString", ts, goja.FLAG_TRUE, goja.FLAG_FALSE, goja.FLAG_TRUE)
+}
+
+// foreignBrand returns the class tag of another realm's object in its realm
+// ("" for a value of c).
+func (c *Context) foreignBrand(v goja.Value) string {
+	src, t := c.foreignTarget(v)
+	if t == nil {
+		return ""
+	}
+	var s string
+	c.callIn(src, func() {
+		r := src.fx()
+		if r.objToString == nil {
+			if op, ok := src.vm.Get("Object").(*goja.Object); ok {
+				if p, ok := op.Get("prototype").(*goja.Object); ok {
+					r.objToString, _ = goja.AssertFunction(p.Get("toString"))
+				}
+			}
+		}
+		if r.objToString == nil {
+			return
+		}
+		if res, err := r.objToString(t); err == nil {
+			s = res.String()
+		}
+	})
+	s = strings.TrimPrefix(s, "[object ")
+	return strings.TrimSuffix(s, "]")
+}
+
+// foreignBytes copies the bytes of another realm's Blob, ArrayBuffer, typed
+// array or DataView.
+func (c *Context) foreignBytes(v goja.Value) ([]byte, bool) {
+	src, t := c.foreignTarget(v)
+	if t == nil {
+		return nil, false
+	}
+	// goja gives ArrayBuffers class "Object": tell them by their tag, and
+	// only then Export (which converts any other object deeply).
+	brand := c.foreignBrand(v)
+	isBuf := brand == "ArrayBuffer" || brand == "SharedArrayBuffer"
+	isView := brand == "DataView" || (brand != "Array" && strings.HasSuffix(brand, "Array"))
+	var out []byte
+	ok := false
+	c.callIn(src, func() {
+		if src.native != nil && !isBuf && !isView {
+			if f, isFn := goja.AssertFunction(src.native.Get("blobBytes")); isFn {
+				if b, err := f(goja.Undefined(), t); err == nil && !isNullish(b) {
+					out, ok = append([]byte(nil), bytesOf(b)...), true
+					return
+				}
+			}
+		}
+		if isBuf {
+			if x, isAB := t.Export().(goja.ArrayBuffer); isAB {
+				out, ok = append([]byte(nil), x.Bytes()...), true
+			}
+			return
+		}
+		if buf, hasBuf := t.Get("buffer").(*goja.Object); isView && hasBuf {
+			if _, isAB := buf.Export().(goja.ArrayBuffer); isAB {
+				out, ok = append([]byte(nil), bytesOf(t)...), true
+			}
+		}
+	})
+	return out, ok
 }
 
 // importPromise imports a promise as a promise of c that settles with it,

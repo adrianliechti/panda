@@ -125,10 +125,15 @@
   // ---------------------------------------------------------------- DOMParser, XMLSerializer, DOMImplementation
   class DOMParser {
     parseFromString(s, type) {
+      // A parser of another realm parses there (its document URL is that realm's).
+      if (!(this instanceof DOMParser) && N.foreignBrand(this) !== undefined) return N.forwardMethod(this, 'parseFromString', arguments);
+      // A realm that is gone makes no new documents.
+      if (N.realmGone()) throw new DOMException("Failed to execute 'parseFromString' on 'DOMParser': The document is not fully active.", 'InvalidStateError');
       s = String(s);
       switch (type) {
-        case 'text/html': return N.parseHTMLDocument(s);
-        case 'text/xml': case 'application/xml': case 'application/xhtml+xml': case 'image/svg+xml': return N.parseXMLDocument(s, type);
+        // The document's URL is that of the parser's realm's document.
+        case 'text/html': return N.parseHTMLDocument(s, true);
+        case 'text/xml': case 'application/xml': case 'application/xhtml+xml': case 'image/svg+xml': return N.parseXMLDocument(s, type, true);
       }
       throw new TypeError(`Failed to execute 'parseFromString' on 'DOMParser': The provided value '${type}' is not a valid enum value of type DOMParserSupportedType.`);
     }

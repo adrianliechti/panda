@@ -726,11 +726,27 @@ func (r *Runtime) getSubstitution(matched, str *String, position int, captures [
 // mappings for the common special cases.
 func (r *Runtime) caseConvert(s *String, upper bool) *String {
 	s.flatten()
-	if s.u == nil {
-		if upper {
-			return asciiString(strings.ToUpper(s.a))
+	if s.u == nil && len(s.a) == 1 {
+		ch := s.a[0]
+		if upper && ch >= 'a' && ch <= 'z' || !upper && ch >= 'A' && ch <= 'Z' {
+			return r.charString(uint16(ch ^ 0x20))
 		}
-		return asciiString(strings.ToLower(s.a))
+		return s
+	}
+	if s.u == nil {
+		var t string
+		if upper {
+			t = strings.ToUpper(s.a)
+		} else {
+			t = strings.ToLower(s.a)
+		}
+		switch {
+		case t == s.a:
+			return s
+		case len(t) == 1:
+			return r.charString(uint16(t[0]))
+		}
+		return asciiString(t)
 	}
 	u := s.u
 	var b stringBuilder

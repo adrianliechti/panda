@@ -12,7 +12,8 @@ var (
 
 // initBuiltins creates the intrinsics and the global object.
 func (r *Runtime) initBuiltins() {
-	r.objectProto = &Object{shape: r.rootShape, flags: objExtensible}
+	// internal marks the realm's Object.prototype (see objectRealm)
+	r.objectProto = &Object{shape: r.rootShape, flags: objExtensible, internal: r.realm}
 	r.functionProto = &Object{shape: r.rootShape, proto: r.objectProto, class: classFunction, flags: objExtensible | objCallable,
 		internal: &nativeFunc{fn: func(r *Runtime, this Value, args []Value) Value { return Undefined }}}
 	r.global = r.newObjectProto(r.objectProto, classObject)
@@ -23,6 +24,7 @@ func (r *Runtime) initBuiltins() {
 	r.initGlobals()
 	r.initSymbol()
 	r.initErrors()
+	r.initDOMException() // after initErrors: DOMException.prototype inherits Error.prototype
 	r.initIterators()
 	r.initArray()
 	r.initString()

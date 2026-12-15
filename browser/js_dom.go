@@ -21,6 +21,14 @@ func (c *Context) wrap(n *html.Node) goja.Value {
 	if o := c.wrappers[n]; o != nil {
 		return o
 	}
+	if n.Type == html.DocumentNode && n != c.doc {
+		if d := c.docContext(n); d != nil { // another realm's document (membrane.go)
+			return c.importValue(d, d.wrap(n))
+		}
+	}
+	if h := c.nodeHome(n); h != nil { // a node of another realm in c's tree (membrane.go)
+		return c.importValue(h, h.wrap(n))
+	}
 	o := c.classFor(n).instance()
 	c.wrappers[n] = o
 	c.nodes[o] = n
@@ -63,6 +71,12 @@ func (c *Context) thisElement(v goja.Value) *html.Node {
 
 func (c *Context) nodeParam(call goja.FunctionCall, i int, method, iface string) *html.Node {
 	n := c.nodeArg(call.Argument(i))
+	if n == nil && c.fr != nil {
+		if src, fn := c.foreignNode(call.Argument(i)); fn != nil { // another realm's node (membrane.go)
+			c.noteForeignNode(src, fn)
+			n = fn
+		}
+	}
 	if n == nil {
 		c.throwType("Failed to execute '%s' on '%s': parameter %d is not of type 'Node'.", method, iface, i+1)
 	}
@@ -1669,6 +1683,28 @@ func (c *Context) installAttr(node *class) {
 	attrCls.accessor("value", valGet, valSet)
 	attrCls.accessor("nodeValue", valGet, valSet)
 	attrCls.accessor("textContent", valGet, valSet)
+	// Attr nodes are not tree nodes: cloning copies the name and value into
+	// a new Attr of the same document, with no owner element.
+	attrCls.method("cloneNode", func(call goja.FunctionCall) goja.Value {
+		o, _ := call.This.(*goja.Object)
+		if o == nil {
+			c.throwType("Illegal invocation")
+		}
+		if _, ok := c.attrNamesOf[o]; !ok {
+			c.throwType("Illegal invocation")
+		}
+		cl := c.classes["Attr"].instance()
+		c.attrNamesOf[cl] = c.attrNamesOf[o]
+		c.attrValues[cl] = valGet(o).String()
+		d := c.attrDocs[o]
+		if n := c.attrOwners[o]; n != nil {
+			d = c.ownerDocument(n)
+		}
+		if d != nil && d != c.doc {
+			c.attrDocs[cl] = d
+		}
+		return cl
+	})
 
 	nnm := c.defineClass("NamedNodeMap", nil, nil)
 	nnm.method("item", func(call goja.FunctionCall) goja.Value {
@@ -1978,7 +2014,7 @@ func (c *Context) installDocument(document *class) {
 		return vm.ToValue("BackCompat")
 	})
 	for _, name := range []string{"characterSet", "charset", "inputEncoding"} {
-		document.getter(name, func(this goja.Value) goja.Value { return vm.ToValue("UTF-8") })
+		document.getter(name, func(this goja.Value) goja.Value { return vm.ToValue(c.documentCharset(docOf(this))) }) // encoding.go
 	}
 	document.getter("contentType", func(this goja.Value) goja.Value {
 		if t := c.docContentTypes[docOf(this)]; t != "" {
@@ -2201,7 +2237,7 @@ func (c *Context) installDocument(document *class) {
 		return c.createEvent(argString(call, 0)) // js_events.go
 	})
 	document.method("importNode", func(call goja.FunctionCall) goja.Value {
-		n := c.nodeParam(call, 0, "importNode", "Document")
+		n := c.anyNodeParam(call, 0, "importNode", "Document") // membrane.go
 		if c.isDocument(n) {
 			c.throwDOM("NotSupportedError", "The node provided is a document, which may not be imported.")
 		}
@@ -2228,6 +2264,10 @@ func (c *Context) installDocument(document *class) {
 				}
 				return a
 			}
+		}
+		if src, fn := c.foreignNode(call.Argument(0)); fn != nil { // membrane.go
+			c.adoptForeignNode(src, fn, d)
+			return call.Argument(0)
 		}
 		n := c.nodeParam(call, 0, "adoptNode", "Document")
 		if c.isDocument(n) {
@@ -2341,6 +2381,9 @@ func (c *Context) documentTitle() string { return c.titleOf(c.doc) }
 func (c *Context) docURL(d *html.Node) string {
 	if d == c.doc {
 		return c.url.String()
+	}
+	if u, ok := c.fx().docURLs[d]; ok { // membrane.go
+		return u
 	}
 	return "about:blank"
 }

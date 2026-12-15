@@ -41,6 +41,9 @@ type promiseReaction struct {
 	reject  bool
 	handler Value
 	native  func(v Value) Value
+	// realm the reaction job runs in: GetFunctionRealm of the handler, or
+	// the current realm when the reaction was created (native reactions)
+	realm *realm
 }
 
 func (r *Runtime) newPromiseObject(proto *Object) *Object {
@@ -135,8 +138,12 @@ func (r *Runtime) resolvePromise(p *Object, resolution Value) {
 		r.fulfillPromise(p, resolution)
 		return
 	}
-	// fast path: native then of an intrinsic promise
-	r.enqueueJob(func() {
+	// PromiseResolveThenableJob runs in the realm of then
+	var thenRealm *realm
+	if then.k == KindObject {
+		thenRealm = realmOf(then.obj())
+	}
+	r.enqueueJobIn(thenRealm, func() {
 		// PromiseResolveThenableJob (§27.2.2.2)
 		st := &resolvingState{}
 		res, rej := r.createResolvingFunctions(p, st)
@@ -183,7 +190,7 @@ func (r *Runtime) rejectPromise(p *Object, reason Value) {
 func (r *Runtime) triggerReactions(reactions []*promiseReaction, arg Value) {
 	for _, re := range reactions {
 		re := re
-		r.enqueueJob(func() { r.promiseReactionJob(re, arg) })
+		r.enqueueJobIn(re.realm, func() { r.promiseReactionJob(re, arg) })
 	}
 }
 
@@ -224,16 +231,27 @@ func (r *Runtime) performPromiseThen(p *Object, onFulfilled, onRejected Value, c
 	if !onRejected.isCallable() {
 		onRejected = Undefined
 	}
-	fr := &promiseReaction{cap: cap, handler: onFulfilled}
-	rr := &promiseReaction{cap: cap, reject: true, handler: onRejected}
+	fr := &promiseReaction{cap: cap, handler: onFulfilled, realm: r.handlerRealm(onFulfilled)}
+	rr := &promiseReaction{cap: cap, reject: true, handler: onRejected, realm: r.handlerRealm(onRejected)}
 	r.addReactions(p, fr, rr)
 }
 
 // performPromiseThenNative subscribes Go callbacks (used by await).
 func (r *Runtime) performPromiseThenNative(p *Object, onFulfilled, onRejected func(Value) Value) {
-	fr := &promiseReaction{native: onFulfilled}
-	rr := &promiseReaction{reject: true, native: onRejected}
+	fr := &promiseReaction{native: onFulfilled, realm: r.realm}
+	rr := &promiseReaction{reject: true, native: onRejected, realm: r.realm}
 	r.addReactions(p, fr, rr)
+}
+
+// handlerRealm is the realm of a reaction job (NewPromiseReactionJob):
+// that of the handler function, else the current realm.
+func (r *Runtime) handlerRealm(h Value) *realm {
+	if h.k == KindObject {
+		if re := realmOf(h.obj()); re != nil {
+			return re
+		}
+	}
+	return r.realm
 }
 
 func (r *Runtime) addReactions(p *Object, fr, rr *promiseReaction) {
@@ -244,13 +262,13 @@ func (r *Runtime) addReactions(p *Object, fr, rr *promiseReaction) {
 		pd.reject = append(pd.reject, rr)
 	case promiseFulfilled:
 		v := pd.result
-		r.enqueueJob(func() { r.promiseReactionJob(fr, v) })
+		r.enqueueJobIn(fr.realm, func() { r.promiseReactionJob(fr, v) })
 	case promiseRejected:
 		v := pd.result
 		if !pd.isHandled && r.rejectionTracker != nil {
 			r.rejectionTracker(p, rejectionHandle)
 		}
-		r.enqueueJob(func() { r.promiseReactionJob(rr, v) })
+		r.enqueueJobIn(rr.realm, func() { r.promiseReactionJob(rr, v) })
 	}
 	pd.isHandled = true
 }

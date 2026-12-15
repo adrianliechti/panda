@@ -1269,7 +1269,7 @@ func (c *Context) isFocusable(n *html.Node) bool {
 	if n == nil || n.Type != html.ElementNode || !c.isConnected(n) {
 		return false
 	}
-	if c.isDisabled(n) {
+	if c.isDisabled(n) || c.inertAttr(n) {
 		return false
 	}
 	// An element that is not being rendered is not a focusable area
@@ -1281,6 +1281,22 @@ func (c *Context) isFocusable(n *html.Node) bool {
 		return true
 	}
 	return c.naturallyFocusable(n)
+}
+
+// inertAttr reports whether n is inert through the inert attribute on
+// itself or a flat-tree inclusive ancestor (slots, shadow hosts).
+func (c *Context) inertAttr(n *html.Node) bool {
+	for x, i := n, 0; x != nil && i < 4096; i++ {
+		if x.Type == html.ElementNode && x.Namespace == "" && hasAttr(x, "inert") {
+			return true
+		}
+		if s := c.assignedSlot(x); s != nil {
+			x = s
+		} else {
+			x = c.parentOrHost(x)
+		}
+	}
+	return false
 }
 
 func (c *Context) isEditable(n *html.Node) bool {

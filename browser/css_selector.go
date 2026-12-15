@@ -313,6 +313,12 @@ func cssParseCompound(vals []cssValue, nested bool) (cssCompound, int, bool) {
 					}
 					s.text = ":has(" + strings.Join(parts, ", ") + ")"
 				case "nth-child", "nth-last-child", "nth-of-type", "nth-last-of-type", "nth-col", "nth-last-col":
+					if name != "nth-col" && name != "nth-last-col" && !nested {
+						// the selector engine's An+B rules (ranges, "n-<digits>"...)
+						if _, err := compileSelector(":" + name + "(" + cssSourceText(cssTrimWS(args)) + ")"); err != nil {
+							return comp, 0, false
+						}
+					}
 					s.text = ":" + name + "(" + cssSerializeNth(args) + ")"
 				default:
 					s.text = ":" + name + "(" + cssSerializeValues(cssTrimWS(args)) + ")"
@@ -806,4 +812,34 @@ func (cs *cssComplexSel) stateDependent() bool {
 		}
 	}
 	return false
+}
+
+// cssSourceText serializes component values keeping numbers as written (the
+// selector engine re-parses An+B from it).
+func cssSourceText(vals []cssValue) string {
+	var sb strings.Builder
+	for i := range vals {
+		v := &vals[i]
+		if !v.fn && v.block == 0 {
+			switch v.tok.typ {
+			case tkNumber:
+				sb.WriteString(v.tok.repr)
+				continue
+			case tkPercentage:
+				sb.WriteString(v.tok.repr + "%")
+				continue
+			case tkDimension:
+				sb.WriteString(v.tok.repr + cssEscapeIdent(v.tok.value))
+				continue
+			case tkWhitespace:
+				sb.WriteByte(' ')
+				continue
+			case tkDelim:
+				sb.WriteString(v.tok.value)
+				continue
+			}
+		}
+		sb.WriteString(cssSerializeValues(vals[i : i+1]))
+	}
+	return sb.String()
 }

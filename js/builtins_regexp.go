@@ -255,7 +255,7 @@ func (r *Runtime) initRegExp() {
 				if caps == nil {
 					break
 				}
-				vals = append(vals, strVal(s.Substring(caps[0], caps[1])))
+				vals = append(vals, strVal(r.substr(s, caps[0], caps[1])))
 				if caps[0] == caps[1] {
 					rx.slots[0] = Number(float64(advanceStringIndex(s, int64(caps[1]), d.fullUnicode)))
 				}
@@ -545,7 +545,7 @@ func (r *Runtime) regexpBuiltinExec(rx *Object, s *String) Value {
 	vals := make([]Value, n+1)
 	for i := 0; i <= n; i++ {
 		if caps[2*i] >= 0 {
-			vals[i] = strVal(s.Substring(caps[2*i], caps[2*i+1]))
+			vals[i] = strVal(r.substr(s, caps[2*i], caps[2*i+1]))
 		}
 	}
 	a := r.newArrayFrom(vals)
@@ -670,15 +670,12 @@ func (r *Runtime) regexpReplace(rx *Object, s *String, replaceValue Value) *Stri
 			repl = r.getSubstitution(matched, s, pos, caps, named, replStr)
 		}
 		if pos >= nextPos {
-			b.writeString(s.Substring(nextPos, pos))
+			b.writeRange(s, nextPos, pos)
 			b.writeString(repl)
 			nextPos = pos + matched.Len()
 		}
 	}
-	if nextPos >= n {
-		return b.String()
-	}
-	b.writeString(s.Substring(nextPos, n))
+	b.writeRange(s, nextPos, n)
 	return b.String()
 }
 
@@ -748,7 +745,7 @@ func (r *Runtime) regexpSplit(rx *Object, s *String, limit Value) Value {
 		}
 		q = p
 	}
-	vals = append(vals, strVal(s.Substring(p, size)))
+	vals = append(vals, strVal(r.substr(s, p, size)))
 	return objVal(r.newArrayFrom(vals))
 }
 
@@ -901,8 +898,24 @@ func (r *Runtime) fastReplace(rx *Object, d *regexpData, s *String, replaceValue
 	n := s.Len()
 	hasNamed := d.re.HasNamedGroups()
 	simple := replStr != nil && replStr.IndexOf(dollarString, 0) < 0
+	// an ordinary function cannot retain its argument slice (arguments
+	// objects and rest parameters copy it)
+	reusableArgs := false
+	if replStr == nil {
+		if cl, ok := replaceValue.obj().internal.(*closure); ok && !cl.code.isGen && !cl.code.isAsync {
+			reusableArgs = true
+		}
+	}
 	var args []Value
+	if !simple {
+		args = make([]Value, 0, ng+4)
+	}
 	var b stringBuilder
+	if simple {
+		b.grow(n + (len(buf)/stride)*replStr.Len())
+	} else {
+		b.grow(n + n/4)
+	}
 	nextPos := 0
 	for k := 0; k+stride <= len(buf); k += stride {
 		c := buf[k : k+stride]
@@ -911,11 +924,11 @@ func (r *Runtime) fastReplace(rx *Object, d *regexpData, s *String, replaceValue
 		if simple {
 			repl = replStr
 		} else {
-			matched := s.Substring(c[0], c[1])
+			matched := r.substr(s, c[0], c[1])
 			args = append(args[:0], strVal(matched))
 			for i := 1; i <= ng; i++ {
 				if c[2*i] >= 0 {
-					args = append(args, strVal(s.Substring(c[2*i], c[2*i+1])))
+					args = append(args, strVal(r.substr(s, c[2*i], c[2*i+1])))
 				} else {
 					args = append(args, Undefined)
 				}
@@ -929,23 +942,22 @@ func (r *Runtime) fastReplace(rx *Object, d *regexpData, s *String, replaceValue
 				if hasNamed {
 					args = append(args, named)
 				}
-				// the callee may keep its arguments (e.g. a generator)
 				cargs := args
-				args = nil
+				if !reusableArgs {
+					args = make([]Value, 0, ng+4) // the callee may keep its arguments
+				}
 				repl = r.toString(r.call(replaceValue, Undefined, cargs...))
 			} else {
 				repl = r.getSubstitution(matched, s, pos, args[1:1+ng], named, replStr)
 			}
 		}
 		if pos >= nextPos {
-			b.writeString(s.Substring(nextPos, pos))
+			b.writeRange(s, nextPos, pos)
 			b.writeString(repl)
 			nextPos = c[1]
 		}
 	}
-	if nextPos < n {
-		b.writeString(s.Substring(nextPos, n))
-	}
+	b.writeRange(s, nextPos, n)
 	return b.String()
 }
 
@@ -995,13 +1007,13 @@ func (r *Runtime) fastSplit(d *regexpData, s *String, lim uint32) Value {
 			q = int(advanceStringIndex(s, int64(q), d.fullUnicode))
 			continue
 		}
-		vals = append(vals, strVal(s.Substring(p, q)))
+		vals = append(vals, strVal(r.substr(s, p, q)))
 		if uint32(len(vals)) == lim {
 			return objVal(r.newArrayFrom(vals))
 		}
 		for i := 1; i <= ng; i++ {
 			if caps[2*i] >= 0 {
-				vals = append(vals, strVal(s.Substring(caps[2*i], caps[2*i+1])))
+				vals = append(vals, strVal(r.substr(s, caps[2*i], caps[2*i+1])))
 			} else {
 				vals = append(vals, Undefined)
 			}
@@ -1012,6 +1024,14 @@ func (r *Runtime) fastSplit(d *regexpData, s *String, lim uint32) Value {
 		p = e
 		q = p
 	}
-	vals = append(vals, strVal(s.Substring(p, size)))
+	vals = append(vals, strVal(r.substr(s, p, size)))
 	return objVal(r.newArrayFrom(vals))
+}
+
+// substr is s.Substring that reuses the cached one-unit strings.
+func (r *Runtime) substr(s *String, i, j int) *String {
+	if j-i == 1 {
+		return r.charString(s.At(i))
+	}
+	return s.Substring(i, j)
 }

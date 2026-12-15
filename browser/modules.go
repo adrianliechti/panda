@@ -47,12 +47,24 @@ func transformModule(src, name string, forceAsync bool) (string, bool, error) {
 	if len(res.OutputFiles) == 0 {
 		return "", true, nil
 	}
+	// A module without import/export syntax runs from its own source text
+	// (esbuild reprints it: Function.prototype.toString would change), when
+	// goja can compile it.
+	if !reModuleSyntax.MatchString(src) {
+		if _, err := goja.Compile(name, "(async function(){'use strict';"+src+"\n})", false); err == nil {
+			return src, true, nil
+		}
+	}
 	body, err := esmToAsyncBody(string(res.OutputFiles[0].Contents))
 	if err != nil {
 		return "", false, fmt.Errorf("transform %s: %v", name, err)
 	}
 	return rewriteDynamicImport(body), true, nil
 }
+
+// reModuleSyntax finds what may be module syntax (import/export, import.meta,
+// dynamic import()), conservatively: also in strings and comments.
+var reModuleSyntax = regexp.MustCompile(`\b(?:import|export)\b`)
 
 var (
 	reSideImport = regexp.MustCompile(`^import\s*"((?:[^"\\]|\\.)*)";?$`)

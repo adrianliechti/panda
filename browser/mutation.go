@@ -406,6 +406,7 @@ func (c *Context) checkInsertion(parent, node, ref, replaced *html.Node) {
 // insertBefore inserts node (or a fragment's children) into parent before ref.
 func (c *Context) insertBefore(parent, node, ref *html.Node) {
 	c.validateInsert(parent, node, ref)
+	defer c.moveFromOtherRealm(node)() // another realm's node leaves its tree there (membrane.go)
 	if ref == node {
 		ref = node.NextSibling
 	}

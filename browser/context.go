@@ -95,6 +95,7 @@ type Context struct {
 	nodeDocs                map[*html.Node]*html.Node
 	xmlDocs                 map[*html.Node]bool
 	docContentTypes         map[*html.Node]string // XML document -> content type (xml.go)
+	charset                 string                // the document's character encoding; "" = UTF-8 (encoding.go)
 	attrOwners              map[*goja.Object]*html.Node
 	attrNamesOf             map[*goja.Object]string
 	attrValues              map[*goja.Object]string
@@ -182,6 +183,11 @@ type Context struct {
 
 	mutationObservers []*mutationObserver
 	modules           map[string]*goja.Object
+	baseCache         *url.URL // document base URL cache (scripts.go baseURL)
+	baseCacheVer      int
+	baseCacheFallback string
+	navTiming         *navTiming                 // the navigation's fetch timing (perf_nav.go)
+	liveIntervals     int                        // setInterval timers not cleared (maxLiveIntervals)
 	moduleTransforms  map[string]moduleTransform // transformed module sources
 	moduleErrors      map[string]error           // modules whose evaluation threw (module map errors)
 	modulePromises    map[string]goja.Value
@@ -274,6 +280,14 @@ func newContext(p *Page, u *url.URL, body []byte, mimeType, loaderID string) *Co
 		dirty:             map[*html.Node]bool{},
 		scrollRestoration: "auto",
 		storages:          map[*goja.Object]*storageMap{},
+	}
+	c.takeNavTiming(p)                                      // perf_nav.go
+	if d := c.parseNavigatedXML(body, mimeType); d != nil { // xml_nav.go
+		doc = d
+		c.doc = d
+	}
+	if mimeType != "" && mimeType != "text/html" {
+		c.setDocContentType(doc, mimeType) // document.contentType
 	}
 	c.scriptPos = scriptPositions(body, doc)
 	c.extractTemplates(doc)
@@ -642,9 +656,16 @@ func (c *Context) guard(fn func() (goja.Value, error)) (goja.Value, error) {
 	if c.disposed {
 		return goja.Undefined(), errors.New("context disposed")
 	}
+	if c.page.js.frozen.Load() {
+		return goja.Undefined(), errFrozen
+	}
 	if c.depth == 0 {
 		vm := c.vm
 		c.interrupt = time.AfterFunc(c.page.b.opts.ScriptTimeout, func() { vm.Interrupt("script timeout") })
+		c.page.js.running.Store(vm)
+		if c.page.js.frozen.Load() { // frozen meanwhile: stop at once
+			vm.Interrupt("page frozen")
+		}
 	}
 	c.depth++
 	popRealm := c.pushRealm(c)
@@ -653,6 +674,7 @@ func (c *Context) guard(fn func() (goja.Value, error)) (goja.Value, error) {
 	c.depth--
 	if c.depth == 0 {
 		c.interrupt.Stop()
+		c.page.js.running.CompareAndSwap(c.vm, nil)
 		if !c.disposed {
 			c.vm.ClearInterrupt()
 		}
@@ -919,8 +941,15 @@ func (c *Context) addTimer(fn goja.Value, delay time.Duration, repeat bool, args
 	t := &jsTimer{id: c.timerSeq, when: time.Now().Add(delay), interval: delay, repeat: repeat, fn: fn, args: args, seq: int(seqCounter.Add(1))}
 	c.timerMap[t.id] = t
 	heap.Push(&c.timers, t)
+	if repeat {
+		c.liveIntervals++
+	}
 	return t.id
 }
+
+// maxLiveIntervals caps a document's live setInterval timers: a runaway
+// page can't make the browser spin on thousands of them.
+const maxLiveIntervals = 2048
 
 func (c *Context) clearTimer(id int) {
 	t := c.timerMap[id]
@@ -928,6 +957,9 @@ func (c *Context) clearTimer(id int) {
 		return
 	}
 	delete(c.timerMap, id)
+	if t.repeat {
+		c.liveIntervals--
+	}
 	if t.index >= 0 && t.index < len(c.timers) && c.timers[t.index] == t {
 		heap.Remove(&c.timers, t.index)
 	}

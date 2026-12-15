@@ -138,6 +138,16 @@ func init() {
 		return nil, nil
 	}
 	handlers["Emulation.setUserAgentOverride"] = setUserAgent
+	handlers["Emulation.setScriptExecutionDisabled"] = func(r *request) (any, error) {
+		var p struct {
+			Value bool `json:"value"`
+		}
+		if err := r.decode(&p); err != nil {
+			return nil, err
+		}
+		r.s.target.page.SetScriptsEnabled(!p.Value)
+		return nil, nil
+	}
 	handlers["Emulation.canEmulate"] = func(r *request) (any, error) { return map[string]any{"result": true}, nil }
 
 	// Performance

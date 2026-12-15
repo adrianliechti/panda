@@ -1048,13 +1048,7 @@ func (c *Context) cssAssignedSlot(n *html.Node) *html.Node {
 	if sr == nil {
 		return nil
 	}
-	name := ""
-	if n.Type == html.ElementNode {
-		name = attr(n, "slot")
-	}
-	return findFirst(sr, func(s *html.Node) bool {
-		return isTag(s, "slot") && attr(s, "name") == name
-	})
+	return c.assignedSlot(n) // named or manual assignment (shadow.go)
 }
 
 // cssInlineBlock returns the parsed style attribute of n.

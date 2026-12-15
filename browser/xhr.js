@@ -15,7 +15,13 @@
   const parseMime = (s) => (N.parseMime ? N.parseMime(s) : null);
   const setTimeout_ = G.setTimeout, clearTimeout_ = G.clearTimeout;
 
-  const dispatch = (target, ev) => (N.dispatchTrusted ? N.dispatchTrusted(target, ev) : target.dispatchEvent(ev));
+  // Once the realm's document is gone (its frame navigated away), requests
+  // can't be opened or sent anymore and no event fires.
+  const realmGone = typeof N.realmGone === 'function' ? N.realmGone : () => false;
+  const dispatch = (target, ev) => {
+    if (realmGone()) return true;
+    return N.dispatchTrusted ? N.dispatchTrusted(target, ev) : target.dispatchEvent(ev);
+  };
   const fire = (target, type, loaded, total) =>
     dispatch(target, new ProgressEvent(type, { loaded, total, lengthComputable: total !== 0 }));
   const fireRSC = (x) => dispatch(x, new Event('readystatechange'));
@@ -378,6 +384,7 @@
     open(method, url) {
       const s = st(this);
       if (arguments.length < 2) throw new TypeError(`Failed to execute 'open' on 'XMLHttpRequest': 2 arguments required, but only ${arguments.length} present.`);
+      if (realmGone()) throw invalidState('open', 'The document is not fully active.');
       method = String(method);
       if (!tokenRe.test(method)) throw new DOMException(`Failed to execute 'open' on 'XMLHttpRequest': '${method}' is not a valid HTTP method.`, 'SyntaxError');
       const upper = method.toUpperCase();
@@ -428,6 +435,8 @@
     }
     send(body = null) {
       const s = st(this);
+      // nothing is fetched for a document that is gone
+      if (realmGone()) throw new DOMException("Failed to execute 'send' on 'XMLHttpRequest': The document is not fully active.", 'NetworkError');
       if (s.state !== 1) throw invalidState('send', "The object's state must be OPENED.");
       if (s.send) throw invalidState('send', 'The object is already sending.');
       if (s.method === 'GET' || s.method === 'HEAD') body = null;

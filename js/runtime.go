@@ -128,7 +128,7 @@ type Runtime struct {
 	frames      []*frame
 	maxDepth    int
 	nativeDepth int
-	jobs        []func()
+	jobs        []job
 	inJobs      bool
 	interrupted atomic.Bool
 	interruptV  atomic.Value
@@ -908,8 +908,65 @@ func (r *Runtime) releaseFrame(fr *frame) {
 // jobs (microtasks)
 
 // enqueueJob adds a job to the microtask queue (HostEnqueuePromiseJob).
-func (r *Runtime) enqueueJob(job func()) {
-	r.jobs = append(r.jobs, job)
+// job is a microtask and the realm it runs in (HostEnqueuePromiseJob's
+// realm argument).
+type job struct {
+	fn    func()
+	realm *realm
+}
+
+// enqueueJob queues a job that runs in the current realm.
+func (r *Runtime) enqueueJob(fn func()) {
+	r.jobs = append(r.jobs, job{fn, r.realm})
+}
+
+// enqueueJobIn queues a job that runs in realm re (nil: the current realm).
+func (r *Runtime) enqueueJobIn(re *realm, fn func()) {
+	if re == nil {
+		re = r.realm
+	}
+	r.jobs = append(r.jobs, job{fn, re})
+}
+
+// objectRealm returns the realm an object was created in, as far as it can
+// be told: GetFunctionRealm for functions, else the realm whose
+// Object.prototype ends the object's prototype chain, else the current
+// realm.
+func (r *Runtime) objectRealm(o *Object) *realm {
+	if re := realmOf(o); re != nil {
+		return re
+	}
+	for depth := 0; o != nil && depth < 10000; depth++ {
+		if re, ok := o.internal.(*realm); ok {
+			return re
+		}
+		o = o.proto
+	}
+	return r.realm
+}
+
+// realmOf implements GetFunctionRealm (§7.3.24); nil for non-functions and
+// revoked proxies.
+func realmOf(o *Object) *realm {
+	for depth := 0; o != nil && depth < 10000; depth++ {
+		switch d := o.internal.(type) {
+		case *closure:
+			return d.realm
+		case *nativeFunc:
+			return d.realm
+		case *boundFunc:
+			o = d.target
+			continue
+		case *proxyData:
+			if d.handler == nil {
+				return nil
+			}
+			o = d.target
+			continue
+		}
+		return nil
+	}
+	return nil
 }
 
 // RunJobs runs pending microtasks until the queue is empty. Exceptions
@@ -934,11 +991,14 @@ func (r *Runtime) runJobs(report func(error)) (err error) {
 	defer func() { r.inJobs = false }()
 	r.runFinalizers()
 	for len(r.jobs) > 0 {
-		job := r.jobs[0]
-		r.jobs[0] = nil
+		j := r.jobs[0]
+		r.jobs[0] = job{}
 		r.jobs = r.jobs[1:]
 		prev := r.realm
-		e := r.try(job)
+		if j.realm != nil {
+			r.realm = j.realm
+		}
+		e := r.try(j.fn)
 		r.realm = prev
 		if e != nil {
 			if _, ok := e.(*InterruptedError); ok {

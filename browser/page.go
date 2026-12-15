@@ -22,6 +22,8 @@ type Page struct {
 	ID               string
 	BrowserContextID string
 
+	nextNavTiming *navTiming // for the next document's context (perf_nav.go)
+
 	b   *Browser
 	log interface {
 		Debug(string, ...any)
@@ -38,6 +40,7 @@ type Page struct {
 
 	// Everything below is owned by the loop goroutine.
 	ctx            *Context
+	js             scriptSwitch // SetScriptsEnabled (scripting.go)
 	pendingNav     *navRequest
 	fx             *pageFrames // browsing contexts (frames.go)
 	inflight       int
@@ -641,7 +644,9 @@ func (p *Page) navigate(req *navRequest) {
 	p.idleGen++
 	p.inflight = 0
 
+	p.nextNavTiming = res.timing
 	c := newContext(p, res.url, res.body, res.contentType, loaderID)
+	c.charset = res.encoding // encoding.go
 	p.ctx = c
 	p.attachTopContext(c)
 	p.loadType = p.commitHistory(req, c, res.url) // navigation.go

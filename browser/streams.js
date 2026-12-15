@@ -31,8 +31,16 @@
   };
   const resolvedDeferred = (v) => { const d = deferred(); d.resolve(v); return d; };
   const rejectedDeferred = (e) => { const d = deferred(); d.reject(e); setHandled(d.promise); return d; };
-  // Calls a user callback, turning a throw into a rejected promise.
+  // The streams of a realm whose document is gone (its frame navigated away)
+  // stop working: their underlying sources, sinks and transformers aren't
+  // called anymore, their controllers ignore calls, reads stay pending, and
+  // writes, closes, cancels and aborts reject with an InvalidStateError.
+  const realmGone = typeof N.realmGone === 'function' ? N.realmGone : () => false;
+  const goneRejection = (what) => rejectedWith(new DOMException(`Failed to execute '${what}': The document is not fully active.`, 'InvalidStateError'));
+  // Calls a user callback, turning a throw into a rejected promise (a
+  // promise that never settles once the realm is gone).
   const promiseCall = (fn, thisArg, ...args) => {
+    if (realmGone()) return new Promise(noop);
     try { return resolvedWith(fn.apply(thisArg, args)); } catch (e) { return rejectedWith(e); }
   };
   const microtask = (fn) => { Pthen.call(resolvedWith(), fn); };
@@ -163,6 +171,7 @@
     else byobReaderErrorReadIntoRequests(r, e);
   }
   function readableStreamCancel(s, reason) {
+    if (realmGone()) return goneRejection('cancel');
     s.disturbed = true;
     if (s.state === 'closed') return resolvedWith(undefined);
     if (s.state === 'errored') return rejectedWith(s.storedError);
@@ -220,6 +229,7 @@
     return r;
   }
   function defaultReaderRead(r, req) {
+    if (realmGone()) return; // no chunk comes anymore
     const s = r.stream;
     s.disturbed = true;
     if (s.state === 'closed') req.close();
@@ -338,6 +348,7 @@
   }
   tag(ReadableStreamBYOBReader, 'ReadableStreamBYOBReader');
   function byobReaderRead(r, view, minBytes, req) {
+    if (realmGone()) return;
     const s = r.stream;
     s.disturbed = true;
     if (s.state === 'errored') req.error(s.storedError);
@@ -431,15 +442,20 @@
     get desiredSize() { return rsdcGetDesiredSize(brand(this, 'RSDC', 'ReadableStreamDefaultController', 'desiredSize')); }
     close() {
       const c = brand(this, 'RSDC', 'ReadableStreamDefaultController', 'close');
+      if (realmGone()) return;
       if (!rsdcCanCloseOrEnqueue(c)) throw typeError("Failed to execute 'close' on 'ReadableStreamDefaultController': Unexpected attempt to close a stream that is closed or closing");
       rsdcClose(c);
     }
     enqueue(chunk) {
       const c = brand(this, 'RSDC', 'ReadableStreamDefaultController', 'enqueue');
+      if (realmGone()) return;
       if (!rsdcCanCloseOrEnqueue(c)) throw typeError("Failed to execute 'enqueue' on 'ReadableStreamDefaultController': Cannot enqueue a chunk into a readable stream that is closed or has been requested to be closed");
       rsdcEnqueue(c, chunk);
     }
-    error(e) { rsdcError(brand(this, 'RSDC', 'ReadableStreamDefaultController', 'error'), e); }
+    error(e) {
+      const c = brand(this, 'RSDC', 'ReadableStreamDefaultController', 'error');
+      if (!realmGone()) rsdcError(c, e);
+    }
   }
   tag(ReadableStreamDefaultController, 'ReadableStreamDefaultController');
 
@@ -730,12 +746,14 @@
     get desiredSize() { return rbscGetDesiredSize(brand(this, 'RBSC', 'ReadableByteStreamController', 'desiredSize')); }
     close() {
       const c = brand(this, 'RBSC', 'ReadableByteStreamController', 'close');
+      if (realmGone()) return;
       if (c.closeRequested) throw typeError("Failed to execute 'close' on 'ReadableByteStreamController': The stream has already been closed.");
       if (c.stream.state !== 'readable') throw typeError("Failed to execute 'close' on 'ReadableByteStreamController': The stream is not in a readable state.");
       rbscClose(c);
     }
     enqueue(chunk) {
       const c = brand(this, 'RBSC', 'ReadableByteStreamController', 'enqueue');
+      if (realmGone()) return;
       if (!ArrayBuffer.isView(chunk)) throw typeError("Failed to execute 'enqueue' on 'ReadableByteStreamController': parameter 1 is not of type 'ArrayBufferView'.");
       if (chunk.byteLength === 0) throw typeError("Failed to execute 'enqueue' on 'ReadableByteStreamController': chunk is empty");
       if (chunk.buffer.byteLength === 0) throw typeError("Failed to execute 'enqueue' on 'ReadableByteStreamController': chunk's buffer is detached or empty");
@@ -743,7 +761,10 @@
       if (c.stream.state !== 'readable') throw typeError("Failed to execute 'enqueue' on 'ReadableByteStreamController': stream is not in a readable state");
       rbscEnqueue(c, chunk);
     }
-    error(e) { rbscError(brand(this, 'RBSC', 'ReadableByteStreamController', 'error'), e); }
+    error(e) {
+      const c = brand(this, 'RBSC', 'ReadableByteStreamController', 'error');
+      if (!realmGone()) rbscError(c, e);
+    }
   }
   tag(ReadableByteStreamController, 'ReadableByteStreamController');
 
@@ -752,6 +773,7 @@
     get view() { return brand(this, 'RSBYOBR', 'ReadableStreamBYOBRequest', 'view').view; }
     respond(bytesWritten) {
       const r = brand(this, 'RSBYOBR', 'ReadableStreamBYOBRequest', 'respond');
+      if (realmGone()) return;
       const c = r.controller;
       if (!c) throw typeError('This BYOB request has been invalidated');
       if (r.view.buffer.detached) throw typeError('The BYOB request view is detached');
@@ -768,6 +790,7 @@
     }
     respondWithNewView(view) {
       const r = brand(this, 'RSBYOBR', 'ReadableStreamBYOBRequest', 'respondWithNewView');
+      if (realmGone()) return;
       const c = r.controller;
       if (!c) throw typeError('This BYOB request has been invalidated');
       if (!ArrayBuffer.isView(view)) throw typeError('parameter 1 is not of type ArrayBufferView');
@@ -1203,6 +1226,7 @@
   const hasOperationMarkedInFlight = (s) => s.inFlightWriteRequest !== undefined || s.inFlightCloseRequest !== undefined;
 
   function writableStreamAbort(s, reason) {
+    if (realmGone()) return goneRejection('abort');
     if (s.state === 'closed' || s.state === 'errored') return resolvedWith(undefined);
     s.controller.abortController.abort(reason);
     const state = s.state;
@@ -1216,6 +1240,7 @@
     return d.promise;
   }
   function writableStreamClose(s) {
+    if (realmGone()) return goneRejection('close');
     const state = s.state;
     if (state === 'closed' || state === 'errored') return rejectedWith(typeError('The stream is not in the writable state and cannot be closed'));
     const d = deferred();
@@ -1347,6 +1372,7 @@
     w.stream = undefined;
   }
   function writerWrite(w, chunk) {
+    if (realmGone()) return goneRejection('write');
     const s = w.stream;
     const c = s.controller;
     const chunkSize = wsdcGetChunkSize(c, chunk);
@@ -1503,7 +1529,7 @@
     get signal() { return brand(this, 'WSDC', 'WritableStreamDefaultController', 'signal').abortController.signal; }
     error(e = undefined) {
       const c = brand(this, 'WSDC', 'WritableStreamDefaultController', 'error');
-      if (c.stream.state !== 'writable') return;
+      if (c.stream.state !== 'writable' || realmGone()) return;
       wsdcError(c, e);
     }
   }
@@ -1688,9 +1714,18 @@
       const c = brand(this, 'TSDC', 'TransformStreamDefaultController', 'desiredSize');
       return rsdcGetDesiredSize(c.stream.readable.controller);
     }
-    enqueue(chunk = undefined) { tsdcEnqueue(brand(this, 'TSDC', 'TransformStreamDefaultController', 'enqueue'), chunk); }
-    error(reason = undefined) { tsdcError(brand(this, 'TSDC', 'TransformStreamDefaultController', 'error'), reason); }
-    terminate() { tsdcTerminate(brand(this, 'TSDC', 'TransformStreamDefaultController', 'terminate')); }
+    enqueue(chunk = undefined) {
+      const c = brand(this, 'TSDC', 'TransformStreamDefaultController', 'enqueue');
+      if (!realmGone()) tsdcEnqueue(c, chunk);
+    }
+    error(reason = undefined) {
+      const c = brand(this, 'TSDC', 'TransformStreamDefaultController', 'error');
+      if (!realmGone()) tsdcError(c, reason);
+    }
+    terminate() {
+      const c = brand(this, 'TSDC', 'TransformStreamDefaultController', 'terminate');
+      if (!realmGone()) tsdcTerminate(c);
+    }
   }
   tag(TransformStreamDefaultController, 'TransformStreamDefaultController');
 
@@ -1878,6 +1913,36 @@
     if (bytes && bytes.byteLength > 0) rbscEnqueue(s.controller, new Uint8Array(bytes));
     rbscClose(s.controller);
     return s.pub;
+  });
+  // A stream of this realm reading another realm's ReadableStream through
+  // that stream's own (proxied) reader, for platform code that consumes
+  // streams (a body made of another realm's stream). The reader is taken on
+  // the first read; that realm's Uint8Array chunks are copied in.
+  define(N, 'streamFromForeign', (x) => {
+    let reader, stream;
+    const localChunk = (v) => {
+      if (isObject(v) && !(v instanceof Uint8Array) && N.foreignBrand(v) === 'Uint8Array') {
+        const b = N.foreignBytes(v);
+        if (b) return new Uint8Array(b);
+      }
+      return v;
+    };
+    const pullAlgorithm = () => {
+      let p;
+      try {
+        if (!reader) reader = x.getReader();
+        p = resolvedWith(reader.read());
+      } catch (e) { return rejectedWith(e); }
+      return transformP(p, (r) => {
+        if (r.done) rsdcClose(stream.controller);
+        else rsdcEnqueue(stream.controller, localChunk(r.value));
+      });
+    };
+    const cancelAlgorithm = (reason) => {
+      try { return transformP(resolvedWith(reader ? reader.cancel(reason) : x.cancel(reason)), () => undefined); } catch (e) { return rejectedWith(e); }
+    };
+    stream = createReadableStream(() => undefined, pullAlgorithm, cancelAlgorithm, 0);
+    return stream.pub;
   });
   define(N, 'isReadableStream', (x) => !!rs(x));
   define(N, 'streamIsDisturbed', (x) => { const s = rs(x); return !!s && s.disturbed; });

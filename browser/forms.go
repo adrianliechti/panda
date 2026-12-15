@@ -1017,6 +1017,8 @@ func (c *Context) installFormElements() {
 			if fl, ok := vm.Get("FileList").(*goja.Object); ok && o.Prototype() != nil {
 				if p, ok := fl.Get("prototype").(*goja.Object); ok && p == o.Prototype() {
 					c.hstate().files[n] = o
+				} else if c.foreignBrand(o) == "FileList" { // another realm's (membrane.go)
+					c.hstate().files[n] = o
 				}
 			}
 		}

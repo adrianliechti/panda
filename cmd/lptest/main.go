@@ -319,6 +319,9 @@ func (s *testServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if serveCSSRoute(w, r, text) { // routes_css.go
 		return
 	}
+	if serveCharsetRoute(w, r, text) { // routes_charset.go
+		return
+	}
 	if serveImageRoute(w, r) { // routes_images.go
 		return
 	}
@@ -395,6 +398,9 @@ func (s *testServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", contentType(file))
+	if ct := charsetContentType(file); ct != "" { // routes_charset.go
+		w.Header().Set("Content-Type", ct)
+	}
 	if hb, err := os.ReadFile(file + ".headers"); err == nil {
 		for _, line := range strings.Split(strings.ReplaceAll(string(hb), "\r\n", "\n"), "\n") {
 			if k, v, ok := strings.Cut(line, ":"); ok {
@@ -417,6 +423,8 @@ func contentType(p string) string {
 		return "application/json"
 	case ".xml":
 		return "application/xml"
+	case ".xhtml":
+		return "application/xhtml+xml"
 	case ".svg":
 		return "image/svg+xml"
 	case ".png":
@@ -819,9 +827,18 @@ func serveNetRoute(w http.ResponseWriter, r *http.Request, text func(status int,
 	case path == "/echo_method":
 		h.Set("Access-Control-Allow-Origin", "*")
 		text(200, "text/html; charset=utf-8", "<html><body>method="+r.Method+"</body></html>")
+	case strings.HasPrefix(path, "/redirect-127/"):
+		http.Redirect(w, r, "http://127.0.0.1:9582/"+strings.TrimPrefix(path, "/redirect-127/"), http.StatusFound)
+	case path == "/set-cookie-lax":
+		h.Set("Set-Cookie", "xsite_redirect_lax=1; SameSite=Lax")
+		text(200, "text/html", "<p>lax")
 	case path == "/echo_referer":
 		h.Set("Access-Control-Allow-Origin", "*")
-		text(200, "text/html; charset=utf-8", "<html><body>referer="+r.Header.Get("Referer")+"</body></html>")
+		ref := r.Header.Get("Referer")
+		if ref == "" {
+			ref = "NONE"
+		}
+		text(200, "text/html; charset=utf-8", "<html><body>referer="+ref+"</body></html>")
 	case path == "/redirect_same_echo_headers":
 		http.Redirect(w, r, "/echo_headers", http.StatusFound)
 	case path == "/redirect_cross_echo_headers":

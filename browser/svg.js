@@ -139,6 +139,12 @@
     const chain = [];
     for (let p = el; p && p.nodeType === 1; p = p.parentNode) chain.push(p);
     let size = 16;
+    // the top of a shadow tree inherits from its host (the cascade knows)
+    const host = chain.length ? chain[chain.length - 1].parentNode?.host : null;
+    if (host && host.isConnected && typeof getComputedStyle === 'function') {
+      const v = parseFloat(getComputedStyle(host).fontSize);
+      if (v > 0) size = v;
+    }
     for (let i = chain.length - 1; i >= 0; i--) {
       const e = chain[i];
       let v = parseFontSize(styleValue(e, 'font-size'), size);

@@ -14,8 +14,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
-
-	"golang.org/x/net/html/charset"
 )
 
 const maxBodySize = 64 << 20
@@ -25,6 +23,12 @@ type fetchedDocument struct {
 	status      int
 	body        []byte
 	contentType string
+	timing      *navTiming // fetch timing for the navigation entry (perf.go)
+	// Character encoding (encoding.go): the canonical name, whether the
+	// document declared none, and then its non-ASCII original bytes.
+	encoding   string
+	undeclared bool
+	raw        []byte
 }
 
 type resourceRequest struct {
@@ -66,13 +70,19 @@ func (p *Page) fetchDocument(req *navRequest, loaderID string) (*fetchedDocument
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), p.b.opts.NavigationTimeout)
 	defer cancel()
+	timing := &navTiming{start: time.Now()}
 	res, err := p.doRequest(ctx, resourceRequest{
 		url: req.url, method: method, headers: h, body: req.body,
 		typ: "Document", loaderID: loaderID, referrer: req.referrer,
+		onRedirect: func(*http.Request, []*http.Request) {
+			timing.redirects++
+			timing.redirectEnd = time.Now()
+		},
 	})
 	if err != nil {
 		return nil, err
 	}
+	timing.responseEnd = time.Now()
 	ct := res.headers.Get("Content-Type")
 	body := res.body
 	mediaType, _, _ := mime.ParseMediaType(ct)
@@ -80,13 +90,14 @@ func (p *Page) fetchDocument(req *navRequest, loaderID string) (*fetchedDocument
 		mediaType = http.DetectContentType(body)
 		mediaType, _, _ = mime.ParseMediaType(mediaType)
 	}
+	var dec docDecoding
 	switch {
-	case mediaType == "text/html" || mediaType == "application/xhtml+xml" || mediaType == "":
-		if r, err := charset.NewReader(bytes.NewReader(body), ct); err == nil {
-			if b, err := io.ReadAll(r); err == nil {
-				body = b
-			}
-		}
+	case isXMLMIME(mediaType): // an XML document (xml_nav.go)
+		dec = decodeXMLDocument(body, ct) // encoding.go
+		body = dec.body
+	case mediaType == "text/html" || mediaType == "":
+		dec = decodeHTMLDocument(body, ct) // encoding.go
+		body = dec.body
 	case strings.HasPrefix(mediaType, "text/") || strings.Contains(mediaType, "json") || strings.Contains(mediaType, "javascript") || strings.HasSuffix(mediaType, "+xml") || mediaType == "application/xml":
 		// Show textual documents the way browsers do: inside a <pre>.
 		var buf bytes.Buffer
@@ -100,7 +111,8 @@ func (p *Page) fetchDocument(req *navRequest, loaderID string) (*fetchedDocument
 	if mediaType == "" {
 		mediaType = "text/html"
 	}
-	return &fetchedDocument{url: res.url, status: res.status, body: body, contentType: mediaType}, nil
+	return &fetchedDocument{url: res.url, status: res.status, body: body, contentType: mediaType, timing: timing,
+		encoding: dec.encoding, undeclared: dec.undeclared, raw: dec.raw}, nil
 }
 
 // doRequest performs a request on behalf of the page and reports it through

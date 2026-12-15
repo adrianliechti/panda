@@ -123,14 +123,48 @@
   // [transferSym]() moves the object, returning the new one (transferables).
   const cloneError = (what) => new DOMException(`${what} could not be cloned.`, 'DataCloneError');
   const errorCtors = { Error, EvalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError };
+  // A copy of another realm's object of class brand, read through the
+  // membrane; undefined for its plain objects and arrays (cloned as ours).
+  const cloneForeign = (v, brand, clone) => {
+    switch (brand) {
+      case 'Object': case 'Array': case 'Arguments': return undefined;
+      case 'DOMException': return new DOMException(String(v.message), String(v.name));
+      case 'Blob': case 'File': {
+        const b = makeBlob(brand === 'File' ? File.prototype : Blob.prototype, new Uint8Array(N.foreignBytes(v)), String(v.type));
+        if (brand === 'File') fileData.set(b, { name: String(v.name), lastModified: Number(v.lastModified) });
+        return b;
+      }
+      case 'FileList': if (N.makeFileList) return N.makeFileList(Array.from(v, (f) => clone(f))); break;
+      case 'ArrayBuffer': return N.foreignBytes(v);
+      case 'DataView': return new DataView(N.foreignBytes(v));
+      case 'Date': return new Date(v.getTime());
+      case 'RegExp': return new RegExp(v.source, v.flags);
+      case 'Map': { const m = new Map(); for (const [k, x] of Array.from(v)) m.set(clone(k), clone(x)); return m; }
+      case 'Set': { const m = new Set(); for (const x of Array.from(v)) m.add(clone(x)); return m; }
+      case 'Boolean': case 'Number': case 'String': return Object(v.valueOf());
+      case 'Error': {
+        const name = v.name in errorCtors ? v.name : 'Error';
+        const e = new errorCtors[name](String(v.message));
+        if (typeof v.stack === 'string') Object.defineProperty(e, 'stack', { value: v.stack, writable: true, configurable: true, enumerable: false });
+        return e;
+      }
+      default:
+        if (/^(Big)?(Ui|I)nt(8|16|32|64)(Clamped)?Array$|^Float(32|64)Array$/.test(brand) && typeof globalThis[brand] === 'function') return new globalThis[brand](N.foreignBytes(v));
+    }
+    throw cloneError(brand);
+  };
   // serializeWithTransfer(value, transferList) -> { value, transferred: [new objects in list order] }
   function serializeWithTransfer(value, transferList) {
     const list = transferList === undefined || transferList === null ? [] : Array.from(transferList);
     const seenT = new Set();
+    const foreignT = new Set(); // another realm's transferables, which that realm moves
     for (const t of list) {
-      if (!(t instanceof ArrayBuffer) && !(t && typeof t[transferSym] === 'function')) throw new DOMException('Value at index of transfer list is not a transferable object.', 'DataCloneError');
+      if (!(t instanceof ArrayBuffer) && !(t && typeof t[transferSym] === 'function')) {
+        if (t === null || typeof t !== 'object' || N.foreignBrand(t) === undefined || N.foreignNative(t, 'transferState') === undefined) throw new DOMException('Value at index of transfer list is not a transferable object.', 'DataCloneError');
+        foreignT.add(t);
+      }
       if (seenT.has(t)) throw new DOMException('Duplicate object in the transfer list.', 'DataCloneError');
-      if (t instanceof ArrayBuffer ? t.detached : t[detachedSym]) throw new DOMException('An object in the transfer list is detached and could not be transferred.', 'DataCloneError');
+      if (foreignT.has(t) ? N.foreignNative(t, 'transferState') === 'detached' : t instanceof ArrayBuffer ? t.detached : t[detachedSym]) throw new DOMException('An object in the transfer list is detached and could not be transferred.', 'DataCloneError');
       seenT.add(t);
     }
     // Transfer placeholders: resolved after the value is serialized.
@@ -155,6 +189,14 @@
       }
       let out;
       if (typeof v[cloneSym] === 'function') { out = v[cloneSym](clone); seen.set(v, out); return out; }
+      if (Object.getPrototypeOf(v) !== Object.prototype && !Array.isArray(v)) {
+        // An object of another realm: platform objects by their class there.
+        const brand = N.foreignBrand(v);
+        if (brand !== undefined) {
+          out = cloneForeign(v, brand, clone);
+          if (out !== undefined) { seen.set(v, out); return out; }
+        }
+      }
       if (v[transferSym]) throw cloneError(Object.prototype.toString.call(v).slice(8, -1));
       if (N.isNode(v)) throw cloneError(Object.prototype.toString.call(v).slice(8, -1));
       if (Array.isArray(v)) {
@@ -203,7 +245,13 @@
     // Transfer: detach the originals, create the moved objects.
     const moved = new Map();
     const transferred = list.map((t) => {
-      const n = t instanceof ArrayBuffer ? t.transfer() : t[transferSym]();
+      let n;
+      if (foreignT.has(t)) {
+        // An ArrayBuffer's bytes come here; other objects stay in their realm.
+        const bytes = N.foreignBrand(t) === 'ArrayBuffer' ? N.foreignBytes(t) : null;
+        n = N.foreignNative(t, 'transferOut');
+        if (bytes) n = bytes;
+      } else n = t instanceof ArrayBuffer ? t.transfer() : t[transferSym]();
       moved.set(placeholders.get(t), n);
       return n;
     });
@@ -235,6 +283,14 @@
     return true;
   }
   N.serializeWithTransfer = serializeWithTransfer;
+  // For another realm transferring one of our objects (N.foreignNative):
+  // undefined (not transferable), 'detached' or 'ok'; and the move itself.
+  N.transferState = (t) => {
+    if (t instanceof ArrayBuffer) return t.detached ? 'detached' : 'ok';
+    if (t && typeof t[transferSym] === 'function') return t[detachedSym] ? 'detached' : 'ok';
+    return undefined;
+  };
+  N.transferOut = (t) => serializeWithTransfer(undefined, [t]).transferred[0];
   function structuredClone(value, opts) {
     if (arguments.length === 0) throw new TypeError("Failed to execute 'structuredClone' on 'Window': 1 argument required, but only 0 present.");
     const transfer = opts && opts.transfer !== undefined ? opts.transfer : [];
@@ -597,6 +653,15 @@
   const blobData = new WeakMap(); // Blob -> { bytes: Uint8Array, type }
   const fileData = new WeakMap(); // File -> { name, lastModified }
   const blobInternal = {};
+  // The data of a Blob of ours, or a copy of another realm's Blob's.
+  const blobDataOf = (b) => {
+    const d = blobData.get(b);
+    if (d || b === null || typeof b !== 'object' || N.foreignBytes === undefined) return d;
+    const brand = N.foreignBrand(b);
+    if (brand !== 'Blob' && brand !== 'File') return undefined;
+    const bytes = N.foreignBytes(b);
+    return bytes ? { bytes: new Uint8Array(bytes), type: String(b.type) } : undefined;
+  };
   const blobOf = (b, what) => {
     const d = blobData.get(b);
     if (!d) throw new TypeError(`Failed to execute '${what}' on 'Blob': Illegal invocation`);
@@ -611,7 +676,12 @@
       throw new TypeError(`Failed to construct '${iface}': The provided value cannot be converted to a sequence.`);
     }
     const out = [];
-    for (const p of parts) out.push(blobData.has(p) || isBufferSource(p) ? p : String(p));
+    for (const p of parts) {
+      if (blobData.has(p) || isBufferSource(p)) { out.push(p); continue; }
+      // Another realm's Blob or buffer source: a copy of its bytes.
+      const b = p !== null && typeof p === 'object' && N.foreignBrand(p) !== undefined ? N.foreignBytes(p) : null;
+      out.push(b ? new Uint8Array(b) : String(p));
+    }
     return out;
   };
   const blobOptions = (o, iface, isFile) => {
@@ -726,13 +796,16 @@
     get result() { return frOf(this).result; }
     get error() { return frOf(this).error; }
     #fire(type, loaded, total) {
+      if (N.realmGone()) return; // its realm is gone: nothing to fire in
       this.dispatchEvent(new ProgressEvent(type, { lengthComputable: true, loaded, total }));
     }
     // The read operation: loadstart, progress, then load (or error) and
     // loadend, each in its own task.
     #read(blob, what, pack) {
       const d = frOf(this);
-      const data = blobData.get(blob);
+      // A reader reads from tasks of its realm, which can't run once it's gone.
+      if (N.realmGone()) throw new DOMException(`Failed to execute '${what}' on 'FileReader': The document is not fully active.`, 'AbortError');
+      const data = blobDataOf(blob);
       if (!data) throw new TypeError(`Failed to execute '${what}' on 'FileReader': parameter 1 is not of type 'Blob'.`);
       if (d.state === 1) throw new DOMException(`Failed to execute '${what}' on 'FileReader': The object is already busy reading Blobs.`, 'InvalidStateError');
       d.state = 1; d.result = null; d.error = null;
@@ -1073,6 +1146,7 @@
       const st = bcState.get(this);
       if (!st) throw new TypeError('Illegal invocation');
       if (st.closed) throw new DOMException("Failed to execute 'postMessage' on 'BroadcastChannel': Channel is closed", 'InvalidStateError');
+      if (N.realmGone()) return; // the channel went away with its realm
       const value = serializeWithTransfer(message, []).value;
       const origin = location.origin;
       const dests = Array.from(channels.get(st.name) || []).filter((c) => c !== this && !bcState.get(c).closed);

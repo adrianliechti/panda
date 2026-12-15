@@ -30,7 +30,9 @@ func (r *Runtime) SetModuleFetcher(f ModuleFetcher) { r.moduleFetcher = f }
 // done may be called before LoadModule returns.
 func (re *Realm) LoadModule(name, src string, done func(ns *Object, err error)) {
 	r := re.rt
-	m, err := r.parseModule(name, src)
+	var m *moduleRecord
+	var err error
+	r.inRealm(re.in(), func() { m, err = r.parseModule(name, src) })
 	if err != nil {
 		done(nil, err)
 		return
@@ -198,7 +200,8 @@ func (g *graphLoad) request(referrer, specifier string, then func(*moduleRecord)
 			m := re.modules[name]
 			if m == nil {
 				var perr error
-				if m, perr = g.r.parseModule(name, src); perr != nil {
+				g.r.inRealm(re, func() { m, perr = g.r.parseModule(name, src) })
+				if perr != nil {
 					err = perr
 				} else {
 					re.modules[name] = m
@@ -296,23 +299,8 @@ func (r *Runtime) Throw(err error) {
 // that of their target. It returns nil for non-callable objects and for
 // revoked proxies.
 func (o *Object) Realm() *Realm {
-	for depth := 0; o != nil && depth < 10000; depth++ {
-		switch d := o.internal.(type) {
-		case *closure:
-			return (*Realm)(d.realm)
-		case *nativeFunc:
-			return (*Realm)(d.realm)
-		case *boundFunc:
-			o = d.target
-			continue
-		case *proxyData:
-			if d.handler == nil {
-				return nil
-			}
-			o = d.target
-			continue
-		}
-		return nil
+	if re := realmOf(o); re != nil {
+		return (*Realm)(re)
 	}
 	return nil
 }

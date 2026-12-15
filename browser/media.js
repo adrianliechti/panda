@@ -306,10 +306,18 @@
 
     // ---- codecs
     const CODECS = new WeakMap();
-    const codecSlot = (o) => { const c = CODECS.get(o); if (!c) throw new TypeError('Illegal invocation'); return c; };
+    // A codec works, and calls back, in the realm it was made in: once that
+    // realm's document is gone, it is closed without calling back.
+    const realmGone = () => typeof N.realmGone === 'function' && N.realmGone();
+    const codecSlot = (o) => {
+      const c = CODECS.get(o);
+      if (!c) throw new TypeError('Illegal invocation');
+      if (c.state !== 'closed' && realmGone()) closeCodec(o, c, abortError('the document going away'));
+      return c;
+    };
     const notSupported = () => new DOMException('Unsupported configuration.', 'NotSupportedError');
     const scheduleDequeue = (codec, s) => {
-      if (s.dequeueScheduled) return;
+      if (s.dequeueScheduled || realmGone()) return;
       s.dequeueScheduled = true;
       queueTask(() => { s.dequeueScheduled = false; fireTrusted(codec, new Event('dequeue')); });
     };
@@ -332,7 +340,7 @@
     const closeCodec = (codec, s, exception) => {
       resetCodec(codec, s, exception);
       s.state = 'closed';
-      if (exception.name !== 'AbortError') {
+      if (exception.name !== 'AbortError' && !realmGone()) {
         try { s.error.call(undefined, exception); } catch (e) { if (typeof G.reportError === 'function') G.reportError(e); }
       }
     };
@@ -340,6 +348,9 @@
 
     const makeCodecClass = (iface, isDecoder, checkConfig, isInput, queueName) => {
       const op = isDecoder ? 'decode' : 'encode';
+      // Another realm's codec, with a method of ours borrowed onto it: the
+      // call happens in that realm.
+      const foreign = (o) => !CODECS.has(o) && typeof N.foreignBrand === 'function' && N.foreignBrand(o) === iface;
       const cls = {
         [iface]: class extends EventTarget {
           constructor(init) {
@@ -359,6 +370,7 @@
           }
           get state() { return codecSlot(this).state; }
           configure(config) {
+            if (foreign(this)) return N.forwardMethod(this, 'configure', arguments);
             const s = codecSlot(this);
             if (arguments.length < 1) throw new TypeError(`Failed to execute 'configure' on '${iface}': 1 argument required, but only 0 present.`);
             const { valid } = checkConfig(config);
@@ -376,6 +388,7 @@
             processQueue(s);
           }
           [op](input, options = undefined) {
+            if (foreign(this)) return N.forwardMethod(this, op, arguments);
             const s = codecSlot(this);
             if (arguments.length < 1) throw new TypeError(`Failed to execute '${op}' on '${iface}': 1 argument required, but only 0 present.`);
             if (!isInput(input)) throw new TypeError(`Failed to execute '${op}' on '${iface}': parameter 1 is not of the expected type.`);
@@ -394,7 +407,10 @@
           }
           flush() {
             let s;
-            try { s = codecSlot(this); } catch (e) { return Promise.reject(e); }
+            try {
+              if (foreign(this)) return N.forwardMethod(this, 'flush', arguments);
+              s = codecSlot(this);
+            } catch (e) { return Promise.reject(e); }
             if (s.state !== 'configured') {
               return Promise.reject(new DOMException(`Failed to execute 'flush' on '${iface}': Cannot call 'flush' on ${s.state === 'closed' ? 'a closed' : 'an unconfigured'} codec.`, 'InvalidStateError'));
             }
@@ -413,11 +429,13 @@
             return d.promise;
           }
           reset() {
+            if (foreign(this)) return N.forwardMethod(this, 'reset', arguments);
             const s = codecSlot(this);
             if (s.state === 'closed') throw new DOMException(`Failed to execute 'reset' on '${iface}': Cannot call 'reset' on a closed codec.`, 'InvalidStateError');
             resetCodec(this, s, abortError('reset'));
           }
           close() {
+            if (foreign(this)) return N.forwardMethod(this, 'close', arguments);
             const s = codecSlot(this);
             if (s.state === 'closed') throw new DOMException(`Failed to execute 'close' on '${iface}': Cannot call 'close' on a closed codec.`, 'InvalidStateError');
             closeCodec(this, s, abortError('close'));

@@ -109,7 +109,15 @@ func (c *Context) installPerfNatives(n *goja.Object) {
 		switch e := ev.(type) {
 		case RequestEvent:
 			in := resourceInitiator(e.Type)
-			if e.LoaderID != loader || in == "" {
+			if e.LoaderID != loader {
+				// A nested frame's document fetch (perf_nav.go).
+				if o, ok := frameLoadOwners.Load(e.LoaderID); ok && o == c && e.Type == "Document" {
+					in = "iframe"
+				} else {
+					return
+				}
+			}
+			if in == "" {
 				return
 			}
 			mu.Lock()

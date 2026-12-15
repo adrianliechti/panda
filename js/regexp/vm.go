@@ -134,7 +134,11 @@ func (c *compiler) literalUnit(n *node, f Flags) bool {
 	return n.kind == nChar && !f.IgnoreCase && n.c < 0x10000 && !(c.unicode && n.c >= 0xd800 && n.c <= 0xdfff)
 }
 
-func (c *compiler) gen(n *node, f Flags, back bool) {
+func (c *compiler) gen(n *node, f Flags, back bool) { c.genF(n, f, back, nil) }
+
+// genF emits n; follow is the node matched right after n (when known), for
+// auto-possessive repeats.
+func (c *compiler) genF(n *node, f Flags, back bool, follow *node) {
 	switch n.kind {
 	case nEmpty:
 	case nChar, nAny:
@@ -163,18 +167,18 @@ func (c *compiler) gen(n *node, f Flags, back bool) {
 		}
 		c.gen(&node{kind: nAlt, subs: alts}, f, back)
 	case nSeq:
-		c.genSeq(n.subs, f, back)
+		c.genSeq(n.subs, f, back, follow)
 	case nAlt:
 		var jumps []int
 		for i, s := range n.subs {
 			if i < len(n.subs)-1 {
 				split := c.emit(inst{op: opSplit})
 				c.prog[split].a = int32(len(c.prog))
-				c.gen(s, f, back)
+				c.genF(s, f, back, follow)
 				jumps = append(jumps, c.emit(inst{op: opJmp}))
 				c.prog[split].b = int32(len(c.prog))
 			} else {
-				c.gen(s, f, back)
+				c.genF(s, f, back, follow)
 			}
 		}
 		for _, j := range jumps {
@@ -183,7 +187,7 @@ func (c *compiler) gen(n *node, f Flags, back bool) {
 	case nGroup:
 		r := c.reg(1)
 		c.emit(inst{op: opMark, a: r})
-		c.gen(n.subs[0], f, back)
+		c.genF(n.subs[0], f, back, follow)
 		c.emit(inst{op: opGroup, fl: dirFlag(back), a: int32(n.idx), b: r})
 	case nBackref:
 		idxs := n.names
@@ -225,9 +229,13 @@ func (c *compiler) gen(n *node, f Flags, back bool) {
 		c.emit(inst{op: opLookEnd})
 		c.prog[at].a = int32(len(c.prog))
 	case nRepeat:
-		c.genRepeat(n, f, back, nil)
+		c.genRepeat(n, f, back, follow)
 	case nMods:
-		c.gen(n.subs[0], modFlags(n, f), back)
+		nf := modFlags(n, f)
+		if nf.IgnoreCase != f.IgnoreCase {
+			follow = nil
+		}
+		c.genF(n.subs[0], nf, back, follow)
 	default:
 		panic("regexp: unknown node")
 	}
@@ -241,7 +249,7 @@ func (c *compiler) emptyClass() int32 {
 // genSeq emits a sequence, merging runs of literal characters into string
 // comparisons and passing each repeat its follower (for auto-possessive
 // quantifiers).
-func (c *compiler) genSeq(subs []*node, f Flags, back bool) {
+func (c *compiler) genSeq(subs []*node, f Flags, back bool, follow *node) {
 	type item struct {
 		n   *node
 		lit []uint16
@@ -278,19 +286,18 @@ func (c *compiler) genSeq(subs []*node, f Flags, back bool) {
 			c.emit(inst{op: opString, fl: dirFlag(back), a: int32(len(c.lits) - 1)})
 			continue
 		}
-		if it.n.kind == nRepeat && !back {
-			var follow *node
+		var next *node
+		if !back {
+			next = follow
 			if i+1 < len(items) {
 				if items[i+1].lit != nil {
-					follow = &node{kind: nChar, c: rune(items[i+1].lit[0])}
+					next = &node{kind: nChar, c: rune(items[i+1].lit[0])}
 				} else {
-					follow = items[i+1].n
+					next = firstNode(items[i+1].n)
 				}
 			}
-			c.genRepeat(it.n, f, back, follow)
-			continue
 		}
-		c.gen(it.n, f, back)
+		c.genF(it.n, f, back, next)
 	}
 }
 
@@ -301,7 +308,7 @@ func (c *compiler) genRepeat(n *node, f Flags, back bool, follow *node) {
 		return
 	}
 	if min == 1 && max == 1 {
-		c.gen(atom, f, back)
+		c.genF(atom, f, back, follow)
 		return
 	}
 	if isSimpleChar(atom) && n.glast <= n.gfirst {
@@ -927,4 +934,22 @@ func (m *Machine) backref(in *inst, pos int) int {
 		return pos - l
 	}
 	return pos + l
+}
+
+// firstNode returns the node that must match first in n, looking through
+// groups and sequences (nil when not a single node).
+func firstNode(n *node) *node {
+	for {
+		switch n.kind {
+		case nGroup:
+			n = n.subs[0]
+		case nSeq:
+			if len(n.subs) == 0 {
+				return nil
+			}
+			n = n.subs[0]
+		default:
+			return n
+		}
+	}
 }

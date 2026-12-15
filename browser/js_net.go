@@ -76,6 +76,7 @@ func (c *Context) installNetwork() {
 
 	c.installURLNatives(n)
 	c.installPerfNatives(n)
+	c.installNavTimingNatives(n) // perf_nav.go
 	c.installNavNatives(n)
 	c.installWebCrypto(n)
 	c.installCanvasNatives(n)
@@ -141,6 +142,12 @@ func (c *Context) installNetwork() {
 	})
 	_ = n.Set("formData", func(call goja.FunctionCall) goja.Value {
 		form := c.nodeArg(call.Argument(0))
+		if src, t := c.foreignTarget(call.Argument(0)); form == nil && t != nil && src.native != nil {
+			// Another realm's form: its entry list is built there (membrane.go).
+			if v, err := c.foreignCall(src, src.native.Get("formData"), call.Arguments); err == nil {
+				return v
+			}
+		}
 		if form == nil || !isTag(form, "form") {
 			c.throwType("Failed to construct 'FormData': parameter 1 is not of type 'HTMLFormElement'.")
 		}
@@ -163,6 +170,7 @@ func (c *Context) installNetwork() {
 		}
 		c.extractTemplates(d)
 		c.markScriptsStarted(d)
+		c.setDocURL(d, call.Argument(1))
 		return c.wrap(d)
 	})
 	_ = n.Set("parseXMLDocument", func(call goja.FunctionCall) goja.Value {
@@ -170,7 +178,9 @@ func (c *Context) installNetwork() {
 		if t := call.Argument(1); !isNullish(t) {
 			typ = t.String()
 		}
-		return c.wrap(c.parseXMLDocument(argString(call, 0), typ))
+		d := c.parseXMLDocument(argString(call, 0), typ)
+		c.setDocURL(d, call.Argument(2))
+		return c.wrap(d)
 	})
 	_ = n.Set("createDocument", func(call goja.FunctionCall) goja.Value {
 		d := &html.Node{Type: html.DocumentNode}

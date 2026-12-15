@@ -301,9 +301,9 @@ func (inv *cssInvalidator) attrMatters(t *html.Node, rec *mutationRecord) bool {
 	if rec.oldValue != nil {
 		old = *rec.oldValue
 	}
-	cur, _ := getAttr(t, name)
-	if old == cur && rec.oldValue != nil {
-		return false
+	cur, has := getAttr(t, name)
+	if rec.oldValue != nil && has && old == cur {
+		return false // set to the same value (an empty value is not an absent one)
 	}
 	switch name {
 	case "class":

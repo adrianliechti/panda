@@ -46,6 +46,9 @@ type pageFrames struct {
 	popups []*frame
 	realms []*Context // incumbent realm stack (see pushRealm)
 	groups int        // last browsing context group id
+	// homes maps a node another realm's tree took in to the realm that
+	// holds its wrapper and state (membrane.go nodeHome).
+	homes map[*html.Node]*Context
 }
 
 func (p *Page) pf() *pageFrames {
@@ -299,9 +302,13 @@ func (f *frame) navigate(req *navRequest, initiator *Context) {
 	}
 	loaderID := newLoaderID()
 	p.requestStarted()
+	if f.owner != nil {
+		frameLoadOwners.Store(loaderID, f.owner) // an iframe resource of its container (perf_nav.go)
+	}
 	go func() {
 		res, err := p.fetchDocument(req, loaderID)
 		p.post(func() {
+			frameLoadOwners.Delete(loaderID)
 			p.requestFinished()
 			if f.discarded || seq != f.navSeq {
 				return
@@ -316,7 +323,12 @@ func (f *frame) navigate(req *navRequest, initiator *Context) {
 }
 
 func (f *frame) commit(res *fetchedDocument, initiator *Context) {
+	f.inheritEncoding(res) // encoding.go
+	// perf_nav.go: the fetch timing goes to the new document's context.
+	f.page.nextNavTiming = res.timing
 	nc := f.newDocument(res.url, res.body, res.contentType, initiator)
+	f.page.nextNavTiming = nil
+	nc.charset = res.encoding
 	nc.load()
 }
 
@@ -1383,6 +1395,7 @@ func (c *Context) installFrameHelpers() {
 	if c.native == nil {
 		return
 	}
+	c.installRealmHelpers(c.native) // membrane.go
 	_ = c.native.Set("bcPost", func(call goja.FunctionCall) goja.Value {
 		name, value, origin := call.Argument(0), call.Argument(1), call.Argument(2)
 		for _, d := range append([]*Context{c.page.ctx}, c.page.frameContexts()...) {

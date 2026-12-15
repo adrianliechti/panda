@@ -22,6 +22,8 @@ type Regexp struct {
 	prefix   lit       // literal every match starts with (may be empty)
 	first    firstInfo // possible first code units of a match at index > 0
 	useFirst bool
+	anchored bool // only index 0 can match
+	required lit  // literal every match contains (may be empty)
 }
 
 // NumGroups returns the number of capturing groups.
@@ -65,9 +67,49 @@ func Compile(pattern []uint16, flags string) (*Regexp, error) {
 		fi := c.firstOf(n, f)
 		if !fi.any && !fi.null {
 			re.first, re.useFirst = fi, true
+			re.anchored = fi.set == [4]uint64{} && !fi.high
+		}
+		if !f.IgnoreCase {
+			var best []uint16
+			c.requiredLiteral(n, &best)
+			re.required = makeLit(best)
 		}
 	}
 	return re, nil
+}
+
+// requiredLiteral finds the longest literal run that every match of n
+// contains (outside lookarounds, alternations and optional parts).
+func (c *compiler) requiredLiteral(n *node, best *[]uint16) {
+	switch n.kind {
+	case nSeq:
+		var run []uint16
+		flush := func() {
+			if len(run) > len(*best) {
+				*best = append([]uint16(nil), run...)
+			}
+			run = run[:0]
+		}
+		for _, s := range n.subs {
+			if s.kind == nChar && s.c < 0x10000 && !(c.unicode && s.c >= 0xd800 && s.c <= 0xdfff) {
+				run = append(run, uint16(s.c))
+				continue
+			}
+			flush()
+			c.requiredLiteral(s, best)
+		}
+		flush()
+	case nChar:
+		if len(*best) == 0 && n.c < 0x10000 && !(c.unicode && n.c >= 0xd800 && n.c <= 0xdfff) {
+			*best = []uint16{uint16(n.c)}
+		}
+	case nGroup:
+		c.requiredLiteral(n.subs[0], best)
+	case nRepeat:
+		if n.min >= 1 {
+			c.requiredLiteral(n.subs[0], best)
+		}
+	}
 }
 
 // Match runs the matcher starting at index start (trying successive
@@ -375,6 +417,9 @@ func (m *Machine) Exec(re *Regexp, s string, u []uint16, start int, sticky bool,
 	m.setInput(re, s, u, check)
 	defer m.release()
 	n := m.n
+	if l := &re.required; len(l.u) > 0 && start <= n && !m.contains(l, start) {
+		return nil
+	}
 	for i := start; i <= n; {
 		if !sticky {
 			if i = m.candidate(i); i < 0 {
@@ -433,6 +478,9 @@ func (m *Machine) candidate(i int) int {
 	if !re.useFirst || i == 0 {
 		return i
 	}
+	if re.anchored {
+		return -1
+	}
 	set := &re.first.set
 	if !m.wide {
 		s := m.s
@@ -459,4 +507,27 @@ func (m *Machine) candidate(i int) int {
 		}
 	}
 	return -1
+}
+
+// contains reports whether the literal occurs in the input at or after
+// index from.
+func (m *Machine) contains(l *lit, from int) bool {
+	if !m.wide {
+		return l.ascii && strings.Contains(m.s[from:], l.s)
+	}
+	u := m.u
+	c0 := l.u[0]
+outer:
+	for j := from; j+len(l.u) <= m.n; j++ {
+		if u[j] != c0 {
+			continue
+		}
+		for k := 1; k < len(l.u); k++ {
+			if u[j+k] != l.u[k] {
+				continue outer
+			}
+		}
+		return true
+	}
+	return false
 }
