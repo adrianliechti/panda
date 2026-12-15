@@ -1,7 +1,9 @@
 package js
 
 import (
+	"slices"
 	"math/big"
+	"strconv"
 
 	"panda/js/parser"
 )
@@ -255,8 +257,38 @@ func (fs *funcState) emitArrayLit(n *parser.ArrayLit, sc *scope) {
 }
 
 func (fs *funcState) emitObjectLit(n *parser.ObjectLit, sc *scope) {
-	fs.op(OpObject)
+	// A leading run of plain `key: value` / shorthand properties with
+	// distinct non-index keys is created by one OpObjectLit: the values are
+	// pushed, then the object is allocated with its final shape (cached per
+	// instruction) and its slots filled, without per-property transitions.
+	var keys []Atom
 	for _, p := range n.Props {
+		if p.Computed || p.Kind != parser.PropInit && p.Kind != parser.PropShorthand || len(keys) >= shapeMaxShared-1 {
+			break
+		}
+		k := Atom(fs.atomKey(p.Key))
+		if k.isIndex() || slices.Contains(keys, k) {
+			break
+		}
+		keys = append(keys, k)
+	}
+	props := n.Props
+	if len(keys) > 0 {
+		for _, p := range props[:len(keys)] {
+			fs.setPos(p)
+			if p.Kind == parser.PropShorthand {
+				fs.emitGetName(p.Key, sc, false)
+			} else {
+				fs.emitExprNamed(p.Value, sc, p.Key)
+			}
+		}
+		fs.litKeys = append(fs.litKeys, keys)
+		fs.emit3(OpObjectLit, int32(len(keys)), int32(len(fs.litKeys)-1), fs.newCache())
+		props = props[len(keys):]
+	} else {
+		fs.op(OpObject)
+	}
+	for _, p := range props {
 		fs.setPos(p)
 		switch p.Kind {
 		case parser.PropInit:
@@ -635,18 +667,65 @@ func (fs *funcState) emitCall(n *parser.CallExpr, sc *scope) {
 	}
 }
 
-// calleeAtom returns atom+1 of a callee's name for error messages (0 when
-// unknown).
+// calleeAtom returns a reference to the text of an expression for error
+// messages ("x is not a function", "x is not iterable"): atom+1 for an
+// identifier, -(constant index+1) for a string constant holding the text
+// of a member chain, call or literal (as V8's CallPrinter renders it), 0
+// when there is nothing better than the value itself.
 func (fs *funcState) calleeAtom(e parser.Expr) int32 {
+	if n, ok := e.(*parser.Identifier); ok {
+		return fs.atom(n.Name) + 1
+	}
+	text, ok := exprText(e, 0)
+	if !ok || len(text) > 200 {
+		return 0
+	}
+	return -(fs.constIdx(StringValue(text)) + 1)
+}
+
+// exprText renders an expression like V8's CallPrinter: identifiers,
+// this, literals and member chains verbatim, calls as f(...), other
+// subexpressions as (intermediate value). ok is false when the whole
+// expression has no useful rendering.
+func exprText(e parser.Expr, depth int) (string, bool) {
+	if depth > 16 {
+		return "(intermediate value)", false
+	}
 	switch n := e.(type) {
 	case *parser.Identifier:
-		return fs.atom(n.Name) + 1
+		return n.Name, true
+	case *parser.ThisExpr:
+		return "this", true
+	case *parser.SuperExpr:
+		return "super", true
+	case *parser.NumberLit:
+		return strconv.FormatFloat(n.Value, 'g', -1, 64), true
+	case *parser.StringLit:
+		return strconv.Quote(n.Value), true
+	case *parser.BoolLit:
+		return strconv.FormatBool(n.Value), true
+	case *parser.NullLit:
+		return "null", true
 	case *parser.MemberExpr:
-		if !n.Computed && !n.Private {
-			return fs.atomKey(n.Name) + 1
+		obj, _ := exprText(n.Obj, depth+1)
+		switch {
+		case n.Private:
+			return obj + ".#" + n.Name, true
+		case !n.Computed:
+			return obj + "." + n.Name, true
 		}
+		if s, ok := n.Prop.(*parser.StringLit); ok {
+			return obj + "." + s.Value, true
+		}
+		key, _ := exprText(n.Prop, depth+1)
+		return obj + "[" + key + "]", true
+	case *parser.CallExpr:
+		f, _ := exprText(n.Callee, depth+1)
+		return f + "(...)", true
+	case *parser.OptionalChain:
+		return exprText(n.X, depth)
 	}
-	return 0
+	return "(intermediate value)", false
 }
 
 func (fs *funcState) emitNew(n *parser.NewExpr, sc *scope) {
@@ -654,14 +733,14 @@ func (fs *funcState) emitNew(n *parser.NewExpr, sc *scope) {
 	if hasSpread(n.Args) {
 		fs.op(OpDup)
 		fs.emitArgsArray(n.Args, sc)
-		fs.setPos(n.Callee)
+		fs.setPos(n) // V8 reports the position of the new token
 		fs.emit(OpApply, 1, 0)
 		return
 	}
 	for _, a := range n.Args {
 		fs.emitExpr(a, sc)
 	}
-	fs.setPos(n.Callee)
+	fs.setPos(n)
 	fs.emit(OpNew, int32(len(n.Args)), fs.calleeAtom(n.Callee))
 }
 
@@ -1227,7 +1306,7 @@ func (fs *funcState) emitYieldStar(n *parser.YieldExpr, sc *scope) {
 		async = 1
 	}
 	fs.setPos(n)
-	fs.emit(OpGetIter, async, 0)
+	fs.emit(OpGetIter, async, fs.calleeAtom(n.X))
 	iter := fs.newReg()
 	fs.emit(OpPutLoc, int32(iter), 0)
 	fs.op(OpUndef)

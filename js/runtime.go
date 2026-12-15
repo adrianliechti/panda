@@ -65,10 +65,22 @@ func (e *Exception) Error() (s string) {
 	} else {
 		msg = e.r.safeToString(v)
 	}
-	if stack != "" {
-		return msg + "\n" + strings.TrimRight(stack, "\n")
+	if frames := stackFrames(stack); frames != "" {
+		return msg + "\n" + frames
 	}
 	return msg
+}
+
+// stackFrames returns the "    at ..." lines of a V8-style stack string
+// (without the header).
+func stackFrames(stack string) string {
+	if strings.HasPrefix(stack, "    at ") {
+		return strings.TrimRight(stack, "\n")
+	}
+	if i := strings.Index(stack, "\n    at "); i >= 0 {
+		return strings.TrimRight(stack[i+1:], "\n")
+	}
+	return ""
 }
 
 // String is an alias of Error.
@@ -143,6 +155,7 @@ type Runtime struct {
 	moduleFetcher    ModuleFetcher
 	rejectionTracker func(p *Object, op int)
 	importMeta       func(m *moduleRecord, meta *Object)
+	importScheduler  func(re *Realm, cont func())
 	errorReporter    func(err error)
 	noAutoJobs       bool
 
@@ -172,6 +185,8 @@ type realm struct {
 	globalLex map[Atom]*globalLexBinding
 	globalVar map[Atom]bool
 	modules   map[string]*moduleRecord
+	// jobsDisabled drops the realm's jobs (SetJobsEnabled)
+	jobsDisabled bool
 	// moduleAliases maps (referrer, specifier) to loaded modules;
 	// moduleFetches holds in-flight fetches (api_module.go).
 	moduleAliases map[modKey]*moduleRecord
@@ -388,15 +403,14 @@ type callSiteInfo struct {
 	code   *funcCode
 	pc     int
 	native bool
+	isCtor bool
+	this   Value
 }
 
 func (cs *callSiteInfo) funcName(r *Runtime) string {
 	if cs.code != nil {
 		if cs.code.isProgram {
-			if cs.code.isModule {
-				return "<anonymous>"
-			}
-			return "<eval>"
+			return "" // top-level code has no function name
 		}
 		if cs.fn != nil {
 			if n := r.functionNameOf(cs.fn); n != "" {
@@ -454,8 +468,12 @@ func (r *Runtime) collectStack(skipUntil *Object, limit int) []callSiteInfo {
 	}
 	for i := start; i >= 0 && len(sites) < limit; i-- {
 		fr := r.frames[i]
-		cs := callSiteInfo{fn: fr.fnObj, code: fr.code, pc: fr.pc}
+		cs := callSiteInfo{fn: fr.fnObj, code: fr.code, pc: fr.pc, this: fr.this,
+			isCtor: fr.newTarget.k == KindObject}
 		if fr.code == nil {
+			if isHostFunction(fr.fnObj) {
+				continue // Web API frames are not shown, as in browsers
+			}
 			cs.native = true
 		}
 		sites = append(sites, cs)
@@ -481,26 +499,139 @@ func (r *Runtime) stackTraceLimit() int {
 	return int(v.n)
 }
 
-// formatStack formats call sites QuickJS style.
+// formatStack formats call sites like V8 ("    at f (url:1:2)" lines).
 func (r *Runtime) formatStack(sites []callSiteInfo) string {
 	var b strings.Builder
 	for i := range sites {
-		cs := &sites[i]
-		name := cs.funcName(r)
-		if name == "" {
-			name = "<anonymous>"
-		}
 		b.WriteString("    at ")
-		b.WriteString(name)
-		if cs.native {
-			b.WriteString(" (native)")
-		} else {
-			l, c := cs.lineCol()
-			fmt.Fprintf(&b, " (%s:%d:%d)", cs.fileName(), l, c)
-		}
+		r.writeCallSite(&b, &sites[i])
 		b.WriteByte('\n')
 	}
 	return b.String()
+}
+
+// writeCallSite writes a V8 call site description: "f (url:1:2)",
+// "new C (url:1:2)", "Type.method (url:1:2)", "JSON.parse (<anonymous>)",
+// or just "url:1:2" for top-level code and anonymous functions.
+func (r *Runtime) writeCallSite(b *strings.Builder, cs *callSiteInfo) {
+	desc := ""
+	switch {
+	case cs.code != nil && cs.code.isProgram:
+		if cs.code.isEvalCode {
+			desc = "eval"
+		}
+	default:
+		name := cs.funcName(r)
+		switch {
+		case cs.isCtor:
+			if name == "" {
+				name = "<anonymous>"
+			}
+			desc = "new " + name
+		case !(cs.code != nil && cs.code.isArrow) && !r.isTopLevelReceiver(cs.this):
+			typ := r.receiverTypeName(cs.this)
+			if name == "" {
+				name = "<anonymous>"
+			}
+			if typ != "" && !strings.HasPrefix(name, typ+".") {
+				name = typ + "." + name
+			}
+			desc = name
+		default:
+			desc = name
+		}
+	}
+	loc := "<anonymous>"
+	if !cs.native {
+		l, col := cs.lineCol()
+		loc = fmt.Sprintf("%s:%d:%d", cs.fileName(), l, col)
+	}
+	if desc == "" {
+		b.WriteString(loc)
+		return
+	}
+	b.WriteString(desc)
+	b.WriteString(" (")
+	b.WriteString(loc)
+	b.WriteByte(')')
+}
+
+// isHostFunction reports whether f is implemented by the embedder (a
+// Func), as opposed to a builtin.
+func isHostFunction(f *Object) bool {
+	if f == nil {
+		return false
+	}
+	if nf, ok := f.internal.(*nativeFunc); ok {
+		return nf.host != nil || nf.hctor != nil
+	}
+	return f.hclass != nil // callable host instance
+}
+
+// isTopLevelReceiver reports whether a call's this value makes it a plain
+// function call in stack traces (V8's IsToplevel).
+func (r *Runtime) isTopLevelReceiver(this Value) bool {
+	if this.k == KindUndefined || this.k == KindNull {
+		return true
+	}
+	if this.k != KindObject {
+		return false
+	}
+	o := this.obj()
+	return o == r.realm.global || o == r.realm.thisValue || o == r.main.global || o == r.main.thisValue
+}
+
+// receiverTypeName names the type of a receiver like V8's
+// GetConstructorName, without running user code: the host class, a string
+// @@toStringTag data property, or the name of a "constructor" data
+// property found on the prototype chain.
+func (r *Runtime) receiverTypeName(this Value) string {
+	switch this.k {
+	case KindObject:
+	case KindString:
+		return "String"
+	case KindNumber:
+		return "Number"
+	case KindBool:
+		return "Boolean"
+	case KindSymbol:
+		return "Symbol"
+	case KindBigInt:
+		return "BigInt"
+	default:
+		return ""
+	}
+	o := this.obj()
+	if o.hclass != nil {
+		return o.hclass.spec.Name
+	}
+	dataProp := func(key Atom) (Value, bool) {
+		for p, depth := o, 0; p != nil && depth < 100; p, depth = p.proto, depth+1 {
+			if p.exotic != nil && p.class == classProxy {
+				return Undefined, false
+			}
+			if i := p.shape.find(key); i >= 0 {
+				if p.shape.entries[i].flags&propAccessor != 0 {
+					return Undefined, false
+				}
+				v := p.slots[i]
+				if v.k == kindLazy {
+					return Undefined, false
+				}
+				return v, true
+			}
+		}
+		return Undefined, false
+	}
+	if v, ok := dataProp(symToStringTag); ok && v.k == KindString {
+		return v.str().String()
+	}
+	if v, ok := dataProp(atomConstructor); ok && v.k == KindObject {
+		if n := r.functionNameOf(v.obj()); n != "" {
+			return n
+		}
+	}
+	return "Object"
 }
 
 // captureStack stores the current stack trace in o.stack.
@@ -530,6 +661,7 @@ func (r *Runtime) captureStack(o *Object, skipUntil *Object) {
 	}
 	limit := r.stackTraceLimit()
 	sites := r.collectStack(skipUntil, limit)
+	header := r.errorHeader(o)
 	var stack Value
 	var prepare Value
 	if ec := r.errorCtors[errError]; ec != nil {
@@ -557,9 +689,58 @@ func (r *Runtime) captureStack(o *Object, skipUntil *Object) {
 			stack = r.call(prepare, objVal(r.errorCtors[errError]), objVal(o), objVal(r.newArrayFrom(arr)))
 		}()
 	} else {
-		stack = StringValue(r.formatStack(sites))
+		frames := r.formatStack(sites)
+		stack = StringValue(header + "\n" + strings.TrimSuffix(frames, "\n"))
+		if frames == "" {
+			stack = StringValue(header)
+		}
 	}
 	r.setOwn(o, atomStack, stack, propHidden)
+}
+
+// errorHeader is the first line of a V8 stack: Error.prototype.toString
+// of the object, computed from data properties only (no user code runs).
+func (r *Runtime) errorHeader(o *Object) string {
+	if d, ok := o.internal.(*domExceptionData); ok { // name/message are getters
+		if d.message.Len() == 0 {
+			return d.name.String()
+		}
+		return d.name.String() + ": " + d.message.String()
+	}
+	str := func(key Atom) (string, bool) {
+		for p, depth := o, 0; p != nil && depth < 100; p, depth = p.proto, depth+1 {
+			if p.class == classProxy {
+				return "", false
+			}
+			if i := p.shape.find(key); i >= 0 {
+				if p.shape.entries[i].flags&propAccessor != 0 {
+					return "", false
+				}
+				switch v := p.slots[i]; v.k {
+				case KindString:
+					return v.str().String(), true
+				case KindUndefined:
+					return "", false
+				case KindNumber, KindBool:
+					return r.safeToString(v), true
+				}
+				return "", false
+			}
+		}
+		return "", false
+	}
+	name, ok := str(atomName)
+	if !ok {
+		name = "Error"
+	}
+	msg, _ := str(atomMessage)
+	switch {
+	case msg == "":
+		return name
+	case name == "":
+		return msg
+	}
+	return name + ": " + msg
 }
 
 // ---------------------------------------------------------------------------
@@ -725,7 +906,7 @@ func (r *Runtime) callNative(f *Object, nf *nativeFunc, this Value, args []Value
 	if nf.fn == nil {
 		panic(r.newTypeError("%s constructor requires 'new'", nf.name))
 	}
-	r.pushNativeFrame(f)
+	r.pushNativeFrame(f, this, nil)
 	v := nf.fn(r, this, args)
 	r.popFrame()
 	return v
@@ -740,7 +921,7 @@ func (r *Runtime) callNativeInRealm(f *Object, nf *nativeFunc, this Value, args 
 
 // pushNativeFrame pushes a frame for a builtin / host function call. Native
 // frames are recycled (they never outlive the call).
-func (r *Runtime) pushNativeFrame(f *Object) {
+func (r *Runtime) pushNativeFrame(f *Object, this Value, newTarget *Object) {
 	n := len(r.frames)
 	if n >= r.maxDepth {
 		panic(r.newRangeError("Maximum call stack size exceeded"))
@@ -751,6 +932,11 @@ func (r *Runtime) pushNativeFrame(f *Object) {
 	}
 	fr := &r.nativeFrames[blk][n&63]
 	fr.fnObj = f
+	fr.this = this // for stack traces (receiver type, "new")
+	fr.newTarget = Undefined
+	if newTarget != nil {
+		fr.newTarget = objVal(newTarget)
+	}
 	r.frames = append(r.frames, fr)
 }
 
@@ -774,7 +960,7 @@ func (r *Runtime) construct(f *Object, args []Value, newTarget *Object) Value {
 		if fi.ctor == nil {
 			panic(r.newTypeError("%s is not a constructor", r.functionNameOrDesc(f)))
 		}
-		r.pushNativeFrame(f)
+		r.pushNativeFrame(f, Undefined, newTarget)
 		v := fi.ctor(r, args, newTarget)
 		r.popFrame()
 		return v
@@ -1029,6 +1215,9 @@ func (r *Runtime) runJobs(report func(error)) (err error) {
 		j := r.jobs[0]
 		r.jobs[0] = job{}
 		r.jobs = r.jobs[1:]
+		if j.realm != nil && j.realm.jobsDisabled {
+			continue // the realm's document is gone (SetJobsEnabled)
+		}
 		prev := r.realm
 		if j.realm != nil {
 			r.realm = j.realm

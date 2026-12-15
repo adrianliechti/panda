@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestThrowFromExotic(t *testing.T) {
@@ -250,7 +251,7 @@ func TestExoticNotHandled(t *testing.T) {
 		{`s.cssText = "a"; s.cssText`, "css"},
 		{`s.foo = 1; s.foo`, "1"},
 		{`s.foo = 2; s.foo`, "2"},
-		{`Object.keys(s).join()`, "0,1,foo,color"},
+		{`Object.keys(s).join()`, "0,1,color,foo"}, // WebIDL: indices, supported names, own keys,
 		{`s.color = "blue"; s.color`, "blue"},
 		{`Object.defineProperty(s, "bar", {value: 3, enumerable: true}); s.bar`, "3"},
 		{`s[0] = "x"; s[0]`, "x"},
@@ -463,5 +464,188 @@ func TestHTMLDDAAndCallableInstances(t *testing.T) {
 		if b, ok := o.Bytes(); i < 4 && (!ok || len(b) == 0) {
 			t.Errorf("%d: Bytes %v %v", i, b, ok)
 		}
+	}
+}
+
+func TestAtomicsWaitNotify(t *testing.T) {
+	main := New()
+	sab := mustRun(t, main.Realm(), `globalThis.i32 = new Int32Array(new SharedArrayBuffer(8)); i32.buffer`).Object()
+	mem, _ := sab.Bytes()
+
+	worker := New()
+	worker.SetCanBlock(true)
+	wsab := worker.Realm().NewSharedArrayBuffer(mem)
+	worker.Realm().Global().Set("sab", objVal(wsab))
+	if v := mustRun(t, worker.Realm(), `const a = new Int32Array(sab); [Atomics.wait(a, 0, 1), Atomics.wait(a, 0, 0, 5)].join()`).String(); v != "not-equal,timed-out" {
+		t.Fatalf("wait results: %s", v)
+	}
+	done := make(chan string)
+	go func() {
+		v, err := worker.Realm().RunScript("w.js", `const b = new Int32Array(sab); Atomics.store(b, 1, 42); Atomics.wait(b, 0, 0, 5000) + ":" + Atomics.load(b, 0)`)
+		if err != nil {
+			done <- err.Error()
+			return
+		}
+		done <- v.String()
+	}()
+	// wait until the worker is blocked, then notify from the main runtime
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		v := mustRun(t, main.Realm(), `Atomics.load(i32, 1) === 42 ? (Atomics.store(i32, 0, 7), Atomics.notify(i32, 0)) : -1`)
+		if v.String() == "1" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("worker never waited")
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	if got := <-done; got != "ok:7" {
+		t.Errorf("worker: %s", got)
+	}
+
+	// Interrupt stops a blocked wait
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		worker.Interrupt("stop")
+	}()
+	_, err := worker.Realm().RunScript("w2.js", `Atomics.wait(new Int32Array(sab), 0, 7)`)
+	var ie *InterruptedError
+	if !errors.As(err, &ie) {
+		t.Errorf("interrupt: %v", err)
+	}
+}
+
+func TestNamedOnlyIndexNames(t *testing.T) {
+	rt := New()
+	re := rt.Realm()
+	data := map[string]string{"0": "zero", "a": "A", "item": "shadowed"}
+	order := []string{"a", "0", "item"}
+	cls := NewClass(ClassSpec{Name: "DOMStringMapX", Exotic: &Exotic{
+		Named: func(o *Object, name string) (Value, bool) {
+			v, ok := data[name]
+			return Str(v), ok
+		},
+		Names:           func(o *Object) []string { return order },
+		NamedEnumerable: true,
+	}, Methods: []Method{{Name: "item", Fn: func(c *Call) (Value, error) { return Undefined, nil }}}})
+	re.Install(cls)
+	re.Global().Set("ds", re.NewInstance(cls, nil).Value())
+	got := mustRun(t, re, `ds.own = 1; [Object.keys(ds).join(), ds[0], 0 in ds, JSON.stringify(Object.getOwnPropertyDescriptor(ds, "0"))].join("|")`).String()
+	if want := `a,0,own|zero|true|{"value":"zero","writable":false,"enumerable":true,"configurable":true}`; got != want {
+		t.Errorf("got  %s\nwant %s", got, want)
+	}
+}
+
+func TestV8StackAndMessages(t *testing.T) {
+	rt := New()
+	re := rt.Realm()
+	msg := func(src string) string {
+		t.Helper()
+		_, err := re.RunScript("m.js", src)
+		var exc *Exception
+		if !errors.As(err, &exc) {
+			t.Fatalf("%s: %v", src, err)
+		}
+		m, _ := exc.Value().Object().Get("message")
+		return m.String()
+	}
+	for src, want := range map[string]string{
+		`null.x`:                             "Cannot read properties of null (reading 'x')",
+		`var u; u.y = 1`:                     "Cannot set properties of undefined (setting 'y')",
+		`var o = {a: {}}; o.a.f()`:           "o.a.f is not a function",
+		`var a = [1]; a[0]()`:                "a[0] is not a function",
+		`var o = {}; o["k"]()`:               "o.k is not a function",
+		`function g() { return {} } g().h()`: "g(...).h is not a function",
+		`nope()`:                             "nope is not defined",
+		`var v = 1; v()`:                     "v is not a function",
+		`var o = {}; new o.C()`:              "o.C is not a constructor",
+		`var o = {}; for (const x of o) ;`:   "o is not iterable",
+		`new Map(5)`:                         "number 5 is not iterable (cannot read property Symbol(Symbol.iterator))",
+	} {
+		if got := msg(src); got != want {
+			t.Errorf("%s: got %q want %q", src, got, want)
+		}
+	}
+	re = rt.NewRealm()
+	sv, err := re.RunScript("stack.js", `
+function f() { return new TypeError("boom") }
+const o = { m() { return f() } };
+o.m().stack`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stack := sv.String()
+	want := "TypeError: boom\n    at f (stack.js:2:23)\n    at Object.m (stack.js:3:26)\n    at stack.js:4:1"
+	if stack != want {
+		t.Errorf("stack:\n%s\nwant:\n%s", stack, want)
+	}
+	_, err = re.RunScript("e.js", "function z() { null.q }\nz()")
+	if got := err.Error(); got != "TypeError: Cannot read properties of null (reading 'q')\n    at z (e.js:1:16)\n    at e.js:2:1" {
+		t.Errorf("Exception.Error: %q", got)
+	}
+}
+
+func TestBatch7ImportMetaJobsScheduler(t *testing.T) {
+	// 1. import.meta is the meta of the module containing the code
+	rt := New()
+	a := rt.NewRealm()
+	var hooks []string
+	rt.SetImportMeta(func(m string, meta *Object) { hooks = append(hooks, m) })
+	load := func(name, src string) {
+		a.LoadModule(name, src, func(ns *Object, err error) {
+			if err != nil {
+				t.Errorf("%s: %v", name, err)
+			}
+		})
+		rt.RunJobs()
+	}
+	load("m.js", `globalThis.f = () => import.meta; globalThis.g = async () => { await 0; return import.meta }`)
+	load("caller.js", `globalThis.r = [f() === import.meta, f().url, import.meta.url]; g().then(m => globalThis.r.push(m.url))`)
+	if v := mustRun(t, a, `r.join()`).String(); v != "false,m.js,caller.js,m.js" {
+		t.Errorf("import.meta: %s (hooks %v)", v, hooks)
+	}
+
+	// 2. jobs of a disabled realm are dropped
+	b := rt.NewRealm()
+	var ran []string
+	b.Global().Set("h", objVal(b.NewFunction("h", 0, func(c *Call) (Value, error) {
+		ran = append(ran, "h")
+		return Undefined, nil
+	})))
+	hb := mustRun(t, b, `h`).Object()
+	a.Global().Set("hb", objVal(hb))
+	a.Global().Set("disableB", objVal(a.NewFunction("disableB", 0, func(c *Call) (Value, error) {
+		b.SetJobsEnabled(false)
+		return Undefined, nil
+	})))
+	// queued before and after disabling, in the same checkpoint
+	mustRun(t, a, `Promise.resolve().then(hb); disableB(); Promise.resolve().then(hb); Promise.resolve().then(() => globalThis.aRan = true)`)
+	rt.RunJobs()
+	if len(ran) != 0 || mustRun(t, a, `globalThis.aRan`).String() != "true" {
+		t.Errorf("disabled realm ran %v", ran)
+	}
+	b.SetJobsEnabled(true)
+	mustRun(t, a, `Promise.resolve().then(hb)`)
+	rt.RunJobs()
+	if len(ran) != 1 {
+		t.Errorf("re-enabled realm: %v", ran)
+	}
+
+	// 3. import scheduler: import() settles from the host's task
+	var tasks []func()
+	var schedRealm *Realm
+	rt.SetImportScheduler(func(re *Realm, cont func()) {
+		schedRealm = re
+		tasks = append(tasks, cont)
+	})
+	mustRun(t, a, `globalThis.st = "pending"; import("m.js").then(ns => { globalThis.st = "done" })`)
+	rt.RunJobs()
+	if st := mustRun(t, a, `st`).String(); st != "pending" || len(tasks) != 1 || schedRealm != a {
+		t.Fatalf("before task: %s %d", st, len(tasks))
+	}
+	tasks[0]()
+	if st := mustRun(t, a, `st`).String(); st != "done" {
+		t.Errorf("after task: %s", st)
 	}
 }

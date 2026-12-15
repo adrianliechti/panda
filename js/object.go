@@ -169,6 +169,67 @@ func (r *Runtime) NewObject() *Object {
 	return &Object{shape: r.rootShape, proto: r.objectProto, flags: objExtensible}
 }
 
+// Ordinary objects allocated together with their slots (object literals).
+type (
+	object1 struct {
+		Object
+		buf [1]Value
+	}
+	object2 struct {
+		Object
+		buf [2]Value
+	}
+	object3 struct {
+		Object
+		buf [3]Value
+	}
+	object4 struct {
+		Object
+		buf [4]Value
+	}
+	object6 struct {
+		Object
+		buf [6]Value
+	}
+	object8 struct {
+		Object
+		buf [8]Value
+	}
+)
+
+// newLiteralObject creates an ordinary object with shape s (whose entries
+// are plain data properties) and the given slot values, in one allocation
+// for up to 8 properties.
+func (r *Runtime) newLiteralObject(s *Shape, vals []Value) *Object {
+	var o *Object
+	var slots []Value
+	switch n := len(vals); {
+	case n <= 1:
+		p := &object1{}
+		o, slots = &p.Object, p.buf[:n]
+	case n == 2:
+		p := &object2{}
+		o, slots = &p.Object, p.buf[:n]
+	case n == 3:
+		p := &object3{}
+		o, slots = &p.Object, p.buf[:n]
+	case n == 4:
+		p := &object4{}
+		o, slots = &p.Object, p.buf[:n]
+	case n <= 6:
+		p := &object6{}
+		o, slots = &p.Object, p.buf[:n]
+	case n <= 8:
+		p := &object8{}
+		o, slots = &p.Object, p.buf[:n]
+	default:
+		o, slots = &Object{}, make([]Value, n)
+	}
+	copy(slots, vals)
+	o.shape, o.slots, o.proto, o.flags = s, slots, r.objectProto, objExtensible
+	return o
+}
+
 func (r *Runtime) newArrayFrom(vals []Value) *Object {
 	return &Object{shape: r.rootShape, proto: r.arrayProto, class: classArray, flags: objExtensible | objFastArray, arr: vals}
 }
@@ -948,7 +1009,7 @@ func (r *Runtime) getV(v Value, key Atom) Value {
 	case KindBigInt:
 		return r.get(r.bigintProto, key, v)
 	}
-	panic(r.newTypeError("cannot read property '%s' of %s", r.atoms.goString(key), r.typeofString(v)))
+	panic(r.newTypeError("Cannot read properties of %s (reading '%s')", r.typeofString(v), r.atoms.goString(key)))
 }
 
 // ---------------------------------------------------------------------------

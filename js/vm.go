@@ -460,6 +460,21 @@ func (r *Runtime) runInner(fr *frame) (ret Value, susp bool, exc *Exception) {
 		case OpArraySpread:
 			sp--
 			r.arraySpread(stack[sp-1].obj(), stack[sp])
+		case OpObjectLit:
+			n := int(in.a)
+			pc := &fr.inst.caches[in.c]
+			s := pc.next
+			if s == nil {
+				s = r.rootShape
+				for _, k := range code.litKeys[in.b] {
+					s = s.withProp(k, propDefault)
+				}
+				pc.next = s
+			}
+			sp -= n
+			stack[sp] = objVal(r.newLiteralObject(s, stack[sp:sp+n]))
+			clear(stack[sp+1 : sp+n])
+			sp++
 		case OpDefineField:
 			sp--
 			o := stack[sp-1].obj()
@@ -554,7 +569,7 @@ func (r *Runtime) runInner(fr *frame) (ret Value, susp bool, exc *Exception) {
 			base := sp - argc - 2
 			fn := stack[base+1]
 			if fn.k != KindObject || fn.obj().flags&objCallable == 0 {
-				r.throwNotFunction(fn, in.b)
+				r.throwNotFunction(fn, in.b, consts)
 			}
 			res := r.callObj(fn.obj(), stack[base], stack[base+2:sp])
 			for i := base + 1; i < sp; i++ {
@@ -567,7 +582,7 @@ func (r *Runtime) runInner(fr *frame) (ret Value, susp bool, exc *Exception) {
 			base := sp - argc - 1
 			fn := stack[base]
 			if fn.k != KindObject || fn.obj().flags&objConstructor == 0 {
-				r.throwNotConstructor(fn, in.b)
+				r.throwNotConstructor(fn, in.b, consts)
 			}
 			args := make([]Value, argc)
 			copy(args, stack[base+1:sp])
@@ -584,12 +599,12 @@ func (r *Runtime) runInner(fr *frame) (ret Value, susp bool, exc *Exception) {
 			switch in.a {
 			case 0:
 				if b.k != KindObject || b.obj().flags&objCallable == 0 {
-					r.throwNotFunction(b, 0)
+					r.throwNotFunction(b, 0, nil)
 				}
 				stack[sp-1] = r.callObj(b.obj(), a, args)
 			case 1:
 				if a.k != KindObject || a.obj().flags&objConstructor == 0 {
-					r.throwNotConstructor(a, 0)
+					r.throwNotConstructor(a, 0, nil)
 				}
 				stack[sp-1] = r.construct(a.obj(), args, b.obj())
 			case 2:
@@ -706,7 +721,11 @@ func (r *Runtime) runInner(fr *frame) (ret Value, susp bool, exc *Exception) {
 				pc = int(in.b)
 			}
 		case OpGetIter:
-			stack[sp-1] = ptrVal(r.getIterator(stack[sp-1], in.a == 1))
+			desc := ""
+			if in.b != 0 {
+				desc = r.exprRefText(in.b, consts)
+			}
+			stack[sp-1] = ptrVal(r.getIteratorDesc(stack[sp-1], in.a == 1, desc))
 		case OpIterNext:
 			it := (*iterRecord)(regs[in.a].p)
 			if v, ok := r.iterStep(it); ok {
@@ -1033,16 +1052,30 @@ func (r *Runtime) throwUninit(atom int32) {
 	panic(r.newReferenceError("%s is not initialized", name))
 }
 
-func (r *Runtime) throwNotFunction(v Value, nameAtom int32) {
-	if nameAtom > 0 {
-		panic(r.newTypeError("%s is not a function", r.atoms.goString(Atom(nameAtom-1))))
+// exprRefText resolves an expression reference made by the compiler's
+// calleeAtom ("" when there is none).
+func (r *Runtime) exprRefText(ref int32, consts []Value) string {
+	switch {
+	case ref > 0:
+		return r.atoms.goString(Atom(ref - 1))
+	case ref < 0 && int(-ref-1) < len(consts):
+		if s := consts[-ref-1]; s.k == KindString {
+			return s.str().String()
+		}
+	}
+	return ""
+}
+
+func (r *Runtime) throwNotFunction(v Value, ref int32, consts []Value) {
+	if s := r.exprRefText(ref, consts); s != "" {
+		panic(r.newTypeError("%s is not a function", s))
 	}
 	panic(r.newTypeError("%s is not a function", r.valueDesc(v)))
 }
 
-func (r *Runtime) throwNotConstructor(v Value, nameAtom int32) {
-	if nameAtom > 0 {
-		panic(r.newTypeError("%s is not a constructor", r.atoms.goString(Atom(nameAtom-1))))
+func (r *Runtime) throwNotConstructor(v Value, ref int32, consts []Value) {
+	if s := r.exprRefText(ref, consts); s != "" {
+		panic(r.newTypeError("%s is not a constructor", s))
 	}
 	panic(r.newTypeError("%s is not a constructor", r.valueDesc(v)))
 }
@@ -1219,7 +1252,7 @@ func (r *Runtime) getElem(obj, key Value) Value {
 	}
 	if obj.IsNullish() {
 		k := r.toPropertyKey(key)
-		panic(r.newTypeError("cannot read property '%s' of %s", r.atoms.goString(k), r.typeofString(obj)))
+		panic(r.newTypeError("Cannot read properties of %s (reading '%s')", r.typeofString(obj), r.atoms.goString(k)))
 	}
 	return r.getV(obj, r.toPropertyKey(key))
 }
@@ -1242,7 +1275,7 @@ func (r *Runtime) throwReadOnly(o *Object, key Atom) {
 
 func (r *Runtime) putPrimitive(obj Value, key Atom, v Value, strict bool) {
 	if obj.IsNullish() {
-		panic(r.newTypeError("cannot set property '%s' of %s", r.atoms.goString(key), r.typeofString(obj)))
+		panic(r.newTypeError("Cannot set properties of %s (setting '%s')", r.typeofString(obj), r.atoms.goString(key)))
 	}
 	proto := r.toObject(obj)
 	ok := r.set(proto, key, v, obj)
@@ -1274,7 +1307,7 @@ func (r *Runtime) putElem(obj, key, v Value, strict bool) {
 	}
 	if obj.IsNullish() {
 		k := r.toPropertyKey(key)
-		panic(r.newTypeError("cannot set property '%s' of %s", r.atoms.goString(k), r.typeofString(obj)))
+		panic(r.newTypeError("Cannot set properties of %s (setting '%s')", r.typeofString(obj), r.atoms.goString(k)))
 	}
 	r.putPrimitive(obj, r.toPropertyKey(key), v, strict)
 }
@@ -1303,7 +1336,7 @@ func (r *Runtime) getSuper(this, home, key Value) Value {
 	k := r.toPropertyKey(key)
 	p := r.superBase(home)
 	if p == nil {
-		panic(r.newTypeError("cannot read property '%s' of null", r.atoms.goString(k)))
+		panic(r.newTypeError("Cannot read properties of null (reading '%s')", r.atoms.goString(k)))
 	}
 	return r.get(p, k, this)
 }
@@ -1315,7 +1348,7 @@ func (r *Runtime) putSuper(this, home, key, v Value) {
 	k := r.toPropertyKey(key)
 	p := r.superBase(home)
 	if p == nil {
-		panic(r.newTypeError("cannot set property '%s' of null", r.atoms.goString(k)))
+		panic(r.newTypeError("Cannot set properties of null (setting '%s')", r.atoms.goString(k)))
 	}
 	if !r.set(p, k, v, this) {
 		panic(r.newTypeError("cannot assign to read only property '%s'", r.atoms.goString(k)))

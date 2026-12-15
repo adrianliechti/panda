@@ -3,11 +3,8 @@
 //
 //	CGO_ENABLED=0 go test ./js/bench -bench . -benchmem
 //
-// The comparisons with goja live in goja_test.go behind the gojabench build
-// tag (goja is not a dependency of the module); with goja available in
-// go.mod, run them with:
-//
-//	CGO_ENABLED=0 go test -tags gojabench ./js/bench -bench . -benchmem
+// js/README.md records the numbers of the last comparison with goja (the
+// goja side was removed together with the goja dependency).
 //
 // Each JS benchmark calls run(n) once with n = b.N, so ns/op is the cost of
 // one loop iteration in JavaScript.
@@ -155,9 +152,6 @@ func (p *pandaPage) bench(b *testing.B, src string) {
 }
 
 // ---------------------------------------------------------------------------
-// goja bindings, in the style of browser/context.go (class helper + maps)
-
-// ---------------------------------------------------------------------------
 // workloads
 
 var workloads = []struct{ name, src string }{
@@ -279,9 +273,8 @@ func BenchmarkPolyfillCompilePanda(b *testing.B) {
 	}
 }
 
-// Per-page cost when the parsed scripts are cached process-wide (the
-// browser's situation): panda generates bytecode per runtime, goja reuses
-// its Program.
+// Per-page cost when the compiled scripts are cached process-wide (the
+// browser's situation): each runtime runs the shared bytecode.
 func BenchmarkPolyfillCachedPanda(b *testing.B) {
 	srcs := polyfillSources(b)
 	var scripts []*js.Script
@@ -304,8 +297,7 @@ func BenchmarkPolyfillCachedPanda(b *testing.B) {
 	}
 }
 
-// TestWorkloadsRun checks that every workload runs (goja_test.go also
-// compares the results with goja).
+// TestWorkloadsRun checks that every workload runs.
 func TestWorkloadsRun(t *testing.T) {
 	for _, w := range workloads {
 		p := newPanda(t)

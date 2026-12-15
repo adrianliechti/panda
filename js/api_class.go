@@ -250,7 +250,7 @@ func forwarded(o *Object) *Object {
 
 // callHost invokes a host function.
 func (r *Runtime) callHost(f *Object, nf *nativeFunc, fn Func, this Value, args []Value, newTarget *Object) Value {
-	r.pushNativeFrame(f)
+	r.pushNativeFrame(f, this, newTarget)
 	n := len(r.frames)
 	blk := n >> 5
 	for blk >= len(r.callPool) {
@@ -646,6 +646,15 @@ func (h *hostExotic) namedVisible(r *Runtime, o *Object, key Atom) (Value, bool)
 	return v, true
 }
 
+// namedVisibleKey is the prototype-chain part of the named property
+// visibility algorithm for a supported name.
+func (h *hostExotic) namedVisibleKey(r *Runtime, o *Object, key Atom) bool {
+	if h.x.OverrideBuiltins || o.proto == nil {
+		return true
+	}
+	return !r.hasProperty(o.proto, key)
+}
+
 func (h *hostExotic) fwd(o *Object) *Object {
 	if h.x.Forward == nil {
 		return nil
@@ -810,7 +819,19 @@ func (h *hostExotic) ownKeys(r *Runtime, o *Object) []Atom {
 	}
 	ord := r.ordinaryOwnPropertyKeys(o)
 	if h.x.Names != nil {
-		// order: indices, own string keys, named properties, symbols
+		// WebIDL legacy platform object [[OwnPropertyKeys]]: indices,
+		// visible supported names (in their order), own string keys,
+		// own symbols
+		for _, n := range h.x.Names(o) {
+			a := r.atoms.internGo(n)
+			if h.x.Len != nil && a.isIndex() {
+				continue // indexed properties take precedence
+			}
+			if o.shape.find(a) >= 0 || !h.namedVisibleKey(r, o, a) {
+				continue
+			}
+			keys = append(keys, a)
+		}
 		var syms []Atom
 		for _, k := range ord {
 			if r.atoms.isSymbol(k) {
@@ -818,13 +839,6 @@ func (h *hostExotic) ownKeys(r *Runtime, o *Object) []Atom {
 			} else {
 				keys = append(keys, k)
 			}
-		}
-		for _, n := range h.x.Names(o) {
-			a := r.atoms.internGo(n)
-			if a.isIndex() || o.shape.find(a) >= 0 {
-				continue
-			}
-			keys = append(keys, a)
 		}
 		return append(keys, syms...)
 	}

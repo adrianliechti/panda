@@ -26,7 +26,7 @@ page, an HTML event loop, ES modules). It is documented in [doc.go](doc.go)
 | `builtins*.go` | the standard library |
 | `lazy.go` | lazily realized builtin groups per realm |
 | `api*.go`, `host.go`, `doc.go` | embedding API (values, objects, host classes, exotic objects, realms, modules, errors, console) |
-| `bench/` | benchmarks: binding-heavy workloads, startup, browser page startup; goja comparisons behind the `gojabench` tag |
+| `bench/` | benchmarks: binding-heavy workloads, startup, browser page startup |
 | `testdata/quickjs/` | QuickJS-ng test files (MIT, see LICENSE there) |
 | `../cmd/pjs` | small CLI: `go run ./cmd/pjs [-m] [-d] file.js` (no file: REPL) |
 
@@ -42,7 +42,9 @@ page, an HTML event loop, ES modules). It is documented in [doc.go](doc.go)
   (including `isWellFormed`/`toWellFormed`), Number, Math, BigInt, Symbol,
   Boolean, Date, RegExp, JSON, Map/Set (with set methods), WeakMap/WeakSet,
   WeakRef, FinalizationRegistry, Promise (`withResolvers`, `try`), Proxy and
-  Reflect, ArrayBuffer (resizable, transfer), SharedArrayBuffer, typed arrays,
+  Reflect, ArrayBuffer (resizable, transfer), SharedArrayBuffer and Atomics
+  (wait/notify across worker goroutines; `wait` throws unless the runtime
+  may block, as on a browser main thread), typed arrays,
   DataView, iterator helpers, `Array.fromAsync`, Error types (including
   AggregateError and SuppressedError, `cause`), DisposableStack,
   AsyncDisposableStack, globalThis, URI functions, `structuredClone`-ready
@@ -50,11 +52,20 @@ page, an HTML event loop, ES modules). It is documented in [doc.go](doc.go)
 - RegExp: all flags including `d`, `s`, `u`, `v` (set notation and string
   properties), `y`; named groups (duplicates in different alternatives),
   lookbehind, modifiers `(?i:...)`, Unicode property escapes, Annex B syntax.
-- Errors: V8-compatible `Error.captureStackTrace`, `Error.prepareStackTrace`
-  (CallSite objects) and `Error.stackTraceLimit`; error constructors omit
-  their own frames like V8.
+- Errors follow V8:
+  - `stack` is formatted as `"TypeError: msg\n    at fn (url:line:col)"`.
+    Method frames read `Type.method`, constructor frames `new C`, top-level
+    code and anonymous functions show just the location, builtins show
+    `(<anonymous>)`, and embedder (Web API) frames are omitted.
+  - Messages use Chrome's wording: "Cannot read properties of undefined
+    (reading 'x')", "o.f is not a function" (the callee as V8's
+    CallPrinter renders it), "x is not iterable".
+  - `Error.captureStackTrace`, `Error.prepareStackTrace` (CallSite objects)
+    and `Error.stackTraceLimit` are supported.
+  - Error constructors omit their own frames.
 - Not implemented: `Intl` (`toLocale*String` use a fixed en-US format),
-  `Atomics.wait` on the main thread, tail calls, `Function.prototype.caller`.
+  `Atomics.waitAsync`, tail calls, `Function.prototype.caller`,
+  WebAssembly.
 
 ## Engine design
 
@@ -97,18 +108,28 @@ The QuickJS-ng test files in `testdata/quickjs` run as subtests of
 | function_source.js | 1 | 0 |
 | map-key-hash.js | 1 | 0 |
 | new-super.js | 1 | 0 |
-| null_or_undefined.js | 1 | 0 |
+| null_or_undefined.js | 0 | 1 |
 | test_base64.js | 1 | 0 |
 | test_bigint.js | 4 | 0 |
-| test_builtin.js | 29 | 1 |
+| test_builtin.js | 26 | 4 |
 | test_closure.js | 7 | 0 |
 | test_domexception.js | 4 | 0 |
 | test_language.js | 27 | 1 |
 | test_loop.js | 17 | 0 |
 | test_queue_microtask.js | 4 | 0 |
-| **Total** | **97** | **3** |
+| **Total** | **93** | **7** |
 
-The three failures:
+Four failures are deliberate, because panda follows V8 (what pages see in
+Chrome) where QuickJS has its own conventions:
+
+- `null_or_undefined.js` expects QuickJS's wording "cannot read property
+  'x' of null". panda says "Cannot read properties of null (reading 'x')".
+- `test_builtin.js` / `test_exception_source_pos`,
+  `test_exception_prepare_stack` and `test_exception_stack_size_limit`
+  expect the position of `throw new Error()` at `Error`. V8, and panda,
+  report the `new` token.
+
+The other three:
 
 - `array-sort-identical-values.js`: expects QuickJS's order for a
   comparator that always returns 0.5. That order is implementation-defined.
@@ -127,10 +148,10 @@ parser tests and the browser polyfill page-startup test.
 
 ## Performance
 
-`CGO_ENABLED=0 go test ./js/bench -bench . -benchmem` (add
-`-tags gojabench`, with goja in go.mod, for the goja comparisons). The
-numbers below are ns/op on an Apple M-series machine. The goja comparison
-needs goja in go.mod; goja is not a dependency of the module.
+`CGO_ENABLED=0 go test ./js/bench -bench . -benchmem`. The numbers below
+are ns/op on an Apple M-series machine, from the last side-by-side run with
+goja (since removed from the module; see the git history of
+js/bench/goja_test.go to rerun it).
 
 | Workload | panda | goja |
 |---|---|---|

@@ -36,16 +36,25 @@ func (r *Runtime) isPlainArrayIteration(o *Object) bool {
 
 // getIterator implements §7.4.4 GetIterator.
 func (r *Runtime) getIterator(v Value, async bool) *iterRecord {
+	return r.getIteratorDesc(v, async, "")
+}
+
+// getIteratorDesc is GetIterator with the source text of the iterated
+// expression (may be empty) for the error message.
+func (r *Runtime) getIteratorDesc(v Value, async bool, desc string) *iterRecord {
+	if v.k == KindUndefined || v.k == KindNull {
+		panic(r.notIterable(v, desc))
+	}
 	if async {
 		m := r.getMethod(v, symAsyncIterator)
 		if m.k == KindUndefined {
-			sync := r.getIterator(v, false)
+			sync := r.getIteratorDesc(v, false, desc)
 			r.materializeIter(sync)
 			return r.createAsyncFromSyncIterator(sync)
 		}
 		it := r.call(m, v)
 		if it.k != KindObject {
-			panic(r.newTypeError("iterator must be an object"))
+			panic(r.newTypeError("Result of the Symbol.asyncIterator method is not an object"))
 		}
 		return &iterRecord{iter: it.obj(), next: r.get(it.obj(), atomNext, it)}
 	}
@@ -54,25 +63,41 @@ func (r *Runtime) getIterator(v Value, async bool) *iterRecord {
 	}
 	m := r.getMethod(v, symIterator)
 	if m.k == KindUndefined {
-		panic(r.newTypeError("%s is not iterable", r.valueDescIter(v)))
+		panic(r.notIterable(v, desc))
 	}
 	it := r.call(m, v)
 	if it.k != KindObject {
-		panic(r.newTypeError("iterator must be an object"))
+		panic(r.newTypeError("Result of the Symbol.iterator method is not an object"))
 	}
 	return &iterRecord{iter: it.obj(), next: r.get(it.obj(), atomNext, it)}
 }
 
+// notIterable builds V8's "is not iterable" TypeError: with the expression
+// text when known ("obj is not iterable"), else describing the value
+// ("number 5 is not iterable (cannot read property Symbol(Symbol.iterator))").
+func (r *Runtime) notIterable(v Value, desc string) *Exception {
+	if desc != "" {
+		return r.newTypeError("%s is not iterable", desc)
+	}
+	return r.newTypeError("%s is not iterable (cannot read property Symbol(Symbol.iterator))", r.valueDescIter(v))
+}
+
+// valueDescIter describes a value the way V8's iteration errors do.
 func (r *Runtime) valueDescIter(v Value) string {
 	switch v.k {
 	case KindObject:
+		if v.obj().flags&objCallable != 0 {
+			return "function"
+		}
 		return "object"
 	case KindUndefined:
 		return "undefined"
 	case KindNull:
 		return "null"
+	case KindSymbol:
+		return "symbol " + r.symbolDescriptiveString(v.sym())
 	}
-	return r.typeofString(v)
+	return r.typeofString(v) + " " + r.safeToString(v)
 }
 
 // getIteratorFromMethod implements §7.4.3.
