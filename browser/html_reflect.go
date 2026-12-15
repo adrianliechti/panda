@@ -258,7 +258,7 @@ func (c *Context) documentBaseW() *wURL {
 // parseURLW parses s relative to the document base URL (the "encoding-
 // parsing a URL" steps); nil on failure.
 func (c *Context) parseURLW(s string) *wURL {
-	u, err := whatwgParse(s, c.documentBaseW())
+	u, err := whatwgParseEnc(s, c.documentBaseW(), c.urlEncoding()) // encoding.go
 	if err != nil {
 		return nil
 	}

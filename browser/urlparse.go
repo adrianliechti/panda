@@ -32,6 +32,7 @@ type wURL struct {
 	hasQuery bool
 	frag     string
 	hasFrag  bool
+	qenc     string // while parsing: the query's legacy encoding ("" = UTF-8; encoding.go)
 }
 
 var errInvalidURL = errors.New("Invalid URL")
@@ -90,6 +91,22 @@ func whatwgParse(input string, base *wURL) (*wURL, error) {
 	input = strings.TrimFunc(input, func(r rune) bool { return r <= 0x20 })
 	u := &wURL{port: -1}
 	if err := u.parse(input, base, 0); err != nil {
+		return nil, err
+	}
+	return u, nil
+}
+
+// whatwgParseEnc parses like whatwgParse with the query encoded in enc,
+// a document's encoding ("encoding-parse a URL"); "" means UTF-8.
+func whatwgParseEnc(input string, base *wURL, enc string) (*wURL, error) {
+	if enc == "" {
+		return whatwgParse(input, base)
+	}
+	input = strings.TrimFunc(input, func(r rune) bool { return r <= 0x20 })
+	u := &wURL{port: -1, qenc: enc}
+	err := u.parse(input, base, 0)
+	u.qenc = ""
+	if err != nil {
 		return nil, err
 	}
 	return u, nil
@@ -641,7 +658,11 @@ func (u *wURL) parse(in string, base *wURL, override int) error {
 				if u.special() {
 					set = inSpecialQuerySet
 				}
-				u.query += pctEncodeString(string(buf), set)
+				if u.qenc != "" && u.special() && u.scheme != "ws" && u.scheme != "wss" {
+					u.query += encPctEncodeQuery(string(buf), u.qenc, set) // encoding.go
+				} else {
+					u.query += pctEncodeString(string(buf), set)
+				}
 				buf = buf[:0]
 				if c == '#' {
 					u.frag, u.hasFrag = "", true

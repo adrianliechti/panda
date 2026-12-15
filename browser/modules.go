@@ -91,6 +91,12 @@ func (p *Page) importMetaHook(module string, meta *js.Object) {
 	if c == nil {
 		return
 	}
+	if c.disposed {
+		// First used after its realm is gone: an empty object, as in
+		// browsers.
+		_ = meta.Delete("url")
+		return
+	}
 	name := module
 	if i := strings.Index(name, "#"+inlineModuleTag); i >= 0 {
 		name = name[:i]
@@ -115,7 +121,10 @@ func (c *Context) resolveModuleSpecifier(spec string, base *url.URL) (*url.URL, 
 		return nil, fmt.Errorf("bad module specifier %q", spec)
 	}
 	if !strings.HasPrefix(spec, ".") && !strings.HasPrefix(spec, "/") && ref.Scheme == "" {
-		mapped := c.importMap(spec)
+		mapped := ""
+		if !c.disposed { // the import map goes with the realm
+			mapped = c.importMap(spec)
+		}
 		if mapped == "" {
 			return nil, fmt.Errorf("Failed to resolve module specifier %q. Relative references must start with either \"/\", \"./\", or \"../\".", spec)
 		}

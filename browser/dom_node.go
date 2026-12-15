@@ -364,6 +364,7 @@ func (c *Context) moveBefore(parent, node, child *html.Node) {
 	}
 	c.ce.faceHold++
 	prevOld, nextOld := node.PrevSibling, node.NextSibling
+	c.rangesOnRemove(node) // live ranges (range.go)
 	old.RemoveChild(node)
 	c.queueMutation(mutationRecord{typ: "childList", target: old, removed: []*html.Node{node}, prev: prevOld, next: nextOld})
 	var prev *html.Node
@@ -372,6 +373,7 @@ func (c *Context) moveBefore(parent, node, child *html.Node) {
 	} else {
 		prev = parent.LastChild
 	}
+	c.rangesOnInsert(parent, ref, 1)
 	parent.InsertBefore(node, ref)
 	c.queueMutation(mutationRecord{typ: "childList", target: parent, added: []*html.Node{node}, prev: prev, next: ref})
 	c.ce.faceHold--

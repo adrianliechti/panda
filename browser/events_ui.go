@@ -309,3 +309,50 @@ func (c *Context) constructEventExtras(class string, es *eventState, init *js.Ob
 		}
 	}
 }
+
+// installPointerCapture defines Element's pointer capture methods (Pointer
+// Events §10.1). The only pointer is the mouse (pointerId 1, always active);
+// capture can be set only while one of its buttons is down, and is released
+// implicitly when it goes up.
+func (c *Context) installPointerCapture(elem *class) {
+	const mousePointer = 1
+	pointerID := func(call *js.Call, method string) int64 {
+		if call.Len() < 1 {
+			throwErr(js.TypeError("Failed to execute '" + method + "' on 'Element': 1 argument required, but only 0 present."))
+		}
+		id := int64(int32(toInt(call.Arg(0))))
+		if id != mousePointer {
+			c.throwDOM("NotFoundError", "Failed to execute '"+method+"' on 'Element': No active pointer with the given id is found.")
+		}
+		return id
+	}
+	captured := func(n *html.Node) bool {
+		return c.pressed != nil && c.evr.pointerCapture == n
+	}
+	elem.method("setPointerCapture", func(call *js.Call) (js.Value, error) {
+		n := c.thisElement(call.This())
+		pointerID(call, "setPointerCapture")
+		if !c.isConnected(n) {
+			return js.Undefined, js.DOMException("InvalidStateError", "Failed to execute 'setPointerCapture' on 'Element': InvalidStateError")
+		}
+		if c.pressed != nil { // the pointer is in the active buttons state
+			c.evr.pointerCapture = n
+		}
+		return js.Undefined, nil
+	})
+	elem.method("releasePointerCapture", func(call *js.Call) (js.Value, error) {
+		n := c.thisElement(call.This())
+		pointerID(call, "releasePointerCapture")
+		if captured(n) {
+			c.evr.pointerCapture = nil
+		}
+		return js.Undefined, nil
+	})
+	elem.method("hasPointerCapture", func(call *js.Call) (js.Value, error) {
+		n := c.thisElement(call.This())
+		if call.Len() < 1 {
+			return js.Undefined, js.TypeError("Failed to execute 'hasPointerCapture' on 'Element': 1 argument required, but only 0 present.")
+		}
+		return js.Bool(toInt(call.Arg(0)) == mousePointer && captured(n)), nil
+	})
+}

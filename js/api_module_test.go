@@ -371,7 +371,11 @@ func TestCallerRealm(t *testing.T) {
 		}
 		return fmt.Sprint(re.Data())
 	}
+	helper := func() string { return name(rt.ScriptRealm()) }
 	f := a.NewFunction("f", 0, func(c *Call) (Value, error) {
+		if s := helper(); s != name(c.CallerRealm()) {
+			log = append(log, "ScriptRealm "+s)
+		}
 		log = append(log, name(c.CallerRealm())+"/"+name(c.Realm()))
 		return Undefined, nil
 	})
@@ -387,6 +391,9 @@ func TestCallerRealm(t *testing.T) {
 	if _, err := f.Call(Undefined); err != nil {
 		t.Fatal(err)
 	}
+	if rt.ScriptRealm() != nil {
+		t.Error("ScriptRealm outside scripts")
+	}
 	if got := strings.Join(log, ","); got != "B/A,B/A,B/A,trap:B,nil/A" {
 		t.Errorf("got %s", got)
 	}
@@ -399,5 +406,62 @@ func TestCallerRealm(t *testing.T) {
 	b.Global().Set("g", objVal(g))
 	if v := mustRun(t, b, `g.call({})`); v.String() != "7" {
 		t.Errorf("SetThis: %v", v)
+	}
+}
+
+func TestHTMLDDAAndCallableInstances(t *testing.T) {
+	rt := New()
+	re := rt.Realm()
+	coll := NewClass(ClassSpec{Name: "HTMLCollectionX", Exotic: &Exotic{
+		Len:  func(o *Object) int { return 2 },
+		Item: func(o *Object, i int) Value { return Int(int64(i + 1)) },
+	}})
+	all := NewClass(ClassSpec{Name: "HTMLAllCollection", Parent: coll, HTMLDDA: true,
+		CallInstance: func(c *Call) (Value, error) {
+			if c.Len() == 0 {
+				return Null, nil
+			}
+			return Str("item " + c.String(0) + " of " + c.Callee().ClassName()), nil
+		}})
+	callable := NewClass(ClassSpec{Name: "Caller", CallInstance: func(c *Call) (Value, error) {
+		return c.This(), nil
+	}})
+	re.Install(coll, all, callable)
+	a := re.NewInstance(all, nil)
+	re.Global().Set("all", a.Value())
+	re.Global().Set("callee", re.NewInstance(callable, nil).Value())
+	got := mustRun(t, re, `[typeof all, !all, all == null, all == undefined, all === undefined, all ? 1 : 2, all ?? "nullish",
+		Object.keys(all).length, all[1], all(0), Reflect.apply(all, null, ["x"]), all(), Object.prototype.toString.call(all),
+		typeof callee, Reflect.apply(callee, 7, []), [1].map(callee, "t")[0], all instanceof HTMLCollectionX].join()`).String()
+	want := "undefined,true,true,true,false,2,[object HTMLAllCollection],2,2,item 0 of HTMLAllCollection,item x of HTMLAllCollection,,[object HTMLAllCollection],function,7,t,true"
+	if got != want {
+		t.Errorf("got  %s\nwant %s", got, want)
+	}
+	if a.IsFunction() || !a.IsCallable() {
+		t.Error("IsFunction/IsCallable")
+	}
+	q := mustRun(t, re, `[new ArrayBuffer(2), new SharedArrayBuffer(2), new Float32Array(2), new DataView(new ArrayBuffer(3)), function () {}]`).Object()
+	for i, want := range []string{"ab", "sab", "ta:Float32Array", "dv", "fn"} {
+		v, _ := q.GetIndex(i)
+		o := v.Object()
+		var got string
+		switch {
+		case o.IsArrayBuffer():
+			got = "ab"
+		case o.IsSharedArrayBuffer():
+			got = "sab"
+		case o.IsTypedArray():
+			got = "ta:" + o.TypedArrayName()
+		case o.IsDataView():
+			got = "dv"
+		case o.IsFunction():
+			got = "fn"
+		}
+		if got != want {
+			t.Errorf("%d: got %s want %s", i, got, want)
+		}
+		if b, ok := o.Bytes(); i < 4 && (!ok || len(b) == 0) {
+			t.Errorf("%d: Bytes %v %v", i, b, ok)
+		}
 	}
 }

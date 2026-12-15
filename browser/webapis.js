@@ -44,6 +44,13 @@
   const task = (fn, ms = 0) => setTimeout(fn, ms);
   const nowMs = () => performance.now();
   const isObj = (v) => v !== null && (typeof v === 'object' || typeof v === 'function');
+  // Whether this realm's document is gone (navigated away from or discarded):
+  // its APIs then stop doing work and calling back.
+  const realmGone = () => typeof N.realmGone === 'function' && N.realmGone();
+  const notActive = (method, iface) => domErr(`Failed to execute '${method}' on '${iface}': The document is not fully active.`, 'InvalidStateError');
+  // Another realm's object of class iface, with a method of ours borrowed
+  // onto it: the call happens in that realm.
+  const foreignOf = (o, iface) => typeof N.foreignBrand === 'function' && N.foreignBrand(o) === iface;
 
   // ---------------------------------------------------------------- Web Animations
   // A timing model without rendering: keyframes are stored but never applied.
@@ -766,7 +773,7 @@
     heldLocks.push(h);
     req.held = h;
     task(() => {
-      if (req.settled) return; // stolen or aborted before its callback ran
+      if (req.settled || realmGone()) return; // stolen or aborted before its callback ran
       req.started = true;
       if (req.signal) req.signal.removeEventListener('abort', req.onAbort);
       let r;
@@ -777,7 +784,10 @@
   class LockManager {
     constructor(key) { if (key !== KEY) illegal(); }
     request(name, options, callback) {
+      if (this !== theLockManager && foreignOf(this, 'LockManager')) return N.forwardMethod(this, 'request', arguments);
       try {
+        if (this !== theLockManager) throw new TypeError('Illegal invocation');
+        if (realmGone()) throw notActive('request', 'LockManager');
         if (typeof options === 'function' && callback === undefined) { callback = options; options = {}; }
         if (typeof callback !== 'function') throw new TypeError("Failed to execute 'request' on 'LockManager': The callback provided as parameter 3 is not a function.");
         if (!isObj(options)) options = {};
@@ -845,6 +855,11 @@
       }
     }
     query() {
+      if (this !== theLockManager) {
+        if (foreignOf(this, 'LockManager')) return N.forwardMethod(this, 'query', arguments);
+        return Promise.reject(new TypeError('Illegal invocation'));
+      }
+      if (realmGone()) return Promise.reject(notActive('query', 'LockManager'));
       const info = (x) => ({ name: x.name, mode: x.mode, clientId: lockClientId });
       const pending = [];
       for (const q of lockQueues.values()) for (const r of q) pending.push(info(r));
@@ -1556,9 +1571,10 @@
   class ModelContext extends EventTarget {
     #tools = new Map();
     constructor(key) { if (key !== KEY) illegal(); super(); }
-    #changed() { fire(this, new Event('toolchange')); }
+    #changed() { if (!realmGone()) fire(this, new Event('toolchange')); }
     registerTool(tool, options = {}) {
       try {
+        if (realmGone() && this.#tools) throw notActive('registerTool', 'ModelContext');
         if (!isObj(tool)) throw new TypeError("Failed to execute 'registerTool' on 'ModelContext': parameter 1 is not of type 'ModelContextTool'.");
         for (const k of ['name', 'description', 'execute']) {
           if (tool[k] === undefined) throw new TypeError(`Failed to execute 'registerTool' on 'ModelContext': required member ${k} is undefined.`);
@@ -1618,6 +1634,7 @@
     }
     executeTool(tool, input = undefined, options = {}) {
       try {
+        if (realmGone() && this.#tools) throw notActive('executeTool', 'ModelContext');
         if (!isObj(tool)) throw new TypeError("Failed to execute 'executeTool' on 'ModelContext': parameter 1 is not of type 'ModelContextToolInfo'.");
         for (const k of ['name', 'description', 'window', 'origin']) {
           if (tool[k] === undefined) throw new TypeError(`Failed to execute 'executeTool' on 'ModelContext': required member ${k} is undefined.`);
@@ -1652,6 +1669,7 @@
         if (signal) signal.addEventListener('abort', onAbort);
         queueMicrotask(() => {
           if (d.settled) return;
+          if (realmGone()) { settle(false, notActive('executeTool', 'ModelContext')); return; }
           let r;
           try { r = entry.execute(JSON.parse(json), client); } catch (e) { settle(false, toolError(e)); return; }
           fire(this, new ToolActivatedEvent('toolactivated', { toolName: entry.name }));

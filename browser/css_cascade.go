@@ -38,10 +38,20 @@ type cssState struct {
 	inlineObjs map[*html.Node]*js.Object
 
 	// cascade cache
-	cacheKey cssCacheKey
-	scopes   map[*html.Node]*cssScope
-	styles   map[cssStyleKey]*cssElemStyle
-	inline   map[*html.Node]*cssInlineCache
+	cacheKey     cssCacheKey
+	scopes       map[*html.Node]*cssScope
+	styles       map[*html.Node]*cssElemStyle // element styles
+	blooms       map[*html.Node]*cssBloom     // ancestor filters (css_match.go)
+	pseudoStyles map[cssStyleKey]*cssElemStyle
+	inline       map[*html.Node]*cssInlineCache
+	// style invalidation (css_invalidate.go)
+	accounted  int  // the mutationVersion the cached styles reflect
+	dropAll    bool // a mutation dropped every style
+	sheetEpoch int  // bumped when a tree's <style>/<link> elements may have changed
+	validMut   int  // mutationVersion at the last validation
+	formState  bool // a compiled selector reads form state (cssFormFingerprint)
+	layoutSize int  // elements in the last layout (layout.go)
+	candBuf    []int
 
 	ruleSeq    int
 	registered map[string]*cssRegProp
@@ -63,7 +73,7 @@ type cssInlineCache struct {
 }
 
 type cssCacheKey struct {
-	mutation, css                int
+	css, shadows                 int
 	focused, hovered, pressed, t *html.Node
 	form, elems                  uint64
 	designMode                   string
@@ -311,6 +321,7 @@ type cssEntry struct {
 	scope    *cssScopeCond
 	base     *url.URL
 	starting bool
+	anc      []uint64 // features needed among the ancestors (css_match.go)
 }
 
 type cssScopeCond struct {
@@ -323,8 +334,11 @@ type cssScopeCond struct {
 type cssScope struct {
 	root       *html.Node
 	entries    []*cssEntry
-	index      map[string][]int
-	other      []int
+	other      []int            // entries with no key
+	byID       map[string][]int // entries by the subject's id, class, tag or attribute (lowercased)
+	byClass    map[string][]int
+	byTag      map[string][]int
+	byAttr     map[string][]int
 	hostIdx    []int // entries that may match the host
 	slotted    []int
 	layers     *cssLayer
@@ -334,32 +348,73 @@ type cssScope struct {
 	keyframes  []*cssRule
 	properties []*cssRule
 	animIdx    []int // entries whose block declares animations (css_anim.go)
+	features   cssFeatures
+	refs       *cssRefs // names its selectors use (css_invalidate.go)
+	hasAnchors []cssHasAnchor
 	// the sheets it was compiled from, and whether each applied, to reuse
 	// it after DOM mutations that leave them alone
-	sheets   []*cssSheet
-	active   []bool
-	mutation int
+	sheets     []*cssSheet
+	adopted    []*cssSheet
+	active     []bool
+	sheetEpoch int
 }
 
 func (c *Context) cssValidateCache() *cssState {
 	c.cssSettle()
 	st := c.cssState()
 	vw, vh := c.viewport()
-	key := cssCacheKey{mutation: c.mutationVersion, css: st.version, focused: c.focused, hovered: c.hovered,
+	key := cssCacheKey{css: st.version, shadows: len(c.shadowRoots), focused: c.focused, hovered: c.hovered,
 		pressed: c.pressed, t: c.target, vw: vw, vh: vh}
-	key.form = c.cssFormFingerprint()
+	if st.scopes == nil || st.formState {
+		key.form = c.cssFormFingerprint()
+	}
 	key.elems = c.cssElemStateFingerprint()
 	key.designMode = c.designMode
-	if st.scopes == nil || key != st.cacheKey {
-		// scopes only depend on the tree and the sheets
-		// (a DOM mutation is checked per scope: cssScopeFor)
-		if st.scopes == nil || key.css != st.cacheKey.css || key.vw != st.cacheKey.vw || key.vh != st.cacheKey.vh {
-			st.scopes = map[*html.Node]*cssScope{}
+	if st.validMut != c.mutationVersion {
+		st.validMut = c.mutationVersion
+		if !c.cssAdoptedUnchanged(st) {
+			st.version++ // adoptedStyleSheets changed in place
+			key.css = st.version
 		}
-		st.styles = map[cssStyleKey]*cssElemStyle{}
+	}
+	if st.scopes == nil || key != st.cacheKey || st.dropAll || st.accounted != c.mutationVersion {
+		// scopes only depend on the tree's sheets (cssScopeFor)
+		if st.scopes == nil || key.css != st.cacheKey.css || key.vw != st.cacheKey.vw || key.vh != st.cacheKey.vh ||
+			key.shadows != st.cacheKey.shadows {
+			st.scopes = map[*html.Node]*cssScope{}
+			st.formState = c.cssFeaturesInUse(st)&cssFeatFormState != 0
+			if st.formState && key.form == 0 {
+				key.form = c.cssFormFingerprint()
+			}
+		}
+		st.styles = map[*html.Node]*cssElemStyle{}
+		st.pseudoStyles = map[cssStyleKey]*cssElemStyle{}
+		st.blooms = nil
 		st.cacheKey = key
+		st.accounted = c.mutationVersion
+		st.dropAll = false
 	}
 	return st
+}
+
+// cssAdoptedUnchanged reports whether the adoptedStyleSheets of the
+// compiled scopes are the ones they were compiled with.
+func (c *Context) cssAdoptedUnchanged(st *cssState) bool {
+	for root, sc := range st.scopes {
+		if st.adoptedArr[root] == nil && len(sc.adopted) == 0 {
+			continue
+		}
+		cur := c.cssAdoptedSheets(root)
+		if len(cur) != len(sc.adopted) {
+			return false
+		}
+		for i := range cur {
+			if cur[i] != sc.adopted[i] {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // cssUsesDefined is set once a style sheet uses :defined.
@@ -435,7 +490,7 @@ func (c *Context) cssUAScope() *cssScope {
 func (c *Context) cssScopeFor(root *html.Node) *cssScope {
 	st := c.cssValidateCache()
 	sc := st.scopes[root]
-	if sc != nil && sc.mutation == c.mutationVersion {
+	if sc != nil && sc.sheetEpoch == st.sheetEpoch {
 		return sc
 	}
 	sheets := c.cssAllSheets(root)
@@ -448,18 +503,28 @@ func (c *Context) cssScopeFor(root *html.Node) *cssScope {
 			}
 		}
 		if same {
-			sc.mutation = c.mutationVersion
+			sc.sheetEpoch = st.sheetEpoch
 			return sc
 		}
 	}
+	if sc != nil {
+		// other sheets: the computed styles change
+		st.styles = map[*html.Node]*cssElemStyle{}
+		st.pseudoStyles = map[cssStyleKey]*cssElemStyle{}
+	}
 	sc = cssCompileScope(c, root, sheets, false)
 	sc.sheets = sheets
+	sc.adopted = c.cssAdoptedSheets(root)
 	sc.active = make([]bool, len(sheets))
 	for i, s := range sheets {
 		sc.active[i] = !s.disabled && c.cssMediaMatches(s.media)
 	}
-	sc.mutation = c.mutationVersion
+	sc.sheetEpoch = st.sheetEpoch
 	st.scopes[root] = sc
+	if sc.features&cssFeatFormState != 0 && !st.formState {
+		st.formState = true
+		st.cacheKey.form = c.cssFormFingerprint()
+	}
 	return sc
 }
 
@@ -468,13 +533,15 @@ type cssCompiler struct {
 	sc    *cssScope
 	ua    bool
 	order int
+	bases map[*cssSheet]*url.URL
 	// layer statements in non-matching conditions must not register: the
 	// first pass collects the layer tree from active rules only
 	collectOnly bool
 }
 
 func cssCompileScope(c *Context, root *html.Node, sheets []*cssSheet, ua bool) *cssScope {
-	sc := &cssScope{root: root, index: map[string][]int{}, layers: newCSSLayer("", nil)}
+	sc := &cssScope{root: root, byID: map[string][]int{}, byClass: map[string][]int{}, byTag: map[string][]int{},
+		byAttr: map[string][]int{}, layers: newCSSLayer("", nil), refs: newCSSRefs()}
 	cc := &cssCompiler{c: c, sc: sc, ua: ua}
 	for _, s := range sheets {
 		if s.disabled || !c.cssMediaMatches(s.media) {
@@ -553,6 +620,11 @@ func (cc *cssCompiler) addRule(r *cssRule, sheet *cssSheet, layer *cssLayer, par
 				}
 			}
 		}
+		for _, l := range append(cond.start[:len(cond.start):len(cond.start)], cond.end...) {
+			cc.sc.features |= cssSelFeatures(l)
+			cc.sc.refs.add(l)
+			cc.sc.hasAnchors = cssCollectHas(l, cc.sc.hasAnchors)
+		}
 		cc.addRules(r.children, sheet, layer, nil, cond, depth+1)
 	case cssRuleImport:
 		if r.importSheet == nil || !r.importSheet.loaded || !cc.c.cssMediaMatches(r.media) {
@@ -614,7 +686,15 @@ func (cc *cssCompiler) addBlockSels(sels []*cssComplexSel, b *cssDeclBlock, shee
 	}
 	var base *url.URL
 	if sheet != nil && !sheet.ua {
-		base = sheet.baseURL()
+		// (once per sheet: the document base URL is looked up in the tree)
+		if cc.bases == nil {
+			cc.bases = map[*cssSheet]*url.URL{}
+		}
+		var ok bool
+		if base, ok = cc.bases[sheet]; !ok {
+			base = sheet.baseURL()
+			cc.bases[sheet] = base
+		}
 	}
 	for _, cs := range sels {
 		text := cs.matchText()
@@ -624,6 +704,10 @@ func (cc *cssCompiler) addBlockSels(sels []*cssComplexSel, b *cssDeclBlock, shee
 		}
 		e := &cssEntry{sel: cs, compiled: compiled, pseudo: cs.pseudoElement(), block: b, order: cc.order,
 			layer: layer, ua: cc.ua, scope: scope, base: base}
+		cc.sc.features |= cssSelFeatures(compiled)
+		cc.sc.refs.add(compiled)
+		cc.sc.hasAnchors = cssCollectHas(compiled, cc.sc.hasAnchors)
+		e.anc = cssAncestorHashes(compiled)
 		e.spec = cs.specificity(0)
 		if len(compiled.sels) == 1 {
 			// the selector engine drops the invalid arguments of :is() and
@@ -664,10 +748,19 @@ func (cc *cssCompiler) addBlockSels(sels []*cssComplexSel, b *cssDeclBlock, shee
 		if e.host {
 			cc.sc.hostIdx = append(cc.sc.hostIdx, idx)
 		}
-		if k := cs.key(); k != "" {
-			cc.sc.index[k] = append(cc.sc.index[k], idx)
-		} else {
+		// the subject compound's id, class, tag or attribute name (keys
+		// are lowercased: quirks mode matches classes and ids that way)
+		switch k := cs.key(); {
+		case k == "":
 			cc.sc.other = append(cc.sc.other, idx)
+		case k[0] == '#':
+			cc.sc.byID[strings.ToLower(k[1:])] = append(cc.sc.byID[strings.ToLower(k[1:])], idx)
+		case k[0] == '.':
+			cc.sc.byClass[strings.ToLower(k[1:])] = append(cc.sc.byClass[strings.ToLower(k[1:])], idx)
+		case k[0] == '[':
+			cc.sc.byAttr[k[1:]] = append(cc.sc.byAttr[k[1:]], idx)
+		default:
+			cc.sc.byTag[k] = append(cc.sc.byTag[k], idx)
 		}
 	}
 }
@@ -676,19 +769,44 @@ func (cc *cssCompiler) addBlockSels(sels []*cssComplexSel, b *cssDeclBlock, shee
 // source order.
 func (sc *cssScope) candidates(n *html.Node, buf []int) []int {
 	buf = append(buf, sc.other...)
-	if id, ok := getAttr(n, "id"); ok && id != "" {
-		buf = append(buf, sc.index["#"+id]...)
-	}
-	if cls, ok := getAttr(n, "class"); ok {
-		seen := map[string]bool{}
-		for _, k := range strings.Fields(cls) {
-			if !seen[k] {
-				seen[k] = true
-				buf = append(buf, sc.index["."+k]...)
+	// (duplicates are removed below)
+	for _, a := range n.Attr {
+		key := a.Key
+		if a.Namespace != "" {
+			if i := strings.LastIndexByte(key, ':'); i >= 0 {
+				key = key[i+1:]
+			}
+		} else {
+			switch key {
+			case "id":
+				if a.Val != "" && len(sc.byID) > 0 {
+					buf = append(buf, sc.byID[cssLowerASCII(a.Val)]...)
+				}
+			case "class":
+				if len(sc.byClass) == 0 {
+					break
+				}
+				cls := a.Val
+				for i := 0; i < len(cls); {
+					for i < len(cls) && selIsSpace(cls[i]) {
+						i++
+					}
+					j := i
+					for j < len(cls) && !selIsSpace(cls[j]) {
+						j++
+					}
+					if j > i {
+						buf = append(buf, sc.byClass[cssLowerASCII(cls[i:j])]...)
+					}
+					i = j
+				}
 			}
 		}
+		if len(sc.byAttr) > 0 {
+			buf = append(buf, sc.byAttr[cssLowerASCII(key)]...)
+		}
 	}
-	buf = append(buf, sc.index[strings.ToLower(n.Data)]...)
+	buf = append(buf, sc.byTag[cssLowerASCII(n.Data)]...)
 	sort.Ints(buf)
 	// dedupe
 	out := buf[:0]
@@ -729,12 +847,19 @@ type cssElemStyle struct {
 
 func (c *Context) cssStyleOf(n *html.Node, pseudo string) *cssElemStyle {
 	st := c.cssValidateCache()
-	key := cssStyleKey{n, pseudo}
-	if es := st.styles[key]; es != nil {
+	if pseudo == "" {
+		if es := st.styles[n]; es != nil {
+			return es
+		}
+	} else if es := st.pseudoStyles[cssStyleKey{n, pseudo}]; es != nil {
 		return es
 	}
 	es := &cssElemStyle{n: n, pseudo: pseudo, computed: map[string]string{}}
-	st.styles[key] = es
+	if pseudo == "" {
+		st.styles[n] = es
+	} else {
+		st.pseudoStyles[cssStyleKey{n, pseudo}] = es
+	}
 	es.matched = c.cssMatch(n, pseudo)
 	return es
 }
@@ -746,7 +871,9 @@ func (c *Context) cssMatch(n *html.Node, pseudo string) []cssMatched {
 	if n.Namespace == "" {
 		ua := c.cssUAScope()
 		m := c.newSelMatcher(n, c.doc)
-		for _, i := range ua.candidates(n, nil) {
+		st := c.cssState()
+		buf := ua.candidates(n, st.takeCandBuf())
+		for _, i := range buf {
 			e := ua.entries[i]
 			if e.pseudo != pseudo {
 				continue
@@ -755,6 +882,7 @@ func (c *Context) cssMatch(n *html.Node, pseudo string) []cssMatched {
 				out = append(out, cssMatched{block: e.block, ua: true, spec: e.spec, order: e.order})
 			}
 		}
+		st.candBuf = buf
 	} else if n.Namespace == "svg" {
 		if !connected {
 			return out
@@ -769,10 +897,22 @@ func (c *Context) cssMatch(n *html.Node, pseudo string) []cssMatched {
 	if c.shadowHosts[root] != nil {
 		m.host, m.hostRoot = c.shadowHosts[root], root
 	}
-	for _, i := range sc.candidates(n, nil) {
+	var bloom *cssBloom
+	st := c.css
+	buf := sc.candidates(n, st.takeCandBuf())
+	defer func() { st.candBuf = buf }()
+	for _, i := range buf {
 		e := sc.entries[i]
 		if e.pseudo != pseudo {
 			continue
+		}
+		if e.anc != nil {
+			if bloom == nil {
+				bloom = c.cssAncestorBloom(c.css, n)
+			}
+			if !bloom.hasAll(e.anc) {
+				continue
+			}
 		}
 		if c.cssEntryMatches(m, e, n) {
 			out = append(out, cssMatched{block: e.block, layer: e.layer.rank, spec: e.spec, order: e.order, base: e.base})
@@ -908,13 +1048,7 @@ func (c *Context) cssAssignedSlot(n *html.Node) *html.Node {
 	if sr == nil {
 		return nil
 	}
-	name := ""
-	if n.Type == html.ElementNode {
-		name = attr(n, "slot")
-	}
-	return findFirst(sr, func(s *html.Node) bool {
-		return isTag(s, "slot") && attr(s, "name") == name
-	})
+	return c.assignedSlot(n) // named or manual assignment (shadow.go)
 }
 
 // cssInlineBlock returns the parsed style attribute of n.
@@ -1100,4 +1234,29 @@ func cssBlockAnimates(b *cssDeclBlock) bool {
 		}
 	}
 	return false
+}
+
+// cssLowerASCII lowercases ASCII letters, without allocating when there are
+// none.
+func cssLowerASCII(s string) string {
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; 'A' <= c && c <= 'Z' {
+			b := []byte(s)
+			for j := i; j < len(b); j++ {
+				if c := b[j]; 'A' <= c && c <= 'Z' {
+					b[j] = c + 'a' - 'A'
+				}
+			}
+			return string(b)
+		}
+	}
+	return s
+}
+
+// takeCandBuf lends the scratch buffer of candidates (a nested match, if
+// any, allocates its own).
+func (st *cssState) takeCandBuf() []int {
+	b := st.candBuf
+	st.candBuf = nil
+	return b[:0]
 }

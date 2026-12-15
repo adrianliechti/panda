@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"unicode"
 
 	"golang.org/x/net/html"
 
@@ -66,19 +67,27 @@ type stateWriter struct {
 	lines []string
 	text  strings.Builder // pending inline text
 	shown []int
+	// bullet is a list item's "- ", put in front of the item's first line
+	// (text or element), so a bullet never stands alone.
+	bullet string
 }
 
 func (w *stateWriter) flush() {
 	s := strings.Join(strings.Fields(w.text.String()), " ")
 	w.text.Reset()
+	if separatorOnly(s) {
+		s = "" // "|", "·", "( )" left between links carry no information
+	}
 	if s != "" {
-		w.lines = append(w.lines, s)
+		w.lines = append(w.lines, w.bullet+s)
+		w.bullet = ""
 	}
 }
 
 func (w *stateWriter) line(s string) {
 	w.flush()
-	w.lines = append(w.lines, s)
+	w.lines = append(w.lines, w.bullet+s)
+	w.bullet = ""
 }
 
 func (t *Tab) render(c *browser.Context, max, tabs int) string {
@@ -222,9 +231,13 @@ func (w *stateWriter) walk(n *ax.Node) {
 	}
 	if n.Role == "listitem" {
 		w.flush()
-		w.text.WriteString("- ")
+		w.bullet = "- "
 	}
 	w.children(n)
+	if n.Role == "listitem" {
+		w.flush()
+		w.bullet = "" // an empty item prints nothing
+	}
 	if block {
 		w.flush()
 	}
@@ -402,10 +415,15 @@ func cssEscape(s string) string {
 
 // row renders a table row on one line: cell | cell | cell. Controls inside
 // cells follow on their own lines.
+// row renders a table row on one line, cells separated by " | ", with the
+// [id]s of controls in reading order: `1. | *[11] link "upvote" | *[12] link
+// "Story title" ( *[13] link "github.com" )`. Rows used for layout (a cell
+// holds a nested table, or a lot of content) are rendered as blocks instead,
+// so a page laid out with tables does not collapse into one line.
 func (w *stateWriter) row(n *ax.Node) {
 	w.flush()
-	var cells []string
-	var controls []string
+	var subs []*stateWriter
+	layout := false
 	for _, cell := range n.Children {
 		if cell.Ignored {
 			continue
@@ -414,18 +432,49 @@ func (w *stateWriter) row(n *ax.Node) {
 		sub.walk(cell)
 		sub.flush()
 		w.shown = append(w.shown, sub.shown...)
-		var txt []string
-		for _, l := range sub.lines {
-			if strings.HasPrefix(l, "[") || strings.HasPrefix(l, "*[") {
-				controls = append(controls, l)
-				continue
-			}
-			txt = append(txt, l)
+		subs = append(subs, sub)
+		if len(sub.lines) > 8 || hasTable(cell) {
+			layout = true
 		}
-		cells = append(cells, strings.Join(txt, " "))
 	}
-	if strings.TrimSpace(strings.Join(cells, "")) != "" {
-		w.lines = append(w.lines, strings.Join(cells, " | "))
+	if layout {
+		for _, sub := range subs {
+			w.lines = append(w.lines, sub.lines...)
+		}
+		return
 	}
-	w.lines = append(w.lines, controls...)
+	cells := make([]string, len(subs))
+	empty := true
+	for i, sub := range subs {
+		cells[i] = strings.Join(sub.lines, " ")
+		if cells[i] != "" {
+			empty = false
+		}
+	}
+	if !empty {
+		w.lines = append(w.lines, strings.TrimSpace(strings.Join(cells, " | ")))
+	}
+}
+
+func hasTable(n *ax.Node) bool {
+	for _, ch := range n.Children {
+		if ch.Role == "table" || ch.Role == "grid" || ch.Role == "treegrid" || ch.Role == "LayoutTable" || hasTable(ch) {
+			return true
+		}
+	}
+	return false
+}
+
+// separatorOnly reports whether s is a short run of punctuation and symbols
+// with no letter or digit.
+func separatorOnly(s string) bool {
+	if s == "" || len([]rune(s)) > 4 {
+		return false
+	}
+	for _, r := range s {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			return false
+		}
+	}
+	return true
 }

@@ -442,6 +442,7 @@ func (b *Builder) labelText(l, control *html.Node) string {
 // textOf returns the visible text content of n (alt text for images).
 func (b *Builder) textOf(n *html.Node) string {
 	var sb strings.Builder
+	root := n
 	var walk func(n *html.Node)
 	walk = func(n *html.Node) {
 		switch n.Type {
@@ -474,11 +475,21 @@ func (b *Builder) textOf(n *html.Node) string {
 				sb.WriteByte(' ')
 			}
 		}
+		start := sb.Len()
 		for ch := n.FirstChild; ch != nil; ch = ch.NextSibling {
 			walk(ch)
 		}
-		if n.Type == html.ElementNode && isBlock(n) {
-			sb.WriteByte(' ')
+		if n.Type == html.ElementNode {
+			// accname 2I: a descendant without text contributes its tooltip
+			// (<a href=vote><div title="upvote"></div></a> is "upvote").
+			if n != root && strings.TrimSpace(sb.String()[start:]) == "" {
+				if t := collapse(attr(n, "title")); t != "" {
+					sb.WriteString(" " + t + " ")
+				}
+			}
+			if isBlock(n) {
+				sb.WriteByte(' ')
+			}
 		}
 	}
 	walk(n)

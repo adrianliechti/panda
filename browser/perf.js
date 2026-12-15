@@ -147,6 +147,18 @@
     if (proto === 'https') nav.secureConnectionStart = 0;
     const ct = N.documentContentType ? N.documentContentType() : (G.document && G.document.contentType) || 'text/html';
     nav.contentType = ct === 'application/xhtml+xml' ? ct : ct.toLowerCase();
+    // The navigation's fetch timing (perf_nav.go): redirects, fetch, response.
+    const t = isWindow && N.navigationTiming ? N.navigationTiming() : null;
+    if (t) {
+      if (t.redirectCount) {
+        nav.redirectCount = t.redirectCount;
+        nav.redirectStart = t.redirectStart;
+        nav.redirectEnd = t.redirectEnd;
+      }
+      const fs = t.fetchStart;
+      for (const k of ['fetchStart', 'domainLookupStart', 'domainLookupEnd', 'connectStart', 'connectEnd', 'requestStart']) nav[k] = fs;
+      if (t.responseEnd >= fs) nav.responseStart = nav.responseEnd = t.responseEnd;
+    }
   }
   const navEntry = newEntry(PerformanceNavigationTiming, nav);
   // "happened" markers for the legacy PerformanceTiming view (0 = not yet).
@@ -177,6 +189,8 @@
       mark('loadEventStart');
       setTimeout_(() => { if (!happened.has('loadEventEnd')) mark('loadEventEnd'); }, 0);
     });
+    // Called by Go right after the load event's dispatch (perf_nav.go).
+    N.loadEventEnded = () => { if (happened.has('loadEventStart') && !happened.has('loadEventEnd')) mark('loadEventEnd'); };
   }
 
   // ---------------------------------------------------------------- legacy timing

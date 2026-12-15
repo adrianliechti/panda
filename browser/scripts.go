@@ -2,7 +2,6 @@ package browser
 
 import (
 	"bytes"
-	"context"
 	"crypto/sha256"
 	"fmt"
 	"net/http"
@@ -78,10 +77,12 @@ func scriptKindOf(n *html.Node) scriptKind {
 
 type scriptFetch struct {
 	done   chan struct{}
-	src    string
+	src    string // the body, UTF-8 decoded
 	url    *url.URL
 	reqURL string
 	err    error
+	raw    []byte // the body when not ASCII-only, for classic scripts (encoding.go)
+	ctype  string // the response's Content-Type
 }
 
 // fetchScript fetches a script, adopting a preload (the preload scanner's
@@ -168,10 +169,11 @@ func (c *Context) startFetch(u *url.URL) *scriptFetch {
 	p := c.page
 	p.requestStarted()
 	referrer := c.url.String()
+	ctx, untrack := c.stoppableLoad() // window.stop() aborts it (navigation.go)
 	go func() {
 		defer close(f.done)
-		defer p.post(p.requestFinished)
-		res, err := p.doRequest(context.Background(), resourceRequest{url: u, typ: "Script", loaderID: c.loaderID, referrer: referrer,
+		defer p.post(func() { untrack(); p.requestFinished() })
+		res, err := p.doRequest(ctx, resourceRequest{url: u, typ: "Script", loaderID: c.loaderID, referrer: referrer,
 			headers: http.Header{"Accept": {"*/*"}}})
 		if err != nil {
 			f.err = err
@@ -181,7 +183,7 @@ func (c *Context) startFetch(u *url.URL) *scriptFetch {
 			f.err = fmt.Errorf("HTTP %d", res.status)
 			return
 		}
-		f.src = string(res.body)
+		f.setBody(res.body, res.headers.Get("Content-Type")) // encoding.go
 		f.url = res.url
 	}()
 	return f
@@ -198,9 +200,29 @@ func (c *Context) resolve(ref string) (*url.URL, error) {
 
 func (c *Context) baseURL() *url.URL {
 	fallback := c.fallbackBaseURL() // about:blank/srcdoc: the creator's base
+	// Cached per tree version and fallback (URL getters call this often).
+	fs := fallback.String()
+	if c.baseCache != nil && c.baseCacheVer == c.treeVersion && c.baseCacheFallback == fs {
+		u := *c.baseCache
+		return &u
+	}
+	u := *c.computeBaseURL(fallback)
+	c.baseCache, c.baseCacheVer, c.baseCacheFallback = &u, c.treeVersion, fs
+	cp := u
+	return &cp
+}
+
+func (c *Context) computeBaseURL(fallback *url.URL) *url.URL {
 	if b := findFirst(c.doc, func(n *html.Node) bool { return isTag(n, "base") && hasAttr(n, "href") }); b != nil {
-		if r, err := url.Parse(attr(b, "href")); err == nil {
-			return fallback.ResolveReference(r)
+		href := strings.TrimFunc(attr(b, "href"), func(r rune) bool { return r <= ' ' })
+		href = strings.NewReplacer("\t", "", "\n", "", "\r", "").Replace(href)
+		if r, err := url.Parse(href); err == nil {
+			u := fallback.ResolveReference(r)
+			// HTML "set the frozen base URL": data: and javascript: URLs
+			// can't be base URLs.
+			if u.Scheme != "data" && u.Scheme != "javascript" {
+				return u
+			}
 		}
 	}
 	return fallback
@@ -240,6 +262,7 @@ type scriptRun struct {
 	ready       bool   // ordered scripts: fetched
 	graphLoaded bool   // module scripts: static imports fetched
 	delaying    bool   // delays the load event
+	encoding    string // classic external scripts: the fallback encoding (encoding.go)
 }
 
 // parserState is the state of the document's (emulated) parser.
@@ -359,7 +382,13 @@ func (c *Context) load() {
 // its module graph) has downloaded; the event loop runs (async scripts,
 // timers) while waiting.
 func (c *Context) runDeferred(list []*scriptRun, then func()) {
-	if c.disposed {
+	c.runDeferredGen(list, then, c.parseGen)
+}
+
+// runDeferredGen stops when document.open() aborted the parser (parseGen
+// changed): the remaining deferred scripts and "the end" are dropped.
+func (c *Context) runDeferredGen(list []*scriptRun, then func(), gen int) {
+	if c.disposed || c.parseGen != gen {
 		return
 	}
 	if len(list) == 0 || c.page.pendingNav != nil {
@@ -368,11 +397,11 @@ func (c *Context) runDeferred(list []*scriptRun, then func()) {
 	}
 	r := list[0]
 	c.whenScriptReady(r, func() {
-		if c.disposed {
+		if c.disposed || c.parseGen != gen {
 			return
 		}
 		c.executeScript(r)
-		c.runDeferred(list[1:], then)
+		c.runDeferredGen(list[1:], then, gen)
 	})
 }
 
@@ -439,8 +468,11 @@ func (c *Context) afterParsing() {
 	// Async and ordered scripts, and child frames still loading, delay the
 	// load event (frames.go).
 	c.finishLoad(func() {
+		c.firingLoad++
+		defer func() { c.firingLoad-- }()
 		c.setReadyState("complete")
-		c.dispatchSimple(c.window.Value(), "load", false, false)
+		c.dispatchWithTargetOverride(c.newEventObject("Event", "load", false, false)) // target: the document
+		c.navTimingMark("loadEventEnded")                                             // perf_nav.go
 		ev := c.newEventObject("PageTransitionEvent", "pageshow", false, false)
 		c.setEventField(ev, "persisted", false)
 		c.dispatch(c.window, ev)
@@ -632,6 +664,9 @@ func (c *Context) prepareScript(n *html.Node) {
 		}
 		r.external = true
 		r.fetch = c.fetchScript(u)
+		if kind == scriptClassic {
+			r.encoding = c.scriptEncoding(n) // encoding.go
+		}
 	} else {
 		r.source = source
 	}
@@ -784,7 +819,7 @@ func (c *Context) executeScript(r *scriptRun) {
 			c.dispatchSimple(c.wrap(n), "error", false, false)
 			return
 		}
-		code, name, srcURL = r.fetch.src, r.fetch.url.String(), r.fetch.url
+		code, name, srcURL = c.externalScriptText(r), r.fetch.url.String(), r.fetch.url // encoding.go
 	} else {
 		code, name, srcURL = r.source, c.url.String(), c.url
 		if m := sourceURLRe.FindAllStringSubmatch(code, -1); m != nil {
@@ -795,6 +830,10 @@ func (c *Context) executeScript(r *scriptRun) {
 		}
 	}
 	prev := c.currentScript
+	if r.external || r.kind == scriptModule {
+		c.ignoreDestructiveWrites++
+		defer func() { c.ignoreDestructiveWrites-- }()
+	}
 	if r.kind == scriptClassic {
 		c.currentScript = n
 		if c.shadowHosts[c.shadowIncludingRootOnly(n)] != nil {
@@ -808,9 +847,6 @@ func (c *Context) executeScript(r *scriptRun) {
 		p := code
 		if !sourceURLRe.MatchString(code) {
 			p = c.positioned(n, code)
-		}
-		if p != code {
-			p = strings.TrimPrefix(p, "\n")
 		}
 		c.runScriptSource("(function () {'use strict';"+p+"\n}).call(undefined)", name)
 	} else {

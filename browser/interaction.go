@@ -26,7 +26,9 @@ func (c *Context) mouseEvent(class, typ string, n *html.Node, m MouseInit, trust
 	es.composed = true
 	es.trusted = trusted
 	x, y := m.X, m.Y
-	if x == 0 && y == 0 && n != nil {
+	// A synthetic pointer event (click(), keyboard activation) has no
+	// position: its coordinates stay 0.
+	if x == 0 && y == 0 && n != nil && trusted {
 		b := c.box(n)
 		x, y = b.x+b.w/2, b.y+b.h/2
 	}
@@ -176,12 +178,13 @@ func (c *Context) followLink(a *html.Node) {
 	if err != nil {
 		return
 	}
-	if hasAttr(a, "download") {
-		return
+	if hasAttr(a, "download") && u.Scheme != "javascript" {
+		return // downloads aren't navigations (javascript: URLs still run)
 	}
 	// target=_blank and unknown names open a popup (frames.go), which
 	// emits WindowOpenEvent.
-	c.navigateTarget(c.hyperlinkTarget(a, "target"), &navRequest{url: u, method: http.MethodGet, referrer: c.url.String(), histIndex: -1})
+	c.navigateTarget(c.hyperlinkTarget(a, "target"), &navRequest{url: u, method: http.MethodGet, referrer: c.url.String(), histIndex: -1,
+		initiator: c, source: a, emptyFragment: u.Fragment == "" && strings.HasSuffix(strings.TrimSpace(attr(a, "href")), "#")})
 }
 
 func (c *Context) fireInputEvent(n *html.Node, typ, inputType, data string) bool {
@@ -573,42 +576,10 @@ func (c *Context) moveFocus(backward bool) {
 // ---------------------------------------------------------------------------
 // Same-document navigation
 
-func (c *Context) fragmentNavigate(u *url.URL, histIndex int) {
-	old := c.href()
-	c.emptyFragment = c.nextEmptyFragment
-	c.nextEmptyFragment = false
-	nu := *u
-	c.url = &nu
-	p := c.page
-	if histIndex >= 0 {
-		p.histIdx = histIndex
-	} else {
-		p.history = append(p.history[:p.histIdx+1], historyEntry{url: &nu, ctx: c})
-		p.histIdx = len(p.history) - 1
-	}
-	c.historyState = js.Null
-	p.emit(NavigatedEvent{URL: nu.String(), LoaderID: c.loaderID, Context: c, SameDocument: true})
-	c.target = nil // the indicated part follows the new fragment
-	if id := nu.Fragment; id != "" {
-		if t := findFirst(c.doc, func(n *html.Node) bool { return attr(n, "id") == id || (isTag(n, "a") && attr(n, "name") == id) }); t != nil {
-			c.target = t
-		}
-	}
-	// popstate now, hashchange in a queued task (js_events.go).
-	c.fireHistoryEvents(js.Null, old, c.href(), old != c.href())
-}
-
-func (c *Context) popState(u *url.URL, state js.Value) {
-	c.emptyFragment = false
-	old := c.url
-	nu := *u
-	c.url = &nu
-	if state.IsUndefined() {
-		state = js.Null
-	}
-	c.historyState = state
-	c.page.emit(NavigatedEvent{URL: nu.String(), LoaderID: c.loaderID, Context: c, SameDocument: true})
-	c.fireHistoryEvents(state, old.String(), nu.String(), old.Fragment != nu.Fragment)
+// fragmentNavigate navigates c's document to the fragment of u (a URL
+// equal to the document's but for the fragment); see navigateFragment.
+func (c *Context) fragmentNavigate(u *url.URL) {
+	c.navigateFragment(&navRequest{url: u, method: http.MethodGet, histIndex: -1})
 }
 
 // Focus moves focus to n (if it is focusable), firing focus events.

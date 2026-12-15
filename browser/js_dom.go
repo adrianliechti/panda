@@ -21,6 +21,14 @@ func (c *Context) wrap(n *html.Node) js.Value {
 	if o := c.wrappers[n]; o != nil {
 		return o.Value()
 	}
+	if n.Type == html.DocumentNode && n != c.doc {
+		if d := c.docContext(n); d != nil { // another realm's document (membrane.go)
+			return c.importValue(d, d.wrap(n))
+		}
+	}
+	if h := c.nodeHome(n); h != nil { // a node of another realm in c's tree (membrane.go)
+		return c.importValue(h, h.wrap(n))
+	}
 	o := c.classFor(n).instance()
 	c.setWrapper(n, o)
 	o.SetHost(n)
@@ -63,6 +71,12 @@ func (c *Context) thisElement(v js.Value) *html.Node {
 
 func (c *Context) nodeParam(call *js.Call, i int, method, iface string) *html.Node {
 	n := c.nodeArg(call.Arg(i))
+	if n == nil && c.fr != nil {
+		if src, fn := c.foreignNode(call.Arg(i)); fn != nil { // another realm's node (membrane.go)
+			c.noteForeignNode(src, fn)
+			n = fn
+		}
+	}
 	if n == nil {
 		c.throwType("Failed to execute '%s' on '%s': parameter %d is not of type 'Node'.", method, iface, i+1)
 	}
@@ -112,11 +126,16 @@ func (c *Context) classFor(n *html.Node) *class {
 				return c.classes["HTMLElement"]
 			}
 			return c.classes["HTMLUnknownElement"]
+		case "math":
+			if cl := c.classes["MathMLElement"]; cl != nil {
+				return cl
+			}
 		case "svg":
-			if n.Data == "svg" {
+			local := elementLocalName(n) // XML may give SVG elements a prefix
+			if local == "svg" {
 				return c.classes["SVGSVGElement"]
 			}
-			if cl := c.classes[svgTagClass[n.Data]]; cl != nil {
+			if cl := c.classes[svgTagClass[local]]; cl != nil {
 				return cl
 			}
 			return c.classes["SVGElement"]
@@ -380,11 +399,13 @@ func (c *Context) nodesFromArgs(args []js.Value) *html.Node {
 		}
 		if c.isFragment(n) {
 			for _, ch := range childNodes(n) {
+				c.rangesOnRemove(ch) // live ranges (range.go)
 				n.RemoveChild(ch)
 				frag.AppendChild(ch)
 			}
 			continue
 		}
+		c.validateInsert(frag, n, nil) // e.g. a doctype can't go in a fragment
 		if n.Parent != nil {
 			c.removeNode(n)
 		}
@@ -612,12 +633,7 @@ func (c *Context) installDOMClasses() {
 		if newChild == old {
 			return call.Arg(1), nil
 		}
-		ref := old.NextSibling
-		if ref == newChild {
-			ref = newChild.NextSibling
-		}
-		c.removeNode(old)
-		c.insertBefore(parent, newChild, ref)
+		c.replaceChild(parent, newChild, old)
 		return call.Arg(1), nil
 	})
 	node.method("cloneNode", func(call *js.Call) (js.Value, error) {
@@ -734,7 +750,7 @@ func (c *Context) installDOMClasses() {
 	cdata.getter("length", func(this js.Value) (js.Value, error) { return js.Int(int64(utf16Len(c.thisNode(this).Data))), nil })
 	cdata.method("appendData", func(call *js.Call) (js.Value, error) {
 		n := c.thisNode(call.This())
-		c.setData(n, n.Data+call.String(0))
+		c.replaceData(n, utf16Len(n.Data), 0, call.String(0)) // range.go
 		return js.Undefined, nil
 	})
 	cdata.method("substringData", func(call *js.Call) (js.Value, error) {
@@ -759,7 +775,7 @@ func (c *Context) installDOMClasses() {
 		if end > len(u) || cnt < 0 {
 			end = len(u)
 		}
-		c.setData(n, fromUTF16(u[:off])+repl+fromUTF16(u[end:]))
+		c.replaceData(n, off, end-off, repl) // range.go
 	}
 	cdata.method("insertData", func(call *js.Call) (js.Value, error) {
 		editData(c.thisNode(call.This()), int(toInt(call.Arg(0))), 0, call.String(1))
@@ -774,18 +790,7 @@ func (c *Context) installDOMClasses() {
 		return js.Undefined, nil
 	})
 	text.method("splitText", func(call *js.Call) (js.Value, error) {
-		n := c.thisNode(call.This())
-		u := toUTF16(n.Data)
-		off := int(toInt(call.Arg(0)))
-		if off < 0 || off > len(u) {
-			return js.Undefined, js.DOMException("IndexSizeError", "The offset is greater than the node's length.")
-		}
-		nt := newText(fromUTF16(u[off:]))
-		c.setData(n, fromUTF16(u[:off]))
-		if n.Parent != nil {
-			c.insertBefore(n.Parent, nt, n.NextSibling)
-		}
-		return c.wrap(nt), nil
+		return c.wrap(c.splitText(c.thisNode(call.This()), int(toUint32(call.Arg(0))))), nil // range.go
 	})
 	text.getter("wholeText", func(this js.Value) (js.Value, error) {
 		n := c.thisNode(this)
@@ -799,7 +804,6 @@ func (c *Context) installDOMClasses() {
 		}
 		return js.Str(sb.String()), nil
 	})
-	text.getter("assignedSlot", func(this js.Value) (js.Value, error) { return js.Null, nil })
 
 	// NonDocumentTypeChildNode
 	for _, cl := range []*class{elem, cdata} {
@@ -875,12 +879,13 @@ func (c *Context) installDOMClasses() {
 				next = next.NextSibling
 			}
 			ins := c.nodesFromArgs(call.Args())
-			// Replace validity is checked before this node is removed.
-			c.validateReplace(parent, ins, n)
 			if n.Parent == parent {
-				c.removeNode(n)
+				c.validateReplace(parent, ins, n)
+				c.replaceChild(parent, ins, n) // one combined record
+			} else {
+				c.validateInsert(parent, ins, next)
+				c.insertBefore(parent, ins, next)
 			}
-			c.insertBefore(parent, ins, next)
 			return js.Undefined, nil
 		})
 	}
@@ -996,7 +1001,8 @@ func (c *Context) installDOMClasses() {
 	c.installShadowDOM(elem, shadow)
 	c.installARIA(elem)
 	c.installAttr(node)
-	c.installXPath() // js_xpath.go
+	c.installXPath()  // js_xpath.go
+	c.installRanges() // range.go, selection.go
 }
 
 func (c *Context) argNodeSet(args []js.Value) map[*html.Node]bool {
@@ -1117,7 +1123,9 @@ func (c *Context) normalize(n *html.Node) {
 			}
 			for next != nil && next.Type == html.TextNode && !c.cdata[next] {
 				after := next.NextSibling
-				c.setData(ch, ch.Data+next.Data)
+				l := utf16Len(ch.Data)
+				c.replaceData(ch, l, 0, next.Data) // range.go
+				c.rangesOnMerge(ch, next, l)
 				c.removeNode(next)
 				next = after
 			}
@@ -1189,6 +1197,7 @@ func (c *Context) installElement(elem *class) {
 	c.reflectString(elem, "className", "class")
 	c.reflectString(elem, "slot", "slot")
 	elem.getter("classList", func(this js.Value) (js.Value, error) { return c.tokenList(c.thisElement(this), "class"), nil })
+	elem.getter("part", func(this js.Value) (js.Value, error) { return c.tokenList(c.thisElement(this), "part"), nil })
 	elem.accessor("innerHTML", func(this js.Value) (js.Value, error) {
 		return js.Str(c.InnerHTML(c.thisElement(this))), nil
 	}, func(this js.Value, v js.Value) error {
@@ -1343,8 +1352,13 @@ func (c *Context) installElement(elem *class) {
 		}
 		for i, a := range n.Attr {
 			if attrMatchesNS(a, ns, local) {
+				qn := qualifiedAttrName(a)
 				n.Attr = append(n.Attr[:i:i], n.Attr[i+1:]...)
-				c.queueMutation(mutationRecord{typ: "attributes", target: n, attrName: local})
+				if o := c.attrNodes[attrKey{n, qn}]; o != nil {
+					c.detachAttr(n, qn, o, a.Val)
+				}
+				old := a.Val
+				c.queueMutation(mutationRecord{typ: "attributes", target: n, attrName: local, oldValue: &old})
 				break
 			}
 		}
@@ -1410,30 +1424,30 @@ func (c *Context) installElement(elem *class) {
 		}
 		return c.attrNode(n, name), nil
 	})
-	elem.method("setAttributeNode", func(call *js.Call) (js.Value, error) {
+	elem.method("getAttributeNodeNS", func(call *js.Call) (js.Value, error) {
 		n := c.thisElement(call.This())
-		a, _ := asObj(call.Arg(0))
-		if a == nil {
-			return js.Undefined, js.TypeError("parameter 1 is not of type 'Attr'.")
+		ns := nsAttr(call.Arg(0))
+		local := call.String(1)
+		for _, a := range n.Attr {
+			if attrMatchesNS(a, ns, local) {
+				return c.attrNode(n, qualifiedAttrName(a)), nil
+			}
 		}
-		name := toStr(jsGet(a, "name"))
-		old := js.Value(js.Null)
-		if hasAttr(n, name) {
-			old = c.attrNode(n, name)
-		}
-		c.setAttribute(n, name, toStr(jsGet(a, "value")))
-		c.attrNodes[attrKey{n, name}] = a
-		c.attrOwners[a] = n
-		return old, nil
+		return js.Null, nil
 	})
+	setNode := func(call *js.Call) (js.Value, error) {
+		return c.setAttrNode(c.thisElement(call.This()), call.Arg(0)), nil
+	}
+	elem.method("setAttributeNode", setNode)
+	elem.method("setAttributeNodeNS", setNode)
 	elem.method("removeAttributeNode", func(call *js.Call) (js.Value, error) {
 		n := c.thisElement(call.This())
 		a, _ := asObj(call.Arg(0))
-		if a == nil {
-			return js.Undefined, js.TypeError("parameter 1 is not of type 'Attr'.")
+		if _, ok := c.attrNamesOf[a]; a == nil || !ok {
+			return js.Undefined, js.TypeError("Failed to execute 'removeAttributeNode' on 'Element': parameter 1 is not of type 'Attr'.")
 		}
-		name := toStr(jsGet(a, "name"))
-		if !hasAttr(n, name) || (c.attrOwners[a] != nil && c.attrOwners[a] != n) {
+		name := c.attrNamesOf[a]
+		if !hasAttr(n, name) || c.attrOwners[a] != n {
 			return js.Undefined, js.DOMException("NotFoundError", "The attribute was not found.")
 		}
 		c.attrNode(n, name)
@@ -1484,16 +1498,27 @@ func (c *Context) installElement(elem *class) {
 			return nil
 		})
 	}
-	elem.getter("clientWidth", func(this js.Value) (js.Value, error) { return js.Number(c.box(c.thisElement(this)).w), nil })
-	elem.getter("clientHeight", func(this js.Value) (js.Value, error) { return js.Number(c.box(c.thisElement(this)).h), nil })
-	elem.getter("scrollWidth", func(this js.Value) (js.Value, error) { return js.Number(c.box(c.thisElement(this)).w), nil })
-	elem.getter("scrollHeight", func(this js.Value) (js.Value, error) { return js.Number(c.box(c.thisElement(this)).h), nil })
+	elem.getter("clientWidth", func(this js.Value) (js.Value, error) {
+		w, _ := c.boxSize(c.thisElement(this))
+		return js.Number(w), nil
+	})
+	elem.getter("clientHeight", func(this js.Value) (js.Value, error) {
+		_, h := c.boxSize(c.thisElement(this))
+		return js.Number(h), nil
+	})
+	elem.getter("scrollWidth", func(this js.Value) (js.Value, error) {
+		w, _ := c.boxSize(c.thisElement(this))
+		return js.Number(w), nil
+	})
+	elem.getter("scrollHeight", func(this js.Value) (js.Value, error) {
+		_, h := c.boxSize(c.thisElement(this))
+		return js.Number(h), nil
+	})
 	noop := func(call *js.Call) (js.Value, error) { return js.Undefined, nil }
-	for _, name := range []string{"scrollIntoView", "scrollIntoViewIfNeeded", "scroll", "scrollTo", "scrollBy",
-		"setPointerCapture", "releasePointerCapture"} {
+	for _, name := range []string{"scrollIntoView", "scrollIntoViewIfNeeded", "scroll", "scrollTo", "scrollBy"} {
 		elem.method(name, noop)
 	}
-	elem.method("hasPointerCapture", func(call *js.Call) (js.Value, error) { return js.Bool(false), nil })
+	c.installPointerCapture(elem) // events_ui.go
 	elem.method("getAnimations", func(call *js.Call) (js.Value, error) { return vm.NewArray().Value(), nil })
 	elem.method("requestFullscreen", func(call *js.Call) (js.Value, error) { return c.resolvedPromise(js.Undefined), nil })
 	elem.method("requestPointerLock", func(call *js.Call) (js.Value, error) { return c.resolvedPromise(js.Undefined), nil })
@@ -1603,6 +1628,10 @@ func (c *Context) installAttr(node *class) {
 	}
 	attrCls.getter("name", func(this js.Value) (js.Value, error) { _, name := owner(this); return js.Str(name), nil })
 	attrCls.getter("localName", func(this js.Value) (js.Value, error) {
+		o, _ := asObj(this)
+		if _, _, _, local, ok := c.attrObjectParts(o); ok {
+			return js.Str(local), nil
+		}
 		_, name := owner(this)
 		if i := strings.IndexByte(name, ':'); i >= 0 {
 			return js.Str(name[i+1:]), nil
@@ -1611,8 +1640,16 @@ func (c *Context) installAttr(node *class) {
 	})
 	attrCls.getter("nodeName", func(this js.Value) (js.Value, error) { _, name := owner(this); return js.Str(name), nil })
 	attrCls.getter("nodeType", func(this js.Value) (js.Value, error) { return js.Int(2), nil })
-	attrCls.getter("namespaceURI", func(this js.Value) (js.Value, error) { return js.Null, nil })
-	attrCls.getter("prefix", func(this js.Value) (js.Value, error) { return js.Null, nil })
+	attrCls.getter("namespaceURI", func(this js.Value) (js.Value, error) {
+		o, _ := asObj(this)
+		ns, _, _, _, _ := c.attrObjectParts(o)
+		return c.strOrNull(ns, ns != ""), nil
+	})
+	attrCls.getter("prefix", func(this js.Value) (js.Value, error) {
+		o, _ := asObj(this)
+		_, prefix, has, _, _ := c.attrObjectParts(o)
+		return c.strOrNull(prefix, has), nil
+	})
 	attrCls.getter("specified", func(this js.Value) (js.Value, error) { return js.Bool(true), nil })
 	attrCls.getter("ownerDocument", func(this js.Value) (js.Value, error) {
 		o, _ := asObj(this)
@@ -1635,7 +1672,7 @@ func (c *Context) installAttr(node *class) {
 		o, _ := asObj(this)
 		n, name := owner(this)
 		if n != nil {
-			if v, ok := getAttr(n, name); ok {
+			if v, ok := getAttrQName(n, name); ok {
 				return js.Str(v), nil
 			}
 		}
@@ -1648,12 +1685,44 @@ func (c *Context) installAttr(node *class) {
 			c.setAttribute(n, name, toStr(v))
 			return nil
 		}
+		if n != nil {
+			for i, a := range n.Attr {
+				if a.Namespace != "" && qualifiedAttrName(a) == name {
+					old := a.Val
+					n.Attr[i].Val = toStr(v)
+					c.queueMutation(mutationRecord{typ: "attributes", target: n, attrName: attrLocalName(a), oldValue: &old})
+					return nil
+				}
+			}
+		}
 		c.attrValues[o] = toStr(v)
 		return nil
 	}
 	attrCls.accessor("value", valGet, valSet)
 	attrCls.accessor("nodeValue", valGet, valSet)
 	attrCls.accessor("textContent", valGet, valSet)
+	// Attr nodes are not tree nodes: cloning copies the name and value into
+	// a new Attr of the same document, with no owner element.
+	attrCls.method("cloneNode", func(call *js.Call) (js.Value, error) {
+		o, _ := asObj(call.This())
+		if o == nil {
+			return js.Undefined, js.TypeError("Illegal invocation")
+		}
+		if _, ok := c.attrNamesOf[o]; !ok {
+			return js.Undefined, js.TypeError("Illegal invocation")
+		}
+		cl := c.classes["Attr"].instance()
+		c.attrNamesOf[cl] = c.attrNamesOf[o]
+		c.attrValues[cl] = toStr(must(valGet(o.Value())))
+		d := c.attrDocs[o]
+		if n := c.attrOwners[o]; n != nil {
+			d = c.ownerDocument(n)
+		}
+		if d != nil && d != c.doc {
+			c.attrDocs[cl] = d
+		}
+		return cl.Value(), nil
+	})
 
 	nnm := c.defineClass("NamedNodeMap", nil, nil)
 	nnm.method("item", func(call *js.Call) (js.Value, error) {
@@ -1672,13 +1741,32 @@ func (c *Context) installAttr(node *class) {
 		}
 		return c.attrNode(n, name), nil
 	})
+	nnm.getter("length", func(this js.Value) (js.Value, error) { return js.Int(int64(len(c.nnmOwner(this).Attr))), nil })
 	nnm.method("getNamedItemNS", func(call *js.Call) (js.Value, error) {
 		n := c.nnmOwner(call.This())
-		name := call.String(1)
-		if !hasAttr(n, name) {
-			return js.Null, nil
+		ns := nsAttr(call.Arg(0))
+		local := call.String(1)
+		for _, a := range n.Attr {
+			if attrMatchesNS(a, ns, local) {
+				return c.attrNode(n, qualifiedAttrName(a)), nil
+			}
 		}
-		return c.attrNode(n, name), nil
+		return js.Null, nil
+	})
+	nnm.method("removeNamedItemNS", func(call *js.Call) (js.Value, error) {
+		n := c.nnmOwner(call.This())
+		ns := nsAttr(call.Arg(0))
+		local := call.String(1)
+		for _, a := range n.Attr {
+			if attrMatchesNS(a, ns, local) {
+				name := qualifiedAttrName(a)
+				o := c.attrNode(n, name)
+				c.removeAttribute(n, name)
+				return o, nil
+			}
+		}
+		return js.Undefined, js.DOMException("NotFoundError", "Failed to execute 'removeNamedItemNS' on 'NamedNodeMap': No item with name '"+local+"' was found.")
+
 	})
 	nnm.method("removeNamedItem", func(call *js.Call) (js.Value, error) {
 		n := c.nnmOwner(call.This())
@@ -1692,18 +1780,11 @@ func (c *Context) installAttr(node *class) {
 		c.detachAttr(n, name, a.Object(), val)
 		return a, nil
 	})
-	nnm.method("setNamedItem", func(call *js.Call) (js.Value, error) {
-		n := c.nnmOwner(call.This())
-		a, _ := asObj(call.Arg(0))
-		if a == nil {
-			return js.Undefined, js.TypeError("parameter 1 is not of type 'Attr'.")
-		}
-		name := toStr(jsGet(a, "name"))
-		c.setAttribute(n, name, toStr(jsGet(a, "value")))
-		c.attrNodes[attrKey{n, name}] = a
-		c.attrOwners[a] = n
-		return js.Null, nil
-	})
+	setNamed := func(call *js.Call) (js.Value, error) {
+		return c.setAttrNode(c.nnmOwner(call.This()), call.Arg(0)), nil
+	}
+	nnm.method("setNamedItem", setNamed)
+	nnm.method("setNamedItemNS", setNamed)
 	impl := c.defineClass("DOMImplementation", nil, nil)
 	impl.method("createDocumentType", func(call *js.Call) (js.Value, error) {
 		if call.Len() < 3 {
@@ -1740,9 +1821,6 @@ func (m *namedNodeMap) Get(key string) js.Value {
 		}
 		return js.Undefined
 	}
-	if key == "length" {
-		return js.Int(int64(len(m.n.Attr)))
-	}
 	if hasAttr(m.n, key) {
 		return m.c.attrNode(m.n, key)
 	}
@@ -1767,6 +1845,39 @@ func (c *Context) namedNodeMap(n *html.Node) js.Value {
 	c.nnms[n] = o
 	c.nnmOwners[o] = n
 	return o.Value()
+}
+
+// setAttrNode implements DOM "set an attribute" with an Attr object
+// (setAttributeNode, setNamedItem): it returns the Attr it replaced.
+func (c *Context) setAttrNode(n *html.Node, v js.Value) js.Value {
+	a, _ := asObj(v)
+	name, ok := c.attrNamesOf[a]
+	if a == nil || !ok {
+		c.throwType("parameter 1 is not of type 'Attr'.")
+	}
+	if owner := c.attrOwners[a]; owner != nil {
+		if owner != n {
+			c.throwDOM("InUseAttributeError", "The node provided is an attribute node that is already an attribute of another Element; attribute nodes must be explicitly cloned.")
+		}
+		return a.Value()
+	}
+	val := c.attrValues[a]
+	oldVal, had := getAttr(n, name)
+	var old *js.Object
+	if had {
+		old = c.attrNode(n, name).Object()
+	}
+	c.setAttribute(n, name, val)
+	if old != nil {
+		c.detachAttr(n, name, old, oldVal) // keeps the value it had
+	}
+	c.attrNodes[attrKey{n, name}] = a
+	c.attrOwners[a] = n
+	delete(c.attrDocs, a)
+	if old == nil {
+		return js.Null
+	}
+	return old.Value()
 }
 
 // detachAttr turns the Attr a of n into a standalone one holding val, which
@@ -1928,7 +2039,7 @@ func (c *Context) installDocument(document *class) {
 		return js.Str("BackCompat"), nil
 	})
 	for _, name := range []string{"characterSet", "charset", "inputEncoding"} {
-		document.getter(name, func(this js.Value) (js.Value, error) { return js.Str("UTF-8"), nil })
+		document.getter(name, func(this js.Value) (js.Value, error) { return js.Str(c.documentCharset(docOf(this))), nil }) // encoding.go
 	}
 	document.getter("contentType", func(this js.Value) (js.Value, error) {
 		if t := c.docContentTypes[docOf(this)]; t != "" {
@@ -2062,6 +2173,9 @@ func (c *Context) installDocument(document *class) {
 			n = newElement(name, "")
 		} else {
 			n = &html.Node{Type: html.ElementNode, Data: name}
+			if c.docContentTypes[d] != "application/xhtml+xml" {
+				n.Namespace = "\x00none" // DOM: null unless an XHTML document
+			}
 		}
 		if d != c.doc {
 			c.nodeDocs[n] = d
@@ -2150,7 +2264,7 @@ func (c *Context) installDocument(document *class) {
 		return c.createEvent(call.String(0)), nil // js_events.go
 	})
 	document.method("importNode", func(call *js.Call) (js.Value, error) {
-		n := c.nodeParam(call, 0, "importNode", "Document")
+		n := c.anyNodeParam(call, 0, "importNode", "Document") // membrane.go
 		if c.isDocument(n) {
 			return js.Undefined, js.DOMException("NotSupportedError", "The node provided is a document, which may not be imported.")
 		}
@@ -2177,6 +2291,10 @@ func (c *Context) installDocument(document *class) {
 				}
 				return a.Value(), nil
 			}
+		}
+		if src, fn := c.foreignNode(call.Arg(0)); fn != nil { // membrane.go
+			c.adoptForeignNode(src, fn, d)
+			return call.Arg(0), nil
 		}
 		n := c.nodeParam(call, 0, "adoptNode", "Document")
 		if c.isDocument(n) {
@@ -2291,6 +2409,9 @@ func (c *Context) docURL(d *html.Node) string {
 	if d == c.doc {
 		return c.url.String()
 	}
+	if u, ok := c.fx().docURLs[d]; ok { // membrane.go
+		return u
+	}
 	return "about:blank"
 }
 
@@ -2312,12 +2433,15 @@ func (c *Context) documentWrite(d *html.Node, markup string) {
 		return
 	}
 	c.checkDynamicMarkup("write")
-	if c.writeBuffer == nil && c.parsing && c.parserWrite(markup) {
+	if c.scriptParser != nil {
+		c.scriptParserWrite(markup) // after document.open() (docwrite.go)
 		return
 	}
-	if c.writeBuffer != nil {
-		c.writeBuffer.WriteString(markup)
+	if c.parsing && c.parserWrite(markup) {
 		return
+	}
+	if c.ignoreDestructiveWrites > 0 {
+		return // an async or dynamic external script can't wipe the document
 	}
 	if c.readyState == "loading" && c.currentScript != nil && c.currentScript.Parent != nil {
 		// Insert the markup right after the running script, like the parser would.
@@ -2342,9 +2466,11 @@ func (c *Context) documentWrite(d *html.Node, markup string) {
 		c.writeDepth--
 		return
 	}
-	// After load, write implies open().
+	// Without an active parser, write implies open().
 	c.documentOpen(d)
-	c.writeBuffer.WriteString(markup)
+	if c.scriptParser != nil {
+		c.scriptParserWrite(markup)
+	}
 }
 
 func (c *Context) unmarkScripts(n *html.Node) {
@@ -2359,33 +2485,29 @@ func (c *Context) unmarkScripts(n *html.Node) {
 	})
 }
 
-func (c *Context) documentOpen(d *html.Node) {
-	if d == c.doc {
-		c.checkDynamicMarkup("open")
+// installPutForwards gives the DOMTokenList attributes their
+// [PutForwards=value] setters (el.classList = "a b" sets the attribute),
+// and SVGAElement its relList.
+func (c *Context) installPutForwards() {
+	if a := c.classes["SVGAElement"]; a != nil {
+		a.getter("relList", func(this js.Value) (js.Value, error) { return c.tokenList(c.thisElement(this), "rel"), nil })
 	}
-	if d != c.doc || c.writeBuffer != nil {
-		return
-	}
-	c.writeBuffer = &strings.Builder{}
-}
-
-func (c *Context) documentClose(d *html.Node) {
-	if d == c.doc {
-		c.checkDynamicMarkup("close")
-	}
-	if d != c.doc || c.writeBuffer == nil {
-		return
-	}
-	markup := c.writeBuffer.String()
-	c.writeBuffer = nil
-	nd, err := html.ParseWithOptions(strings.NewReader(markup), html.ParseOptionEnableScripting(true))
+	_, err := c.realm.RunScript("", `(() => {
+  const list = [['Element', 'classList'], ['Element', 'part'], ['HTMLLinkElement', 'relList'],
+    ['HTMLLinkElement', 'sizes'], ['HTMLLinkElement', 'blocking'], ['HTMLScriptElement', 'blocking'],
+    ['HTMLStyleElement', 'blocking'], ['HTMLAnchorElement', 'relList'], ['HTMLAreaElement', 'relList'],
+    ['HTMLFormElement', 'relList'], ['HTMLOutputElement', 'htmlFor'], ['HTMLIFrameElement', 'sandbox'],
+    ['SVGAElement', 'relList']];
+  for (const [name, prop] of list) {
+    const C = globalThis[name];
+    if (!C) continue;
+    const d = Object.getOwnPropertyDescriptor(C.prototype, prop);
+    if (!d || !d.get || d.set) continue;
+    const set = Object.getOwnPropertyDescriptor({ set [prop](v) { this[prop].value = v; } }, prop).set;
+    Object.defineProperty(C.prototype, prop, { get: d.get, set, enumerable: d.enumerable, configurable: true });
+  }
+})()`)
 	if err != nil {
-		return
+		throwErr(err)
 	}
-	c.extractTemplates(nd)
-	nodes := childNodes(nd)
-	for _, n := range nodes {
-		nd.RemoveChild(n)
-	}
-	c.replaceChildren(c.doc, nodes)
 }

@@ -46,6 +46,9 @@ type pageFrames struct {
 	popups []*frame
 	realms []*Context // incumbent realm stack (see pushRealm)
 	groups int        // last browsing context group id
+	// homes maps a node another realm's tree took in to the realm that
+	// holds its wrapper and state (membrane.go nodeHome).
+	homes map[*html.Node]*Context
 }
 
 func (p *Page) pf() *pageFrames {
@@ -271,8 +274,11 @@ func (f *frame) navigate(req *navRequest, initiator *Context) {
 		}
 		return
 	}
-	if req.content == nil && cur != nil && req.method != http.MethodPost && u.Fragment != "" && sameDocumentURL(cur.url, u) {
-		cur.frameFragmentNavigate(u)
+	if u.Scheme == "blob" && initiator != nil && urlOrigin(u) != initiator.origin() {
+		return // only the blob URL's origin may navigate to it
+	}
+	// navigation.go: fragment navigations (synchronous) and the navigate event.
+	if req.content == nil && cur != nil && !cur.disposed && !cur.beginNavigation(req, initiator) {
 		return
 	}
 	f.navSeq++
@@ -296,9 +302,13 @@ func (f *frame) navigate(req *navRequest, initiator *Context) {
 	}
 	loaderID := newLoaderID()
 	p.requestStarted()
+	if f.owner != nil {
+		frameLoadOwners.Store(loaderID, f.owner) // an iframe resource of its container (perf_nav.go)
+	}
 	go func() {
 		res, err := p.fetchDocument(req, loaderID)
 		p.post(func() {
+			frameLoadOwners.Delete(loaderID)
 			p.requestFinished()
 			if f.discarded || seq != f.navSeq {
 				return
@@ -313,7 +323,12 @@ func (f *frame) navigate(req *navRequest, initiator *Context) {
 }
 
 func (f *frame) commit(res *fetchedDocument, initiator *Context) {
+	f.inheritEncoding(res) // encoding.go
+	// perf_nav.go: the fetch timing goes to the new document's context.
+	f.page.nextNavTiming = res.timing
 	nc := f.newDocument(res.url, res.body, res.contentType, initiator)
+	f.page.nextNavTiming = nil
+	nc.charset = res.encoding
 	nc.load()
 }
 
@@ -443,29 +458,9 @@ func (c *Context) openAuxiliary(req *navRequest, name string, noopener bool) *fr
 	return f
 }
 
-// frameFragmentNavigate is a same-document navigation inside a frame.
-func (c *Context) frameFragmentNavigate(u *url.URL) {
-	old := c.href()
-	c.emptyFragment = c.nextEmptyFragment
-	c.nextEmptyFragment = false
-	nu := *u
-	c.url = &nu
-	c.historyState = js.Null
-	c.target = nil
-	if id := nu.Fragment; id != "" {
-		if t := findFirst(c.doc, func(n *html.Node) bool { return attr(n, "id") == id || (isTag(n, "a") && attr(n, "name") == id) }); t != nil {
-			c.target = t
-		}
-	}
-	newURL := c.href()
-	c.addTimer(newFn(c.realm, "", func(*js.Call) (js.Value, error) {
-		ev := c.newEventObject("HashChangeEvent", "hashchange", false, false)
-		c.setEventField(ev, "oldURL", old)
-		c.setEventField(ev, "newURL", newURL)
-		c.dispatch(c.window, ev)
-		return js.Undefined, nil
-	}), 0, false, nil)
-}
+// frameFragmentNavigate is a same-document navigation inside a frame
+// (navigation.go).
+func (c *Context) frameFragmentNavigate(u *url.URL) { c.fragmentNavigate(u) }
 
 // isChildBrowsingContext reports whether c is shown in an iframe or popup
 // (its history and navigations don't touch the page's session history).
@@ -508,6 +503,10 @@ func (f *frame) fireElementLoad() {
 	o := f.owner
 	if f.discarded || o == nil || o.disposed || f.element == nil {
 		return
+	}
+	if f.ctx != nil {
+		f.ctx.iframeLoadInProgress = true // document.open() now mutes the load
+		defer func(c *Context) { c.iframeLoadInProgress = false }(f.ctx)
 	}
 	o.dispatchSimple(o.wrap(f.element), "load", false, false)
 }
@@ -1449,6 +1448,7 @@ func (c *Context) installFrameHelpers() {
 	if c.native == nil {
 		return
 	}
+	c.installRealmHelpers(c.native) // membrane.go
 	_ = c.native.Set("bcPost", newFn(c.realm, "bcPost", func(call *js.Call) (js.Value, error) {
 		name, value, origin := call.Arg(0), call.Arg(1), call.Arg(2)
 		for _, d := range append([]*Context{c.page.ctx}, c.page.frameContexts()...) {

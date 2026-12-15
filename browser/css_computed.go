@@ -1244,11 +1244,11 @@ func (c *Context) cssComputeSize(es *cssElemStyle, prop, spec string) string {
 	if disp == "inline" || disp == "contents" {
 		return "auto"
 	}
-	b := c.box(es.n)
+	w, h := c.boxSize(es.n)
 	if prop == "width" {
-		return cssPx(b.w)
+		return cssPx(w)
 	}
-	return cssPx(b.h)
+	return cssPx(h)
 }
 
 // ---------------------------------------------------------------------------
@@ -1308,6 +1308,22 @@ func (c *Context) cssDisplay(n *html.Node) string {
 	if !c.cssHasComputedStyle(n) {
 		return ""
 	}
+	return c.cssGet(c.cssStyleOf(n, ""), "display")
+}
+
+// cssDisplayIn is cssDisplayConnected with a cache the caller validated
+// (layout walks look up thousands of elements).
+func (c *Context) cssDisplayIn(st *cssState, n *html.Node) string {
+	if es := st.styles[n]; es != nil {
+		if v, ok := es.computed["display"]; ok {
+			return v
+		}
+	}
+	return c.cssDisplayConnected(n)
+}
+
+// cssDisplayConnected is cssDisplay for a connected element.
+func (c *Context) cssDisplayConnected(n *html.Node) string {
 	return c.cssGet(c.cssStyleOf(n, ""), "display")
 }
 
@@ -1456,8 +1472,7 @@ func (c *Context) cssTransformMatrix(es *cssElemStyle, spec string) string {
 	fs := c.cssFontSize(es)
 	var bw, bh float64
 	if es.pseudo == "" && c.isRendered(es.n) {
-		b := c.box(es.n)
-		bw, bh = b.w, b.h
+		bw, bh = c.boxSize(es.n)
 	}
 	m := cssIdentity()
 	for _, f := range cssTrimWS(cssParseComponents(spec)) {

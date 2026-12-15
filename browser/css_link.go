@@ -129,7 +129,8 @@ func (c *Context) cssLinkUpdate(n *html.Node) {
 	u, err := c.resolve(href)
 	if !rel["stylesheet"] {
 		drop()
-		if err == nil && (rel["preload"] || rel["modulepreload"] || rel["prefetch"]) {
+		scriptHint := rel["modulepreload"] || (rel["preload"] && strings.EqualFold(strings.TrimSpace(attr(n, "as")), "script"))
+		if err == nil && !scriptHint && (rel["preload"] || rel["prefetch"]) { // script hints: linkConnected (scripts.go)
 			want := u.String()
 			c.cssQueueEvent(n, "load", func() bool { return c.isConnected(n) && c.cssLinkURL(n) == want })
 		}

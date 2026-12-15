@@ -76,9 +76,11 @@ func (c *Context) installNetwork() {
 
 	c.installURLNatives(n)
 	c.installPerfNatives(n)
+	c.installNavTimingNatives(n) // perf_nav.go
 	c.installNavNatives(n)
 	c.installWebCrypto(n)
 	c.installCanvasNatives(n)
+	c.installBlobURLNatives(n) // blob_urls.go
 	_ = n.Set("documentURL", newFn(vm, "documentURL", func(*js.Call) (js.Value, error) { return js.Str(c.baseURL().String()), nil }))
 	_ = n.Set("utf8Encode", newFn(vm, "utf8Encode", func(call *js.Call) (js.Value, error) {
 		return vm.NewArrayBuffer([]byte(call.String(0))).Value(), nil
@@ -140,6 +142,12 @@ func (c *Context) installNetwork() {
 	}))
 	_ = n.Set("formData", newFn(vm, "formData", func(call *js.Call) (js.Value, error) {
 		form := c.nodeArg(call.Arg(0))
+		if src, t := c.foreignTarget(call.Arg(0)); form == nil && t != nil && src.native != nil {
+			// Another realm's form: its entry list is built there (membrane.go).
+			if v, err := c.foreignCall(src, jsGet(src.native, "formData"), call.Args()); err == nil {
+				return v, nil
+			}
+		}
 		if form == nil || !isTag(form, "form") {
 			return js.Undefined, js.TypeError("Failed to construct 'FormData': parameter 1 is not of type 'HTMLFormElement'.")
 		}
@@ -162,6 +170,7 @@ func (c *Context) installNetwork() {
 		}
 		c.extractTemplates(d)
 		c.markScriptsStarted(d)
+		c.setDocURL(d, call.Arg(1))
 		return c.wrap(d), nil
 	}))
 	_ = n.Set("parseXMLDocument", newFn(vm, "parseXMLDocument", func(call *js.Call) (js.Value, error) {
@@ -169,7 +178,9 @@ func (c *Context) installNetwork() {
 		if t := call.Arg(1); !isNullish(t) {
 			typ = toStr(t)
 		}
-		return c.wrap(c.parseXMLDocument(call.String(0), typ)), nil
+		d := c.parseXMLDocument(call.String(0), typ)
+		c.setDocURL(d, call.Arg(2))
+		return c.wrap(d), nil
 	}))
 	_ = n.Set("createDocument", newFn(vm, "createDocument", func(call *js.Call) (js.Value, error) {
 		d := &html.Node{Type: html.DocumentNode}

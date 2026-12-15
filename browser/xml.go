@@ -21,6 +21,7 @@ import (
 
 	"golang.org/x/net/html"
 	"golang.org/x/net/html/atom"
+	"panda/js"
 )
 
 const (
@@ -79,6 +80,9 @@ type xmlParser struct {
 	sh     *xmlShared
 	sub    bool // parsing an entity's replacement text
 	refPos int  // for sub-parsers: position of the reference in sh.src
+	// frag: parsing a fragment's content (the bottom of the stack is the
+	// context element, closed by the end of input).
+	frag bool
 }
 
 // xhtmlPublicIDs are the public identifiers for which the HTML standard's XML
@@ -143,7 +147,7 @@ func (p *xmlParser) failAt(pos int, format string, args ...any) {
 	line := 1 + strings.Count(src[:pos], "\n")
 	ls := strings.LastIndexByte(src[:pos], '\n') + 1
 	col := 1 + utf8.RuneCountInString(src[ls:pos])
-	panic(&xmlSyntaxError{msg: fmt.Sprintf(format, args...), pos: pos, line: line, col: col})
+	throwErr(&xmlSyntaxError{msg: fmt.Sprintf(format, args...), pos: pos, line: line, col: col})
 }
 
 func (p *xmlParser) eof() bool { return p.pos >= len(p.s) }
@@ -1088,7 +1092,7 @@ func (p *xmlParser) attRef(b *strings.Builder) {
 func (p *xmlParser) content(stack *[]*xmlFrame) {
 	for {
 		if p.eof() {
-			if p.sub && len(*stack) == 1 {
+			if (p.sub || p.frag) && len(*stack) == 1 {
 				return
 			}
 			p.fail("no element found")
@@ -1098,7 +1102,7 @@ func (p *xmlParser) content(stack *[]*xmlFrame) {
 		if c == '<' {
 			switch {
 			case p.has("</"):
-				if p.sub && len(*stack) == 1 {
+				if (p.sub || p.frag) && len(*stack) == 1 {
 					p.fail("mismatched tag")
 				}
 				start := p.pos
@@ -1274,4 +1278,163 @@ func elementLocalName(n *html.Node) string {
 		}
 	}
 	return n.Data
+}
+
+// attrDOMParts returns the namespace ("" for null), prefix (hasPrefix false
+// for null) and local name the DOM exposes for attribute a. xmlnsNS makes an
+// un-namespaced xmlns attribute a namespace declaration (the HTML parser
+// leaves xmlns on foreign elements un-namespaced; XML documents store it so).
+func attrDOMParts(a html.Attribute, xmlnsNS bool) (ns, prefix string, hasPrefix bool, local string) {
+	if a.Namespace == "" {
+		if xmlnsNS && a.Key == "xmlns" {
+			return nsXMLNS, "", false, "xmlns"
+		}
+		return "", "", false, a.Key
+	}
+	return xmlAttrParts(a)
+}
+
+// attrObjectParts returns attrDOMParts for an Attr object attached to an
+// element (ok false for a detached one).
+func (c *Context) attrObjectParts(o *js.Object) (ns, prefix string, hasPrefix bool, local string, ok bool) {
+	n, name := c.attrOwners[o], c.attrNamesOf[o]
+	if n == nil {
+		return "", "", false, "", false
+	}
+	for _, a := range n.Attr {
+		if qualifiedAttrName(a) == name {
+			ns, prefix, hasPrefix, local = attrDOMParts(a, n.Namespace != "" || !c.isHTMLDoc(n))
+			return ns, prefix, hasPrefix, local, true
+		}
+	}
+	return "", "", false, "", false
+}
+
+// ---------------------------------------------------------------- fragments (innerHTML in XML documents)
+
+// parseXMLFragmentTree parses markup as the content of an element in whose
+// scope bindings are declared (HTML "XML fragment parsing algorithm") and
+// returns the parsed nodes, detached.
+func parseXMLFragmentTree(markup string, bindings []xmlBinding, cdata map[*html.Node]bool, pis map[*html.Node]string) (nodes []*html.Node, err *xmlSyntaxError) {
+	if strings.IndexByte(markup, '\r') >= 0 {
+		markup = strings.ReplaceAll(strings.ReplaceAll(markup, "\r\n", "\n"), "\r", "\n")
+	}
+	doc := &html.Node{Type: html.DocumentNode}
+	holder := &html.Node{Type: html.ElementNode, Data: "fragment", Namespace: "\x00none"}
+	doc.AppendChild(holder)
+	sh := &xmlShared{
+		src: markup, doc: doc, cdata: cdata, pis: pis,
+		bindings:  append([]xmlBinding{{"xml", nsXML}}, bindings...),
+		entities:  map[string]xmlEntityDecl{},
+		expanding: map[string]bool{},
+		budget:    4 << 20,
+	}
+	p := &xmlParser{s: markup, sh: sh, frag: true}
+	defer func() {
+		if r := recover(); r != nil {
+			e, ok := r.(*xmlSyntaxError)
+			if !ok {
+				panic(r)
+			}
+			nodes, err = nil, e
+		}
+	}()
+	stack := []*xmlFrame{{node: holder, nbind: len(sh.bindings)}}
+	p.content(&stack)
+	p.flushText()
+	for ch := holder.FirstChild; ch != nil; {
+		next := ch.NextSibling
+		holder.RemoveChild(ch)
+		nodes = append(nodes, ch)
+		ch = next
+	}
+	return nodes, nil
+}
+
+// xmlFragmentHook parses markup for a context node in an XML document (the
+// fragment parsing algorithm's XML case), throwing a SyntaxError when it
+// isn't well-formed. ok is false for HTML documents.
+func (c *Context) xmlFragmentHook(markup string, ctx *html.Node) (nodes []*html.Node, ok bool) {
+	if ctx == nil || c.isHTMLDoc(ctx) {
+		return nil, false
+	}
+	scope := ctx
+	if scope.Type != html.ElementNode {
+		scope = nil
+		if host := c.templateHostOf(ctx); host != nil {
+			scope = host
+		}
+	}
+	var bindings []xmlBinding
+	if scope != nil {
+		if def, ok := c.locateNamespace(scope, "", false); ok {
+			bindings = append(bindings, xmlBinding{"", def})
+		}
+		seen := map[string]bool{"xml": true, "xmlns": true}
+		for e := scope; e != nil && e.Type == html.ElementNode; e = e.Parent {
+			cands := []string{elementPrefix(e)}
+			for _, a := range e.Attr {
+				if p, ok := xmlnsDecl(a); ok {
+					cands = append(cands, p)
+				}
+			}
+			for _, p := range cands {
+				if p == "" || seen[p] {
+					continue
+				}
+				seen[p] = true
+				if uri, ok := c.locateNamespace(scope, p, true); ok {
+					bindings = append(bindings, xmlBinding{p, uri})
+				}
+			}
+		}
+	}
+	nodes, err := parseXMLFragmentTree(markup, bindings, c.cdata, c.piTarget)
+	if err != nil {
+		c.throwDOM("SyntaxError", "Failed to parse the markup as XML: "+err.Error())
+	}
+	for _, n := range nodes {
+		c.extractTemplates(n)
+		c.markScriptsStarted(n)
+	}
+	return nodes, true
+}
+
+// templateHostOf returns the template element whose contents f is.
+func (c *Context) templateHostOf(f *html.Node) *html.Node {
+	for t, content := range c.templateContent {
+		if content == f {
+			return t
+		}
+	}
+	return nil
+}
+
+// xmlMarkupHook serializes n for innerHTML (inner) or outerHTML in an XML
+// document. ok is false for HTML documents. Nodes that can't be serialized
+// as well-formed XML are serialized leniently rather than throwing.
+func (c *Context) xmlMarkupHook(n *html.Node, inner bool) (string, bool) {
+	if n == nil || c.isHTMLDoc(n) {
+		return "", false
+	}
+	ser := func(x *html.Node) string {
+		s, err := c.xmlSerialize(x, true)
+		if err != nil {
+			s, _ = c.xmlSerialize(x, false)
+		}
+		return s
+	}
+	if !inner {
+		return ser(n), true
+	}
+	if n.Type == html.ElementNode && elementNamespace(n) == nsHTML && elementLocalName(n) == "template" {
+		if f := c.templateContent[n]; f != nil {
+			n = f
+		}
+	}
+	var sb strings.Builder
+	for ch := n.FirstChild; ch != nil; ch = ch.NextSibling {
+		sb.WriteString(ser(ch))
+	}
+	return sb.String(), true
 }

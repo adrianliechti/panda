@@ -344,8 +344,14 @@ func (c *Context) installHTMLClasses() {
 	})
 	he.getter("offsetTop", func(this js.Value) (js.Value, error) { return js.Number(c.box(c.thisElement(this)).y), nil })
 	he.getter("offsetLeft", func(this js.Value) (js.Value, error) { return js.Number(c.box(c.thisElement(this)).x), nil })
-	he.getter("offsetWidth", func(this js.Value) (js.Value, error) { return js.Number(c.box(c.thisElement(this)).w), nil })
-	he.getter("offsetHeight", func(this js.Value) (js.Value, error) { return js.Number(c.box(c.thisElement(this)).h), nil })
+	he.getter("offsetWidth", func(this js.Value) (js.Value, error) {
+		w, _ := c.boxSize(c.thisElement(this))
+		return js.Number(w), nil
+	})
+	he.getter("offsetHeight", func(this js.Value) (js.Value, error) {
+		_, h := c.boxSize(c.thisElement(this))
+		return js.Number(h), nil
+	})
 	he.method("click", func(call *js.Call) (js.Value, error) {
 		c.clickFromScript(c.thisElement(call.This()))
 		return js.Undefined, nil
@@ -373,6 +379,23 @@ func (c *Context) installHTMLClasses() {
 	})
 	svg.getter("viewportElement", func(this js.Value) (js.Value, error) { return js.Null, nil })
 	c.defineHandlerProps(svg.proto, globalEventHandlers)
+	// MathML: HTMLOrSVGElement, ElementCSSInlineStyle, GlobalEventHandlers.
+	math := c.defineClass("MathMLElement", elem, nil)
+	math.getter("dataset", func(this js.Value) (js.Value, error) { return c.dataset(c.thisElement(this)), nil })
+	math.accessor("style", func(this js.Value) (js.Value, error) { return c.styleObject(c.thisElement(this)), nil },
+		func(this js.Value, v js.Value) error {
+			c.setAttribute(c.thisElement(this), "style", toStr(v))
+			return nil
+		})
+	math.accessor("nonce", func(this js.Value) (js.Value, error) { return js.Str(attr(c.thisElement(this), "nonce")), nil },
+		func(this js.Value, v js.Value) error {
+			c.setAttribute(c.thisElement(this), "nonce", toStr(v))
+			return nil
+		})
+	c.reflectBool(math, "autofocus", "autofocus")
+	math.method("focus", func(call *js.Call) (js.Value, error) { c.focus(c.thisElement(call.This())); return js.Undefined, nil })
+	math.method("blur", func(call *js.Call) (js.Value, error) { c.blur(); return js.Undefined, nil })
+	c.defineHandlerProps(math.proto, globalEventHandlers)
 	gfx := c.defineClass("SVGGraphicsElement", svg, nil)
 	gfx.method("getBBox", func(call *js.Call) (js.Value, error) { return c.domRect(c.box(c.thisElement(call.This()))), nil })
 	gfx.method("getCTM", func(call *js.Call) (js.Value, error) { return js.Null, nil })
@@ -578,13 +601,7 @@ func (c *Context) installMiscElements(sub func(string) *class) {
 	c.reflectNullableString(img, "crossOrigin", "crossorigin")
 	c.reflectInt(img, "width", "width", 0, true)
 	c.reflectInt(img, "height", "height", 0, true)
-	img.getter("naturalWidth", func(this js.Value) (js.Value, error) { return js.Int(0), nil })
-	img.getter("naturalHeight", func(this js.Value) (js.Value, error) { return js.Int(0), nil })
-	img.getter("complete", func(this js.Value) (js.Value, error) { return js.Bool(true), nil })
-	img.getter("currentSrc", func(this js.Value) (js.Value, error) {
-		return js.Str(c.resolveAttrURL(c.thisElement(this), "src")), nil
-	})
-	img.method("decode", func(call *js.Call) (js.Value, error) { return c.resolvedPromise(js.Undefined), nil })
+	c.installHTMLImage(img) // html_image.go: currentSrc, complete, natural size, decode
 
 	script := sub("HTMLScriptElement")
 	c.reflectURL(script, "src", "src")
@@ -1009,12 +1026,43 @@ func (c *Context) installTokenList() {
 		return js.Bool(true), nil
 	})
 	cl.method("supports", func(call *js.Call) (js.Value, error) {
-		if get(call.This()).attr == "blocking" {
-			// the only possible blocking token is render
-			return js.Bool(strings.ToLower(call.String(0)) == "render"), nil
+		t := get(call.This())
+		set := supportedTokens(t.n, t.attr)
+		if set == nil {
+			return js.Undefined, js.TypeError("Failed to execute 'supports' on 'DOMTokenList': DOMTokenList has no supported tokens.")
 		}
-		return js.Bool(true), nil
+		return js.Bool(set[strings.ToLower(call.String(0))]), nil
 	})
+}
+
+// supportedTokens returns the supported tokens of a DOMTokenList's
+// attribute (nil: the attribute defines none, supports() throws).
+func supportedTokens(n *html.Node, attrName string) map[string]bool {
+	set := func(toks ...string) map[string]bool {
+		m := map[string]bool{}
+		for _, t := range toks {
+			m[t] = true
+		}
+		return m
+	}
+	switch attrName {
+	case "blocking":
+		return set("render")
+	case "sandbox":
+		return set("allow-downloads", "allow-forms", "allow-modals", "allow-orientation-lock",
+			"allow-pointer-lock", "allow-popups", "allow-popups-to-escape-sandbox", "allow-presentation",
+			"allow-same-origin", "allow-scripts", "allow-storage-access-by-user-activation",
+			"allow-top-navigation", "allow-top-navigation-by-user-activation",
+			"allow-top-navigation-to-custom-protocols")
+	case "rel":
+		if n.Data == "link" && n.Namespace == "" {
+			return set("alternate", "stylesheet", "preload", "modulepreload", "dns-prefetch", "preconnect",
+				"prefetch", "icon", "manifest", "next", "search", "canonical", "expect",
+				"compression-dictionary", "privacy-policy", "terms-of-service")
+		}
+		return set("noopener", "noreferrer", "opener")
+	}
+	return nil
 }
 
 func containsStr(list []string, s string) bool {
@@ -1075,24 +1123,43 @@ func dataKey(attrName string) (string, bool) {
 	return sb.String(), true
 }
 
+// datasetNamed reports whether key can name a data-* attribute (a
+// hyphen followed by a lowercase ASCII letter can't come from one).
+func datasetNamed(key string) bool {
+	for i := 0; i+1 < len(key); i++ {
+		if key[i] == '-' && key[i+1] >= 'a' && key[i+1] <= 'z' {
+			return false
+		}
+	}
+	return true
+}
+
 func (d *datasetMap) Get(key string) js.Value {
+	if !datasetNamed(key) {
+		return js.Undefined
+	}
 	if v, ok := getAttr(d.n, dataAttrName(key)); ok {
 		return js.Str(v)
 	}
 	return js.Undefined
 }
 func (d *datasetMap) Set(key string, val js.Value) bool {
-	for i := 0; i+1 < len(key); i++ {
-		if key[i] == '-' && key[i+1] >= 'a' && key[i+1] <= 'z' {
-			d.c.throwDOM("SyntaxError", "'"+key+"' is not a valid property name.")
-		}
+	if !datasetNamed(key) {
+		d.c.throwDOM("SyntaxError", "Failed to set a named property '"+key+"' on 'DOMStringMap': '"+key+"' is not a valid property name.")
 	}
-	d.c.setAttribute(d.n, dataAttrName(key), toStr(val))
+	name := dataAttrName(key)
+	d.c.validateAttrName(name)
+	v := toStr(val)
+	d.c.ceScope(func() { d.c.setAttribute(d.n, name, v) })
 	return true
 }
-func (d *datasetMap) Has(key string) bool { return hasAttr(d.n, dataAttrName(key)) }
+func (d *datasetMap) Has(key string) bool {
+	return datasetNamed(key) && hasAttr(d.n, dataAttrName(key))
+}
 func (d *datasetMap) Delete(key string) bool {
-	d.c.removeAttribute(d.n, dataAttrName(key))
+	if datasetNamed(key) {
+		d.c.ceScope(func() { d.c.removeAttribute(d.n, dataAttrName(key)) })
+	}
 	return true
 }
 func (d *datasetMap) Keys() []string {
@@ -1251,7 +1318,7 @@ func (c *Context) isFocusable(n *html.Node) bool {
 	if n == nil || n.Type != html.ElementNode || !c.isConnected(n) {
 		return false
 	}
-	if c.isDisabled(n) {
+	if c.isDisabled(n) || c.inertAttr(n) {
 		return false
 	}
 	// An element that is not being rendered is not a focusable area
@@ -1263,6 +1330,22 @@ func (c *Context) isFocusable(n *html.Node) bool {
 		return true
 	}
 	return c.naturallyFocusable(n)
+}
+
+// inertAttr reports whether n is inert through the inert attribute on
+// itself or a flat-tree inclusive ancestor (slots, shadow hosts).
+func (c *Context) inertAttr(n *html.Node) bool {
+	for x, i := n, 0; x != nil && i < 4096; i++ {
+		if x.Type == html.ElementNode && x.Namespace == "" && hasAttr(x, "inert") {
+			return true
+		}
+		if s := c.assignedSlot(x); s != nil {
+			x = s
+		} else {
+			x = c.parentOrHost(x)
+		}
+	}
+	return false
 }
 
 func (c *Context) isEditable(n *html.Node) bool {
@@ -1292,6 +1375,7 @@ func (c *Context) focusTo(n *html.Node, force bool) {
 	if c.focused != n {
 		return
 	}
+	c.focusCaret(n) // an editing host gets the caret (selection.go)
 	c.fireFocusEvent(n, "focus", false, old)
 	c.fireFocusEvent(n, "focusin", true, old)
 }

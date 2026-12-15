@@ -125,12 +125,21 @@
   };
   const from2D = (a, b, c, d, e, f) => [a, b, 0, 0, c, d, 0, 0, 0, 0, 1, 0, e, f, 0, 1];
   const deg = (v) => (v * Math.PI) / 180;
+  // [sin, cos] of an angle in degrees, exact for quarter turns (browsers
+  // give rotate(90) an exact 0, not 6.1e-17).
+  const quarterTurns = [[0, 1], [1, 0], [0, -1], [-1, 0]];
+  const sincos = (angleDeg) => {
+    const q = angleDeg / 90;
+    if (Number.isFinite(q) && Math.abs(q - Math.round(q)) < 1e-12) return quarterTurns[((Math.round(q) % 4) + 4) % 4];
+    const a = deg(angleDeg);
+    return [Math.sin(a), Math.cos(a)];
+  };
   const rotation = (x, y, z, angleDeg) => {
     const len = Math.sqrt(x * x + y * y + z * z);
     if (len === 0) return identity();
     x /= len; y /= len; z /= len;
-    const a = deg(angleDeg);
-    const sc = Math.sin(a / 2) * Math.cos(a / 2), sq = Math.sin(a / 2) * Math.sin(a / 2);
+    const [sin, cos] = sincos(angleDeg);
+    const sc = sin / 2, sq = (1 - cos) / 2; // sin(a/2)cos(a/2), sin²(a/2)
     const m = identity();
     m[0] = 1 - 2 * (y * y + z * z) * sq;
     m[1] = 2 * (x * y * sq + z * sc);
@@ -144,7 +153,7 @@
     return m;
   };
   const rotZ = (angleDeg) => {
-    const a = deg(angleDeg), c = Math.cos(a), s = Math.sin(a);
+    const [s, c] = sincos(angleDeg);
     return from2D(c, s, -s, c, 0, 0);
   };
   const invert = (m) => {

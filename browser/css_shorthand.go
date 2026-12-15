@@ -232,24 +232,53 @@ func cssExpandWhole(name string, vals []cssValue, _ any) ([][2]string, bool) {
 	case "transition", "animation":
 		return cssExpandAnimation(name, vals)
 	case "white-space":
-		if len(vals) != 1 || !vals[0].isToken(tkIdent) {
+		if len(vals) == 1 && vals[0].isToken(tkIdent) {
+			switch strings.ToLower(vals[0].tok.value) {
+			case "normal":
+				return [][2]string{{"white-space-collapse", "collapse"}, {"text-wrap-mode", "wrap"}}, true
+			case "pre":
+				return [][2]string{{"white-space-collapse", "preserve"}, {"text-wrap-mode", "nowrap"}}, true
+			case "nowrap":
+				return [][2]string{{"white-space-collapse", "collapse"}, {"text-wrap-mode", "nowrap"}}, true
+			case "pre-wrap":
+				return [][2]string{{"white-space-collapse", "preserve"}, {"text-wrap-mode", "wrap"}}, true
+			case "pre-line":
+				return [][2]string{{"white-space-collapse", "preserve-breaks"}, {"text-wrap-mode", "wrap"}}, true
+			case "break-spaces":
+				return [][2]string{{"white-space-collapse", "break-spaces"}, {"text-wrap-mode", "wrap"}}, true
+			}
+		}
+		// <'white-space-collapse'> || <'text-wrap-mode'> (CSS Text 4)
+		col, wrap := "", ""
+		for _, p := range cssSplitSpaces(vals) {
+			if len(p) != 1 || !p[0].isToken(tkIdent) {
+				return nil, false
+			}
+			switch k := strings.ToLower(p[0].tok.value); k {
+			case "collapse", "preserve", "preserve-breaks", "preserve-spaces", "break-spaces":
+				if col != "" {
+					return nil, false
+				}
+				col = k
+			case "wrap", "nowrap":
+				if wrap != "" {
+					return nil, false
+				}
+				wrap = k
+			default:
+				return nil, false
+			}
+		}
+		if col == "" && wrap == "" {
 			return nil, false
 		}
-		switch strings.ToLower(vals[0].tok.value) {
-		case "normal":
-			return [][2]string{{"white-space-collapse", "collapse"}, {"text-wrap-mode", "wrap"}}, true
-		case "pre":
-			return [][2]string{{"white-space-collapse", "preserve"}, {"text-wrap-mode", "nowrap"}}, true
-		case "nowrap":
-			return [][2]string{{"white-space-collapse", "collapse"}, {"text-wrap-mode", "nowrap"}}, true
-		case "pre-wrap":
-			return [][2]string{{"white-space-collapse", "preserve"}, {"text-wrap-mode", "wrap"}}, true
-		case "pre-line":
-			return [][2]string{{"white-space-collapse", "preserve-breaks"}, {"text-wrap-mode", "wrap"}}, true
-		case "break-spaces":
-			return [][2]string{{"white-space-collapse", "break-spaces"}, {"text-wrap-mode", "wrap"}}, true
+		if col == "" {
+			col = "collapse"
 		}
-		return nil, false
+		if wrap == "" {
+			wrap = "wrap"
+		}
+		return [][2]string{{"white-space-collapse", col}, {"text-wrap-mode", wrap}}, true
 	case "text-wrap":
 		var mode, style string
 		for _, p := range cssSplitSpaces(vals) {

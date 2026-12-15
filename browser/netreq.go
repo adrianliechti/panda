@@ -33,6 +33,7 @@ import (
 type netRequests struct {
 	seq      int
 	inflight map[int]context.CancelFunc
+	onStop   map[int]func() // window.stop(): ends a request as aborted (navigation.go)
 }
 
 // redirectChain lists the URLs a response went through, first to last.
@@ -191,13 +192,9 @@ func (c *Context) buildRequest(spec *js.Object) (resourceRequest, time.Duration)
 	}
 	cross := urlOrigin(u) != c.origin()
 	creds := str("credentials", "same-origin")
-	var source *url.URL // the referrer source: the document URL
-	if c.url.Scheme == "http" || c.url.Scheme == "https" {
-		ref := *c.url
-		ref.Fragment, ref.User = "", nil
-		source = &ref
-	}
-	referrer := strictOriginReferrer(source, u)
+	source := c.referrerSource() // the document URL (a srcdoc's container's)
+	policy := c.referrerPolicy()
+	referrer := referrerFor(policy, source, u)
 	explicitRef := false
 	if r := jsGet(spec, "referrer"); !isNullish(r) {
 		referrer, explicitRef = toStr(r), true
@@ -213,7 +210,7 @@ func (c *Context) buildRequest(spec *js.Object) (resourceRequest, time.Duration)
 	// origin against the new URL) and widens Sec-Fetch-Site.
 	onRedirect := func(req *http.Request, via []*http.Request) {
 		if !explicitRef {
-			if ref := strictOriginReferrer(source, req.URL); ref != "" {
+			if ref := referrerFor(policy, source, req.URL); ref != "" {
 				req.Header.Set("Referer", ref)
 			} else {
 				req.Header.Del("Referer")
@@ -308,7 +305,7 @@ func registrable(host string) string {
 
 func (c *Context) installNetRequest(n *js.Object) {
 	vm := c.realm
-	reqs := &netRequests{inflight: map[int]context.CancelFunc{}}
+	reqs := &netRequests{inflight: map[int]context.CancelFunc{}, onStop: map[int]func(){}}
 	c.onDispose = append(c.onDispose, func() {
 		for id, cancel := range reqs.inflight {
 			delete(reqs.inflight, id)
@@ -324,6 +321,7 @@ func (c *Context) installNetRequest(n *js.Object) {
 	}
 	// finish reports whether id was still live (not aborted).
 	finish := func(id int) bool {
+		delete(reqs.onStop, id)
 		cancel, ok := reqs.inflight[id]
 		if ok {
 			delete(reqs.inflight, id)
@@ -354,6 +352,7 @@ func (c *Context) installNetRequest(n *js.Object) {
 			return c.requestResult(res, err), nil
 		}
 		id, ctx := start(timeout)
+		reqs.onStop[id] = func() { call(cb, c.requestResult(nil, context.Canceled)) }
 		p.requestStarted()
 		go func() {
 			res, err := do(ctx)
@@ -366,8 +365,29 @@ func (c *Context) installNetRequest(n *js.Object) {
 		}()
 		return js.Int(int64(id)), nil
 	}))
+	// stopRequests ends the requests in flight as aborted, as window.stop()
+	// does (requests their callbacks start are spared).
+	_ = n.Set("stopRequests", newFn(vm, "stopRequests", func(*js.Call) (js.Value, error) {
+		ids := make([]int, 0, len(reqs.onStop))
+		for id := range reqs.onStop {
+			ids = append(ids, id)
+		}
+		sort.Ints(ids)
+		stops := make([]func(), 0, len(ids))
+		for _, id := range ids {
+			stops = append(stops, reqs.onStop[id])
+		}
+		for i, id := range ids {
+			if !finish(id) {
+				continue
+			}
+			stops[i]()
+		}
+		return js.Undefined, nil
+	}))
 	_ = n.Set("requestAbort", newFn(vm, "requestAbort", func(fc *js.Call) (js.Value, error) {
 		id := int(toInt(fc.Arg(0)))
+		delete(reqs.onStop, id)
 		if cancel, ok := reqs.inflight[id]; ok {
 			delete(reqs.inflight, id)
 			cancel()

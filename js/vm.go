@@ -2,6 +2,7 @@ package js
 
 import (
 	"math"
+	"slices"
 	"unsafe"
 )
 
@@ -1516,15 +1517,19 @@ func (r *Runtime) arraySpread(a *Object, iterable Value) {
 	if iterable.k == KindObject {
 		src := iterable.obj()
 		if r.isPlainArrayIteration(src) {
-			n := len(src.arr)
-			for i := 0; i < n && i < len(src.arr); i++ {
-				v := src.arr[i]
-				if v.k == kindEmpty {
-					v = r.get(src, indexAtom(uint32(i)), iterable)
+			// iterate without an iterator object; iterStep re-reads the
+			// length each step and reads holes and sparse arrays with Get
+			it := iterRecord{arr: src}
+			if src.flags&objFastArray != 0 {
+				a.arr = slices.Grow(a.arr, len(src.arr))
+			}
+			for {
+				v, ok := r.iterStep(&it)
+				if !ok {
+					return
 				}
 				a.arr = append(a.arr, v)
 			}
-			return
 		}
 	}
 	it := r.getIterator(iterable, false)

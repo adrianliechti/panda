@@ -22,6 +22,8 @@ type Page struct {
 	ID               string
 	BrowserContextID string
 
+	nextNavTiming *navTiming // for the next document's context (perf_nav.go)
+
 	b   *Browser
 	log interface {
 		Debug(string, ...any)
@@ -38,23 +40,28 @@ type Page struct {
 
 	// Everything below is owned by the loop goroutine.
 	ctx            *Context
+	js             scriptSwitch // SetScriptsEnabled (scripting.go)
 	pendingNav     *navRequest
 	fx             *pageFrames // browsing contexts (frames.go)
 	inflight       int
 	loaded         bool
 	idleGen        int
 	loaderID       string
-	history        []historyEntry
-	histIdx        int
+	hist           sessionHistory                          // top-level session history (navigation.go)
+	frameHist      map[*frame]*sessionHistory              // child frames' and popups' (navigation.go)
+	loadType       string                                  // navigation type of the current document's load
+	scrolls        map[*Context]*scrollState               // viewport scroll positions (scroll.go)
+	loads          map[*Context]map[int]context.CancelFunc // fetches window.stop() aborts (navigation.go)
+	loadSeq        int
 	sessionStorage map[string]*storageArea
 	timer          *time.Timer
-	js             scriptSwitch              // SetScriptsEnabled (scripting.go)
 	rt             *js.Runtime               // JavaScript agent shared by the page's realms (jsruntime.go)
 	jsDepth        int                       // nesting of Context.guard across the page's realms
 	wrappers       map[*html.Node]*js.Object // node wrappers of every realm (jsruntime.go)
 	globals        map[*js.Object]*Context   // realms' global objects (jsruntime.go)
 	proxyFrames    map[*js.Object]*frame     // WindowProxy objects of every realm
 	classOwner     map[*js.Class]*Context    // the realm of each host class
+	objProtos      map[*js.Object]*Context   // realms' Object.prototype objects (ownerOf)
 
 	viewportW, viewportH int
 	dialogMu             sync.Mutex
@@ -74,12 +81,6 @@ type InitScript struct {
 	Source string
 }
 
-type historyEntry struct {
-	url   *url.URL
-	state js.Value
-	ctx   *Context
-}
-
 type navRequest struct {
 	url         *url.URL
 	method      string
@@ -90,6 +91,19 @@ type navRequest struct {
 	replace     bool
 	histIndex   int // >=0 when navigating through history
 	onCommit    func(loaderID string, err error)
+
+	// Session history and Navigation API details (navigation.go).
+	push          bool          // history handling "push" asked for explicitly
+	reload        bool          // a reload of the current entry
+	histEntry     *historyEntry // the entry a traversal goes to
+	initialBlank  bool          // the page's initial about:blank document
+	browserUI     bool          // started by the user agent (no navigate event)
+	emptyFragment bool          // the URL ends with an empty fragment ("#")
+	initiator     *Context      // the document that started the navigation
+	source        *html.Node    // the link or form submitter that started it
+	formEntries   []formEntry   // a form submission's entries
+	navState      js.Value      // navigation API state for the new entry
+	navRealm      *Context      // realm of navState
 }
 
 // NewPage opens a new tab showing about:blank.
@@ -108,7 +122,7 @@ func (b *Browser) NewPageInContext(browserContextID string) *Page {
 		closed:           make(chan struct{}),
 		subs:             map[int]func(Event){},
 		sessionStorage:   map[string]*storageArea{},
-		histIdx:          -1,
+		hist:             sessionHistory{idx: -1},
 		dialogAccepts:    true,
 	}
 	b.mu.Lock()
@@ -120,7 +134,7 @@ func (b *Browser) NewPageInContext(browserContextID string) *Page {
 	done := make(chan struct{})
 	p.post(func() {
 		defer close(done)
-		p.navigate(&navRequest{url: blank, content: &empty, histIndex: -1})
+		p.navigate(&navRequest{url: blank, content: &empty, histIndex: -1, initialBlank: true, browserUI: true})
 	})
 	<-done
 	return p
@@ -263,14 +277,12 @@ func (p *Page) handlePendingNav() {
 // requestNavigation schedules a navigation from within the event loop. It
 // runs after the current task, like a browser's navigation task.
 func (p *Page) requestNavigation(req *navRequest) {
-	if req.histIndex == 0 && req.content == nil {
+	if req.histIndex == 0 && req.content == nil && req.histEntry == nil {
 		req.histIndex = -1
 	}
-	// A fragment navigation completes synchronously (HTML "navigate to a
-	// fragment"): the URL changes and popstate fires before it returns.
-	if req.content == nil && p.ctx != nil && req.method != http.MethodPost && req.url.Scheme != "javascript" &&
-		req.url.Fragment != "" && sameDocumentURL(p.ctx.url, req.url) {
-		p.navigate(req)
+	// javascript: URLs, fragment navigations (which complete synchronously)
+	// and the navigate event (navigation.go).
+	if c := p.ctx; c != nil && !c.disposed && !c.beginNavigation(req, req.initiator) {
 		return
 	}
 	p.pendingNav = req
@@ -388,7 +400,7 @@ func (p *Page) Navigate(ctx context.Context, rawURL string) error {
 	if err != nil {
 		return err
 	}
-	return p.navigateAndWait(ctx, &navRequest{url: u, method: http.MethodGet, histIndex: -1})
+	return p.navigateAndWait(ctx, &navRequest{url: u, method: http.MethodGet, histIndex: -1, browserUI: true})
 }
 
 // SetContent replaces the document with the given HTML and waits for load.
@@ -398,7 +410,7 @@ func (p *Page) SetContent(ctx context.Context, htmlSrc string) error {
 	if u == nil {
 		u, _ = url.Parse("about:blank")
 	}
-	return p.navigateAndWait(ctx, &navRequest{url: u, content: &htmlSrc, histIndex: -1, replace: true})
+	return p.navigateAndWait(ctx, &navRequest{url: u, content: &htmlSrc, histIndex: -1, replace: true, browserUI: true})
 }
 
 func (p *Page) navigateAndWait(ctx context.Context, req *navRequest) error {
@@ -455,7 +467,7 @@ func (p *Page) StartNavigation(rawURL string, referrer string, onCommit func(loa
 		return
 	}
 	p.post(func() {
-		p.navigate(&navRequest{url: u, method: http.MethodGet, referrer: referrer, histIndex: -1, onCommit: onCommit})
+		p.navigate(&navRequest{url: u, method: http.MethodGet, referrer: referrer, histIndex: -1, onCommit: onCommit, browserUI: true})
 	})
 }
 
@@ -463,7 +475,7 @@ func (p *Page) StartNavigation(rawURL string, referrer string, onCommit func(loa
 func (p *Page) Reload(onCommit func(string, error)) {
 	p.post(func() {
 		u := p.currentURL()
-		p.navigate(&navRequest{url: u, method: http.MethodGet, replace: true, histIndex: -1, onCommit: onCommit})
+		p.navigate(&navRequest{url: u, method: http.MethodGet, replace: true, reload: true, histIndex: -1, onCommit: onCommit, browserUI: true})
 	})
 }
 
@@ -475,10 +487,10 @@ func (p *Page) GoHistory(delta int) {
 // HistoryEntries returns the URLs in session history and the current index.
 func (p *Page) HistoryEntries() (urls []string, current int) {
 	_ = p.Do(func(c *Context) {
-		for _, e := range p.history {
-			urls = append(urls, e.url.String())
+		for _, e := range p.hist.entries {
+			urls = append(urls, e.href())
 		}
-		current = p.histIdx
+		current = p.hist.idx
 	})
 	return
 }
@@ -605,8 +617,9 @@ func (p *Page) navigate(req *navRequest) {
 		return
 	}
 	// Same-document fragment navigation.
-	if req.content == nil && p.ctx != nil && req.method != http.MethodPost && u.Fragment != "" && sameDocumentURL(p.ctx.url, u) {
-		p.ctx.fragmentNavigate(u, req.histIndex)
+	if req.content == nil && req.histEntry == nil && req.histIndex < 0 && !req.reload && p.ctx != nil && !p.ctx.disposed &&
+		req.method != http.MethodPost && (u.Fragment != "" || req.emptyFragment) && sameDocumentURL(p.ctx.url, u) {
+		p.ctx.navigateFragment(req)
 		commit(p.loaderID, nil)
 		return
 	}
@@ -638,22 +651,18 @@ func (p *Page) navigate(req *navRequest) {
 	p.idleGen++
 	p.inflight = 0
 
+	p.nextNavTiming = res.timing
 	c := newContext(p, res.url, res.body, res.contentType, loaderID)
+	c.charset = res.encoding // encoding.go
 	p.ctx = c
 	p.attachTopContext(c)
-	switch {
-	case req.histIndex >= 0:
-		p.histIdx = req.histIndex
-		p.history[p.histIdx] = historyEntry{url: res.url, ctx: c}
-	case req.replace && p.histIdx >= 0:
-		p.history[p.histIdx] = historyEntry{url: res.url, ctx: c}
-	default:
-		p.history = append(p.history[:p.histIdx+1], historyEntry{url: res.url, ctx: c})
-		p.histIdx = len(p.history) - 1
-	}
+	p.loadType = p.commitHistory(req, c, res.url) // navigation.go
 	p.emit(NavigatedEvent{URL: res.url.String(), LoaderID: loaderID, Context: c, Status: res.status, MimeType: res.contentType})
 	p.emit(LifecycleEvent{Name: "init", LoaderID: loaderID})
 	c.install()
+	if p.loadType == "traverse" {
+		c.historyState = c.restoreClassicState(p.hist.current())
+	}
 	p.emit(ContextCreatedEvent{Context: c})
 	commit(loaderID, nil)
 
@@ -701,22 +710,24 @@ func (p *Page) checkNetworkIdle() {
 	})
 }
 
+// historyGo traverses the top-level session history on behalf of the user
+// agent (automation): same-document entries synchronously, others by
+// loading their document.
 func (p *Page) historyGo(delta int) {
 	if delta == 0 {
-		p.navigate(&navRequest{url: p.currentURL(), method: http.MethodGet, replace: true, histIndex: -1})
+		p.navigate(&navRequest{url: p.currentURL(), method: http.MethodGet, replace: true, reload: true, histIndex: -1, browserUI: true})
 		return
 	}
-	idx := p.histIdx + delta
-	if idx < 0 || idx >= len(p.history) {
+	idx := p.hist.idx + delta
+	if idx < 0 || idx >= len(p.hist.entries) {
 		return
 	}
-	e := p.history[idx]
-	if e.ctx != nil && e.ctx == p.ctx {
-		p.histIdx = idx
-		p.ctx.popState(e.url, e.state)
+	e := p.hist.entries[idx]
+	if c := p.ctx; c != nil && !c.disposed {
+		c.traverseTo(&p.hist, e, true)
 		return
 	}
-	p.navigate(&navRequest{url: e.url, method: http.MethodGet, histIndex: idx})
+	p.navigate(&navRequest{url: e.url, method: http.MethodGet, histEntry: e, histIndex: idx, browserUI: true})
 }
 
 func sameDocumentURL(a, b *url.URL) bool {

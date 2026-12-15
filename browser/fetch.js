@@ -57,7 +57,7 @@
       const list = [];
       fdLists.set(this, list);
       if (form === undefined) return;
-      if (!N.isNode(form) || !(form instanceof HTMLFormElement)) throw new TypeError("Failed to construct 'FormData': parameter 1 is not of type 'HTMLFormElement'.");
+      if ((!N.isNode(form) || !(form instanceof HTMLFormElement)) && N.foreignBrand(form) !== 'HTMLFormElement') throw new TypeError("Failed to construct 'FormData': parameter 1 is not of type 'HTMLFormElement'.");
       if (submitter !== undefined && submitter !== null) {
         const isSubmit = submitter instanceof HTMLElement && (submitter.localName === 'button' ? submitter.type === 'submit' : submitter.localName === 'input' && (submitter.type === 'submit' || submitter.type === 'image'));
         if (!isSubmit) throw new TypeError("Failed to construct 'FormData': The specified element is not a submit button.");
@@ -393,7 +393,22 @@
     else if (typeof ReadableStream === 'function' && object instanceof ReadableStream) {
       if (object.locked || isDisturbed(object)) throw new TypeError('The provided ReadableStream is locked or disturbed.');
       stream = object;
-    } else { bytes = utf8(usv(object)); type = 'text/plain;charset=UTF-8'; }
+    } else {
+      // another realm's stream, bytes or params (a frame's Request given
+      // its parent's), read through that realm
+      const fb = isObject(object) && N.foreignBrand ? N.foreignBrand(object) : undefined;
+      const fbytes = fb !== undefined && fb !== 'ReadableStream' && fb !== 'URLSearchParams' ? N.foreignBytes(object) : null;
+      if (fb === 'ReadableStream') {
+        if (object.locked || N.foreignNative(object, 'streamIsDisturbed')) throw new TypeError('The provided ReadableStream is locked or disturbed.');
+        stream = N.streamFromForeign(object);
+      } else if (fbytes) {
+        bytes = new Uint8Array(fbytes);
+        if ((fb === 'Blob' || fb === 'File') && object.type) type = String(object.type);
+      } else {
+        bytes = utf8(usv(object));
+        type = fb === 'URLSearchParams' ? 'application/x-www-form-urlencoded;charset=UTF-8' : 'text/plain;charset=UTF-8';
+      }
+    }
     return { body: { stream, bytes, used: false, fetch: null }, type };
   }
   N.parseMime = parseMime;

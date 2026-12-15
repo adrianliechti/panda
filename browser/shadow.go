@@ -178,7 +178,7 @@ func (c *Context) installShadowDOM(elem, shadow *class) {
 		}
 		return js.Null, nil
 	})
-	elem.getter("assignedSlot", func(this js.Value) (js.Value, error) {
+	assignedSlot := func(this js.Value) (js.Value, error) {
 		n := c.thisNode(this)
 		s := c.assignedSlot(n)
 		if s == nil {
@@ -189,8 +189,13 @@ func (c *Context) installShadowDOM(elem, shadow *class) {
 			return js.Null, nil
 		}
 		return c.wrap(s), nil
-	})
+	}
+	elem.getter("assignedSlot", assignedSlot)
+	if text := c.classes["Text"]; text != nil {
+		text.getter("assignedSlot", assignedSlot) // Slottable
+	}
 
+	c.defineHandlerProps(shadow.proto, []string{"slotchange"})
 	shadow.getter("host", func(this js.Value) (js.Value, error) { return c.wrap(c.shadowHosts[c.thisNode(this)]), nil })
 	shadow.getter("mode", func(this js.Value) (js.Value, error) { return js.Str(c.shadowModes[c.thisNode(this)]), nil })
 	shadow.getter("delegatesFocus", func(this js.Value) (js.Value, error) {
@@ -454,6 +459,9 @@ func (c *Context) installSlots(slot *class) {
 		}
 		c.manualAssigned[s] = nodes
 		c.mutationVersion++
+		if root := rootOf(s); c.shadowHosts[root] != nil {
+			c.refreshSlots(root)
+		}
 		return js.Undefined, nil
 	})
 }

@@ -79,8 +79,9 @@ var polyfillPrograms = func() []polyfillFile {
 		{"webapis.js", webapisSource},
 		{"dom.js", domPolyfillSource},
 		{"cssom.js", cssomPolyfillSource},
-		{"svg.js", svgSource},       // SVG DOM (svg.go)
-		{"worker.js", workerSource}, // last: reshapes a worker realm's global
+		{"svg.js", svgSource},
+		{"navigation.js", navigationSource}, // navigation.go
+		{"worker.js", workerSource},         // last: reshapes a worker realm's global
 	} {
 		p, err := js.Compile("panda:"+f.name, f.src)
 		if err != nil {
@@ -98,6 +99,7 @@ func (c *Context) runPolyfill() {
 	c.installWebAPIHelpers(c.native)
 	c.installClipboardNatives(c.native)
 	c.installWorkerNatives(c.native)
+	c.installNavigationNatives(c.native) // navigation.go
 	for _, f := range polyfillPrograms {
 		fn, err := c.realm.Run(f.prg)
 		if err != nil {

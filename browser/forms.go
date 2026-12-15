@@ -815,7 +815,11 @@ func (c *Context) submitForm(form, submitter *html.Node) {
 		c.navigateTarget(navTarget, &navRequest{url: target, histIndex: -1})
 		return
 	}
-	req := &navRequest{method: http.MethodGet, referrer: c.url.String(), histIndex: -1}
+	req := &navRequest{method: http.MethodGet, referrer: c.url.String(), histIndex: -1,
+		initiator: c, source: form, formEntries: entries} // the navigate event's (navigation.go)
+	if submitter != nil {
+		req.source = submitter
+	}
 	if method == "get" {
 		vals := url.Values{}
 		var parts []string
@@ -1020,6 +1024,8 @@ func (c *Context) installFormElements() {
 		if o, ok := asObj(v); ok {
 			if fl, ok := asObj(jsGet(vm.Global(), "FileList")); ok && protoOf(o) != nil {
 				if p, ok := asObj(jsGet(fl, "prototype")); ok && p == protoOf(o) {
+					c.hstate().files[n] = o.Value()
+				} else if c.foreignBrand(o.Value()) == "FileList" { // another realm's (membrane.go)
 					c.hstate().files[n] = o.Value()
 				}
 			}

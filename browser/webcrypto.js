@@ -144,6 +144,23 @@
     [N.cloneSym]() { return makeKey(core(this)); }
   }
   tag(CryptoKey, 'CryptoKey');
+  // Crossing realms (worker.js): the slots, with the material as bytes.
+  if (N.realmCloneSym && N.realmDecoders) {
+    define(CryptoKey.prototype, N.realmCloneSym, function () {
+      const c = core(this);
+      return {
+        type: 'CryptoKey',
+        data: {
+          type: c.type, extractable: c.extractable, alg: c.alg, usages: c.usages.slice(),
+          secret: c.secret, der: c.h ? N.wcSerialize(c.h) : undefined,
+        },
+      };
+    });
+    N.realmDecoders.CryptoKey = (d) => makeKey({
+      type: d.type, extractable: d.extractable, alg: d.alg, usages: d.usages,
+      secret: d.secret, h: d.der ? N.wcDeserialize(d.type, d.der) : undefined,
+    });
+  }
   function makeKey(c) {
     const k = Object.create(CryptoKey.prototype);
     records.set(k, { core: c });

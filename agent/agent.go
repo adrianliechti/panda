@@ -33,6 +33,24 @@ type Options struct {
 	// AllowedDomains, if not empty, restricts navigations to these hosts and
 	// their subdomains. BlockedDomains are never navigated to.
 	AllowedDomains, BlockedDomains []string
+	// WaitUntil is when Navigate returns:
+	//   - "" or "idle": the load event, then until the network and the DOM
+	//     have been quiet (an agent is about to interact with the page)
+	//   - "load": the load event, then until the DOM has been quiet for
+	//     SettleQuiet (at most 500ms), whatever the network still does
+	//   - "domcontentloaded": the document is parsed and deferred scripts
+	//     ran; then as for "load". Fastest for reading server-rendered pages.
+	WaitUntil string
+	// StopScriptsAfterLoad freezes the page (browser.Page.Freeze) once
+	// Navigate considers it loaded (WaitUntil "load" or "domcontentloaded",
+	// then at most 500ms of settling), so reading the page does not wait for
+	// scripts that keep the event loop busy (ads, trackers). For read-only
+	// use such as cmd/panda: actions that need JavaScript stop working.
+	StopScriptsAfterLoad bool
+	// AllowFileURLs permits navigating to file: URLs. Only for local tools
+	// (cmd/panda): an agent driving a remote session must not read the
+	// server's files.
+	AllowFileURLs bool
 }
 
 // Session drives the tabs of one browser.
@@ -93,6 +111,10 @@ func (s *Session) Close() {
 		t.close()
 	}
 }
+
+// NewTab opens a blank tab and makes it the active one, e.g. to configure
+// its page (SetScriptsEnabled) before the first Navigate.
+func (s *Session) NewTab() *Tab { return s.newTab() }
 
 func (s *Session) newTab() *Tab {
 	p := s.b.NewPage()
@@ -301,6 +323,11 @@ func (s *Session) checkURL(raw string) error {
 	case "http", "https":
 	case "about", "data":
 		return nil
+	case "file":
+		if s.opts.AllowFileURLs {
+			return nil
+		}
+		return fmt.Errorf("scheme %q is not allowed", u.Scheme)
 	default:
 		return fmt.Errorf("scheme %q is not allowed", u.Scheme)
 	}
@@ -413,6 +440,73 @@ func (t *Tab) snap() snapshot {
 // settle waits until the page is quiet: no pending navigation, document
 // loaded, no requests in flight and no DOM change for SettleQuiet. The wait is
 // capped at SettleMax, or NavigationWait while a navigation is pending.
+// navigateUntil navigates and returns once the new document fires the
+// lifecycle event (e.g. DOMContentLoaded), without waiting for load. The
+// subscriber only signals channels: it runs on the page loop.
+func (t *Tab) navigateUntil(ctx context.Context, rawURL, event string) error {
+	// One channel keeps the events in order: the main document's "init"
+	// comes before its DOMContentLoaded, iframes' events come later.
+	events := make(chan browser.LifecycleEvent, 64)
+	unsub := t.Page.Subscribe(func(ev browser.Event) {
+		if le, ok := ev.(browser.LifecycleEvent); ok && (le.Name == "init" || le.Name == event) {
+			select {
+			case events <- le:
+			default:
+			}
+		}
+	})
+	defer unsub()
+	nctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- t.Page.Navigate(nctx, rawURL) }()
+	loader := ""
+	for {
+		select {
+		case err := <-done: // loaded (or failed) before we saw the event
+			return err
+		case le := <-events:
+			switch {
+			case le.Name == "init" && loader == "":
+				loader = le.LoaderID
+			case le.Name == event && loader != "" && le.LoaderID == loader:
+				cancel() // stop waiting for load; the page keeps loading
+				<-done
+				return nil
+			}
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+// settleDOM waits until the DOM has been quiet for SettleQuiet, at most max,
+// ignoring network activity and the load event.
+func (t *Tab) settleDOM(ctx context.Context, max time.Duration) {
+	start, quietSince := time.Now(), time.Now()
+	var last uint64
+	for time.Since(start) < max {
+		var version uint64
+		if err := t.Page.Do(func(c *browser.Context) {
+			if c != nil {
+				version = c.MutationVersion()
+			}
+		}); err != nil {
+			return
+		}
+		if version != last {
+			last, quietSince = version, time.Now()
+		} else if time.Since(quietSince) >= t.s.opts.SettleQuiet {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+}
+
 func (t *Tab) settle(ctx context.Context) {
 	o := t.s.opts
 	start := time.Now()
@@ -531,11 +625,31 @@ func (s *Session) Navigate(ctx context.Context, rawURL string, newTab bool) (Res
 	}
 	ctx, cancel := context.WithTimeout(ctx, s.opts.NavigationWait)
 	defer cancel()
-	err := t.Page.Navigate(ctx, rawURL)
+	var err error
+	switch s.opts.WaitUntil {
+	case "domcontentloaded":
+		err = t.navigateUntil(ctx, rawURL, "DOMContentLoaded")
+	default:
+		err = t.Page.Navigate(ctx, rawURL)
+	}
 	if err != nil {
 		return Result{Notes: t.takeNotes()}, fmt.Errorf("navigation to %s failed: %v", rawURL, err)
 	}
-	t.settle(ctx)
+	if s.opts.WaitUntil == "load" || s.opts.WaitUntil == "domcontentloaded" {
+		settle := min(500*time.Millisecond, s.opts.SettleMax)
+		if s.opts.StopScriptsAfterLoad {
+			// A long script task would block settling (and every later read):
+			// stop scripts when the settle time is up, whatever runs then.
+			stop := time.AfterFunc(settle, t.Page.Freeze)
+			t.settleDOM(ctx, settle)
+			stop.Stop()
+			t.Page.Freeze()
+		} else {
+			t.settleDOM(ctx, settle)
+		}
+	} else {
+		t.settle(ctx)
+	}
 	return Result{Summary: "[ok] navigated to " + t.Page.URL(), Notes: t.takeNotes(), Changed: true}, nil
 }
 

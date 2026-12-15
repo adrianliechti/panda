@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"fmt"
-	"math"
 	"net/http"
 	"net/url"
 	"sort"
@@ -24,7 +23,7 @@ func (c *Context) installWindow() {
 	win := c.defineClass("Window", et, nil)
 	_ = w.SetPrototype(win.proto)
 	c.installWindowNamed()
-	c.defineHandlerProps(win.proto, append(append([]string{}, globalEventHandlers...), windowEventHandlers...))
+	c.defineHandlerProps(win.proto, windowHandlerNames()) // js_events.go
 
 	self := func(name string) {
 		_ = defineAccessorProp(w, name, newFn(vm, "", func(*js.Call) (js.Value, error) { return w.Value(), nil }), js.Undefined, true, true)
@@ -62,8 +61,8 @@ func (c *Context) installWindow() {
 	prof := c.page.profile() // outer size, position and pixel ratio agree with screen
 	for name, v := range map[string]float64{"innerWidth": vw, "innerHeight": vh,
 		"outerWidth": float64(prof.OuterWidth), "outerHeight": float64(prof.OuterHeight),
-		"devicePixelRatio": prof.DevicePixelRatio, "scrollX": 0, "scrollY": 0, "pageXOffset": 0, "pageYOffset": 0,
-		"screenX": 0, "screenY": float64(prof.AvailTop), "screenLeft": 0, "screenTop": float64(prof.AvailTop)} {
+		"devicePixelRatio": prof.DevicePixelRatio,
+		"screenX":          0, "screenY": float64(prof.AvailTop), "screenLeft": 0, "screenTop": float64(prof.AvailTop)} {
 		v := v
 		rw(name, func() js.Value { return js.Number(v) })
 	}
@@ -96,8 +95,9 @@ func (c *Context) installWindow() {
 	// Timers
 	timerArgs := func(call *js.Call) (js.Value, time.Duration, []js.Value) {
 		fn := call.Arg(0)
-		ms := call.Float(1)
-		if math.IsNaN(ms) || ms < 0 {
+		// The timeout is a WebIDL long: 2**31 wraps to a negative, i.e. 0.
+		ms := float64(toInt32(call.Arg(1)))
+		if ms < 0 {
 			ms = 0
 		}
 		var args []js.Value
@@ -118,6 +118,9 @@ func (c *Context) installWindow() {
 	}))
 	_ = w.Set("setInterval", newFn(vm, "setInterval", func(call *js.Call) (js.Value, error) {
 		fn, d, args := timerArgs(call)
+		if c.liveIntervals >= maxLiveIntervals {
+			return js.Undefined, js.DOMException("QuotaExceededError", "Failed to execute 'setInterval' on 'Window': too many active intervals.")
+		}
 		return js.Int(int64(c.addTimer(fn, d, true, args))), nil
 	}))
 	clear := func(call *js.Call) (js.Value, error) {
@@ -141,6 +144,7 @@ func (c *Context) installWindow() {
 			return js.Undefined, nil
 		})
 		wrapped = newFn(vm, "", func(*js.Call) (js.Value, error) {
+			c.focusFixup() // the rendering update's focus fixup rule (html_dialog.go)
 			v, err := cb(w.Value(), js.Number(c.now()))
 			if err != nil {
 				return js.Undefined, err // reported like any callback's exception
@@ -155,10 +159,12 @@ func (c *Context) installWindow() {
 		if !ok {
 			return js.Undefined, js.TypeError("Failed to execute 'requestIdleCallback' on 'Window': parameter 1 is not of type 'IdleRequestCallback'.")
 		}
-		deadline := vm.NewObject()
-		_ = deadline.Set("didTimeout", js.Bool(false))
-		_ = deadline.Set("timeRemaining", newFn(vm, "timeRemaining", func(*js.Call) (js.Value, error) { return js.Int(50), nil }))
 		wrapped := newFn(vm, "", func(*js.Call) (js.Value, error) {
+			// A fresh IdleDeadline per callback, with up to 50ms of idle time.
+			deadline := c.classes["IdleDeadline"].instance()
+			start := time.Now()
+			c.idleStarts[deadline] = start
+			defer delete(c.idleStarts, deadline) // the idle period ends with the callback
 			v, err := cb(w.Value(), deadline.Value())
 			if err != nil {
 				return js.Undefined, err
@@ -168,6 +174,21 @@ func (c *Context) installWindow() {
 		return js.Int(int64(c.addTimer(wrapped, time.Millisecond, false, nil))), nil
 	}))
 	_ = w.Set("cancelIdleCallback", newFn(vm, "cancelIdleCallback", clear))
+	idle := c.defineClass("IdleDeadline", nil, nil)
+	c.idleStarts = map[*js.Object]time.Time{}
+	idle.method("timeRemaining", func(call *js.Call) (js.Value, error) {
+		o, _ := asObj(call.This())
+		start, ok := c.idleStarts[o]
+		if !ok {
+			return js.Int(0), nil
+		}
+		left := 50 - float64(time.Since(start).Microseconds())/1000
+		if left < 0 {
+			left = 0
+		}
+		return js.Number(left), nil
+	})
+	idle.getter("didTimeout", func(this js.Value) (js.Value, error) { return js.Bool(false), nil })
 
 	// Base64
 	_ = w.Set("btoa", newFn(vm, "btoa", func(call *js.Call) (js.Value, error) {
@@ -246,10 +267,15 @@ func (c *Context) installWindow() {
 		return js.Null, nil
 	}))
 	noop := func(*js.Call) (js.Value, error) { return js.Undefined, nil }
-	for _, name := range []string{"close", "stop", "focus", "blur", "scroll", "scrollTo", "scrollBy", "moveTo",
+	for _, name := range []string{"close", "focus", "blur", "moveTo",
 		"moveBy", "resizeTo", "resizeBy", "captureEvents", "releaseEvents"} {
 		_ = w.Set(name, newFn(vm, "", noop))
 	}
+	c.installWindowScroll(w, rw) // scroll.go
+	_ = w.Set("stop", newFn(vm, "stop", func(*js.Call) (js.Value, error) {
+		c.stopLoading() // navigation.go
+		return js.Undefined, nil
+	}))
 	_ = w.Set("postMessage", newFn(vm, "postMessage", func(call *js.Call) (js.Value, error) {
 		data := call.Arg(0)
 		var ports js.Value = vm.NewArray().Value()
@@ -286,15 +312,7 @@ func (c *Context) installWindow() {
 		return c.mediaQueryList(q), nil
 	}))
 	_ = w.Set("reportError", newFn(vm, "reportError", func(call *js.Call) (js.Value, error) {
-		v := call.Arg(0)
-		msg := toStr(v)
-		if o, ok := asObj(v); ok {
-			if m := jsGet(o, "message"); !m.IsUndefined() {
-				msg = toStr(m)
-			}
-		}
-		c.page.emit(ExceptionEvent{Context: c, Message: msg, Value: v})
-		c.dispatchErrorEvent(msg, v)
+		c.reportErrorValue(call.Arg(0)) // js_events.go
 		return js.Undefined, nil
 	}))
 
@@ -311,6 +329,14 @@ func (c *Context) installLocation() {
 	cl := c.defineClass("Location", nil, nil)
 	loc := cl.instance()
 	c.location = loc
+	// locationNavigate is "Location-object navigate": until the document
+	// is completely loaded, it replaces the current entry.
+	locationNavigate := func(req *navRequest) {
+		if !(c.readyState == "complete" && c.firingLoad == 0) {
+			req.replace = true
+		}
+		c.requestNavigation(req)
+	}
 	navigateTo := func(raw string, replace bool) {
 		// Relative to the calling script's document (entry settings).
 		entry := c.incumbent()
@@ -321,7 +347,8 @@ func (c *Context) installLocation() {
 		if err != nil {
 			c.throwDOM("SyntaxError", "'"+raw+"' is not a valid URL.")
 		}
-		c.requestNavigation(&navRequest{url: u, method: http.MethodGet, referrer: entry.url.String(), replace: replace, histIndex: -1})
+		locationNavigate(&navRequest{url: u, method: http.MethodGet, referrer: entry.url.String(), replace: replace, histIndex: -1,
+			initiator: entry, emptyFragment: u.Fragment == "" && strings.HasSuffix(strings.TrimSpace(raw), "#")})
 	}
 	def := func(name string, get func() string, set func(v string)) {
 		var s js.Value
@@ -351,20 +378,11 @@ func (c *Context) installLocation() {
 		u.Fragment = v
 		u.RawFragment = ""
 		if v == c.url.Fragment {
-			return // an unchanged fragment is no navigation at all
+			return // an unchanged fragment ("" also when there is none) is no navigation at all
 		}
-		if v == "" {
-			// An empty fragment ("#") is still a fragment navigation; Go's
-			// URL type can't hold it, so the context remembers it.
-			c.nextEmptyFragment = true
-			if f := c.bctx(); f != nil && (f.parent != nil || f.popup) {
-				c.frameFragmentNavigate(&u)
-			} else {
-				c.fragmentNavigate(&u, -1)
-			}
-			return
-		}
-		c.requestNavigation(&navRequest{url: &u, method: http.MethodGet, histIndex: -1})
+		// An empty fragment ("#") is still a fragment navigation; Go's URL
+		// type can't hold it, so the request says so (navigation.go).
+		locationNavigate(&navRequest{url: &u, method: http.MethodGet, histIndex: -1, initiator: c.incumbent(), emptyFragment: v == ""})
 	})
 	method := func(name string, fn func(call *js.Call) (js.Value, error)) {
 		f := newFn(vm, "", fn).Object()
@@ -389,7 +407,8 @@ func (c *Context) installLocation() {
 			return v, nil
 		}
 		u := *c.url
-		c.requestNavigation(&navRequest{url: &u, method: http.MethodGet, replace: true, histIndex: -1})
+		c.requestNavigation(&navRequest{url: &u, method: http.MethodGet, replace: true, reload: true, histIndex: -1,
+			initiator: c.incumbent(), emptyFragment: c.emptyFragment})
 		return js.Undefined, nil
 	})
 	method("toString", func(call *js.Call) (js.Value, error) { return js.Str(c.url.String()), nil })
@@ -402,13 +421,16 @@ func (c *Context) installLocation() {
 // History
 
 func (c *Context) installHistory() {
-	vm := c.realm
 	cl := c.defineClass("History", nil, nil)
 	h := cl.instance()
 	c.history = h
 	c.historyState = js.Null
-	p := c.page
-	cl.getter("length", func(js.Value) (js.Value, error) { return js.Int(int64(len(p.history))), nil })
+	cl.getter("length", func(js.Value) (js.Value, error) {
+		if !c.fullyActive() {
+			return js.Undefined, js.DOMException("SecurityError", "Failed to read the 'length' property from 'History': May not use a History object associated with a Document that is not fully active")
+		}
+		return js.Int(int64(len(c.histFor().entries))), nil
+	})
 	cl.getter("state", func(js.Value) (js.Value, error) { return c.historyState, nil })
 	cl.accessor("scrollRestoration", func(js.Value) (js.Value, error) { return js.Str(c.scrollRestoration), nil },
 		func(_ js.Value, v js.Value) error {
@@ -417,60 +439,21 @@ func (c *Context) installHistory() {
 			}
 			return nil
 		})
-	change := func(call *js.Call, replace bool) {
-		state := call.Arg(0)
-		if c.helpers.structuredClone != nil {
-			if v, err := c.helpers.structuredClone(js.Undefined, state); err == nil {
-				state = v
-			} else {
-				throwErr(err)
-			}
+	// navigation.go: the URL rules, the navigate event and the entries.
+	cl.method("pushState", func(call *js.Call) (js.Value, error) { c.pushOrReplaceState(call, false); return js.Undefined, nil })
+	cl.method("replaceState", func(call *js.Call) (js.Value, error) { c.pushOrReplaceState(call, true); return js.Undefined, nil })
+	// Traversal is synchronous: same-document entries are current (and
+	// popstate fired) when the call returns, other documents start loading.
+	traverse := func(name string, delta int) {
+		if !c.fullyActive() {
+			c.throwDOM("SecurityError", "Failed to execute '"+name+"' on 'History': May not use a History object associated with a Document that is not fully active")
 		}
-		nu := *c.url
-		if raw := call.Arg(2); !isNullish(raw) {
-			u, err := c.resolve(toStr(raw))
-			if err != nil {
-				c.throwDOM("SecurityError", "Failed to execute 'pushState' on 'History': A history state object with URL '"+toStr(raw)+"' cannot be created in a document with origin '"+c.origin()+"'.")
-			}
-			if urlOrigin(u) != urlOrigin(c.url) || (u.Scheme != c.url.Scheme) {
-				c.throwDOM("SecurityError", "Failed to execute 'pushState' on 'History': A history state object with URL '"+u.String()+"' cannot be created in a document with origin '"+c.origin()+"' and URL '"+c.url.String()+"'.")
-			}
-			nu = *u
-		}
-		if !isNullish(call.Arg(2)) {
-			c.emptyFragment = false
-		}
-		c.url = &nu
-		c.historyState = state
-		if c.isChildBrowsingContext() {
-			return // frames.go: frames don't take part in the page's session history
-		}
-		e := historyEntry{url: &nu, state: state, ctx: c}
-		if replace || p.histIdx < 0 {
-			if p.histIdx < 0 {
-				p.history = append(p.history, e)
-				p.histIdx = 0
-			} else {
-				p.history[p.histIdx] = e
-			}
-		} else {
-			p.history = append(p.history[:p.histIdx+1], e)
-			p.histIdx = len(p.history) - 1
-		}
-		p.emit(NavigatedEvent{URL: nu.String(), LoaderID: c.loaderID, Context: c, SameDocument: true})
+		c.historyGo(delta)
 	}
-	cl.method("pushState", func(call *js.Call) (js.Value, error) { change(call, false); return js.Undefined, nil })
-	cl.method("replaceState", func(call *js.Call) (js.Value, error) { change(call, true); return js.Undefined, nil })
-	traverse := func(delta int) {
-		c.addTimer(newFn(vm, "", func(*js.Call) (js.Value, error) {
-			p.historyGo(delta)
-			return js.Undefined, nil
-		}), 0, false, nil)
-	}
-	cl.method("back", func(call *js.Call) (js.Value, error) { traverse(-1); return js.Undefined, nil })
-	cl.method("forward", func(call *js.Call) (js.Value, error) { traverse(1); return js.Undefined, nil })
+	cl.method("back", func(call *js.Call) (js.Value, error) { traverse("back", -1); return js.Undefined, nil })
+	cl.method("forward", func(call *js.Call) (js.Value, error) { traverse("forward", 1); return js.Undefined, nil })
 	cl.method("go", func(call *js.Call) (js.Value, error) {
-		traverse(int(toInt(call.Arg(0))))
+		traverse("go", int(toInt(call.Arg(0))))
 		return js.Undefined, nil
 	})
 }

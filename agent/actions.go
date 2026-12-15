@@ -548,16 +548,9 @@ func (s *Session) Markdown(ctx context.Context, o MarkdownOptions) (chunk string
 	t := s.Active()
 	var full string
 	err = t.do(func(c *browser.Context) error {
-		var root *html.Node
-		if o.Selector != "" {
-			n, err := c.QuerySelector(c.Document(), o.Selector)
-			if err != nil {
-				return fmt.Errorf("invalid selector %q: %v", o.Selector, err)
-			}
-			if n == nil {
-				return fmt.Errorf("no element matches %q", o.Selector)
-			}
-			root = n
+		root, err := selectRoot(c, o.Selector)
+		if err != nil {
+			return err
 		}
 		full = markdown.Convert(c, root, markdown.Options{Links: o.Links, Images: o.Images})
 		return nil
@@ -567,6 +560,53 @@ func (s *Session) Markdown(ctx context.Context, o MarkdownOptions) (chunk string
 	}
 	chunk, next = markdown.Chunk(full, o.StartFrom, o.Max)
 	return chunk, next, len(full), nil
+}
+
+// selectRoot returns the first element matching selector, or nil (the whole
+// page) when selector is empty.
+func selectRoot(c *browser.Context, selector string) (*html.Node, error) {
+	if selector == "" {
+		return nil, nil
+	}
+	n, err := c.QuerySelector(c.Document(), selector)
+	if err != nil {
+		return nil, fmt.Errorf("invalid selector %q: %v", selector, err)
+	}
+	if n == nil {
+		return nil, fmt.Errorf("no element matches %q", selector)
+	}
+	return n, nil
+}
+
+// Text returns the visible content of the page, or of the first element
+// matching selector, as plain text.
+func (t *Tab) Text(selector string) (string, error) {
+	var out string
+	err := t.do(func(c *browser.Context) error {
+		root, err := selectRoot(c, selector)
+		if err == nil {
+			out = markdown.Convert(c, root, markdown.Options{Plain: true})
+		}
+		return err
+	})
+	return out, err
+}
+
+// HTML serializes the current DOM (after scripts ran), or the first element
+// matching selector.
+func (t *Tab) HTML(selector string) (string, error) {
+	if selector == "" {
+		return t.Page.HTML(), nil
+	}
+	var out string
+	err := t.do(func(c *browser.Context) error {
+		root, err := selectRoot(c, selector)
+		if err == nil {
+			out = c.OuterHTML(root)
+		}
+		return err
+	})
+	return out, err
 }
 
 func pageText(c *browser.Context) string {

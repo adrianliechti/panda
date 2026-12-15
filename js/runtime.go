@@ -131,6 +131,7 @@ type Runtime struct {
 	jobs        []job
 	inJobs      bool
 	interrupted atomic.Bool
+	canBlock    bool // [[CanBlock]]: Atomics.wait may block (SetCanBlock)
 	interruptV  atomic.Value
 	randState   uint64
 	startTime   time.Time
@@ -503,6 +504,26 @@ func (r *Runtime) formatStack(sites []callSiteInfo) string {
 }
 
 // captureStack stores the current stack trace in o.stack.
+// captureErrorStack captures the stack for an object created by an error
+// constructor, omitting the constructor like V8: frames up to and including
+// new.target (so subclass constructors are hidden too), or just the
+// constructor's own native frame when it was called as a function.
+func (r *Runtime) captureErrorStack(o, newTarget *Object) {
+	var skip *Object
+	if n := len(r.frames); n > 0 && r.frames[n-1].code == nil {
+		skip = r.frames[n-1].fnObj
+	}
+	if newTarget != nil {
+		for i := len(r.frames) - 1; i >= 0; i-- {
+			if r.frames[i].fnObj == newTarget {
+				skip = newTarget
+				break
+			}
+		}
+	}
+	r.captureStack(o, skip)
+}
+
 func (r *Runtime) captureStack(o *Object, skipUntil *Object) {
 	if r.inPrepareStack {
 		return
@@ -677,7 +698,21 @@ func (r *Runtime) callObj(f *Object, this Value, args []Value) Value {
 	case *proxyData:
 		return r.proxyCall(f, fi, this, args)
 	}
+	if f.hclass != nil && f.hclass.instCall != nil {
+		return r.callHostInstance(f, this, args)
+	}
 	panic(r.newTypeError("not a function"))
+}
+
+// callHostInstance calls a host object with a legacy caller
+// (ClassSpec.CallInstance) in the object's realm.
+func (r *Runtime) callHostInstance(f *Object, this Value, args []Value) Value {
+	if re := r.objectRealm(f); re != r.realm {
+		prev := r.realm
+		r.realm = re
+		defer func() { r.realm = prev }()
+	}
+	return r.callHost(f, nil, f.hclass.instCall, this, args, nil)
 }
 
 func (r *Runtime) callNative(f *Object, nf *nativeFunc, this Value, args []Value) Value {

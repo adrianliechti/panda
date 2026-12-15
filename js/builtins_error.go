@@ -172,7 +172,7 @@ func (r *Runtime) initErrors() {
 				}
 				r.addProp(o, atomErrors, objVal(r.newArrayFrom(errs)), propHidden)
 			}
-			r.captureStack(o, nil)
+			r.captureErrorStack(o, nt)
 			return objVal(o)
 		}
 		ctor := r.newNativeCtor(name, length, func(r *Runtime, this Value, args []Value) Value {

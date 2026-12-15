@@ -45,7 +45,7 @@ func (c *Context) installXPath() {
 			return c.xpathRun(expr, ctx, call.Arg(1), "evaluate", "XPathExpression"), nil
 		}), nil
 	}))
-	_ = x.Set("version", newFn(vm, "version", func(*js.Call) (js.Value, error) { return js.Int(int64(c.mutationVersion)), nil }))
+	_ = x.Set("version", newFn(vm, "version", func(*js.Call) (js.Value, error) { return js.Int(int64(c.treeVersion)), nil }))
 	_ = x.Set("isNode", newFn(vm, "isNode", func(call *js.Call) (js.Value, error) {
 		_, ok := c.xpathNodeOf(call.Arg(0))
 		return js.Bool(ok), nil
@@ -197,7 +197,7 @@ func (c *Context) xpathRun(expr *xpathExpr, ctx xpathCtx, typeArg js.Value, meth
 	}
 	rec := vm.NewObject()
 	_ = rec.Set("type", js.Int(int64(typ)))
-	_ = rec.Set("version", js.Int(int64(c.mutationVersion)))
+	_ = rec.Set("version", js.Int(int64(c.treeVersion)))
 	switch typ {
 	case 1:
 		_ = rec.Set("value", js.Number(xtoNumber(v)))

@@ -49,6 +49,7 @@ type portBridge struct {
 		ctx     *Context
 		fn      js.Value
 		pending []any
+		gone    bool // its realm was discarded
 	}
 }
 
@@ -252,6 +253,16 @@ func (c *Context) installWorkerNatives(n *js.Object) {
 		for range e.pending {
 			c.page.post(func() { b.deliverOne(side) })
 		}
+		id := toInt(call.Arg(0))
+		c.onDispose = append(c.onDispose, func() { // drop the realm's end
+			e.ctx, e.fn, e.pending = nil, js.Undefined, nil
+			e.gone = true
+			if b.ends[1-side].gone {
+				workerReg.Lock()
+				delete(workerReg.bridges, id)
+				workerReg.Unlock()
+			}
+		})
 		return js.Undefined, nil
 	}))
 	_ = n.Set("portBridgeSend", newFn(vm, "portBridgeSend", func(call *js.Call) (js.Value, error) {
@@ -263,6 +274,9 @@ func (c *Context) installWorkerNatives(n *js.Object) {
 		}
 		to := 1 - int(toInt(call.Arg(1)))&1
 		e := &b.ends[to]
+		if e.gone {
+			return js.Undefined, nil
+		}
 		e.pending = append(e.pending, exportNeutral(call.Arg(2)))
 		if e.ctx != nil {
 			c.page.post(func() { b.deliverOne(to) })

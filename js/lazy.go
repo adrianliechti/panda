@@ -32,7 +32,7 @@ var lazyGroupKeys = [numLazyGroups][]string{
 	lazyRegExp:       {"RegExp"},
 	lazyDate:         {"Date"},
 	lazyTyped: append([]string{"ArrayBuffer", "SharedArrayBuffer"},
-		append(taNames[:], "DataView")...),
+		append(taNames[:], "DataView", "Atomics")...),
 	lazyDisposable: {"DisposableStack", "AsyncDisposableStack"},
 }
 

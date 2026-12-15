@@ -94,7 +94,7 @@ func (c *Context) cssSetAdopted(root *html.Node, v js.Value) {
 		s := c.cssSheetOf(item)
 		if s == nil {
 			if o, ok := asObj(item); ok {
-				if t, _ := o.GetAtom(js.SymbolToStringTag); toStr(t) == "CSSStyleSheet" {
+				if t, _ := o.GetAtom(js.SymbolToStringTag); toStr(t) == "CSSStyleSheet" || c.foreignBrand(o.Value()) == "CSSStyleSheet" {
 					// another realm's sheet
 					sheets = append(sheets, &cssSheet{})
 					continue
@@ -327,6 +327,9 @@ func (c *Context) cssNatives() *js.Object {
 		return js.Bool(false), nil
 	}))
 	_ = p.Set("mediaMatches", newFn(vm, "mediaMatches", func(call *js.Call) (js.Value, error) {
+		if c.disposed { // a document that is gone has no viewport
+			return js.Bool(false), nil
+		}
 		return js.Bool(c.cssMediaMatches(cssParseMediaListText(call.String(0)))), nil
 	}))
 	_ = p.Set("mediaText", newFn(vm, "mediaText", func(call *js.Call) (js.Value, error) {
@@ -334,6 +337,11 @@ func (c *Context) cssNatives() *js.Object {
 	}))
 	_ = p.Set("computed", newFn(vm, "computed", func(call *js.Call) (js.Value, error) {
 		n := c.nodeArg(call.Arg(0))
+		if n == nil {
+			if v, ok := c.forwardGlobalCall(call, "getComputedStyle"); ok { // another realm's element (membrane.go)
+				return v, nil
+			}
+		}
 		if n == nil || n.Type != html.ElementNode {
 			return js.Undefined, js.TypeError("Failed to execute 'getComputedStyle' on 'Window': parameter 1 is not of type 'Element'.")
 		}

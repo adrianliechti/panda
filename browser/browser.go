@@ -10,9 +10,9 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"log/slog"
-	"os"
 	"net/http"
 	"net/http/cookiejar"
+	"os"
 	"sync"
 	"time"
 
@@ -45,6 +45,11 @@ type Options struct {
 	// SkipStylesheets disables fetching <link rel=stylesheet> and @import
 	// sheets: links fire load without a sheet (Lightpanda's default).
 	SkipStylesheets bool
+	// LoadImages fetches <img> sources, so that load/error reflect the
+	// response and naturalWidth/Height the image's header. By default
+	// images are not fetched: they fire load with no natural size
+	// (html_image.go).
+	LoadImages bool
 }
 
 // Browser holds state shared by its pages: the HTTP client, cookies and
@@ -58,6 +63,7 @@ type Browser struct {
 	localStorage map[string]*storageArea // by origin
 	pages        map[string]*Page
 	contexts     map[string]bool
+	blobs        sync.Map // blob URL store: URL -> blobEntry (blob_urls.go)
 }
 
 // New creates a Browser.

@@ -106,6 +106,9 @@ func (c *Context) unmapWrappers() {
 	for _, cl := range c.classes {
 		delete(c.page.classOwner, cl.js)
 	}
+	if c.objProto != nil {
+		delete(c.page.objProtos, c.objProto)
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -150,11 +153,11 @@ func (c *Context) unwrapProxyThis(call *js.Call) {
 	}
 }
 
-// foreignOwner returns the receiver of a member call when it is a platform
-// object (or the global object) of another live realm of the page: its
-// state lives in that realm, so the member of that realm must run
-// (forwardMember).
-func (c *Context) foreignOwner(call *js.Call) *js.Object {
+// foreignOwner returns the realm owning the receiver of a member call when
+// it is a platform object (or the global object) of another live realm of
+// the page: its state lives in that realm, so the member of that realm must
+// run (forwardMember).
+func (c *Context) foreignOwner(call *js.Call) *Context {
 	o := call.This().Object()
 	if o == nil {
 		return nil
@@ -169,5 +172,5 @@ func (c *Context) foreignOwner(call *js.Call) *js.Object {
 	if d == nil || d == c || d.disposed || d.realm == nil {
 		return nil
 	}
-	return o
+	return d
 }

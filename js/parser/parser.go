@@ -1961,6 +1961,10 @@ func (p *Parser) parseNew() Expr {
 	case New:
 		callee = p.parseNew()
 	case Super:
+		// new super(...) is not valid: SuperCall cannot be a new target
+		if pk := p.peek(); pk.Type == LParen {
+			p.errorAt(p.tok.Pos, "'super' keyword unexpected here")
+		}
 		callee = p.parseSuper()
 	case Import:
 		if pk := p.peek(); pk.Type == LParen {
@@ -1974,6 +1978,7 @@ func (p *Parser) parseNew() Expr {
 	if _, ok := callee.(*OptionalChain); ok {
 		p.errorAt(t.Pos, "invalid optional chain from new expression")
 	}
+
 	var args []Expr
 	if p.tok.Type == LParen {
 		args = p.parseArguments()

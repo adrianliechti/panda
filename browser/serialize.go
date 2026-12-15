@@ -124,6 +124,10 @@ func escapeAttr(sb *strings.Builder, s string) {
 			sb.WriteString("&quot;")
 		case ' ':
 			sb.WriteString("&nbsp;")
+		case '<': // HTML serialization escapes < and > in attribute values too
+			sb.WriteString("&lt;")
+		case '>':
+			sb.WriteString("&gt;")
 		default:
 			sb.WriteRune(r)
 		}
@@ -132,6 +136,9 @@ func escapeAttr(sb *strings.Builder, s string) {
 
 // InnerHTML serializes n's children.
 func (c *Context) InnerHTML(n *html.Node) string {
+	if s, ok := c.xmlMarkupHook(n, true); ok { // XML documents (xml.go)
+		return s
+	}
 	var sb strings.Builder
 	c.serializeChildren(&sb, n)
 	return sb.String()
@@ -139,6 +146,9 @@ func (c *Context) InnerHTML(n *html.Node) string {
 
 // OuterHTML serializes n.
 func (c *Context) OuterHTML(n *html.Node) string {
+	if s, ok := c.xmlMarkupHook(n, false); ok { // XML documents (xml.go)
+		return s
+	}
 	var sb strings.Builder
 	c.serialize(&sb, n, n.Parent)
 	return sb.String()
@@ -199,15 +209,15 @@ func (c *Context) parseFragment(markup string, ctxNode *html.Node) []*html.Node 
 	if origCtx == nil {
 		origCtx = c.doc
 	}
+	if nodes, ok := c.xmlFragmentHook(markup, origCtx); ok { // XML documents (xml.go)
+		return nodes
+	}
 	if isTag(origCtx, "template") {
 		if f := c.templateContent[origCtx]; f != nil {
 			origCtx = f
 		}
 	}
 	if ctxNode == nil || ctxNode.Type != html.ElementNode {
-		ctxNode = newElement("body", "")
-	}
-	if isTag(ctxNode, "template") {
 		ctxNode = newElement("body", "")
 	}
 	ctxForParse := &html.Node{Type: html.ElementNode, Data: ctxNode.Data, DataAtom: atom.Lookup([]byte(ctxNode.Data)), Namespace: ctxNode.Namespace}

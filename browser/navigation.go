@@ -1,0 +1,1079 @@
+package browser
+
+import (
+	"context"
+	_ "embed"
+	"net/http"
+	"net/url"
+	"sort"
+	"strconv"
+	"strings"
+
+	"golang.org/x/net/html"
+	"panda/js"
+)
+
+// Session history (HTML "session history", "History interface") and the
+// Navigation API ("navigation API").
+//
+// Every navigable has a list of session history entries: the page's
+// top-level browsing context uses Page.hist, child frames and popups a list
+// of their own (Page.frameHist). Entries of one document share its Context.
+// Same-document navigations (fragments, pushState/replaceState, traversal
+// between entries of one document) complete synchronously; cross-document
+// ones are committed by Page.navigate (top level) or frames.go.
+//
+// The Navigation API objects, the navigate event and its promises live in
+// navigation.js; the natives below give it the entry list and let Go fire
+// the navigate event (fireNavigate) and report entry changes
+// (navEntriesChanged) at the points the HTML algorithms do.
+
+//go:embed navigation.js
+var navigationSource string
+
+// historyEntry is a session history entry.
+type historyEntry struct {
+	url        *url.URL
+	emptyFrag  bool     // the URL ends with an empty fragment ("#")
+	state      js.Value // classic history API state (a structured clone), nil: null
+	stateRealm *Context
+	navState   js.Value // navigation API state (a structured clone), nil: undefined
+	navRealm   *Context
+	key, id    string
+	ctx        *Context // the entry's document
+	initial    bool     // the initial about:blank document
+}
+
+// sessionHistory is a navigable's list of session history entries.
+type sessionHistory struct {
+	entries []*historyEntry
+	idx     int
+	// frames: the entry a cross-document traversal is loading, and whether
+	// the next document committed replaces the current entry.
+	pending     *historyEntry
+	nextReplace bool
+}
+
+func newEntryID() string {
+	b := newID()
+	return b[:8] + "-" + b[8:12] + "-" + b[12:16] + "-" + b[16:20] + "-" + b[20:32]
+}
+
+func newHistoryEntry(u *url.URL, c *Context) *historyEntry {
+	nu := *u
+	return &historyEntry{url: &nu, key: newEntryID(), id: newEntryID(), ctx: c}
+}
+
+func (e *historyEntry) href() string { return hrefOf(e.url, e.emptyFrag) }
+
+func (e *historyEntry) origin() string {
+	if e.ctx != nil {
+		return e.ctx.origin()
+	}
+	return urlOrigin(e.url)
+}
+
+// hrefOf serializes u, keeping an empty fragment Go's URL type drops.
+func hrefOf(u *url.URL, emptyFrag bool) string {
+	if emptyFrag && u.Fragment == "" {
+		return u.String() + "#"
+	}
+	return u.String()
+}
+
+func (h *sessionHistory) current() *historyEntry {
+	if h == nil || h.idx < 0 || h.idx >= len(h.entries) {
+		return nil
+	}
+	return h.entries[h.idx]
+}
+
+func (h *sessionHistory) indexOf(e *historyEntry) int {
+	for i, x := range h.entries {
+		if x == e {
+			return i
+		}
+	}
+	return -1
+}
+
+func (h *sessionHistory) byID(id string) *historyEntry {
+	for _, x := range h.entries {
+		if x.id == id {
+			return x
+		}
+	}
+	return nil
+}
+
+// maxHistoryEntries caps a session history, like Chrome: the oldest
+// entries go first.
+const maxHistoryEntries = 50
+
+// push adds e after the current entry, dropping the entries forward of it
+// and those over the cap (returned).
+func (h *sessionHistory) push(e *historyEntry) (dropped []*historyEntry) {
+	if h.idx+1 < len(h.entries) {
+		dropped = append(dropped, h.entries[h.idx+1:]...)
+	}
+	h.entries = append(h.entries[:h.idx+1:h.idx+1], e)
+	if n := len(h.entries) - maxHistoryEntries; n > 0 {
+		dropped = append(dropped, h.entries[:n]...)
+		h.entries = append([]*historyEntry(nil), h.entries[n:]...)
+	}
+	h.idx = len(h.entries) - 1
+	return dropped
+}
+
+// replace puts e in place of the current entry, keeping its navigation API
+// key, and returns the replaced entry.
+func (h *sessionHistory) replace(e *historyEntry) *historyEntry {
+	old := h.current()
+	if old == nil {
+		h.entries = append(h.entries, e)
+		h.idx = len(h.entries) - 1
+		return nil
+	}
+	e.key = old.key
+	h.entries[h.idx] = e
+	return old
+}
+
+// adopt points the entries of document old at its replacement nc (a
+// traversal reloaded one of them).
+func (h *sessionHistory) adopt(old, nc *Context) {
+	if old == nil {
+		return
+	}
+	for _, e := range h.entries {
+		if e.ctx == old {
+			e.ctx = nc
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// The session history of a navigable
+
+// histFor returns the session history of the navigable showing c.
+func (c *Context) histFor() *sessionHistory {
+	p := c.page
+	f := c.bctx()
+	if f == nil || (f.parent == nil && !f.popup) {
+		return &p.hist
+	}
+	return p.frameHistory(f)
+}
+
+// isTopTraversable reports whether c is shown in the page's top-level
+// browsing context.
+func (c *Context) isTopTraversable() bool {
+	f := c.bctx()
+	return f == nil || (f.parent == nil && !f.popup)
+}
+
+// frameHistory returns the session history of a child frame or popup. It is
+// kept in step with the frame's document lazily: a document committed since
+// the last call gets an entry (replacing the initial about:blank one).
+func (p *Page) frameHistory(f *frame) *sessionHistory {
+	if p.frameHist == nil {
+		p.frameHist = map[*frame]*sessionHistory{}
+	}
+	h := p.frameHist[f]
+	if h == nil {
+		for k := range p.frameHist {
+			if k.discarded {
+				delete(p.frameHist, k)
+			}
+		}
+		h = &sessionHistory{idx: -1}
+		p.frameHist[f] = h
+	}
+	c := f.ctx
+	if c == nil {
+		return h
+	}
+	cur := h.current()
+	if cur != nil && cur.ctx == c {
+		return h
+	}
+	switch t := h.pending; {
+	case t != nil && h.indexOf(t) >= 0 && sameDocumentURL(t.url, c.url):
+		h.adopt(t.ctx, c)
+		t.ctx = c
+		h.idx = h.indexOf(t)
+	default:
+		e := newHistoryEntry(c.url, c)
+		e.emptyFrag = c.emptyFragment
+		e.initial = c.fr != nil && c.fr.initialBlank
+		if cur == nil || cur.initial || h.nextReplace {
+			h.replace(e)
+		} else {
+			h.push(e)
+		}
+	}
+	h.pending, h.nextReplace = nil, false
+	return h
+}
+
+// fullyActive reports whether c is the active document of its navigable.
+func (c *Context) fullyActive() bool {
+	if c.disposed {
+		return false
+	}
+	if f := c.bctx(); f != nil {
+		return f.ctx == c && !f.discarded
+	}
+	return c.page.ctx == c
+}
+
+// commitHistory records the document c, loaded for req, in the page's
+// top-level session history and returns the navigation type.
+func (p *Page) commitHistory(req *navRequest, c *Context, u *url.URL) string {
+	h := &p.hist
+	t := req.histEntry
+	if t == nil && req.histIndex >= 0 && req.histIndex < len(h.entries) {
+		t = h.entries[req.histIndex]
+	}
+	if t != nil {
+		if i := h.indexOf(t); i >= 0 {
+			h.adopt(t.ctx, c)
+			t.ctx = c
+			t.url = u
+			h.idx = i
+			return "traverse"
+		}
+	}
+	cur := h.current()
+	if req.reload && cur != nil {
+		cur.ctx = c
+		cur.url = u
+		if !req.navState.IsUndefined() {
+			cur.navState, cur.navRealm = req.navState, req.navRealm
+		}
+		return "reload"
+	}
+	e := newHistoryEntry(u, c)
+	e.initial = req.initialBlank
+	if !req.navState.IsUndefined() {
+		e.navState, e.navRealm = req.navState, req.navRealm
+	}
+	if req.replace || cur == nil || cur.initial {
+		h.replace(e)
+		return "replace"
+	}
+	h.push(e)
+	return "push"
+}
+
+// restoreClassicState is "restore the history object state": history.state
+// becomes a fresh deserialization of the entry's classic state.
+func (c *Context) restoreClassicState(e *historyEntry) js.Value {
+	if e == nil || e.state.IsUndefined() {
+		return js.Null
+	}
+	v := c.adoptValue(e.stateRealm, e.state)
+	if c.helpers.structuredClone != nil {
+		if cl, err := c.helpers.structuredClone(js.Undefined, v); err == nil {
+			return cl
+		}
+	}
+	return v
+}
+
+// adoptValue copies a structured-clone value of realm src into c's realm
+// (primitives, arrays, plain objects and dates).
+func (c *Context) adoptValue(src *Context, v js.Value) js.Value {
+	if v.IsUndefined() || src == nil || src == c {
+		return v
+	}
+	seen := map[*js.Object]js.Value{}
+	var walk func(v js.Value) js.Value
+	walk = func(v js.Value) js.Value {
+		o, ok := asObj(v)
+		if !ok {
+			return v
+		}
+		if r, ok := seen[o]; ok {
+			return r
+		}
+		switch o.ClassName() {
+		case "Array":
+			n := int(toInt(jsGet(o, "length")))
+			arr := c.realm.NewArray()
+			seen[o] = arr.Value()
+			for i := 0; i < n; i++ {
+				_ = arr.Set(strconv.Itoa(i), walk(jsGet(o, strconv.Itoa(i))))
+			}
+			return arr.Value()
+		case "Date":
+			r := toValue(c.realm, exportValue(o.Value()))
+			seen[o] = r
+			return r
+		}
+		out := c.realm.NewObject()
+		seen[o] = out.Value()
+		for _, k := range keysOf(o) {
+			_ = out.Set(k, walk(jsGet(o, k)))
+		}
+		return out.Value()
+	}
+	return walk(v)
+}
+
+// ---------------------------------------------------------------------------
+// URL rules
+
+// canRewriteURL is HTML "can have its URL rewritten" for a document at doc.
+func canRewriteURL(doc, target *url.URL) bool {
+	if doc.Scheme != target.Scheme || doc.User.String() != target.User.String() ||
+		!strings.EqualFold(doc.Hostname(), target.Hostname()) || effectivePort(doc) != effectivePort(target) {
+		return false
+	}
+	switch doc.Scheme {
+	case "http", "https":
+		return true
+	case "file":
+		return doc.EscapedPath() == target.EscapedPath()
+	}
+	x, y := *doc, *target
+	x.Fragment, y.Fragment, x.RawFragment, y.RawFragment = "", "", "", ""
+	return x.String() == y.String()
+}
+
+func effectivePort(u *url.URL) string {
+	p := u.Port()
+	switch {
+	case p == "80" && (u.Scheme == "http" || u.Scheme == "ws"),
+		p == "443" && (u.Scheme == "https" || u.Scheme == "wss"):
+		return ""
+	}
+	return p
+}
+
+// fragmentOf returns u's fragment and whether it has one.
+func fragmentOf(u *url.URL, emptyFrag bool) (string, bool) {
+	if u.Fragment != "" {
+		return u.Fragment, true
+	}
+	return "", emptyFrag
+}
+
+func isFetchScheme(s string) bool {
+	switch s {
+	case "about", "blob", "data", "file", "http", "https":
+		return true
+	}
+	return false
+}
+
+// navDisabled is "has entries and events disabled": the initial about:blank
+// document and documents with an opaque origin have no Navigation API
+// entries and fire no navigate events.
+func (c *Context) navDisabled() bool {
+	return c.disposed || c.realm == nil || c.worker != nil || (c.fr != nil && c.fr.initialBlank) || c.origin() == "null"
+}
+
+// navEntries returns the entries the Navigation API exposes: the contiguous
+// run of same-origin entries around the current one, and the index of the
+// current one in it.
+func (c *Context) navEntries() ([]*historyEntry, int) {
+	if c.navDisabled() || !c.fullyActive() {
+		return nil, -1
+	}
+	h := c.histFor()
+	cur := h.current()
+	if cur == nil || cur.ctx != c {
+		return nil, -1
+	}
+	o := c.origin()
+	lo, hi := h.idx, h.idx
+	for lo > 0 && h.entries[lo-1].origin() == o {
+		lo--
+	}
+	for hi+1 < len(h.entries) && h.entries[hi+1].origin() == o {
+		hi++
+	}
+	return h.entries[lo : hi+1], h.idx - lo
+}
+
+// navCurrent returns the current entry as the Navigation API sees it (nil
+// when entries are disabled).
+func (c *Context) navCurrent() *historyEntry {
+	if c.navDisabled() || !c.fullyActive() {
+		return nil
+	}
+	if e := c.histFor().current(); e != nil && e.ctx == c {
+		return e
+	}
+	return nil
+}
+
+// ---------------------------------------------------------------------------
+// The navigate event
+
+// navFire describes a navigate event to fire (HTML "fire a push/replace/
+// reload navigate event", "fire a traverse navigate event").
+type navFire struct {
+	typ          string // push, replace, reload or traverse
+	url          *url.URL
+	emptyFrag    bool
+	sameDocument bool
+	dest         *historyEntry // traverse: the destination entry
+	navState     js.Value      // destination's navigation API state, nil: undefined
+	navRealm     *Context
+	classic      bool // pushState/replaceState: never a hashChange
+	cancelable   bool
+	canIntercept bool
+	source       *html.Node
+	formEntries  []formEntry
+	hasForm      bool
+	// commit runs when a listener intercepted the navigation: it finishes
+	// it as a same-document one (the event's "URL and history update steps").
+	commit func()
+}
+
+// fireNavigate fires the navigate event at c's Navigation and reports
+// whether the navigation goes on as usual (false: canceled, or intercepted
+// and committed by commit).
+func (c *Context) fireNavigate(f navFire) bool {
+	if c.navDisabled() || c.native == nil {
+		return true
+	}
+	fn, ok := assertFunction(jsGet(c.native, "navFire"))
+	if !ok {
+		return true
+	}
+	vm := c.realm
+	o := vm.NewObject()
+	_ = o.Set("type", js.Str(f.typ))
+	_ = o.Set("url", js.Str(hrefOf(f.url, f.emptyFrag)))
+	_ = o.Set("sameDocument", js.Bool(f.sameDocument))
+	if f.dest != nil {
+		_ = o.Set("destId", js.Str(f.dest.id))
+	}
+	if !f.navState.IsUndefined() {
+		_ = o.Set("state", c.adoptValue(f.navRealm, f.navState))
+		_ = o.Set("hasState", js.Bool(true))
+	}
+	hash := false
+	if f.sameDocument && !f.classic && sameDocumentURL(f.url, c.url) {
+		a, ah := fragmentOf(f.url, f.emptyFrag)
+		b, bh := fragmentOf(c.url, c.emptyFragment)
+		hash = a != b || ah != bh
+	}
+	_ = o.Set("hashChange", js.Bool(hash))
+	_ = o.Set("cancelable", js.Bool(f.cancelable))
+	_ = o.Set("canIntercept", js.Bool(f.canIntercept))
+	if f.source != nil {
+		_ = o.Set("source", c.wrap(f.source))
+	}
+	if f.hasForm {
+		list := make([]any, 0, len(f.formEntries))
+		for _, e := range f.formEntries {
+			var v any = e.value
+			if e.obj != nil {
+				v = e.obj
+			}
+			list = append(list, vm.NewArray(js.Str(e.name), toValue(vm, v)))
+		}
+		_ = o.Set("formData", toValue(vm, list).Object().Value())
+	}
+	if f.commit != nil {
+		commit := f.commit
+		_ = o.Set("commit", newFn(vm, "commit", func(*js.Call) (js.Value, error) { commit(); return js.Undefined, nil }))
+	}
+	v, err := fn(js.Undefined, o.Value())
+	if err != nil {
+		c.reportException(err)
+		return true
+	}
+	return v.Truthy()
+}
+
+// navEntriesChanged is "update the navigation API entries for a
+// same-document navigation": navigation.js resolves the committed promise
+// and fires currententrychange (and dispose at the dropped entries).
+func (c *Context) navEntriesChanged(typ string, from *historyEntry, disposed []*historyEntry) {
+	if c.navDisabled() || c.native == nil {
+		return
+	}
+	fn, ok := assertFunction(jsGet(c.native, "navEntriesChanged"))
+	if !ok {
+		return
+	}
+	ids := make([]any, 0, len(disposed))
+	for _, e := range disposed {
+		ids = append(ids, e.id)
+	}
+	var fromInfo js.Value = js.Null
+	if from != nil {
+		fromInfo = c.navEntryInfo(from)
+	}
+	if _, err := fn(js.Undefined, js.Str(typ), fromInfo, toValue(c.realm, ids).Object().Value()); err != nil {
+		c.reportException(err)
+	}
+}
+
+// navAbortOngoing aborts the ongoing navigate event, if any ("inform the
+// navigation API about aborting navigation").
+func (c *Context) navAbortOngoing() {
+	if c.navDisabled() || c.native == nil {
+		return
+	}
+	if fn, ok := assertFunction(jsGet(c.native, "navAbortOngoing")); ok {
+		if _, err := fn(js.Undefined); err != nil {
+			c.reportException(err)
+		}
+	}
+}
+
+func (c *Context) navEntryInfo(e *historyEntry) js.Value {
+	o := c.realm.NewObject()
+	_ = o.Set("id", js.Str(e.id))
+	_ = o.Set("key", js.Str(e.key))
+	_ = o.Set("url", js.Str(e.href()))
+	_ = o.Set("sameDocument", js.Bool(e.ctx == c))
+	return o.Value()
+}
+
+// ---------------------------------------------------------------------------
+// Navigations of c's navigable
+
+// beginNavigation runs the steps of HTML "navigate" that happen in the
+// navigable's active document c before anything is fetched: javascript:
+// URLs, fragment navigations and the navigate event. It reports whether the
+// cross-document load of req should go ahead. initiator is the document
+// that started it (nil: the incumbent realm's).
+func (c *Context) beginNavigation(req *navRequest, initiator *Context) bool {
+	u := req.url
+	if req.initiator == nil {
+		req.initiator = initiator
+	}
+	if u.Scheme == "javascript" {
+		c.queueJavascriptURL(req)
+		return false
+	}
+	if req.histEntry != nil || req.histIndex >= 0 || req.content != nil {
+		return true // traversal (fired its event already) or literal content
+	}
+	if !req.replace && !req.push && !req.reload && urlEqualForReplace(c, req) {
+		req.replace = true // history handling "auto"
+	}
+	if !req.reload && req.method != http.MethodPost && (u.Fragment != "" || req.emptyFragment) && sameDocumentURL(c.url, u) {
+		c.navigateFragment(req)
+		return false
+	}
+	src := req.initiator
+	if src == nil {
+		src = c.incumbent()
+	}
+	if req.browserUI || src.origin() != c.origin() || !isFetchScheme(u.Scheme) {
+		if req.replace && !c.isTopTraversable() {
+			c.histFor().nextReplace = true
+		}
+		return true
+	}
+	typ := "push"
+	switch {
+	case req.reload:
+		typ = "reload"
+	case req.replace:
+		typ = "replace"
+	}
+	replace := req.replace
+	navState, navRealm := req.navState, req.navRealm
+	f := navFire{typ: typ, url: u, emptyFrag: req.emptyFragment, navState: navState, navRealm: navRealm,
+		cancelable: true, canIntercept: canRewriteURL(c.url, u), source: req.source}
+	if req.method == http.MethodPost {
+		f.hasForm, f.formEntries = true, req.formEntries
+	}
+	f.commit = func() {
+		if typ == "reload" {
+			c.navEntriesChanged("reload", c.histFor().current(), nil)
+			return
+		}
+		c.urlAndHistoryUpdate(u, req.emptyFragment, nil, replace, navState, navRealm)
+	}
+	if !c.fireNavigate(f) {
+		return false
+	}
+	if req.replace && !c.isTopTraversable() {
+		c.histFor().nextReplace = true // the frame's next document replaces this entry
+	}
+	return true
+}
+
+// urlEqualForReplace: navigating to the document's own URL replaces its
+// entry, as does any navigation away from the initial about:blank document.
+func urlEqualForReplace(c *Context, req *navRequest) bool {
+	if c.fr != nil && c.fr.initialBlank {
+		return true
+	}
+	if cur := c.histFor().current(); cur != nil && cur.initial {
+		return true
+	}
+	return hrefOf(req.url, req.emptyFragment) == c.href()
+}
+
+// queueJavascriptURL is "navigate to a javascript: URL": the script runs
+// in c in a queued task; a string result replaces the document.
+func (c *Context) queueJavascriptURL(req *navRequest) {
+	src := req.initiator
+	if src == nil {
+		src = c.incumbent()
+	}
+	if src.origin() != c.origin() {
+		return
+	}
+	raw := strings.TrimPrefix(req.url.String(), req.url.Scheme+":")
+	code := percentDecode(raw)
+	c.addTimer(newFn(c.realm, "", func(*js.Call) (js.Value, error) {
+		if !c.fullyActive() {
+			return js.Undefined, nil
+		}
+		v, err := c.runScriptSource(code, "javascript:")
+		if err != nil || v.IsUndefined() {
+			return js.Undefined, nil
+		}
+		if s, ok := exportValue(v).(string); ok && c.isTopTraversable() && c.page.ctx == c {
+			u := *c.url
+			c.page.pendingNav = &navRequest{url: &u, content: &s, replace: true, histIndex: -1}
+		}
+		return js.Undefined, nil
+	}), 0, false, nil)
+}
+
+// percentDecode decodes %XX sequences, leaving invalid ones as they are.
+func percentDecode(s string) string {
+	if !strings.Contains(s, "%") {
+		return s
+	}
+	unhex := func(b byte) (byte, bool) {
+		switch {
+		case b >= '0' && b <= '9':
+			return b - '0', true
+		case b >= 'a' && b <= 'f':
+			return b - 'a' + 10, true
+		case b >= 'A' && b <= 'F':
+			return b - 'A' + 10, true
+		}
+		return 0, false
+	}
+	out := make([]byte, 0, len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '%' && i+2 < len(s) {
+			if hi, ok := unhex(s[i+1]); ok {
+				if lo, ok := unhex(s[i+2]); ok {
+					out = append(out, hi<<4|lo)
+					i += 2
+					continue
+				}
+			}
+		}
+		out = append(out, s[i])
+	}
+	return string(out)
+}
+
+// navigateFragment is HTML "navigate to a fragment".
+func (c *Context) navigateFragment(req *navRequest) {
+	h := c.histFor()
+	cur := h.current()
+	empty := req.emptyFragment || c.nextEmptyFragment
+	c.nextEmptyFragment = false
+	u := *req.url
+	replace := req.replace
+	navState, navRealm := req.navState, req.navRealm
+	if navState.IsUndefined() && cur != nil {
+		navState, navRealm = cur.navState, cur.navRealm
+	}
+	typ := "push"
+	if replace {
+		typ = "replace"
+	}
+	ok := c.fireNavigate(navFire{typ: typ, url: &u, emptyFrag: empty, sameDocument: true, navState: navState, navRealm: navRealm,
+		cancelable: true, canIntercept: true, source: req.source,
+		commit: func() { c.urlAndHistoryUpdate(&u, empty, nil, replace, navState, navRealm) }})
+	if !ok || !c.fullyActive() {
+		return
+	}
+	cur = h.current()
+	oldHref := c.href()
+	oldFrag, oldHas := fragmentOf(c.url, c.emptyFragment)
+	e := newHistoryEntry(&u, c)
+	e.emptyFrag = empty
+	e.navState, e.navRealm = navState, navRealm
+	var disposed []*historyEntry
+	if replace || (cur != nil && cur.initial) {
+		if old := h.replace(e); old != nil {
+			disposed = append(disposed, old)
+		}
+	} else {
+		disposed = h.push(e)
+	}
+	c.url = e.url
+	c.emptyFragment = empty
+	c.historyState = js.Null
+	if c == c.page.ctx {
+		c.page.emit(NavigatedEvent{URL: c.href(), LoaderID: c.loaderID, Context: c, SameDocument: true})
+	}
+	c.updateTarget()
+	c.navEntriesChanged(typ, cur, disposed)
+	newFrag, newHas := fragmentOf(c.url, empty)
+	c.fireHistoryEvents(js.Null, oldHref, c.href(), oldFrag != newFrag || oldHas != newHas)
+}
+
+// updateTarget makes the element the URL's fragment names the document's
+// target element (:target).
+func (c *Context) updateTarget() {
+	c.target = nil
+	if id := c.url.Fragment; id != "" {
+		if t := findFirst(c.doc, func(n *html.Node) bool { return attr(n, "id") == id || (isTag(n, "a") && attr(n, "name") == id) }); t != nil {
+			c.target = t
+		}
+	}
+}
+
+// urlAndHistoryUpdate is the HTML "URL and history update steps"
+// (pushState/replaceState and intercepted navigations). hasState: state is
+// the new classic history state (nil: null); otherwise the entry keeps the
+// current one.
+func (c *Context) urlAndHistoryUpdate(u *url.URL, emptyFrag bool, state *js.Value, replace bool, navState js.Value, navRealm *Context) {
+	h := c.histFor()
+	cur := h.current()
+	e := newHistoryEntry(u, c)
+	e.emptyFrag = emptyFrag
+	e.navState, e.navRealm = navState, navRealm
+	if state != nil {
+		if !(*state).IsNull() && !(*state).IsUndefined() {
+			e.state, e.stateRealm = *state, c
+		}
+	} else if cur != nil {
+		e.state, e.stateRealm = cur.state, cur.stateRealm
+	}
+	typ := "push"
+	var disposed []*historyEntry
+	if replace || (cur != nil && cur.initial) || (c.fr != nil && c.fr.initialBlank) {
+		typ = "replace"
+		if old := h.replace(e); old != nil {
+			disposed = append(disposed, old)
+		}
+	} else {
+		disposed = h.push(e)
+	}
+	if state != nil {
+		c.historyState = c.restoreClassicState(e)
+	}
+	c.url = e.url
+	c.emptyFragment = emptyFrag
+	if c == c.page.ctx {
+		c.page.emit(NavigatedEvent{URL: c.href(), LoaderID: c.loaderID, Context: c, SameDocument: true})
+	}
+	c.navEntriesChanged(typ, cur, disposed)
+}
+
+// historyGo is History.go(delta) (and back/forward) called in document c.
+func (c *Context) historyGo(delta int) {
+	if delta == 0 {
+		u := *c.url
+		c.requestNavigation(&navRequest{url: &u, method: http.MethodGet, reload: true, replace: true, histIndex: -1})
+		return
+	}
+	h := c.histFor()
+	i := h.idx + delta
+	if i < 0 || i >= len(h.entries) {
+		return
+	}
+	c.traverseTo(h, h.entries[i], false)
+}
+
+// traverseTo moves c's navigable to entry e of its session history h
+// (HTML "traverse the history by a delta"/"apply the history step"; done
+// synchronously). browserUI: the traversal comes from the user agent.
+func (c *Context) traverseTo(h *sessionHistory, e *historyEntry, browserUI bool) {
+	if !c.fullyActive() {
+		return
+	}
+	sameDoc := e.ctx == c
+	ok := c.fireNavigate(navFire{typ: "traverse", url: e.url, emptyFrag: e.emptyFrag, sameDocument: sameDoc, dest: e,
+		navState: e.navState, navRealm: e.navRealm,
+		cancelable: sameDoc && c.isTopTraversable() && !browserUI, canIntercept: sameDoc && canRewriteURL(c.url, e.url)})
+	if !ok || !c.fullyActive() {
+		return
+	}
+	i := h.indexOf(e)
+	if i < 0 || i == h.idx {
+		return
+	}
+	if sameDoc {
+		c.applyTraversal(h, i)
+		return
+	}
+	req := &navRequest{url: e.url, method: http.MethodGet, histEntry: e, histIndex: i, browserUI: true}
+	if c.isTopTraversable() {
+		c.page.pendingNav = req
+		return
+	}
+	if f := c.bctx(); f != nil {
+		h.pending = e
+		f.navigate(req, c)
+	}
+}
+
+// applyTraversal makes entry i, an entry of c's own document, current
+// ("update document for history step application").
+func (c *Context) applyTraversal(h *sessionHistory, i int) {
+	from := h.current()
+	e := h.entries[i]
+	oldHref := c.href()
+	oldFrag, oldHas := fragmentOf(c.url, c.emptyFragment)
+	h.idx = i
+	nu := *e.url
+	c.url = &nu
+	c.emptyFragment = e.emptyFrag
+	c.historyState = c.restoreClassicState(e)
+	if c == c.page.ctx {
+		c.page.emit(NavigatedEvent{URL: c.href(), LoaderID: c.loaderID, Context: c, SameDocument: true})
+	}
+	c.updateTarget()
+	c.navEntriesChanged("traverse", from, nil)
+	newFrag, newHas := fragmentOf(c.url, c.emptyFragment)
+	c.fireHistoryEvents(c.historyState, oldHref, c.href(), oldFrag != newFrag || oldHas != newHas)
+}
+
+// pushOrReplaceState is history.pushState/replaceState ("shared history
+// push/replace state steps").
+func (c *Context) pushOrReplaceState(call *js.Call, replace bool) {
+	method := "pushState"
+	if replace {
+		method = "replaceState"
+	}
+	if !c.fullyActive() {
+		c.throwDOM("SecurityError", "Failed to execute '"+method+"' on 'History': May not use a History object associated with a Document that is not fully active")
+	}
+	state := call.Arg(0)
+	if c.helpers.structuredClone != nil {
+		v, err := c.helpers.structuredClone(js.Undefined, state)
+		if err != nil {
+			throwErr(err)
+		}
+		state = v
+	}
+	nu := *c.url
+	emptyFrag := c.emptyFragment
+	if raw := call.Arg(2); !isNullish(raw) {
+		s := toStr(raw)
+		u, err := c.resolve(s)
+		if err != nil {
+			c.throwDOM("SecurityError", "Failed to execute '"+method+"' on 'History': A history state object with URL '"+s+"' cannot be created in a document with origin '"+c.origin()+"'.")
+		}
+		if !canRewriteURL(c.url, u) {
+			c.throwDOM("SecurityError", "Failed to execute '"+method+"' on 'History': A history state object with URL '"+u.String()+"' cannot be created in a document with origin '"+c.origin()+"' and URL '"+c.href()+"'.")
+		}
+		nu = *u
+		emptyFrag = u.Fragment == "" && strings.HasSuffix(strings.TrimSpace(s), "#")
+	}
+	typ := "push"
+	if replace {
+		typ = "replace"
+	}
+	commit := func() { c.urlAndHistoryUpdate(&nu, emptyFrag, &state, replace, js.Undefined, nil) }
+	if !c.fireNavigate(navFire{typ: typ, url: &nu, emptyFrag: emptyFrag, sameDocument: true, classic: true,
+		cancelable: true, canIntercept: true, commit: commit}) {
+		return
+	}
+	if c.fullyActive() {
+		commit()
+	}
+}
+
+// stoppableLoad returns the context of a fetch of c's (a script) that
+// window.stop() cancels; untrack (called on the event loop) forgets it.
+func (c *Context) stoppableLoad() (context.Context, func()) {
+	p := c.page
+	ctx, cancel := context.WithCancel(context.Background())
+	if p.loads == nil {
+		p.loads = map[*Context]map[int]context.CancelFunc{}
+	}
+	m := p.loads[c]
+	if m == nil {
+		for k := range p.loads {
+			if k.disposed {
+				delete(p.loads, k)
+			}
+		}
+		m = map[int]context.CancelFunc{}
+		p.loads[c] = m
+	}
+	p.loadSeq++
+	id := p.loadSeq
+	m[id] = cancel
+	return ctx, func() {
+		delete(m, id)
+		cancel()
+	}
+}
+
+// stopLoading is window.stop() ("stop loading" the navigable): a pending
+// navigation is dropped (and its navigate event aborted), and the
+// document's requests in flight end as aborted.
+func (c *Context) stopLoading() {
+	if !c.fullyActive() {
+		return
+	}
+	p := c.page
+	if c.isTopTraversable() && p.ctx == c && p.pendingNav != nil {
+		p.pendingNav = nil
+		c.navAbortOngoing()
+	}
+	if loads := p.loads[c]; len(loads) > 0 {
+		ids := make([]int, 0, len(loads))
+		for id := range loads {
+			ids = append(ids, id)
+		}
+		sort.Ints(ids)
+		for _, id := range ids {
+			if cancel := loads[id]; cancel != nil {
+				delete(loads, id)
+				cancel()
+			}
+		}
+	}
+	if c.native != nil {
+		if fn, ok := assertFunction(jsGet(c.native, "stopRequests")); ok { // netreq.go
+			if _, err := fn(js.Undefined); err != nil {
+				throwErr(err)
+			}
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Natives for navigation.js
+
+func (c *Context) installNavigationNatives(n *js.Object) {
+	if c.worker != nil {
+		return
+	}
+	vm := c.realm
+	find := func(id string) *historyEntry {
+		if c.disposed {
+			return nil
+		}
+		return c.histFor().byID(id)
+	}
+	_ = n.Set("navEntries", newFn(vm, "navEntries", func(*js.Call) (js.Value, error) {
+		list, _ := c.navEntries()
+		out := make([]any, len(list))
+		for i, e := range list {
+			out[i] = c.navEntryInfo(e)
+		}
+		return toValue(vm, out).Object().Value(), nil
+	}))
+	_ = n.Set("navEntry", newFn(vm, "navEntry", func(call *js.Call) (js.Value, error) {
+		if e := find(call.String(0)); e != nil {
+			return c.navEntryInfo(e), nil
+		}
+		return js.Null, nil
+	}))
+	_ = n.Set("navIndexOf", newFn(vm, "navIndexOf", func(call *js.Call) (js.Value, error) {
+		id := call.String(0)
+		list, _ := c.navEntries()
+		for i, e := range list {
+			if e.id == id {
+				return js.Int(int64(i)), nil
+			}
+		}
+		return js.Int(-1), nil
+	}))
+	_ = n.Set("navCurrentId", newFn(vm, "navCurrentId", func(*js.Call) (js.Value, error) {
+		if e := c.navCurrent(); e != nil {
+			return js.Str(e.id), nil
+		}
+		return js.Null, nil
+	}))
+	// navCanGo(delta): canGoBack (-1) and canGoForward (1).
+	_ = n.Set("navCanGo", newFn(vm, "navCanGo", func(call *js.Call) (js.Value, error) {
+		e := c.navCurrent()
+		if e == nil {
+			return js.Bool(false), nil
+		}
+		h := c.histFor()
+		i := h.idx + int(toInt(call.Arg(0)))
+		return js.Bool(i >= 0 && i < len(h.entries) && h.entries[i].origin() == c.origin()), nil
+	}))
+	_ = n.Set("navGetState", newFn(vm, "navGetState", func(call *js.Call) (js.Value, error) {
+		e := find(call.String(0))
+		if e == nil || e.navState.IsUndefined() {
+			return js.Undefined, nil
+		}
+		return c.adoptValue(e.navRealm, e.navState), nil
+	}))
+	_ = n.Set("navSetState", newFn(vm, "navSetState", func(call *js.Call) (js.Value, error) {
+		if e := find(call.String(0)); e != nil {
+			e.navState, e.navRealm = call.Arg(1), c
+		}
+		return js.Undefined, nil
+	}))
+	_ = n.Set("navActive", newFn(vm, "navActive", func(*js.Call) (js.Value, error) { return js.Bool(c.fullyActive()), nil }))
+	_ = n.Set("navLoadType", newFn(vm, "navLoadType", func(*js.Call) (js.Value, error) {
+		if c.page.ctx == c && c.page.loadType != "" {
+			return js.Str(c.page.loadType), nil
+		}
+		return js.Str("push"), nil
+	}))
+	// navNavigate(url, history, state, hasState): navigation.navigate().
+	_ = n.Set("navNavigate", newFn(vm, "navNavigate", func(call *js.Call) (js.Value, error) {
+		raw := call.String(0)
+		u, err := c.resolve(raw)
+		if err != nil {
+			return js.Undefined, js.DOMException("SyntaxError", "Failed to execute 'navigate' on 'Navigation': Invalid URL '"+raw+"'.")
+		}
+		mode := call.String(1)
+		req := &navRequest{url: u, method: http.MethodGet, referrer: c.url.String(), histIndex: -1,
+			replace: mode == "replace", push: mode == "push", initiator: c,
+			emptyFragment: u.Fragment == "" && strings.HasSuffix(raw, "#")}
+		if call.Bool(3) {
+			req.navState, req.navRealm = call.Arg(2), c
+		}
+		c.requestNavigation(req)
+		return js.Undefined, nil
+	}))
+	// navReload(state, hasState): navigation.reload().
+	_ = n.Set("navReload", newFn(vm, "navReload", func(call *js.Call) (js.Value, error) {
+		u := *c.url
+		req := &navRequest{url: &u, method: http.MethodGet, histIndex: -1, reload: true, replace: true, initiator: c,
+			emptyFragment: c.emptyFragment}
+		if call.Bool(1) {
+			req.navState, req.navRealm = call.Arg(0), c
+		} else if cur := c.histFor().current(); cur != nil && !cur.navState.IsUndefined() {
+			req.navState, req.navRealm = cur.navState, cur.navRealm
+		}
+		c.requestNavigation(req)
+		return js.Undefined, nil
+	}))
+	// navTraverseTo(key): navigation.traverseTo() once the key is known to
+	// be another entry of the list.
+	_ = n.Set("navTraverseTo", newFn(vm, "navTraverseTo", func(call *js.Call) (js.Value, error) {
+		key := call.String(0)
+		list, _ := c.navEntries()
+		for _, e := range list {
+			if e.key == key {
+				c.traverseTo(c.histFor(), e, false)
+				return js.Bool(true), nil
+			}
+		}
+		return js.Bool(false), nil
+	}))
+	// navCancelEvent(event) sets an event's canceled flag ("abort the
+	// ongoing navigation" while it is dispatched).
+	_ = n.Set("navCancelEvent", newFn(vm, "navCancelEvent", func(call *js.Call) (js.Value, error) {
+		if o, ok := asObj(call.Arg(0)); ok {
+			if es := c.events[o]; es != nil {
+				es.defaultPrevented = true
+			}
+		}
+		return js.Undefined, nil
+	}))
+}
