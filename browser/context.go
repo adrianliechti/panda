@@ -350,6 +350,10 @@ func (c *Context) install() {
 	c.rt = c.page.jsRuntime()
 	c.realm = c.rt.NewRealm()
 	c.realm.SetData(c)
+	if c.page.globals == nil {
+		c.page.globals = map[*js.Object]*Context{}
+	}
+	c.page.globals[c.realm.Global()] = c
 	c.window = c.realm.Global()
 
 	c.installEventClasses()
@@ -428,6 +432,10 @@ func (c *Context) defineExoticClass(name string, parent *class, construct ctorFu
 	c.realm.Install(cls)
 	cl := &class{name: name, js: cls, ctor: c.realm.Constructor(cls), proto: c.realm.Prototype(cls), parent: parent, c: c}
 	c.classes[name] = cl
+	if c.page.classOwner == nil {
+		c.page.classOwner = map[*js.Class]*Context{}
+	}
+	c.page.classOwner[cls] = c
 	if name == "Node" {
 		c.nodeCls = cls
 	}
@@ -464,6 +472,11 @@ const (
 func (c *Context) boundary(v *js.Value, err *error, call *js.Call, name string, kind memberKind, self **js.Object) {
 	r := recover()
 	if r == nil {
+		if kind != memberSet && *err == nil {
+			if o := v.Object(); o != nil {
+				*v = c.callerWindow(call, o, *v)
+			}
+		}
 		return
 	}
 	switch t := r.(type) {
@@ -500,6 +513,10 @@ func (cl *class) method(name string, fn js.Func) *class {
 	var self *js.Object
 	wrapped := func(call *js.Call) (v js.Value, err error) {
 		defer c.boundary(&v, &err, call, name, memberMethod, &self)
+		c.unwrapProxyThis(call)
+		if fo := c.foreignOwner(call); fo != nil {
+			return c.forwardMember(fo, call, name, memberMethod, self)
+		}
 		c.ce.stack = append(c.ce.stack, nil)
 		defer c.cePop()
 		return fn(call)
@@ -585,12 +602,20 @@ func (cl *class) accessor(name string, get getterFunc, set setterFunc) *class {
 	if get != nil {
 		g = func(call *js.Call) (v js.Value, err error) {
 			defer c.boundary(&v, &err, call, name, memberGet, &none)
+			c.unwrapProxyThis(call)
+			if fo := c.foreignOwner(call); fo != nil {
+				return c.forwardMember(fo, call, name, memberGet, nil)
+			}
 			return get(call.This())
 		}
 	}
 	if set != nil {
 		s = func(call *js.Call) (v js.Value, err error) {
 			defer c.boundary(&v, &err, call, name, memberSet, &none)
+			c.unwrapProxyThis(call)
+			if fo := c.foreignOwner(call); fo != nil {
+				return c.forwardMember(fo, call, name, memberSet, nil)
+			}
 			c.ce.stack = append(c.ce.stack, nil)
 			defer c.cePop()
 			return js.Undefined, set(call.This(), call.Arg(0))

@@ -89,10 +89,85 @@ func (c *Context) setWrapper(n *html.Node, o *js.Object) {
 	c.wrapped = append(c.wrapped, n)
 }
 
-// unmapWrappers forgets the wrappers this realm created.
+// unmapWrappers forgets the node wrappers and window objects of this realm.
 func (c *Context) unmapWrappers() {
 	for _, n := range c.wrapped {
 		delete(c.wrappers, n)
 	}
 	c.wrapped = nil
+	if c.window != nil {
+		delete(c.page.globals, c.window)
+	}
+	if c.fr != nil {
+		for o := range c.fr.winFrames {
+			delete(c.page.proxyFrames, o)
+		}
+	}
+	for _, cl := range c.classes {
+		delete(c.page.classOwner, cl.js)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Windows across realms
+
+// windowObjFrame returns the browsing context whose WindowProxy (of any
+// realm) or current Window (a realm's global object) is o, or nil.
+func (p *Page) windowObjFrame(o *js.Object) *frame {
+	if f := p.proxyFrames[o]; f != nil {
+		return f
+	}
+	if c := p.globals[o]; c != nil && c.fr != nil && c.fr.frame != nil && c.fr.frame.ctx == c {
+		return c.fr.frame
+	}
+	return nil
+}
+
+// callerWindow maps a Window value returned by a member of this realm to
+// what the calling code's realm sees: its own global, or its WindowProxy
+// for that browsing context (one object per realm and browsing context).
+func (c *Context) callerWindow(call *js.Call, o *js.Object, v js.Value) js.Value {
+	f := c.page.windowObjFrame(o)
+	if f == nil {
+		return v
+	}
+	cc := ctxOf(call.CallerRealm())
+	if cc == nil || cc.disposed {
+		cc = c
+	}
+	return cc.windowFor(f)
+}
+
+// unwrapProxyThis replaces a WindowProxy receiver by the Window it stands
+// for (WebIDL: "if O is a WindowProxy, set O to its [[Window]]").
+func (c *Context) unwrapProxyThis(call *js.Call) {
+	o := call.This().Object()
+	if o == nil {
+		return
+	}
+	if f := c.page.proxyFrames[o]; f != nil && f.ctx != nil && f.ctx.window != nil {
+		call.SetThis(f.ctx.window.Value())
+	}
+}
+
+// foreignOwner returns the receiver of a member call when it is a platform
+// object (or the global object) of another live realm of the page: its
+// state lives in that realm, so the member of that realm must run
+// (forwardMember).
+func (c *Context) foreignOwner(call *js.Call) *js.Object {
+	o := call.This().Object()
+	if o == nil {
+		return nil
+	}
+	p := c.page
+	var d *Context
+	if cls := o.Class(); cls != nil {
+		d = p.classOwner[cls]
+	} else {
+		d = p.globals[o]
+	}
+	if d == nil || d == c || d.disposed || d.realm == nil {
+		return nil
+	}
+	return o
 }

@@ -733,6 +733,10 @@ func (c *Context) windowFor(f *frame) js.Value {
 	p := c.newWindowProxy(&windowProxy{c: c, f: f})
 	r.winProxies[f] = p
 	r.winFrames[p] = f
+	if c.page.proxyFrames == nil {
+		c.page.proxyFrames = map[*js.Object]*frame{}
+	}
+	c.page.proxyFrames[p] = f
 	return p.Value()
 }
 
@@ -1250,8 +1254,10 @@ func (c *Context) dispatchForeignEvent(target, ev *js.Object) (js.Value, bool) {
 func (c *Context) enterListener(fn js.Value, ev *js.Object) func() {
 	realm := c
 	var cur js.Value = ev.Value()
-	if src, t := c.foreignTarget(fn); t != nil {
-		realm, cur = src, src.importValue(c, ev.Value())
+	if fo := fn.Object(); fo != nil {
+		if d := ctxOf(fo.Realm()); d != nil && d != c && !d.disposed && d.fr != nil {
+			realm = d
+		}
 	}
 	r := realm.fx()
 	prev := r.currentEvent

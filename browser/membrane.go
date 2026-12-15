@@ -110,7 +110,7 @@ func (c *Context) importValue(src *Context, v js.Value) js.Value {
 	if o == nil {
 		return v
 	}
-	if f := c.page.windowFrame(o); f != nil {
+	if f := c.page.windowObjFrame(o); f != nil {
 		return c.windowFor(f)
 	}
 	return v
@@ -157,14 +157,74 @@ func (c *Context) foreignTarget(v js.Value) (*Context, *js.Object) {
 	return nil, nil
 }
 
-// forwardThis, forwardGet and forwardSet handled natives invoked on
-// another realm's proxy in the goja era; a shared runtime has no such
-// proxies (see class.boundary), so they never forward.
-func (c *Context) forwardThis(call *js.Call, name string) (js.Value, bool) {
-	return js.Undefined, false
+// ownerOf returns the realm owning o when this is known cheaply: a global
+// object, a WindowProxy (the realm of the Window it stands for), an event
+// or a Location object; else nil.
+func (p *Page) ownerOf(o *js.Object) *Context {
+	if d := p.globals[o]; d != nil {
+		return d
+	}
+	if f := p.proxyFrames[o]; f != nil {
+		return f.ctx
+	}
+	for _, d := range append([]*Context{p.ctx}, p.frameContexts()...) {
+		if d != nil && (d.events[o] != nil || d.location == o) {
+			return d
+		}
+	}
+	return nil
 }
-func (c *Context) forwardGet(this js.Value, name string) (js.Value, bool) { return js.Undefined, false }
-func (c *Context) forwardSet(this js.Value, name string, v js.Value) bool { return false }
+
+// foreignReceiver returns the object of another realm that a member of
+// this realm was invoked on, unwrapping WindowProxy objects, or nil.
+func (c *Context) foreignReceiver(this js.Value) *js.Object {
+	o := this.Object()
+	if o == nil {
+		return nil
+	}
+	d := c.page.ownerOf(o)
+	if d == nil || d == c || d.disposed || d.window == nil {
+		return nil
+	}
+	if c.page.proxyFrames[o] != nil {
+		return d.window
+	}
+	return o
+}
+
+// forwardGet, forwardSet and forwardThis run a member invoked on another
+// realm's object (its window, event or Location: objects whose state lives
+// in their own realm) as that realm's member of the same name.
+func (c *Context) forwardGet(this js.Value, name string) (js.Value, bool) {
+	o := c.foreignReceiver(this)
+	if o == nil {
+		return js.Undefined, false
+	}
+	return must(o.Get(name)), true
+}
+
+func (c *Context) forwardSet(this js.Value, name string, v js.Value) bool {
+	o := c.foreignReceiver(this)
+	if o == nil {
+		return false
+	}
+	if err := o.Set(name, v); err != nil {
+		throwErr(err)
+	}
+	return true
+}
+
+func (c *Context) forwardThis(call *js.Call, name string) (js.Value, bool) {
+	o := c.foreignReceiver(call.This())
+	if o == nil {
+		return js.Undefined, false
+	}
+	f, ok := assertFunction(must(o.Get(name)))
+	if !ok {
+		throwErr(js.TypeError("Illegal invocation"))
+	}
+	return must(f(o.Value(), call.Args()...)), true
+}
 
 // hasProperty implements `key in o`.
 func (c *Context) hasProperty(o *js.Object, key string) bool {
