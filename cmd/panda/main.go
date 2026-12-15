@@ -30,6 +30,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/pprof"
 	"strconv"
 	"strings"
 	"syscall"
@@ -64,10 +65,10 @@ flags:
 `
 
 type options struct {
-	selector, waitFor, userAgent, viewport, logLevel string
-	links, images, verbose                           bool
-	wait, timeout                                    time.Duration
-	max                                              int
+	selector, waitFor, userAgent, viewport, logLevel, cpuProfile string
+	links, images, verbose                                       bool
+	wait, timeout                                                time.Duration
+	max                                                          int
 }
 
 func main() {
@@ -107,6 +108,16 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if o.cpuProfile != "" {
+		f, err := os.Create(o.cpuProfile)
+		if err != nil {
+			fatalf("%v", err)
+		}
+		if err := pprof.StartCPUProfile(f); err != nil {
+			fatalf("%v", err)
+		}
+		defer pprof.StopCPUProfile()
+	}
 	out, err := run(ctx, cmd, pos, o)
 	if errors.Is(err, context.Canceled) {
 		fatalf("interrupted")
@@ -134,6 +145,7 @@ func newFlags(o *options) *flag.FlagSet {
 	fs.StringVar(&o.viewport, "viewport", "1440x900", "viewport size WxH")
 	fs.BoolVar(&o.verbose, "v", false, "print what happened (navigation, dialogs, page errors) to stderr")
 	fs.StringVar(&o.logLevel, "log", "error", "browser log level (stderr): debug, info, warn, error")
+	fs.StringVar(&o.cpuProfile, "cpuprofile", "", "write a CPU profile to this file (go tool pprof)")
 	return fs
 }
 
@@ -292,5 +304,6 @@ func parseSize(s string) (int, int, error) {
 
 func fatalf(format string, args ...any) {
 	fmt.Fprintln(os.Stderr, "panda: "+fmt.Sprintf(format, args...))
+	pprof.StopCPUProfile()
 	os.Exit(1)
 }
