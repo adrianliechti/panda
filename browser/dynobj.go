@@ -104,10 +104,10 @@ func dynClass(k dynKind) *js.Class {
 		x.SetNamed = func(o *js.Object, name string, v js.Value) (err error) {
 			defer catchThrow(&err)
 			d := dynOf(o)
-			// goja.DynamicObject semantics: a name the object does not have
-			// that the prototype chain has (cssText, setProperty...) is set
-			// through the prototype chain.
-			if !d.Has(name) && dynProtoHas(o, name) {
+			// goja.DynamicObject semantics: a name the prototype chain has
+			// (cssText, cssFloat, setProperty...) is set through the
+			// prototype chain.
+			if dynProtoHas(o, name) {
 				return dynOrdinarySet(o, name, v)
 			}
 			if !d.Set(name, v) {
