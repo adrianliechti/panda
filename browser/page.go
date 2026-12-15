@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/net/html"
 	"panda/js"
 )
 
@@ -47,8 +48,9 @@ type Page struct {
 	histIdx        int
 	sessionStorage map[string]*storageArea
 	timer          *time.Timer
-	rt             *js.Runtime // JavaScript agent shared by the page's realms (jsruntime.go)
-	jsDepth        int         // nesting of Context.guard across the page's realms
+	rt             *js.Runtime               // JavaScript agent shared by the page's realms (jsruntime.go)
+	jsDepth        int                       // nesting of Context.guard across the page's realms
+	wrappers       map[*html.Node]*js.Object // node wrappers of every realm (jsruntime.go)
 
 	viewportW, viewportH int
 	dialogMu             sync.Mutex
@@ -113,8 +115,8 @@ func (b *Browser) NewPageInContext(browserContextID string) *Page {
 	empty := ""
 	done := make(chan struct{})
 	p.post(func() {
+		defer close(done)
 		p.navigate(&navRequest{url: blank, content: &empty, histIndex: -1})
-		close(done)
 	})
 	<-done
 	return p
@@ -758,6 +760,7 @@ func (p *Page) runTask(fn func()) {
 			stack := string(debug.Stack())
 			p.b.log.Error("panda: panic in page task", "page", p.ID, "panic", r, "stack", stack)
 			c := p.ctx
+			p.jsDepth = 0
 			if c != nil {
 				c.depth = 0
 				if c.realm != nil {

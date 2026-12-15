@@ -298,10 +298,6 @@ func (c *Context) installWindow() {
 		return js.Undefined, nil
 	}))
 
-	_ = defineData(w, "__panda_import", newFn(vm, "", func(call *js.Call) (js.Value, error) {
-		return c.moduleImport(call.String(0), c.baseURL()), nil
-	}), false, false, false)
-
 	c.installConsole()
 	c.installPerformance()
 	c.installFrameWindow()

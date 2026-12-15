@@ -31,6 +31,8 @@ func (p *Page) jsRuntime() *js.Runtime {
 			c.reportException(err)
 		}
 	})
+	rt.SetModuleFetcher(p.fetchModule)
+	rt.SetImportMeta(p.importMetaHook)
 	p.rt = rt
 	return rt
 }
@@ -62,12 +64,35 @@ func (p *Page) currentContext() *Context {
 	return p.ctx
 }
 
-// nodeOfObj returns the node behind a wrapper of this realm (a brand check
-// on the host slot), or nil.
+// nodeOfObj returns the node behind a node wrapper of any realm of the
+// page (the Node brand check: only node wrappers hold a node in their host
+// slot), or nil.
 func (c *Context) nodeOfObj(o *js.Object) *html.Node {
-	if o == nil || c.nodeCls == nil {
+	if o == nil {
 		return nil
 	}
-	n, _ := js.HostOf[*html.Node](o.Value(), c.nodeCls)
+	n, _ := o.Host().(*html.Node)
 	return n
+}
+
+// nodeWrappers returns the page's node -> wrapper map.
+func (p *Page) nodeWrappers() map[*html.Node]*js.Object {
+	if p.wrappers == nil {
+		p.wrappers = map[*html.Node]*js.Object{}
+	}
+	return p.wrappers
+}
+
+// setWrapper records o, created by this realm, as n's wrapper.
+func (c *Context) setWrapper(n *html.Node, o *js.Object) {
+	c.wrappers[n] = o
+	c.wrapped = append(c.wrapped, n)
+}
+
+// unmapWrappers forgets the wrappers this realm created.
+func (c *Context) unmapWrappers() {
+	for _, n := range c.wrapped {
+		delete(c.wrappers, n)
+	}
+	c.wrapped = nil
 }

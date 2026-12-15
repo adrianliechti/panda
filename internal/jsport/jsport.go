@@ -425,8 +425,13 @@ func ToValue(re *js.Realm, x any) js.Value {
 	case error:
 		return re.NewError(js.KindError, v.Error()).Value()
 	}
-	panic(fmt.Sprintf("ToValue: unsupported Go type %T", x))
+	// Any other Go value becomes an opaque object that exports it (goja's
+	// ToValue wrapped Go values the same way).
+	return re.NewInstance(goValueClass, x).Value()
 }
+
+// goValueClass is the class of the opaque objects wrapping Go values.
+var goValueClass = js.NewClass(js.ClassSpec{Name: "Object", NoToStringTag: true})
 
 func SortedKeys[V any](m map[string]V) []string {
 	keys := make([]string, 0, len(m))
@@ -467,6 +472,9 @@ func ExportValue(v js.Value) any {
 		o := v.Object()
 		if o.IsCallable() || o.IsPromise() {
 			return o
+		}
+		if o.Class() == goValueClass {
+			return o.Host()
 		}
 		if o.IsArray() {
 			els := Must(o.Elements())

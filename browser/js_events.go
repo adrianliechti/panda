@@ -1583,33 +1583,6 @@ func (c *Context) rejectionHandled(p *js.Object) {
 // called without new (goja's native constructors can't tell a call from a
 // construct: both get a nil NewTarget).
 func (c *Context) requireNew(cl *class) {
-	if c.evr.requireNew == nil {
-		f, err := c.realm.RunScript("", `(function (native, name, parent) {
-  'use strict';
-  const f = ({ [name]: function () {
-    if (new.target === undefined) throw new TypeError("Failed to construct '" + name + "': Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
-    return Reflect.construct(native, arguments, new.target);
-  } })[name];
-  Object.defineProperty(f, 'length', { value: native.length, configurable: true });
-  f.prototype = native.prototype;
-  Object.defineProperty(f, 'prototype', { writable: false });
-  Object.defineProperty(native.prototype, 'constructor', { value: f, writable: true, configurable: true, enumerable: false });
-  if (parent) Object.setPrototypeOf(f, parent);
-  return f;
-})`)
-		if err != nil {
-			throwErr(err)
-		}
-		c.evr.requireNew, _ = assertFunction(f)
-	}
-	var parent js.Value = js.Null
-	if cl.parent != nil {
-		parent = cl.parent.ctor.Value()
-	}
-	v, err := c.evr.requireNew(js.Undefined, cl.ctor.Value(), js.Str(cl.name), parent)
-	if err != nil {
-		throwErr(err)
-	}
-	cl.ctor = v.Object()
-	_ = defineData(c.window, cl.name, cl.ctor.Value(), true, true, false)
+	// Host class constructors throw when called without new (defineClass's
+	// ClassSpec.Call); nothing to wrap.
 }

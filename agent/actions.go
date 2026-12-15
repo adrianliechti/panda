@@ -461,7 +461,7 @@ func (s *Session) Eval(ctx context.Context, src string, timeout time.Duration) (
 			evalErr = err
 			return nil
 		}
-		if pr, ok := exportValue(v).(*js.Object); ok {
+		if pr := v.Object(); pr != nil && pr.IsPromise() {
 			p = pr
 			return nil
 		}

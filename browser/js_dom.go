@@ -22,7 +22,7 @@ func (c *Context) wrap(n *html.Node) js.Value {
 		return o.Value()
 	}
 	o := c.classFor(n).instance()
-	c.wrappers[n] = o
+	c.setWrapper(n, o)
 	o.SetHost(n)
 	if n.Type == html.ElementNode && n.Namespace == "" && (n.Data == "form" || n.Data == "select") {
 		c.formWrapped(o) // named and indexed properties (html_forms.go)
@@ -444,16 +444,17 @@ func (c *Context) installDOMClasses() {
 
 	// Collections
 	nl := c.defineClass("NodeList", nil, nil)
-	nl.method("item", func(call *js.Call) (js.Value, error) {
+	listItem := func(call *js.Call) (js.Value, error) {
 		items := c.listItems(call.This())
 		i := int(toInt(call.Arg(0)))
 		if i < 0 || i >= len(items) {
 			return js.Null, nil
 		}
 		return c.wrap(items[i]), nil
-	})
+	}
+	nl.method("item", listItem)
 	hc := c.defineClass("HTMLCollection", nil, nil)
-	hc.method("item", exportValue(jsGet(nl.proto, "item")).(func(*js.Call) (js.Value, error)))
+	hc.method("item", listItem)
 	hc.method("namedItem", func(call *js.Call) (js.Value, error) {
 		name := call.String(0)
 		for _, n := range c.listItems(call.This()) {
@@ -661,7 +662,7 @@ func (c *Context) installDOMClasses() {
 			s = toStr(call.Args()[0])
 		}
 		n := newText(s)
-		c.wrappers[n] = this
+		c.setWrapper(n, this)
 		this.SetHost(n)
 		return nil, nil
 	})
@@ -672,7 +673,7 @@ func (c *Context) installDOMClasses() {
 			s = toStr(call.Args()[0])
 		}
 		n := &html.Node{Type: html.CommentNode, Data: s}
-		c.wrappers[n] = this
+		c.setWrapper(n, this)
 		this.SetHost(n)
 		return nil, nil
 	})
@@ -684,7 +685,7 @@ func (c *Context) installDOMClasses() {
 		d := &html.Node{Type: html.DocumentNode}
 		c.plainDocs[d] = true
 		c.xmlDocs[d] = true // an XML document, but not an XMLDocument
-		c.wrappers[d] = this
+		c.setWrapper(d, this)
 		this.SetHost(d)
 		return nil, nil
 	})
@@ -693,7 +694,7 @@ func (c *Context) installDOMClasses() {
 	c.defineClass("XMLDocument", document, nil)
 	frag := c.defineClass("DocumentFragment", node, func(call *js.Call, this *js.Object) (*js.Object, error) {
 		f := c.newFragment()
-		c.wrappers[f] = this
+		c.setWrapper(f, this)
 		this.SetHost(f)
 		return nil, nil
 	})

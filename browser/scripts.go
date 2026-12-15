@@ -11,80 +11,35 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/evanw/esbuild/pkg/api"
 	"golang.org/x/net/html"
 	"panda/js"
 )
 
 // ---------------------------------------------------------------------------
-// Compilation with a shared cache and an esbuild fallback for syntax goja
-// does not support (async generators, ...).
+// Compilation with a shared cache, for the browser's own scripts (compiled
+// scripts are shared by every runtime; page scripts are compiled by the
+// realm that runs them).
 
 type programCache struct {
 	mu    sync.Mutex
 	items map[[32]byte]*js.Script
-	order [][32]byte
 }
 
 var progCache = &programCache{items: map[[32]byte]*js.Script{}}
 
-const progCacheSize = 512
-
-func (b *Browser) compile(name, src string, strict bool) (*js.Script, error) {
+func (b *Browser) compile(name, src string) (*js.Script, error) {
 	key := sha256.Sum256([]byte(name + "\x00" + src))
 	progCache.mu.Lock()
+	defer progCache.mu.Unlock()
 	if p := progCache.items[key]; p != nil {
-		progCache.mu.Unlock()
 		return p, nil
 	}
-	progCache.mu.Unlock()
-
 	prg, err := js.Compile(name, src)
 	if err != nil {
-		if lowered, terr := transformScript(src, name, false); terr == nil {
-			lowered = rewriteDynamicImport(lowered)
-			if p2, err2 := js.Compile(name, lowered); err2 == nil {
-				prg, err = p2, nil
-			}
-		}
-		if err != nil {
-			return nil, err
-		}
+		return nil, err
 	}
-	if len(src) > 256 {
-		progCache.mu.Lock()
-		if len(progCache.order) >= progCacheSize {
-			delete(progCache.items, progCache.order[0])
-			progCache.order = progCache.order[1:]
-		}
-		progCache.items[key] = prg
-		progCache.order = append(progCache.order, key)
-		progCache.mu.Unlock()
-	}
+	progCache.items[key] = prg
 	return prg, nil
-}
-
-// transformScript lowers modern syntax to something goja can run. With module
-// set, ES module syntax is converted to CommonJS for the module loader.
-func transformScript(src, name string, module bool) (string, error) {
-	opts := api.TransformOptions{
-		Loader:            api.LoaderJS,
-		Target:            api.ES2017,
-		Sourcefile:        name,
-		LogLevel:          api.LogLevelSilent,
-		Supported:         map[string]bool{"bigint": true},
-		MinifyWhitespace:  false,
-		MinifyIdentifiers: false,
-	}
-	if module {
-		opts.Format = api.FormatCommonJS
-		opts.Define = map[string]string{"import.meta": "__panda_import_meta"}
-	}
-	res := api.Transform(src, opts)
-	if len(res.Errors) > 0 {
-		return "", fmt.Errorf("transform %s: %s", name, res.Errors[0].Text)
-	}
-	return string(res.Code), nil
 }
 
 // ---------------------------------------------------------------------------
@@ -796,15 +751,14 @@ func (c *Context) prefetched(n *html.Node, f *scriptFetch) *scriptFetch {
 	return f
 }
 
-var emptyProgram = must(js.Compile("", ""))
-
-// microtaskCheckpoint runs pending promise jobs (goja runs its job queue when
-// a top-level run ends).
+// microtaskCheckpoint runs pending promise jobs. The engine performs one
+// itself when the outermost call into JavaScript returns; this covers jobs
+// queued from Go.
 func (c *Context) microtaskCheckpoint() {
-	if c.disposed || c.depth > 0 {
+	if c.disposed || c.page.jsDepth > 0 {
 		return
 	}
-	_, _ = c.guard(func() (js.Value, error) { return c.realm.Run(emptyProgram) })
+	_, _ = c.guard(func() (js.Value, error) { return js.Undefined, c.rt.RunJobs() })
 }
 
 func (c *Context) setReadyState(s string) {
@@ -942,34 +896,23 @@ func (c *Context) scriptAttrChanged(n *html.Node, name string, had bool) {
 }
 
 // ---------------------------------------------------------------------------
-// ES modules, converted to CommonJS by esbuild and linked synchronously.
+// ES modules (modules.go)
 
 func (c *Context) runModule(code string, u *url.URL, inline bool) {
 	key := u.String()
 	if inline {
 		// A unique key per inline script (a pointer could be reused after
 		// garbage collection and alias an earlier module).
-		key = fmt.Sprintf("%s#inline-%d", u.String(), seqCounter.Add(1))
+		key = fmt.Sprintf("%s#%s%d", u.String(), inlineModuleTag, seqCounter.Add(1))
 	}
-	res, err := c.loadModule(key, u, code)
-	if err != nil {
-		c.reportException(err)
-		return
-	}
-	if o, ok := asObj(res); ok {
-		if _, isPromise := exportValue(o.Value()).(*js.Object); isPromise {
-			then, _ := assertFunction(jsGet(o, "then"))
-			report := newFn(c.realm, "", func(call *js.Call) (js.Value, error) {
-				c.reportValue(call.Arg(0))
-				return js.Undefined, nil
-			})
-			_, _ = then(o.Value(), js.Undefined, report)
-		}
-	}
-}
-
-func (c *Context) loadModule(key string, u *url.URL, code string) (js.Value, error) {
-	return c.evalModule(key, u, code)
+	_, _ = c.guard(func() (js.Value, error) {
+		c.realm.LoadModule(key, code, func(ns *js.Object, err error) {
+			if err != nil && !c.disposed {
+				c.reportException(err)
+			}
+		})
+		return js.Undefined, nil
+	})
 }
 
 // importMap resolves a bare specifier using <script type=importmap>.

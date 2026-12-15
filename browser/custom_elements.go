@@ -461,7 +461,7 @@ func (c *Context) htmlConstruct(iface string, call *js.Call, this *js.Object) (*
 	if len(def.constructionStack) == 0 {
 		c.ceInit()
 		n := newElement(def.localName, "")
-		c.wrappers[n] = this
+		c.setWrapper(n, this)
 		this.SetHost(n)
 		c.customState[n] = "custom"
 		c.ce.defs[n] = def
@@ -485,7 +485,7 @@ func (c *Context) htmlConstruct(iface string, call *js.Call, this *js.Object) (*
 		}
 		return existing, nil
 	}
-	c.wrappers[n] = this
+	c.setWrapper(n, this)
 	this.SetHost(n)
 	return nil, nil
 }

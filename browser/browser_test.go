@@ -201,11 +201,3 @@ window.result = [v, ns.dep, dyn.default, later(), ` + "`${'import('}x`" + `].joi
 		t.Errorf("result = %q", got)
 	}
 }
-
-func TestRewriteDynamicImport(t *testing.T) {
-	in := "a = import('x'); s = \"import(\"; t = `a${import('y')}b import(`; r = /import(/g; obj.import(1); // import(\n"
-	want := "a = __panda_import('x'); s = \"import(\"; t = `a${__panda_import('y')}b import(`; r = /import(/g; obj.import(1); // import(\n"
-	if got := rewriteDynamicImport(in); got != want {
-		t.Errorf("got  %s\nwant %s", got, want)
-	}
-}

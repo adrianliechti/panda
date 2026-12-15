@@ -82,32 +82,11 @@
   // Crossing realms (worker.js): [N.realmCloneSym]() returns { type, data }
   // (data structured-cloneable); N.realmDecoders[type](data) rebuilds it.
   N.realmCloneSym = Symbol('panda.realmClone'); N.realmDecoders = {};
-  const exceptionCodes = {
-    IndexSizeError: 1, HierarchyRequestError: 3, WrongDocumentError: 4, InvalidCharacterError: 5,
-    NoModificationAllowedError: 7, NotFoundError: 8, NotSupportedError: 9, InUseAttributeError: 10,
-    InvalidStateError: 11, SyntaxError: 12, InvalidModificationError: 13, NamespaceError: 14,
-    InvalidAccessError: 15, TypeMismatchError: 17, SecurityError: 18, NetworkError: 19, AbortError: 20,
-    URLMismatchError: 21, QuotaExceededError: 22, TimeoutError: 23, InvalidNodeTypeError: 24, DataCloneError: 25,
-  };
-  class DOMException extends Error {
-    #name; #message;
-    constructor(message = '', name = 'Error') {
-      super(String(message));
-      this.#message = String(message);
-      this.#name = String(name);
-    }
-    get name() { return this.#name; }
-    get message() { return this.#message; }
-    get code() { return exceptionCodes[this.#name] || 0; }
-    [cloneSym]() { return new DOMException(this.#message, this.#name); }
-  }
-  for (const [k, v] of Object.entries(exceptionCodes)) {
-    const c = k.replace(/([a-z])([A-Z])/g, '$1_$2').toUpperCase().replace(/_ERROR$/, '_ERR');
-    Object.defineProperty(DOMException, c, { value: v, enumerable: true });
-    Object.defineProperty(DOMException.prototype, c, { value: v, enumerable: true });
-  }
-  tag(DOMException, 'DOMException');
-  defineGlobal('DOMException', DOMException);
+  // DOMException is the engine's; serializable through cloneSym.
+  const DOMException = globalThis.DOMException;
+  Object.defineProperty(DOMException.prototype, cloneSym, {
+    value() { return new DOMException(this.message, this.name); }, writable: true, configurable: true,
+  });
 
   // ---------------------------------------------------------------- microtasks, cloning
   const queueMicrotask = function queueMicrotask(cb) {

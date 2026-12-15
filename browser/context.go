@@ -126,8 +126,11 @@ type Context struct {
 	sel                    selectorState // selector.go
 
 	// wrappers maps nodes to their wrapper objects; a wrapper carries its
-	// node in the host slot (nodeOfObj).
+	// node in the host slot (nodeOfObj). The map is shared by the realms of
+	// the page (Page.nodeWrappers) so that a node has one wrapper; wrapped
+	// lists the nodes wrapped by this realm, unmapped on dispose.
 	wrappers map[*html.Node]*js.Object
+	wrapped  []*html.Node
 	classes  map[string]*class
 	nodeCls  *js.Class // this realm's Node interface, for brand checks
 
@@ -206,7 +209,7 @@ func newContext(p *Page, u *url.URL, body []byte, mimeType, loaderID string) *Co
 		mimeType:          mimeType,
 		readyState:        "loading",
 		timeOrigin:        time.Now(),
-		wrappers:          map[*html.Node]*js.Object{},
+		wrappers:          p.nodeWrappers(),
 		classes:           map[string]*class{},
 		listeners:         map[*js.Object][]*listener{},
 		events:            map[*js.Object]*eventState{},
@@ -328,6 +331,7 @@ func (c *Context) dispose() {
 		f()
 	}
 	c.onDispose = nil
+	c.unmapWrappers()
 	c.timers = nil
 	c.timerMap = map[int]*jsTimer{}
 	// A frame's realm stays usable by the realms holding its objects. The
@@ -703,12 +707,7 @@ func (c *Context) Call(fn callable, this js.Value, args ...js.Value) (js.Value, 
 }
 
 func (c *Context) runScriptSource(src, name string) (js.Value, error) {
-	prg, err := c.page.b.compile(name, src, false)
-	if err != nil {
-		c.reportException(err)
-		return js.Undefined, err
-	}
-	v, err := c.guard(func() (js.Value, error) { return c.realm.Run(prg) })
+	v, err := c.guard(func() (js.Value, error) { return c.realm.RunScript(name, src) })
 	if err != nil {
 		c.reportException(err)
 	}
@@ -718,11 +717,7 @@ func (c *Context) runScriptSource(src, name string) (js.Value, error) {
 // Evaluate runs source in the global scope without reporting exceptions to
 // the page. It is meant for automation clients.
 func (c *Context) Evaluate(src string) (js.Value, error) {
-	prg, err := c.page.b.compile("", src, false)
-	if err != nil {
-		return js.Undefined, err
-	}
-	return c.guard(func() (js.Value, error) { return c.realm.Run(prg) })
+	return c.guard(func() (js.Value, error) { return c.realm.RunScript("", src) })
 }
 
 // CallFunction compiles functionDeclaration and calls it with this and args,
@@ -741,6 +736,8 @@ func (c *Context) CallFunction(functionDeclaration string, this js.Value, args .
 
 // reportValue reports a thrown JS value (e.g. a rejected module evaluation).
 func (c *Context) reportValue(val js.Value) {
+	var thrown error // a throwing getter on the reported value
+	defer catchThrow(&thrown)
 	if c.disposed {
 		return
 	}
@@ -763,6 +760,8 @@ func (c *Context) reportValue(val js.Value) {
 }
 
 func (c *Context) reportException(err error) {
+	var thrown error // a throwing getter on the reported value
+	defer catchThrow(&thrown)
 	if c.disposed {
 		return
 	}
@@ -817,6 +816,8 @@ func (c *Context) reportException(err error) {
 }
 
 func (c *Context) trackRejection(p *js.Object, op js.RejectionOp) {
+	var thrown error // a throwing getter on the reported value
+	defer catchThrow(&thrown)
 	if op != js.RejectionReject {
 		// A handler was attached after the rejection: no longer unhandled.
 		if c.pendingRejections[p] {

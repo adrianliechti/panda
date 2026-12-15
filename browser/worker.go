@@ -337,20 +337,7 @@ func (c *Context) installWorkerNatives(n *js.Object) {
 	// N.workerRunScript(src, url): runs a classic script in the global
 	// scope; its exceptions propagate to the caller.
 	_ = n.Set("workerRunScript", newFn(vm, "workerRunScript", func(call *js.Call) (js.Value, error) {
-		prg, err := c.page.b.compile(call.String(1), call.String(0), false)
-		if err != nil {
-			if ctor, ok := asObj(jsGet(vm.Global(), "SyntaxError")); ok {
-				if ex, err2 := jsConstruct(ctor.Value(), js.Str(err.Error())); err2 == nil {
-					return js.Undefined, js.Throw(ex.Value())
-				}
-			}
-			return js.Undefined, err
-		}
-		v, err := vm.Run(prg)
-		if err != nil {
-			return js.Undefined, err
-		}
-		return v, nil
+		return vm.RunScript(call.String(1), call.String(0))
 	}))
 	// N.ownerBlob(url) -> {bytes, type} | null: a blob URL of the worker's
 	// owner (or its owners).
