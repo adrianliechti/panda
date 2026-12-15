@@ -204,3 +204,64 @@ func TestModuleRequests(t *testing.T) {
 		t.Error("expected syntax error")
 	}
 }
+
+func TestExoticNotHandled(t *testing.T) {
+	var log []string
+	color := "red"
+	items := []string{"a", "b"}
+	cls := NewClass(ClassSpec{Name: "S", Exotic: &Exotic{
+		Len:  func(o *Object) int { return len(items) },
+		Item: func(o *Object, i int) Value { return Str(items[i]) },
+		SetItem: func(o *Object, i int, v Value) error {
+			if i < len(items) {
+				items[i] = v.String()
+				return nil
+			}
+			return NotHandled
+		},
+		Named: func(o *Object, n string) (Value, bool) {
+			if n == "color" {
+				return Str(color), true
+			}
+			return Undefined, false
+		},
+		SetNamed: func(o *Object, n string, v Value) error {
+			if n == "color" {
+				log = append(log, "SetNamed color="+v.String())
+				color = v.String()
+				return nil
+			}
+			return NotHandled
+		},
+		NamedEnumerable: true,
+		Names:           func(o *Object) []string { return []string{"color"} },
+	}, Accessors: []Accessor{{Name: "cssText",
+		Get: func(c *Call) (Value, error) { return Str("css"), nil },
+		Set: func(c *Call) (Value, error) {
+			log = append(log, "cssText setter "+c.String(0))
+			return Undefined, nil
+		}}}})
+	r := New()
+	re := r.Realm()
+	re.Install(cls)
+	re.Global().Set("s", objVal(re.NewInstance(cls, nil)))
+	cases := []struct{ src, want string }{
+		{`s.cssText = "a"; s.cssText`, "css"},
+		{`s.foo = 1; s.foo`, "1"},
+		{`s.foo = 2; s.foo`, "2"},
+		{`Object.keys(s).join()`, "0,1,foo,color"},
+		{`s.color = "blue"; s.color`, "blue"},
+		{`Object.defineProperty(s, "bar", {value: 3, enumerable: true}); s.bar`, "3"},
+		{`s[0] = "x"; s[0]`, "x"},
+		{`s[5] = "y"; s[5] + (5 in s) + Object.keys(s).length`, "ytrue6"},
+		{`"use strict"; s.baz = 4; s.baz`, "4"},
+	}
+	for _, c := range cases {
+		if got := mustRun(t, re, c.src).String(); got != c.want {
+			t.Errorf("%s = %q, want %q", c.src, got, c.want)
+		}
+	}
+	if strings.Join(log, ";") != "cssText setter a;SetNamed color=blue" {
+		t.Errorf("log = %q", log)
+	}
+}

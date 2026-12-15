@@ -162,7 +162,9 @@
 //   - Optional Exotic hooks for legacy platform objects: indexed getters
 //     and setters, named properties and [LegacyOverrideBuiltIns], plus
 //     Forward for WindowProxy-style objects that forward every internal
-//     method to a target object.
+//     method to a target object. SetNamed/SetItem may return js.NotHandled
+//     to decline a name; the ordinary algorithm then runs (prototype
+//     setters, ordinary own properties), as for CSSStyleDeclaration.
 //
 // Instances are ordinary objects with shapes, so inline caches work for
 // them, and accessor and method lookups through the prototype chain are

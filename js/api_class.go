@@ -1,6 +1,7 @@
 package js
 
 import (
+	"errors"
 	"math"
 )
 
@@ -277,19 +278,31 @@ type Constant struct {
 	Value Value
 }
 
+// NotHandled may be returned by Exotic.SetItem and Exotic.SetNamed to
+// decline a write so that the ordinary [[Set]] / [[DefineOwnProperty]]
+// algorithm handles it (goja DynamicObject-style objects such as
+// CSSStyleDeclaration).
+var NotHandled = errors.New("js: not handled")
+
 // Exotic customizes property access on instances of a host class (WebIDL
 // legacy platform objects). All hooks are optional.
 type Exotic struct {
 	// Indexed properties: keys that are array indices below Len.
-	Len     func(o *Object) int
-	Item    func(o *Object, i int) Value
-	SetItem func(o *Object, i int, v Value) error // nil: indexed properties are read-only
+	Len  func(o *Object) int
+	Item func(o *Object, i int) Value
+	// SetItem handles writes to array-index keys (nil: indexed properties
+	// are read-only). It may return NotHandled to decline the write.
+	SetItem func(o *Object, i int, v Value) error
 
 	// Named properties (string keys). Named returns ok=false when the
 	// name is not supported.
-	Named       func(o *Object, name string) (Value, bool)
-	SetNamed    func(o *Object, name string, v Value) error // nil: read-only
-	DeleteNamed func(o *Object, name string) bool           // nil: not deletable
+	Named func(o *Object, name string) (Value, bool)
+	// SetNamed handles writes to string keys (nil: read-only). It may
+	// return NotHandled for names it does not support; the ordinary
+	// algorithm then applies (a setter on the prototype runs, or an
+	// ordinary own data property is created or updated).
+	SetNamed    func(o *Object, name string, v Value) error
+	DeleteNamed func(o *Object, name string) bool // nil: not deletable
 	Names       func(o *Object) []string
 	// OverrideBuiltins makes named properties shadow the prototype chain
 	// ([LegacyOverrideBuiltIns]); otherwise they are only visible when the
@@ -586,7 +599,7 @@ func (h *hostExotic) getOwnProperty(r *Runtime, o *Object, key Atom) (PropertyDe
 	if i, ok := h.index(o, key); ok {
 		return dataDesc(h.x.Item(o, i), propEnumerable|propConfigurable|boolFlag(h.x.SetItem != nil, propWritable)), true
 	} else if h.x.Len != nil && key.isIndex() {
-		return PropertyDescriptor{}, false
+		return r.ordinaryGetOwnProperty(o, key)
 	}
 	if v, ok := h.namedVisible(r, o, key); ok {
 		return dataDesc(v, propConfigurable|boolFlag(h.x.NamedEnumerable, propEnumerable)|boolFlag(h.x.SetNamed != nil, propWritable)), true
@@ -603,12 +616,15 @@ func (h *hostExotic) defineOwnProperty(r *Runtime, o *Object, key Atom, d *Prope
 		if h.x.SetItem == nil || d.isAccessor() {
 			return false
 		}
-		if d.HasValue {
-			if err := h.x.SetItem(o, i, d.Value); err != nil {
-				r.throwGoError(err)
-			}
+		if !d.HasValue {
+			return true
 		}
-		return true
+		if err := h.x.SetItem(o, i, d.Value); err == nil {
+			return true
+		} else if !errors.Is(err, NotHandled) {
+			r.throwGoError(err)
+		}
+		return r.ordinaryDefineOwnProperty(o, key, d)
 	}
 	if h.x.Named != nil && (h.x.OverrideBuiltins || o.shape.find(key) < 0) {
 		if name, ok := h.namedName(r, key); ok {
@@ -617,12 +633,15 @@ func (h *hostExotic) defineOwnProperty(r *Runtime, o *Object, key Atom, d *Prope
 				if d.isAccessor() {
 					return false
 				}
-				if d.HasValue {
-					if err := h.x.SetNamed(o, name, d.Value); err != nil {
-						r.throwGoError(err)
-					}
+				if !d.HasValue {
+					return true
 				}
-				return true
+				if err := h.x.SetNamed(o, name, d.Value); err == nil {
+					return true
+				} else if !errors.Is(err, NotHandled) {
+					r.throwGoError(err)
+				}
+				return r.ordinaryDefineOwnProperty(o, key, d)
 			}
 			if exists {
 				return false
@@ -639,7 +658,7 @@ func (h *hostExotic) hasProperty(r *Runtime, o *Object, key Atom) bool {
 	if _, ok := h.index(o, key); ok {
 		return true
 	} else if h.x.Len != nil && key.isIndex() {
-		return false
+		return r.ordinaryHasProperty(o, key)
 	}
 	if name, ok := h.namedName(r, key); ok {
 		if _, ok := h.x.Named(o, name); ok {
@@ -656,10 +675,7 @@ func (h *hostExotic) get(r *Runtime, o *Object, key Atom, receiver Value) Value 
 	if i, ok := h.index(o, key); ok {
 		return h.x.Item(o, i)
 	} else if h.x.Len != nil && key.isIndex() {
-		if o.proto == nil {
-			return Undefined
-		}
-		return r.get(o.proto, key, receiver)
+		return r.ordinaryGet(o, key, receiver)
 	}
 	if v, ok := h.namedVisible(r, o, key); ok {
 		return v
@@ -679,17 +695,20 @@ func (h *hostExotic) set(r *Runtime, o *Object, key Atom, v, receiver Value) boo
 			if h.x.SetItem == nil {
 				return false
 			}
-			if err := h.x.SetItem(o, int(key.index()), v); err != nil {
+			if err := h.x.SetItem(o, int(key.index()), v); err == nil {
+				return true
+			} else if !errors.Is(err, NotHandled) {
 				r.throwGoError(err)
 			}
-			return true
+			return r.ordinarySet(o, key, v, receiver)
 		}
 		if h.x.SetNamed != nil {
 			if name, ok := h.namedName(r, key); ok {
-				if err := h.x.SetNamed(o, name, v); err != nil {
+				if err := h.x.SetNamed(o, name, v); err == nil {
+					return true
+				} else if !errors.Is(err, NotHandled) {
 					r.throwGoError(err)
 				}
-				return true
 			}
 		}
 	}
