@@ -358,6 +358,12 @@ func (c *Context) dispose() {
 	}
 	c.onDispose = nil
 	c.unmapWrappers()
+	if c.realm != nil {
+		// The realm's functions are no longer called back by promise jobs
+		// (HTML: its document is not fully active); its builtins and
+		// awaits, which other realms may still use, run on.
+		c.realm.SetCallbacksEnabled(false)
+	}
 	c.timers = nil
 	c.timerMap = map[int]*jsTimer{}
 	// A frame's realm stays usable by the realms holding its objects. The
