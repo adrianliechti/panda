@@ -65,6 +65,7 @@ type Context struct {
 	hintedURLs             map[string]bool
 	scriptPos              map[*html.Node][2]int
 	moduleSrc              map[string]*scriptFetch // module URL -> prefetched source
+	linkingStatic          bool                    // runModule is loading a module script's static graph
 	docDomain              string                  // document.domain after a valid assignment
 	emptyFragment          bool                    // the URL ends with an empty fragment ("#")
 	nextEmptyFragment      bool                    // the fragment navigation in progress is to "#"
@@ -676,8 +677,15 @@ func (c *Context) guard(fn func() (js.Value, error)) (v js.Value, err error) {
 		return js.Undefined, errors.New("context disposed")
 	}
 	p := c.page
+	if p.js.frozen.Load() {
+		return js.Undefined, errFrozen
+	}
 	if p.jsDepth == 0 {
 		c.rt.SetDeadline(time.Now().Add(p.b.opts.ScriptTimeout))
+		p.js.running.Store(c.rt)
+		if p.js.frozen.Load() { // frozen meanwhile: stop at once
+			c.rt.Interrupt("page frozen")
+		}
 	}
 	p.jsDepth++
 	c.depth++
@@ -691,6 +699,7 @@ func (c *Context) guard(fn func() (js.Value, error)) (v js.Value, err error) {
 	p.jsDepth--
 	if p.jsDepth == 0 {
 		c.rt.SetDeadline(time.Time{})
+		p.js.running.CompareAndSwap(c.rt, nil)
 		c.rt.ClearInterrupt()
 	}
 	return v, err

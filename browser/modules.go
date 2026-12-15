@@ -45,12 +45,16 @@ func (p *Page) fetchModule(re *js.Realm, specifier, referrer string, done func(n
 		}
 		done(f.url.String(), f.src, nil)
 	}
-	select {
-	case <-f.done:
-		finish()
-		return
-	default:
+	if c.linkingStatic {
+		// The static graph of a module script, prefetched: link it now.
+		select {
+		case <-f.done:
+			finish()
+			return
+		default:
+		}
 	}
+	// import(), even of a module map hit, settles in a later task.
 	go func() {
 		<-f.done
 		c.page.post(func() {

@@ -584,6 +584,9 @@ func (c *Context) prepareScript(n *html.Node) {
 	if c.startedScripts[n] || c.disposed {
 		return
 	}
+	if c.page.scriptsOff() {
+		return // "if scripting is disabled for el, then return" (scripting.go)
+	}
 	parserInserted := c.parserScripts[n]
 	delete(c.parserScripts, n)
 	if parserInserted && !hasAttr(n, "async") {
@@ -906,6 +909,8 @@ func (c *Context) runModule(code string, u *url.URL, inline bool) {
 		key = fmt.Sprintf("%s#%s%d", u.String(), inlineModuleTag, seqCounter.Add(1))
 	}
 	_, _ = c.guard(func() (js.Value, error) {
+		c.linkingStatic = true
+		defer func() { c.linkingStatic = false }()
 		c.realm.LoadModule(key, code, func(ns *js.Object, err error) {
 			if err != nil && !c.disposed {
 				c.reportException(err)

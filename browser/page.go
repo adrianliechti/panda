@@ -48,6 +48,7 @@ type Page struct {
 	histIdx        int
 	sessionStorage map[string]*storageArea
 	timer          *time.Timer
+	js             scriptSwitch              // SetScriptsEnabled (scripting.go)
 	rt             *js.Runtime               // JavaScript agent shared by the page's realms (jsruntime.go)
 	jsDepth        int                       // nesting of Context.guard across the page's realms
 	wrappers       map[*html.Node]*js.Object // node wrappers of every realm (jsruntime.go)
