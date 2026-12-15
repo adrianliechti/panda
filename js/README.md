@@ -158,6 +158,38 @@ The other three:
   parameter default should declare `x` in a parameter scope separate from
   the body's `var x`.
 
+### test262
+
+`js/test262` runs a checkout of [test262](https://github.com/tc39/test262)
+(not vendored) in worker processes, so a crash or hang loses only its test:
+
+    CGO_ENABLED=0 go run ./js/test262 -dir /path/to/test262 -j 8 -out results.json [path prefixes]
+
+It reads the frontmatter (includes, flags, negative phase and type,
+features), runs each test in strict and sloppy mode as required, provides
+`$262` (createRealm, evalScript, detachArrayBuffer, gc, global, IsHTMLDDA;
+not agent), and prints pass rates per area and directory, the largest
+failure clusters and failures by feature. Stage-3 proposals listed in
+`features.txt` are skipped unless `-proposals` is given.
+
+Results (test262 of 2026-12-15, Unicode 17):
+
+| Area | Pass | Rate |
+|---|---|---|
+| language | 43584/44062 | 98.9% |
+| built-ins without Temporal | 37330/37470 | 99.6% |
+| annexB | 1377/1377 | 100% |
+| staging without Temporal | 2669/2765 | 96.5% |
+| all, without intl402 and Temporal | 85194/85908 | 99.2% |
+
+intl402 and Temporal are not implemented. The remaining failures are
+mostly: the order of key conversion and right-hand side evaluation in
+assignments (PutValue converts the key last), `with`-scope references
+that disappear during compound assignment, statement completion values
+seen through `eval`, `eval` in parameter defaults together with a
+`let arguments` in the body, setters on `Array.prototype` indices that
+fast paths bypass, and the stage-3 proposals.
+
 Other tests: `go test ./js/...` also runs API tests, the RegExp golden test
 (captures compared with the previous matcher over ~90 patterns and all
 inputs, start positions and sticky modes), the RegExp fast-path tests, the
