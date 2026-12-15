@@ -13,8 +13,8 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/dop251/goja"
 	"golang.org/x/net/idna"
+	"panda/js"
 )
 
 // wURL is a URL record.
@@ -1158,27 +1158,27 @@ func (u *wURL) toNetURL() *url.URL {
 }
 
 // record builds the object the JavaScript URL class reads its components from.
-func (u *wURL) record(vm *goja.Runtime) *goja.Object {
+func (u *wURL) record(vm *js.Realm) *js.Object {
 	o := vm.NewObject()
-	_ = o.Set("href", u.String())
-	_ = o.Set("origin", u.origin())
-	_ = o.Set("protocol", u.scheme+":")
-	_ = o.Set("scheme", u.scheme)
-	_ = o.Set("username", u.username)
-	_ = o.Set("password", u.password)
-	_ = o.Set("host", u.hostPort())
+	_ = o.Set("href", js.Str(u.String()))
+	_ = o.Set("origin", js.Str(u.origin()))
+	_ = o.Set("protocol", js.Str(u.scheme+":"))
+	_ = o.Set("scheme", js.Str(u.scheme))
+	_ = o.Set("username", js.Str(u.username))
+	_ = o.Set("password", js.Str(u.password))
+	_ = o.Set("host", js.Str(u.hostPort()))
 	hostname := ""
 	if u.hasHost {
 		hostname = u.host
 	}
-	_ = o.Set("hostname", hostname)
+	_ = o.Set("hostname", js.Str(hostname))
 	port := ""
 	if u.port >= 0 {
 		port = strconv.Itoa(u.port)
 	}
-	_ = o.Set("port", port)
-	_ = o.Set("pathname", u.pathString())
-	_ = o.Set("opaque", u.opaque)
+	_ = o.Set("port", js.Str(port))
+	_ = o.Set("pathname", js.Str(u.pathString()))
+	_ = o.Set("opaque", js.Bool(u.opaque))
 	search, hash := "", ""
 	if u.hasQuery && u.query != "" {
 		search = "?" + u.query
@@ -1186,17 +1186,17 @@ func (u *wURL) record(vm *goja.Runtime) *goja.Object {
 	if u.hasFrag && u.frag != "" {
 		hash = "#" + u.frag
 	}
-	_ = o.Set("search", search)
-	_ = o.Set("hash", hash)
+	_ = o.Set("search", js.Str(search))
+	_ = o.Set("hash", js.Str(hash))
 	if u.hasQuery {
-		_ = o.Set("query", u.query)
+		_ = o.Set("query", js.Str(u.query))
 	} else {
-		_ = o.Set("query", goja.Null())
+		_ = o.Set("query", js.Null)
 	}
 	if u.hasFrag {
-		_ = o.Set("fragment", u.frag)
+		_ = o.Set("fragment", js.Str(u.frag))
 	} else {
-		_ = o.Set("fragment", goja.Null())
+		_ = o.Set("fragment", js.Null)
 	}
 	return o
 }
@@ -1313,51 +1313,51 @@ func isIdentCodePoint(r rune, first bool) bool {
 }
 
 // installURLNatives adds the URL helpers to the native object N.
-func (c *Context) installURLNatives(n *goja.Object) {
-	vm := c.vm
-	_ = n.Set("parseURL", func(call goja.FunctionCall) goja.Value {
+func (c *Context) installURLNatives(n *js.Object) {
+	vm := c.realm
+	_ = n.Set("parseURL", newFn(vm, "parseURL", func(call *js.Call) (js.Value, error) {
 		var base *wURL
-		if b := call.Argument(1); !goja.IsUndefined(b) {
-			bu, err := whatwgParse(b.String(), nil)
+		if b := call.Arg(1); !b.IsUndefined() {
+			bu, err := whatwgParse(toStr(b), nil)
 			if err != nil {
-				return goja.Null()
+				return js.Null, nil
 			}
 			base = bu
 		}
-		u, err := whatwgParse(argString(call, 0), base)
+		u, err := whatwgParse(call.String(0), base)
 		if err != nil {
-			return goja.Null()
+			return js.Null, nil
 		}
-		return u.record(vm)
-	})
+		return u.record(vm).Value(), nil
+	}))
 	// urlSet(href, component, value) -> record of the updated URL, or null.
-	_ = n.Set("urlSet", func(call goja.FunctionCall) goja.Value {
-		u, err := whatwgParse(argString(call, 0), nil)
+	_ = n.Set("urlSet", newFn(vm, "urlSet", func(call *js.Call) (js.Value, error) {
+		u, err := whatwgParse(call.String(0), nil)
 		if err != nil {
-			return goja.Null()
+			return js.Null, nil
 		}
-		v := call.Argument(2)
-		if !u.set(argString(call, 1), v.String(), isNullish(v)) {
-			return goja.Null()
+		v := call.Arg(2)
+		if !u.set(call.String(1), toStr(v), isNullish(v)) {
+			return js.Null, nil
 		}
-		return u.record(vm)
-	})
+		return u.record(vm).Value(), nil
+	}))
 	// urlCanon(kind, value[, protocol]) -> canonical string, or null.
-	_ = n.Set("urlCanon", func(call goja.FunctionCall) goja.Value {
+	_ = n.Set("urlCanon", newFn(vm, "urlCanon", func(call *js.Call) (js.Value, error) {
 		var proto *string
-		if p := call.Argument(2); !isNullish(p) {
-			s := p.String()
+		if p := call.Arg(2); !isNullish(p) {
+			s := toStr(p)
 			proto = &s
 		}
-		s, ok := urlCanonicalize(argString(call, 0), argString(call, 1), proto)
+		s, ok := urlCanonicalize(call.String(0), call.String(1), proto)
 		if !ok {
-			return goja.Null()
+			return js.Null, nil
 		}
-		return vm.ToValue(s)
-	})
-	_ = n.Set("isIdentCodePoint", func(call goja.FunctionCall) goja.Value {
-		s := argString(call, 0)
+		return js.Str(s), nil
+	}))
+	_ = n.Set("isIdentCodePoint", newFn(vm, "isIdentCodePoint", func(call *js.Call) (js.Value, error) {
+		s := call.String(0)
 		r, _ := utf8.DecodeRuneInString(s)
-		return vm.ToValue(s != "" && isIdentCodePoint(r, call.Argument(1).ToBoolean()))
-	})
+		return js.Bool(s != "" && isIdentCodePoint(r, call.Bool(1))), nil
+	}))
 }

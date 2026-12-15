@@ -13,10 +13,10 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/dop251/goja"
 	"golang.org/x/net/html/charset"
 	"golang.org/x/text/encoding"
 	"golang.org/x/text/transform"
+	"panda/js"
 )
 
 // Natives behind CompressionStream / DecompressionStream, TextDecoder and
@@ -26,9 +26,9 @@ import (
 // a large output is enqueued as several chunks.
 const codecChunkSize = 64 * 1024
 
-func (c *Context) installCodec(n *goja.Object) {
-	vm := c.vm
-	chunks := func(b []byte) goja.Value {
+func (c *Context) installCodec(n *js.Object) {
+	vm := c.realm
+	chunks := func(b []byte) js.Value {
 		var out []any
 		for len(b) > 0 {
 			k := len(b)
@@ -38,73 +38,73 @@ func (c *Context) installCodec(n *goja.Object) {
 			out = append(out, vm.NewArrayBuffer(append([]byte(nil), b[:k]...)))
 			b = b[k:]
 		}
-		return vm.NewArray(out...)
+		return toValue(vm, out).Object().Value()
 	}
 	// compressor(format) -> {write(bytes) -> [ArrayBuffer], finish() -> [ArrayBuffer]}
-	_ = n.Set("compressor", func(call goja.FunctionCall) goja.Value {
-		z := newCompressor(argString(call, 0))
+	_ = n.Set("compressor", newFn(vm, "compressor", func(call *js.Call) (js.Value, error) {
+		z := newCompressor(call.String(0))
 		o := vm.NewObject()
-		_ = o.Set("write", func(call goja.FunctionCall) goja.Value {
-			return chunks(z.write(bytesOf(call.Argument(0))))
-		})
-		_ = o.Set("finish", func(goja.FunctionCall) goja.Value { return chunks(z.finish()) })
-		return o
-	})
+		_ = o.Set("write", newFn(vm, "write", func(call *js.Call) (js.Value, error) {
+			return chunks(z.write(bytesOf(call.Arg(0)))), nil
+		}))
+		_ = o.Set("finish", newFn(vm, "finish", func(*js.Call) (js.Value, error) { return chunks(z.finish()), nil }))
+		return o.Value(), nil
+	}))
 	// decompressor(format) -> {write(bytes), finish()} each returning
 	// {chunks: [ArrayBuffer], error: string|null}; output produced before an
 	// error is still returned.
-	_ = n.Set("decompressor", func(call goja.FunctionCall) goja.Value {
-		h := &decompressorHandle{d: newDecompressor(argString(call, 0))}
+	_ = n.Set("decompressor", newFn(vm, "decompressor", func(call *js.Call) (js.Value, error) {
+		h := &decompressorHandle{d: newDecompressor(call.String(0))}
 		runtime.SetFinalizer(h, func(h *decompressorHandle) { h.d.abandon() })
-		result := func(out []byte, err error) goja.Value {
+		result := func(out []byte, err error) js.Value {
 			r := vm.NewObject()
 			_ = r.Set("chunks", chunks(out))
 			if err != nil {
-				_ = r.Set("error", err.Error())
+				_ = r.Set("error", js.Str(err.Error()))
 			} else {
-				_ = r.Set("error", goja.Null())
+				_ = r.Set("error", js.Null)
 			}
-			return r
+			return r.Value()
 		}
 		o := vm.NewObject()
-		_ = o.Set("write", func(call goja.FunctionCall) goja.Value {
-			return result(h.d.write(append([]byte(nil), bytesOf(call.Argument(0))...)))
-		})
-		_ = o.Set("finish", func(goja.FunctionCall) goja.Value { return result(h.d.finish()) })
-		return o
-	})
+		_ = o.Set("write", newFn(vm, "write", func(call *js.Call) (js.Value, error) {
+			return result(h.d.write(append([]byte(nil), bytesOf(call.Arg(0))...))), nil
+		}))
+		_ = o.Set("finish", newFn(vm, "finish", func(*js.Call) (js.Value, error) { return result(h.d.finish()), nil }))
+		return o.Value(), nil
+	}))
 	// textDecoder(encodingName) -> {decode(bytes, stream) -> string|null}
 	// (null: a decoding error, for fatal mode), reset()}.
-	_ = n.Set("textDecoder", func(call goja.FunctionCall) goja.Value {
-		d := newTextDecoder(argString(call, 0))
+	_ = n.Set("textDecoder", newFn(vm, "textDecoder", func(call *js.Call) (js.Value, error) {
+		d := newTextDecoder(call.String(0))
 		if d == nil {
-			return goja.Null()
+			return js.Null, nil
 		}
-		fatal := call.Argument(1).ToBoolean()
+		fatal := call.Bool(1)
 		o := vm.NewObject()
-		_ = o.Set("decode", func(call goja.FunctionCall) goja.Value {
-			s, ok := d.decode(bytesOf(call.Argument(0)), !call.Argument(1).ToBoolean(), fatal)
+		_ = o.Set("decode", newFn(vm, "decode", func(call *js.Call) (js.Value, error) {
+			s, ok := d.decode(bytesOf(call.Arg(0)), !call.Bool(1), fatal)
 			if !ok {
 				d.reset()
-				return goja.Null()
+				return js.Null, nil
 			}
-			return vm.ToValue(s)
-		})
-		_ = o.Set("reset", func(goja.FunctionCall) goja.Value { d.reset(); return goja.Undefined() })
-		return o
-	})
+			return js.Str(s), nil
+		}))
+		_ = o.Set("reset", newFn(vm, "reset", func(*js.Call) (js.Value, error) { d.reset(); return js.Undefined, nil }))
+		return o.Value(), nil
+	}))
 	// encodingName(label) -> canonical lowercase name, or null when the label
 	// is unknown or names the replacement encoding.
-	_ = n.Set("encodingName", func(call goja.FunctionCall) goja.Value {
-		if name := encodingName(argString(call, 0)); name != "" {
-			return vm.ToValue(name)
+	_ = n.Set("encodingName", newFn(vm, "encodingName", func(call *js.Call) (js.Value, error) {
+		if name := encodingName(call.String(0)); name != "" {
+			return js.Str(name), nil
 		}
-		return goja.Null()
-	})
+		return js.Null, nil
+	}))
 	// encodeInto(string, Uint8Array) -> [read, written]
-	_ = n.Set("encodeInto", func(call goja.FunctionCall) goja.Value {
-		src := argString(call, 0)
-		dst := bytesOf(call.Argument(1))
+	_ = n.Set("encodeInto", newFn(vm, "encodeInto", func(call *js.Call) (js.Value, error) {
+		src := call.String(0)
+		dst := bytesOf(call.Arg(1))
 		read, written := 0, 0
 		for _, r := range src {
 			n := utf8.RuneLen(r)
@@ -122,8 +122,8 @@ func (c *Context) installCodec(n *goja.Object) {
 				read++
 			}
 		}
-		return vm.NewArray(read, written)
-	})
+		return vm.NewArray(js.Int(int64(read)), js.Int(int64(written))).Value(), nil
+	}))
 }
 
 // ---------------------------------------------------------------------------

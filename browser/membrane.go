@@ -5,8 +5,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/dop251/goja"
 	"golang.org/x/net/html"
+	"panda/js"
 )
 
 // Cross-realm membrane.
@@ -36,7 +36,7 @@ import (
 
 type foreignRef struct {
 	src    *Context
-	target *goja.Object
+	target *js.Object
 }
 
 // frameRealm holds the per-Context state used by frames and the membrane.
@@ -53,33 +53,33 @@ type frameRealm struct {
 	list        []*frame
 	listVersion int
 
-	initialBlank bool                    // the initial about:blank document of its frame
-	currentEvent goja.Value              // window.event
-	xoLocations  map[*frame]*goja.Object // cross-origin Location views
-	delayCount   int                     // child navigations delaying this document's load event
-	loadWaiter   func()                  // the rest of the load steps, once nothing delays them
+	initialBlank bool                  // the initial about:blank document of its frame
+	currentEvent js.Value              // window.event
+	xoLocations  map[*frame]*js.Object // cross-origin Location views
+	delayCount   int                   // child navigations delaying this document's load event
+	loadWaiter   func()                // the rest of the load steps, once nothing delays them
 
-	imports    map[*goja.Object]*goja.Object // other realm's object -> local proxy
-	foreign    map[*goja.Object]foreignRef   // local proxy -> other realm's object
-	winProxies map[*frame]*goja.Object
-	winFrames  map[*goja.Object]*frame
+	imports    map[*js.Object]*js.Object // other realm's object -> local proxy
+	foreign    map[*js.Object]foreignRef // local proxy -> other realm's object
+	winProxies map[*frame]*js.Object
+	winFrames  map[*js.Object]*frame
 
-	tramp    goja.Callable
+	tramp    callable
 	ops      []func()
-	factory  goja.Callable
-	hasFn    goja.Callable
-	fnProto  *goja.Object
-	toString goja.Callable
+	factory  callable
+	hasFn    callable
+	fnProto  *js.Object
+	toString callable
 }
 
 func (c *Context) fx() *frameRealm {
 	if c.fr == nil {
 		c.fr = &frameRealm{
 			children:    map[*html.Node]*frame{},
-			imports:     map[*goja.Object]*goja.Object{},
-			foreign:     map[*goja.Object]foreignRef{},
-			winProxies:  map[*frame]*goja.Object{},
-			winFrames:   map[*goja.Object]*frame{},
+			imports:     map[*js.Object]*js.Object{},
+			foreign:     map[*js.Object]foreignRef{},
+			winProxies:  map[*frame]*js.Object{},
+			winFrames:   map[*js.Object]*frame{},
 			listVersion: -1,
 		}
 	}
@@ -111,15 +111,15 @@ func (c *Context) incumbent() *Context {
 // callIn runs f inside src's runtime: exceptions thrown there (or by
 // getters/setters f triggers) are rethrown in c as imported values.
 func (c *Context) callIn(src *Context, f func()) {
-	if src == c || src.vm == nil {
+	if src == c || src.realm == nil {
 		f()
 		return
 	}
 	r := src.fx()
 	if r.tramp == nil {
-		r.tramp, _ = goja.AssertFunction(src.vm.ToValue(func(goja.FunctionCall) goja.Value {
+		r.tramp, _ = assertFunction(newFn(src.realm, "", func(*js.Call) (js.Value, error) {
 			r.ops[len(r.ops)-1]()
-			return goja.Undefined()
+			return js.Undefined, nil
 		}))
 	}
 	r.ops = append(r.ops, f)
@@ -127,7 +127,7 @@ func (c *Context) callIn(src *Context, f func()) {
 	var err error
 	func() {
 		defer func() { r.ops = r.ops[:n-1] }()
-		_, err = r.tramp(goja.Undefined())
+		_, err = r.tramp(js.Undefined)
 	}()
 	if err != nil {
 		c.rethrow(src, err)
@@ -136,15 +136,15 @@ func (c *Context) callIn(src *Context, f func()) {
 
 // rethrow throws in c the error a call into src returned.
 func (c *Context) rethrow(src *Context, err error) {
-	var ex *goja.Exception
+	var ex *js.Exception
 	if errors.As(err, &ex) {
-		panic(c.importValue(src, ex.Value()))
+		throwErr(js.Throw(c.importValue(src, ex.Value())))
 	}
-	panic(c.vm.NewGoError(err))
+	throwErr(err)
 }
 
-func (c *Context) importArgs(src *Context, args []goja.Value) []goja.Value {
-	out := make([]goja.Value, len(args))
+func (c *Context) importArgs(src *Context, args []js.Value) []js.Value {
+	out := make([]js.Value, len(args))
 	for i, a := range args {
 		out[i] = c.importValue(src, a)
 	}
@@ -152,20 +152,20 @@ func (c *Context) importArgs(src *Context, args []goja.Value) []goja.Value {
 }
 
 // importValue returns how the value v of realm src is seen from realm c.
-func (c *Context) importValue(src *Context, v goja.Value) goja.Value {
-	if v == nil {
-		return goja.Undefined()
+func (c *Context) importValue(src *Context, v js.Value) js.Value {
+	if v.IsUndefined() {
+		return js.Undefined
 	}
-	o, ok := v.(*goja.Object)
+	o, ok := asObj(v)
 	if !ok || src == c || src == nil {
 		return v
 	}
 	if sr := src.fr; sr != nil {
 		if ref, ok := sr.foreign[o]; ok {
 			if ref.src == c {
-				return ref.target
+				return ref.target.Value()
 			}
-			return c.importValue(ref.src, ref.target)
+			return c.importValue(ref.src, ref.target.Value())
 		}
 		if f := sr.winFrames[o]; f != nil {
 			return c.windowFor(f)
@@ -176,15 +176,15 @@ func (c *Context) importValue(src *Context, v goja.Value) goja.Value {
 	}
 	r := c.fx()
 	if p := r.imports[o]; p != nil {
-		return p
+		return p.Value()
 	}
 	return c.makeProxy(src, o)
 }
 
 // foreignTarget returns the object and realm behind a local proxy (or the
 // current Window behind a WindowProxy).
-func (c *Context) foreignTarget(v goja.Value) (*Context, *goja.Object) {
-	o, ok := v.(*goja.Object)
+func (c *Context) foreignTarget(v js.Value) (*Context, *js.Object) {
+	o, ok := asObj(v)
 	if !ok || c.fr == nil {
 		return nil, nil
 	}
@@ -201,30 +201,30 @@ func (c *Context) foreignTarget(v goja.Value) (*Context, *goja.Object) {
 // c is invoked on a proxy of another realm's object (e.g. a borrowed
 // location.assign called on a frame's Location). ok is false when this is
 // not foreign.
-func (c *Context) forwardThis(call goja.FunctionCall, name string) (goja.Value, bool) {
-	src, t := c.foreignTarget(call.This)
+func (c *Context) forwardThis(call *js.Call, name string) (js.Value, bool) {
+	src, t := c.foreignTarget(call.This())
 	if t == nil {
-		return nil, false
+		return js.Undefined, false
 	}
-	var res goja.Value
-	args := src.importArgs(c, call.Arguments)
+	var res js.Value
+	args := src.importArgs(c, call.Args())
 	c.callIn(src, func() {
 		defer c.pushRealm(c)()
-		fn, ok := goja.AssertFunction(t.Get(name))
+		fn, ok := assertFunction(get(t, name))
 		if !ok {
-			panic(src.vm.NewTypeError("Illegal invocation"))
+			throwErr(js.TypeError("Illegal invocation"))
 		}
-		v, err := fn(t, args...)
+		v, err := fn(t.Value(), args...)
 		if err != nil {
-			panic(err)
+			throwErr(err)
 		}
 		res = v
 	})
 	return c.importValue(src, res), true
 }
 
-func (c *Context) makeProxy(src *Context, o *goja.Object) goja.Value {
-	if _, isFn := goja.AssertFunction(o); isFn {
+func (c *Context) makeProxy(src *Context, o *js.Object) js.Value {
+	if _, isFn := assertFunction(o.Value()); isFn {
 		return c.makeFuncProxy(src, o)
 	}
 	protoLike := false
@@ -235,63 +235,63 @@ func (c *Context) makeProxy(src *Context, o *goja.Object) goja.Value {
 		if isArray || isPromise {
 			return
 		}
-		if ctor, ok := o.Get("constructor").(*goja.Object); ok {
-			if p, ok := ctor.Get("prototype").(*goja.Object); ok && p == o {
+		if ctor, ok := asObj(get(o, "constructor")); ok {
+			if p, ok := asObj(get(ctor, "prototype")); ok && p == o {
 				protoLike = true
 			}
 		}
 	})
 	r := c.fx()
-	var p *goja.Object
+	var p *js.Object
 	switch {
 	case isPromise:
 		return c.importPromise(src, o)
 	case protoLike:
 		return c.makeProtoProxy(src, o)
 	case isArray:
-		p = c.vm.NewDynamicArray(&foreignArray{c: c, src: src, target: o})
+		p = c.realm.NewDynamicArray(&foreignArray{c: c, src: src, target: o})
 	default:
-		p = c.vm.NewDynamicObject(&foreignObject{c: c, src: src, target: o})
+		p = c.realm.NewDynamicObject(&foreignObject{c: c, src: src, target: o})
 	}
 	r.imports[o] = p
 	r.foreign[p] = foreignRef{src: src, target: o}
 	if !isArray {
-		var proto *goja.Object
-		c.callIn(src, func() { proto = o.Prototype() })
+		var proto *js.Object
+		c.callIn(src, func() { proto = protoOf(o) })
 		if proto == nil {
 			_ = p.SetPrototype(nil)
-		} else if pp, ok := c.importValue(src, proto).(*goja.Object); ok {
+		} else if pp, ok := asObj(c.importValue(src, proto.Value())); ok {
 			_ = p.SetPrototype(pp)
 		}
 	}
-	return p
+	return p.Value()
 }
 
 // forwardAccessor defines name on p as an accessor reading and writing the
 // property on the receiver's real object (or on target).
-func (c *Context) forwardAccessor(p *goja.Object, src *Context, target *goja.Object, name string, sym *goja.Symbol) {
-	recv := func(this goja.Value) *goja.Object {
+func (c *Context) forwardAccessor(p *js.Object, src *Context, target *js.Object, name string, sym *goja.Symbol) {
+	recv := func(this js.Value) *js.Object {
 		if s, t := c.foreignTarget(this); t != nil && s == src {
 			return t
 		}
 		return target
 	}
-	get := c.vm.ToValue(func(call goja.FunctionCall) goja.Value {
-		t := recv(call.This)
-		var v goja.Value
+	get := newFn(c.realm, "", func(call *js.Call) (js.Value, error) {
+		t := recv(call.This())
+		var v js.Value
 		c.callIn(src, func() {
 			defer c.pushRealm(c)()
 			if sym != nil {
 				v = t.GetSymbol(sym)
 			} else {
-				v = t.Get(name)
+				v = get(t, name)
 			}
 		})
-		return c.importValue(src, v)
+		return c.importValue(src, v), nil
 	})
-	set := c.vm.ToValue(func(call goja.FunctionCall) goja.Value {
-		t := recv(call.This)
-		val := src.importValue(c, call.Argument(0))
+	set := newFn(c.realm, "", func(call *js.Call) (js.Value, error) {
+		t := recv(call.This())
+		val := src.importValue(c, call.Arg(0))
 		c.callIn(src, func() {
 			defer c.pushRealm(c)()
 			var err error
@@ -301,30 +301,30 @@ func (c *Context) forwardAccessor(p *goja.Object, src *Context, target *goja.Obj
 				err = t.Set(name, val)
 			}
 			if err != nil {
-				panic(err)
+				throwErr(err)
 			}
 		})
-		return goja.Undefined()
+		return js.Undefined, nil
 	})
 	if sym != nil {
-		_ = p.DefineAccessorPropertySymbol(sym, get, set, goja.FLAG_TRUE, goja.FLAG_FALSE)
+		_ = p.DefineAccessorPropertySymbol(sym, get, set, true, false)
 	} else {
-		_ = p.DefineAccessorProperty(name, get, set, goja.FLAG_TRUE, goja.FLAG_FALSE)
+		_ = defineAccessorProp(p, name, get, set, true, false)
 	}
 }
 
-func (c *Context) makeProtoProxy(src *Context, o *goja.Object) goja.Value {
+func (c *Context) makeProtoProxy(src *Context, o *js.Object) js.Value {
 	r := c.fx()
-	p := c.vm.NewObject()
+	p := c.realm.NewObject()
 	r.imports[o] = p
 	r.foreign[p] = foreignRef{src: src, target: o}
 	var names []string
 	var syms []*goja.Symbol
-	var proto *goja.Object
+	var proto *js.Object
 	c.callIn(src, func() {
 		names = o.GetOwnPropertyNames()
 		syms = o.Symbols()
-		proto = o.Prototype()
+		proto = protoOf(o)
 	})
 	for _, k := range names {
 		c.forwardAccessor(p, src, o, k, nil)
@@ -334,10 +334,10 @@ func (c *Context) makeProtoProxy(src *Context, o *goja.Object) goja.Value {
 	}
 	if proto == nil {
 		_ = p.SetPrototype(nil)
-	} else if pp, ok := c.importValue(src, proto).(*goja.Object); ok {
+	} else if pp, ok := asObj(c.importValue(src, proto.Value())); ok {
 		_ = p.SetPrototype(pp)
 	}
-	return p
+	return p.Value()
 }
 
 const funcFactorySrc = `'use strict'; (function (call, construct, isCtor) {
@@ -345,25 +345,25 @@ const funcFactorySrc = `'use strict'; (function (call, construct, isCtor) {
   return ({ f() { return call(this, ...arguments); } }).f;
 })`
 
-func (c *Context) makeFuncProxy(src *Context, target *goja.Object) goja.Value {
+func (c *Context) makeFuncProxy(src *Context, target *js.Object) js.Value {
 	r := c.fx()
 	if r.factory == nil {
-		v, err := c.vm.RunString(funcFactorySrc)
+		v, err := c.realm.RunScript("", funcFactorySrc)
 		if err != nil {
-			panic(err)
+			throwErr(err)
 		}
-		r.factory, _ = goja.AssertFunction(v)
-		r.fnProto, _ = c.vm.Get("Function").(*goja.Object).Get("prototype").(*goja.Object)
+		r.factory, _ = assertFunction(v)
+		r.fnProto, _ = asObj(get(get(c.realm.Global(), "Function").Object(), "prototype"))
 	}
-	fn, _ := goja.AssertFunction(target)
-	ctor, isCtor := goja.AssertConstructor(target)
+	fn, _ := assertFunction(target.Value())
+	ctor, isCtor := assertConstructor(target.Value())
 	native := src.isNativeFunction(target)
-	vm := c.vm
-	callFn := vm.ToValue(func(call goja.FunctionCall) goja.Value {
-		this := src.importValue(c, call.Argument(0))
-		var args []goja.Value
-		if len(call.Arguments) > 1 {
-			args = src.importArgs(c, call.Arguments[1:])
+	vm := c.realm
+	callFn := newFn(vm, "", func(call *js.Call) (js.Value, error) {
+		this := src.importValue(c, call.Arg(0))
+		var args []js.Value
+		if call.Len() > 1 {
+			args = src.importArgs(c, call.Args()[1:])
 		}
 		inc := src
 		if native {
@@ -375,49 +375,49 @@ func (c *Context) makeFuncProxy(src *Context, target *goja.Object) goja.Value {
 		if err != nil {
 			c.rethrow(src, err)
 		}
-		return c.importValue(src, v)
+		return c.importValue(src, v), nil
 	})
-	var construct goja.Value = goja.Undefined()
+	var construct js.Value = js.Undefined
 	if isCtor {
-		construct = vm.ToValue(func(call goja.FunctionCall) goja.Value {
-			args := src.importArgs(c, call.Arguments)
+		construct = newFn(vm, "", func(call *js.Call) (js.Value, error) {
+			args := src.importArgs(c, call.Args())
 			pop := c.pushRealm(c)
 			res, err := ctor(nil, args...)
 			pop()
 			if err != nil {
 				c.rethrow(src, err)
 			}
-			return c.importValue(src, res)
+			return c.importValue(src, res.Value()), nil
 		})
 	}
-	pv, err := r.factory(goja.Undefined(), callFn, construct, vm.ToValue(isCtor))
+	pv, err := r.factory(js.Undefined, callFn, construct, js.Bool(isCtor))
 	if err != nil {
-		panic(err)
+		throwErr(err)
 	}
-	p := pv.(*goja.Object)
+	p := pv.Object()
 	r.imports[target] = p
 	r.foreign[p] = foreignRef{src: src, target: target}
 
-	var name, length, protoProp goja.Value
+	var name, length, protoProp js.Value
 	var names []string
-	var proto *goja.Object
+	var proto *js.Object
 	c.callIn(src, func() {
-		name = target.Get("name")
-		length = target.Get("length")
+		name = get(target, "name")
+		length = get(target, "length")
 		names = target.GetOwnPropertyNames()
-		proto = target.Prototype()
+		proto = protoOf(target)
 		if isCtor {
-			protoProp = target.Get("prototype")
+			protoProp = get(target, "prototype")
 		}
 	})
-	if name != nil {
-		if _, isObj := name.(*goja.Object); !isObj {
-			_ = p.DefineDataProperty("name", name, goja.FLAG_FALSE, goja.FLAG_TRUE, goja.FLAG_FALSE)
+	if !name.IsUndefined() {
+		if _, isObj := asObj(name); !isObj {
+			_ = defineData(p, "name", name, false, true, false)
 		}
 	}
-	if length != nil {
-		if _, isObj := length.(*goja.Object); !isObj {
-			_ = p.DefineDataProperty("length", length, goja.FLAG_FALSE, goja.FLAG_TRUE, goja.FLAG_FALSE)
+	if !length.IsUndefined() {
+		if _, isObj := asObj(length); !isObj {
+			_ = defineData(p, "length", length, false, true, false)
 		}
 	}
 	for _, k := range names {
@@ -427,81 +427,81 @@ func (c *Context) makeFuncProxy(src *Context, target *goja.Object) goja.Value {
 		}
 		c.forwardAccessor(p, src, target, k, nil)
 	}
-	if po, ok := protoProp.(*goja.Object); ok {
-		_ = p.Set("prototype", c.importValue(src, po))
+	if po, ok := asObj(protoProp); ok {
+		_ = p.Set("prototype", c.importValue(src, po.Value()))
 	}
 	if proto != nil && proto != src.fx().functionPrototype(src) {
-		if pp, ok := c.importValue(src, proto).(*goja.Object); ok {
+		if pp, ok := asObj(c.importValue(src, proto.Value())); ok {
 			_ = p.SetPrototype(pp)
 		}
 	}
-	return p
+	return p.Value()
 }
 
-func (r *frameRealm) functionPrototype(c *Context) *goja.Object {
+func (r *frameRealm) functionPrototype(c *Context) *js.Object {
 	if r.fnProto == nil {
-		if f, ok := c.vm.Get("Function").(*goja.Object); ok {
-			r.fnProto, _ = f.Get("prototype").(*goja.Object)
+		if f, ok := asObj(get(c.realm.Global(), "Function")); ok {
+			r.fnProto, _ = asObj(get(f, "prototype"))
 		}
 	}
 	return r.fnProto
 }
 
 // isNativeFunction reports whether fn is implemented in Go.
-func (c *Context) isNativeFunction(fn *goja.Object) bool {
+func (c *Context) isNativeFunction(fn *js.Object) bool {
 	r := c.fx()
 	if r.toString == nil {
-		v, err := c.vm.RunString(`(f) => Function.prototype.toString.call(f)`)
+		v, err := c.realm.RunScript("", `(f) => Function.prototype.toString.call(f)`)
 		if err != nil {
 			return false
 		}
-		r.toString, _ = goja.AssertFunction(v)
+		r.toString, _ = assertFunction(v)
 	}
-	s, err := r.toString(goja.Undefined(), fn)
+	s, err := r.toString(js.Undefined, fn.Value())
 	if err != nil {
 		return false
 	}
-	return strings.Contains(s.String(), "[native code]")
+	return strings.Contains(toStr(s), "[native code]")
 }
 
 // hasProperty implements `key in o` for an object of realm c.
-func (c *Context) hasProperty(o *goja.Object, key string) bool {
+func (c *Context) hasProperty(o *js.Object, key string) bool {
 	r := c.fx()
 	if r.hasFn == nil {
-		v, err := c.vm.RunString(`(o, k) => k in o`)
+		v, err := c.realm.RunScript("", `(o, k) => k in o`)
 		if err != nil {
 			return false
 		}
-		r.hasFn, _ = goja.AssertFunction(v)
+		r.hasFn, _ = assertFunction(v)
 	}
-	v, err := r.hasFn(goja.Undefined(), o, c.vm.ToValue(key))
-	return err == nil && v.ToBoolean()
+	v, err := r.hasFn(js.Undefined, o.Value(), js.Str(key))
+	return err == nil && v.Truthy()
 }
 
 // foreignObject forwards a dynamic object's operations to target.
 type foreignObject struct {
 	c, src *Context
-	target *goja.Object
+	target *js.Object
 }
 
-func (f *foreignObject) Get(key string) goja.Value {
-	var v goja.Value
+func (f *foreignObject) Get(key string) js.Value {
+	var v js.Value
 	f.c.callIn(f.src, func() {
 		defer f.c.pushRealm(f.c)()
-		v = f.target.Get(key)
+		v = get(f.target, key)
 	})
-	if v == nil {
-		return nil
+	if v.IsUndefined() {
+		return js.Undefined
 	}
 	return f.c.importValue(f.src, v)
 }
 
-func (f *foreignObject) Set(key string, val goja.Value) bool {
+func (f *foreignObject) Set(key string, val js.Value) bool {
 	v := f.src.importValue(f.c, val)
 	f.c.callIn(f.src, func() {
 		defer f.c.pushRealm(f.c)()
 		if err := f.target.Set(key, v); err != nil {
-			panic(err)
+			throwErr(err)
 		}
 	})
 	return true
@@ -517,47 +517,47 @@ func (f *foreignObject) Delete(key string) bool {
 
 func (f *foreignObject) Keys() []string {
 	var keys []string
-	f.c.callIn(f.src, func() { keys = f.target.Keys() })
+	f.c.callIn(f.src, func() { keys = keysOf(f.target) })
 	return keys
 }
 
 // foreignArray forwards a dynamic array's operations to an array target.
 type foreignArray struct {
 	c, src *Context
-	target *goja.Object
+	target *js.Object
 }
 
 func (a *foreignArray) Len() int {
 	n := 0
 	a.c.callIn(a.src, func() {
-		if l := a.target.Get("length"); l != nil {
-			n = int(l.ToInteger())
+		if l := get(a.target, "length"); !l.IsUndefined() {
+			n = int(toInt(l))
 		}
 	})
 	return n
 }
 
-func (a *foreignArray) Get(idx int) goja.Value {
+func (a *foreignArray) Get(idx int) js.Value {
 	if idx < 0 {
-		return nil
+		return js.Undefined
 	}
-	var v goja.Value
+	var v js.Value
 	a.c.callIn(a.src, func() {
-		if l := a.target.Get("length"); l == nil || int64(idx) >= l.ToInteger() {
+		if l := get(a.target, "length"); l.IsUndefined() || int64(idx) >= toInt(l) {
 			return
 		}
-		v = a.target.Get(strconv.Itoa(idx))
-		if v == nil {
-			v = goja.Undefined()
+		v = get(a.target, strconv.Itoa(idx))
+		if v.IsUndefined() {
+			v = js.Undefined
 		}
 	})
-	if v == nil {
-		return nil
+	if v.IsUndefined() {
+		return js.Undefined
 	}
 	return a.c.importValue(a.src, v)
 }
 
-func (a *foreignArray) Set(idx int, val goja.Value) bool {
+func (a *foreignArray) Set(idx int, val js.Value) bool {
 	v := a.src.importValue(a.c, val)
 	ok := true
 	a.c.callIn(a.src, func() { ok = a.target.Set(strconv.Itoa(idx), v) == nil })
@@ -566,28 +566,28 @@ func (a *foreignArray) Set(idx int, val goja.Value) bool {
 
 func (a *foreignArray) SetLen(n int) bool {
 	ok := true
-	a.c.callIn(a.src, func() { ok = a.target.Set("length", n) == nil })
+	a.c.callIn(a.src, func() { ok = a.target.Set("length", js.Int(int64(n))) == nil })
 	return ok
 }
 
 // forwardGet reads property name of the real object when a native getter of
 // c is invoked on another realm's object.
-func (c *Context) forwardGet(this goja.Value, name string) (goja.Value, bool) {
+func (c *Context) forwardGet(this js.Value, name string) (js.Value, bool) {
 	src, t := c.foreignTarget(this)
 	if t == nil {
-		return nil, false
+		return js.Undefined, false
 	}
-	var v goja.Value
+	var v js.Value
 	c.callIn(src, func() {
 		defer c.pushRealm(c)()
-		v = t.Get(name)
+		v = get(t, name)
 	})
 	return c.importValue(src, v), true
 }
 
 // forwardSet writes property name of the real object when a native setter
 // of c is invoked on another realm's object.
-func (c *Context) forwardSet(this goja.Value, name string, val goja.Value) bool {
+func (c *Context) forwardSet(this js.Value, name string, val js.Value) bool {
 	src, t := c.foreignTarget(this)
 	if t == nil {
 		return false
@@ -596,7 +596,7 @@ func (c *Context) forwardSet(this goja.Value, name string, val goja.Value) bool 
 	c.callIn(src, func() {
 		defer c.pushRealm(c)()
 		if err := t.Set(name, v); err != nil {
-			panic(err)
+			throwErr(err)
 		}
 	})
 	return true
@@ -606,30 +606,30 @@ func (c *Context) forwardSet(this goja.Value, name string, val goja.Value) bool 
 // so c's own Promise methods and await accept it (a proxy would fail their
 // brand checks). The original is subscribed to in its realm; settling it
 // queues c's reactions as c's jobs.
-func (c *Context) importPromise(src *Context, o *goja.Object) goja.Value {
+func (c *Context) importPromise(src *Context, o *js.Object) js.Value {
 	r := c.fx()
-	promise, resolve, reject := c.vm.NewPromise()
-	p := c.vm.ToValue(promise).(*goja.Object)
+	promise, resolve, reject := c.realm.NewPromise()
+	p := promise.Value().Object()
 	r.imports[o] = p
 	r.foreign[p] = foreignRef{src: src, target: o}
-	settle := func(f func(interface{}) error) goja.Value {
-		return src.vm.ToValue(func(call goja.FunctionCall) goja.Value {
+	settle := func(f func(interface{}) error) js.Value {
+		return newFn(src.realm, "", func(call *js.Call) (js.Value, error) {
 			if c.disposed {
-				return goja.Undefined()
+				return js.Undefined, nil
 			}
-			_ = f(c.importValue(src, call.Argument(0)))
+			f(c.importValue(src, call.Arg(0)))
 			c.microtaskCheckpoint()
-			return goja.Undefined()
+			return js.Undefined, nil
 		})
 	}
 	c.callIn(src, func() {
-		then, ok := goja.AssertFunction(o.Get("then"))
+		then, ok := assertFunction(get(o, "then"))
 		if !ok {
 			return
 		}
-		if _, err := then(o, settle(resolve), settle(reject)); err != nil {
-			panic(err)
+		if _, err := then(o.Value(), settle(resolve), settle(reject)); err != nil {
+			throwErr(err)
 		}
 	})
-	return p
+	return p.Value()
 }

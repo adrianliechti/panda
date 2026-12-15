@@ -6,8 +6,8 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/dop251/goja"
 	"github.com/evanw/esbuild/pkg/api"
+	"panda/js"
 )
 
 // ES modules on an engine without module support.
@@ -316,51 +316,51 @@ func copyTemplate(sb *strings.Builder, code string, i int, stack *[]int, braces 
 
 // moduleImport resolves and loads spec relative to base, returning a promise
 // for its exports (dynamic import and the async module path).
-func (c *Context) moduleImport(spec string, base *url.URL) goja.Value {
-	vm := c.vm
+func (c *Context) moduleImport(spec string, base *url.URL) js.Value {
+	vm := c.realm
 	promise, resolve, reject := vm.NewPromise()
 	if c.disposed { // a function outliving its realm (frames.go)
-		if ctor, ok := goja.AssertConstructor(vm.Get("Error")); ok {
-			if e, err := ctor(nil, vm.ToValue("Cannot import module from an inactive browsing context.")); err == nil {
-				_ = reject(e)
+		if ctor, ok := assertConstructor(get(vm.Global(), "Error")); ok {
+			if e, err := ctor(nil, js.Str("Cannot import module from an inactive browsing context.")); err == nil {
+				reject(e.Value())
 			}
 		}
-		return vm.ToValue(promise)
+		return promise.Value()
 	}
 	target, err := c.resolveModuleSpecifier(spec, base)
 	if err != nil {
-		_ = reject(vm.NewTypeError(err.Error()))
-		return vm.ToValue(promise)
+		reject(newTypeError(vm, err.Error()).Value())
+		return promise.Value()
 	}
 	key := target.String()
 	// A module map hit still settles in a later task, as in browsers.
 	if p, ok := c.modulePromises[key]; ok {
 		c.page.post(func() {
 			if !c.disposed {
-				_ = resolve(p)
+				resolve(p)
 			}
 		})
-		return vm.ToValue(promise)
+		return promise.Value()
 	}
 	if m := c.modules[key]; m != nil {
 		c.page.post(func() {
 			if !c.disposed {
-				_ = resolve(m.Get("exports"))
+				resolve(get(m, "exports"))
 			}
 		})
-		return vm.ToValue(promise)
+		return promise.Value()
 	}
 	if p, ok := c.importsInFlight[key]; ok {
 		c.page.post(func() {
 			if !c.disposed {
-				_ = resolve(p)
+				resolve(p)
 			}
 		})
-		return vm.ToValue(promise)
+		return promise.Value()
 	}
-	pv := vm.ToValue(promise)
+	pv := promise.Value()
 	if c.importsInFlight == nil {
-		c.importsInFlight = map[string]goja.Value{}
+		c.importsInFlight = map[string]js.Value{}
 	}
 	c.importsInFlight[key] = pv
 	f := c.takeModuleSource(key)
@@ -375,30 +375,30 @@ func (c *Context) moduleImport(spec string, base *url.URL) goja.Value {
 			}
 			if f.err != nil {
 				delete(c.importsInFlight, key)
-				_ = reject(vm.NewTypeError(fmt.Sprintf("Failed to fetch dynamically imported module: %s", target)))
+				reject(newTypeError(vm, fmt.Sprintf("Failed to fetch dynamically imported module: %s", target)).Value())
 				return
 			}
 			c.loadModuleGraph(f.url, f.src, func() {
 				delete(c.importsInFlight, key)
 				// A static import may have evaluated it meanwhile.
 				if p, ok := c.modulePromises[key]; ok {
-					_ = resolve(p)
+					resolve(p)
 					return
 				}
 				if m := c.modules[key]; m != nil {
-					_ = resolve(m.Get("exports"))
+					resolve(get(m, "exports"))
 					return
 				}
 				res, err := c.evalModule(key, f.url, f.src)
 				if err != nil {
-					if ex, ok := err.(*goja.Exception); ok {
-						_ = reject(ex.Value())
+					if ex, ok := err.(*js.Exception); ok {
+						reject(ex.Value())
 					} else {
-						_ = reject(vm.NewGoError(err))
+						reject(vm.NewError(js.KindError, (err).Error()).Value())
 					}
 					return
 				}
-				_ = resolve(res)
+				resolve(res)
 			})
 		})
 	}()
@@ -422,81 +422,81 @@ func (c *Context) resolveModuleSpecifier(spec string, base *url.URL) (*url.URL, 
 
 // evalModule evaluates module code (once per key). It returns the exports
 // object, or for an async module a promise resolving to it.
-func (c *Context) evalModule(key string, u *url.URL, code string) (goja.Value, error) {
+func (c *Context) evalModule(key string, u *url.URL, code string) (js.Value, error) {
 	if p, ok := c.modulePromises[key]; ok && c.modules[key] != nil {
 		return p, nil
 	}
 	if m := c.modules[key]; m != nil {
-		return m.Get("exports"), nil
+		return get(m, "exports"), nil
 	}
 	body, async, err := transformModule(code, u.String())
 	if err != nil {
-		return nil, err
+		return js.Undefined, err
 	}
-	vm := c.vm
+	vm := c.realm
 	module := vm.NewObject()
 	exports := vm.NewObject()
-	_ = module.Set("exports", exports)
+	_ = module.Set("exports", exports.Value())
 	c.modules[key] = module
 	base := u
-	importFn := vm.ToValue(func(call goja.FunctionCall) goja.Value {
-		return c.moduleImport(argString(call, 0), base)
+	importFn := newFn(vm, "", func(call *js.Call) (js.Value, error) {
+		return c.moduleImport(call.String(0), base), nil
 	})
 	if !async {
 		wrapper := "(function(exports, require, module, __panda_import_meta, __panda_import){" + body + "\n})"
 		prg, err := c.page.b.compile(u.String(), wrapper, false)
 		if err != nil {
-			return nil, err
+			return js.Undefined, err
 		}
-		fnv, err := c.guard(func() (goja.Value, error) { return vm.RunProgram(prg) })
+		fnv, err := c.guard(func() (js.Value, error) { return vm.Run(prg) })
 		if err != nil {
-			return nil, err
+			return js.Undefined, err
 		}
-		fn, _ := goja.AssertFunction(fnv)
-		_, err = c.guard(func() (goja.Value, error) {
-			return fn(goja.Undefined(), exports, c.moduleRequire(base), module, c.importMeta(u), importFn)
+		fn, _ := assertFunction(fnv)
+		_, err = c.guard(func() (js.Value, error) {
+			return fn(js.Undefined, exports.Value(), c.moduleRequire(base), module.Value(), c.importMeta(u), importFn)
 		})
 		if err != nil {
-			return nil, err
+			return js.Undefined, err
 		}
-		return module.Get("exports"), nil
+		return get(module, "exports"), nil
 	}
 	wrapper := "(async function(exports, __import, __export, __reexport, __panda_import_meta, __panda_import){'use strict';" + body + "\nreturn exports;\n})"
 	prg, err := c.page.b.compile(u.String(), wrapper, false)
 	if err != nil {
-		return nil, err
+		return js.Undefined, err
 	}
-	fnv, err := c.guard(func() (goja.Value, error) { return vm.RunProgram(prg) })
+	fnv, err := c.guard(func() (js.Value, error) { return vm.Run(prg) })
 	if err != nil {
-		return nil, err
+		return js.Undefined, err
 	}
-	fn, _ := goja.AssertFunction(fnv)
-	helpers, _ := vm.RunString(`({
+	fn, _ := assertFunction(fnv)
+	helpers, _ := vm.RunScript("", `({
 		export(o, m) { for (const k in m) Object.defineProperty(o, k, { get: m[k], enumerable: true }); },
 		reexport(o, src) { for (const k of Object.keys(src)) if (k !== 'default' && !(k in o)) Object.defineProperty(o, k, { get: () => src[k], enumerable: true }); },
 	})`)
-	h := helpers.ToObject(vm)
-	p, err := c.guard(func() (goja.Value, error) {
-		return fn(goja.Undefined(), exports, importFn, h.Get("export"), h.Get("reexport"), c.importMeta(u), importFn)
+	h := toObj(helpers)
+	p, err := c.guard(func() (js.Value, error) {
+		return fn(js.Undefined, exports.Value(), importFn, get(h, "export"), get(h, "reexport"), c.importMeta(u), importFn)
 	})
 	if err != nil {
-		return nil, err
+		return js.Undefined, err
 	}
 	c.modulePromises[key] = p
 	return p, nil
 }
 
-func (c *Context) moduleRequire(base *url.URL) goja.Value {
-	vm := c.vm
-	return vm.ToValue(func(call goja.FunctionCall) goja.Value {
-		spec := argString(call, 0)
+func (c *Context) moduleRequire(base *url.URL) js.Value {
+	vm := c.realm
+	return newFn(vm, "", func(call *js.Call) (js.Value, error) {
+		spec := call.String(0)
 		target, err := c.resolveModuleSpecifier(spec, base)
 		if err != nil {
-			panic(vm.NewTypeError(err.Error()))
+			return js.Undefined, js.TypeError(err.Error())
 		}
 		key := target.String()
 		if m := c.modules[key]; m != nil {
-			return m.Get("exports")
+			return get(m, "exports"), nil
 		}
 		f := c.takeModuleSource(key)
 		if f == nil {
@@ -504,15 +504,15 @@ func (c *Context) moduleRequire(base *url.URL) goja.Value {
 		}
 		<-f.done
 		if f.err != nil {
-			panic(vm.NewTypeError(fmt.Sprintf("Failed to fetch module %s: %v", target, f.err)))
+			return js.Undefined, js.TypeError(fmt.Sprintf("Failed to fetch module %s: %v", target, f.err))
 		}
 		if _, err := c.evalModule(key, f.url, f.src); err != nil {
-			if ex, ok := err.(*goja.Exception); ok {
-				panic(ex.Value())
+			if ex, ok := err.(*js.Exception); ok {
+				return js.Undefined, js.Throw(ex.Value())
 			}
-			panic(vm.NewGoError(err))
+			return js.Undefined, err
 		}
-		return c.modules[key].Get("exports")
+		return get(c.modules[key], "exports"), nil
 	})
 }
 
@@ -599,18 +599,18 @@ func (c *Context) takeModuleSource(key string) *scriptFetch {
 
 // importMeta builds a module's import.meta: its url, and resolve() bound to
 // that url.
-func (c *Context) importMeta(u *url.URL) goja.Value {
-	vm := c.vm
+func (c *Context) importMeta(u *url.URL) js.Value {
+	vm := c.realm
 	meta := vm.NewObject()
 	_ = meta.SetPrototype(nil)
-	_ = meta.Set("url", u.String())
-	resolve := vm.ToValue(func(call goja.FunctionCall) goja.Value {
-		target, err := c.resolveModuleSpecifier(call.Argument(0).String(), u)
+	_ = meta.Set("url", js.Str(u.String()))
+	resolve := newFn(vm, "", func(call *js.Call) (js.Value, error) {
+		target, err := c.resolveModuleSpecifier(call.String(0), u)
 		if err != nil {
-			panic(vm.NewTypeError(err.Error()))
+			return js.Undefined, js.TypeError(err.Error())
 		}
-		return vm.ToValue(target.String())
+		return js.Str(target.String()), nil
 	})
 	_ = meta.Set("resolve", resolve)
-	return meta
+	return meta.Value()
 }

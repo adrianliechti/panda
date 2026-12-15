@@ -4,8 +4,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/dop251/goja"
 	"golang.org/x/net/html"
+	"panda/js"
 )
 
 // ElementInternals and form-associated custom elements (HTML §4.13.7,
@@ -13,11 +13,11 @@ import (
 
 type internalsState struct {
 	el      *html.Node
-	obj     *goja.Object
+	obj     *js.Object
 	flags   validity
 	message string
-	value   goja.Value // submission value; nil means null
-	states  *goja.Object
+	value   js.Value // submission value; nil means null
+	states  *js.Object
 	aria    map[string]string
 }
 
@@ -46,8 +46,8 @@ func (c *Context) isFACE(n *html.Node) bool {
 	return d != nil && d.formAssociated
 }
 
-func (c *Context) internalsOf(this goja.Value) *internalsState {
-	o, _ := this.(*goja.Object)
+func (c *Context) internalsOf(this js.Value) *internalsState {
+	o, _ := asObj(this)
 	if o != nil && c.ce.internalsObj != nil {
 		if st := c.ce.internalsObj[o]; st != nil {
 			return st
@@ -57,7 +57,7 @@ func (c *Context) internalsOf(this goja.Value) *internalsState {
 	return nil
 }
 
-func (c *Context) faceInternals(this goja.Value, what string) *internalsState {
+func (c *Context) faceInternals(this js.Value, what string) *internalsState {
 	st := c.internalsOf(this)
 	if !c.isFACE(st.el) {
 		c.throwDOM("NotSupportedError", "Failed to execute '"+what+"' on 'ElementInternals': The target element is not a form-associated custom element.")
@@ -66,10 +66,9 @@ func (c *Context) faceInternals(this goja.Value, what string) *internalsState {
 }
 
 func (c *Context) installElementInternals(he *class) {
-	vm := c.vm
 	ei := c.defineClass("ElementInternals", nil, nil)
-	he.method("attachInternals", func(call goja.FunctionCall) goja.Value {
-		n := c.thisElement(call.This)
+	he.method("attachInternals", func(call *js.Call) (js.Value, error) {
+		n := c.thisElement(call.This())
 		c.ceInit()
 		fail := func(msg string) {
 			c.throwDOM("NotSupportedError", "Failed to execute 'attachInternals' on 'HTMLElement': "+msg)
@@ -93,60 +92,60 @@ func (c *Context) installElementInternals(he *class) {
 		st := &internalsState{el: n, obj: ei.instance(), aria: map[string]string{}}
 		c.ce.internals[n] = st
 		c.ce.internalsObj[st.obj] = st
-		return st.obj
+		return st.obj.Value(), nil
 	})
 
-	ei.getter("shadowRoot", func(this goja.Value) goja.Value {
+	ei.getter("shadowRoot", func(this js.Value) (js.Value, error) {
 		st := c.internalsOf(this)
 		r := c.shadowRoots[st.el]
 		if r == nil || !c.shadowOf(r).availableToInternals {
-			return goja.Null()
+			return js.Null, nil
 		}
-		return c.wrap(r)
+		return c.wrap(r), nil
 	})
-	ei.method("setFormValue", func(call goja.FunctionCall) goja.Value {
-		st := c.faceInternals(call.This, "setFormValue")
-		v := call.Argument(0)
+	ei.method("setFormValue", func(call *js.Call) (js.Value, error) {
+		st := c.faceInternals(call.This(), "setFormValue")
+		v := call.Arg(0)
 		switch {
 		case isNullish(v):
-			st.value = nil
+			st.value = js.Undefined
 		default:
-			if o, ok := v.(*goja.Object); ok && c.isFormDataLike(o) {
+			if o, ok := asObj(v); ok && c.isFormDataLike(o) {
 				st.value = c.copyFormData(o)
 			} else if ok && c.isBlobLike(o) {
-				st.value = o
+				st.value = o.Value()
 			} else {
-				st.value = vm.ToValue(v.String())
+				st.value = js.Str(toStr(v))
 			}
 		}
-		return goja.Undefined()
+		return js.Undefined, nil
 	})
-	ei.getter("form", func(this goja.Value) goja.Value {
+	ei.getter("form", func(this js.Value) (js.Value, error) {
 		st := c.faceInternals(this, "form")
-		return c.wrap(c.formOwner(st.el))
+		return c.wrap(c.formOwner(st.el)), nil
 	})
-	ei.method("setValidity", func(call goja.FunctionCall) goja.Value {
-		st := c.faceInternals(call.This, "setValidity")
+	ei.method("setValidity", func(call *js.Call) (js.Value, error) {
+		st := c.faceInternals(call.This(), "setValidity")
 		var f validity
-		if o, ok := call.Argument(0).(*goja.Object); ok {
-			get := func(k string) bool { v := o.Get(k); return v != nil && v.ToBoolean() }
+		if o, ok := asObj(call.Arg(0)); ok {
+			get := func(k string) bool { v := get(o, k); return !v.IsUndefined() && v.Truthy() }
 			f = validity{valueMissing: get("valueMissing"), typeMismatch: get("typeMismatch"),
 				patternMismatch: get("patternMismatch"), tooLong: get("tooLong"), tooShort: get("tooShort"),
 				rangeUnderflow: get("rangeUnderflow"), rangeOverflow: get("rangeOverflow"),
 				stepMismatch: get("stepMismatch"), badInput: get("badInput"), customError: get("customError")}
 		}
-		msgArg := call.Argument(1)
+		msgArg := call.Arg(1)
 		msg := ""
-		if !goja.IsUndefined(msgArg) {
-			msg = msgArg.String()
+		if !msgArg.IsUndefined() {
+			msg = toStr(msgArg)
 		}
 		if !f.valid() && msg == "" {
-			c.throwType("Failed to execute 'setValidity' on 'ElementInternals': The second argument should not be empty if one or more flags in the first argument are true.")
+			return js.Undefined, js.TypeError("Failed to execute 'setValidity' on 'ElementInternals': The second argument should not be empty if one or more flags in the first argument are true.")
 		}
-		if a := call.Argument(2); !goja.IsUndefined(a) {
+		if a := call.Arg(2); !a.IsUndefined() {
 			an := c.nodeArg(a)
 			if an == nil {
-				c.throwType("Failed to execute 'setValidity' on 'ElementInternals': parameter 3 is not of type 'HTMLElement'.")
+				return js.Undefined, js.TypeError("Failed to execute 'setValidity' on 'ElementInternals': parameter 3 is not of type 'HTMLElement'.")
 			}
 			inside := false
 			for p := an; p != nil; p = c.parentOrHost(p) {
@@ -156,7 +155,7 @@ func (c *Context) installElementInternals(he *class) {
 				}
 			}
 			if !inside {
-				c.throwDOM("NotFoundError", "Failed to execute 'setValidity' on 'ElementInternals': The validation anchor is not a shadow-including descendant of the element.")
+				return js.Undefined, js.DOMException("NotFoundError", "Failed to execute 'setValidity' on 'ElementInternals': The validation anchor is not a shadow-including descendant of the element.")
 			}
 		}
 		st.flags = f
@@ -165,53 +164,54 @@ func (c *Context) installElementInternals(he *class) {
 		}
 		st.message = msg
 		c.mutationVersion++
-		return goja.Undefined()
+		return js.Undefined, nil
 	})
-	ei.getter("willValidate", func(this goja.Value) goja.Value {
-		return vm.ToValue(c.willValidate(c.faceInternals(this, "willValidate").el))
+	ei.getter("willValidate", func(this js.Value) (js.Value, error) {
+		return js.Bool(c.willValidate(c.faceInternals(this, "willValidate").el)), nil
 	})
-	ei.getter("validity", func(this goja.Value) goja.Value {
-		return c.validityObject(c.faceInternals(this, "validity").el)
+	ei.getter("validity", func(this js.Value) (js.Value, error) {
+		return c.validityObject(c.faceInternals(this, "validity").el), nil
 	})
-	ei.getter("validationMessage", func(this goja.Value) goja.Value {
-		return vm.ToValue(c.validationMessage(c.faceInternals(this, "validationMessage").el))
+	ei.getter("validationMessage", func(this js.Value) (js.Value, error) {
+		return js.Str(c.validationMessage(c.faceInternals(this, "validationMessage").el)), nil
 	})
-	ei.method("checkValidity", func(call goja.FunctionCall) goja.Value {
-		return vm.ToValue(c.checkValidity(c.faceInternals(call.This, "checkValidity").el))
+	ei.method("checkValidity", func(call *js.Call) (js.Value, error) {
+		return js.Bool(c.checkValidity(c.faceInternals(call.This(), "checkValidity").el)), nil
 	})
-	ei.method("reportValidity", func(call goja.FunctionCall) goja.Value {
-		return vm.ToValue(c.checkValidity(c.faceInternals(call.This, "reportValidity").el))
+	ei.method("reportValidity", func(call *js.Call) (js.Value, error) {
+		return js.Bool(c.checkValidity(c.faceInternals(call.This(), "reportValidity").el)), nil
 	})
-	ei.getter("labels", func(this goja.Value) goja.Value {
-		return c.staticNodeList(c.labelsFor(c.faceInternals(this, "labels").el))
+	ei.getter("labels", func(this js.Value) (js.Value, error) {
+		return c.staticNodeList(c.labelsFor(c.faceInternals(this, "labels").el)), nil
 	})
-	ei.getter("states", func(this goja.Value) goja.Value {
+	ei.getter("states", func(this js.Value) (js.Value, error) {
 		st := c.internalsOf(this)
 		if st.states == nil {
-			if mk, ok := goja.AssertFunction(c.native.Get("newCustomStateSet")); ok {
-				v, err := mk(goja.Undefined())
+			if mk, ok := assertFunction(get(c.native, "newCustomStateSet")); ok {
+				v, err := mk(js.Undefined)
 				if err != nil {
-					panic(err)
+					return js.Undefined, err
 				}
-				st.states, _ = v.(*goja.Object)
+				st.states, _ = asObj(v)
 			}
 		}
-		return st.states
+		return st.states.Value(), nil
 	})
 	for _, name := range ariaMixinProps {
 		name := name
-		ei.accessor(name, func(this goja.Value) goja.Value {
+		ei.accessor(name, func(this js.Value) (js.Value, error) {
 			if v, ok := c.internalsOf(this).aria[name]; ok {
-				return vm.ToValue(v)
+				return js.Str(v), nil
 			}
-			return goja.Null()
-		}, func(this goja.Value, v goja.Value) {
+			return js.Null, nil
+		}, func(this js.Value, v js.Value) error {
 			st := c.internalsOf(this)
 			if isNullish(v) {
 				delete(st.aria, name)
 			} else {
-				st.aria[name] = v.String()
+				st.aria[name] = toStr(v)
 			}
+			return nil
 		})
 	}
 }
@@ -223,12 +223,12 @@ func (c *Context) hasCustomState(n *html.Node, name string) bool {
 	if st == nil || st.states == nil {
 		return false
 	}
-	has, ok := goja.AssertFunction(st.states.Get("has"))
+	has, ok := assertFunction(get(st.states, "has"))
 	if !ok {
 		return false
 	}
-	v, err := has(st.states, c.vm.ToValue(name))
-	return err == nil && v.ToBoolean()
+	v, err := has(st.states.Value(), js.Str(name))
+	return err == nil && v.Truthy()
 }
 
 func (c *Context) parentOrHost(n *html.Node) *html.Node {
@@ -238,26 +238,26 @@ func (c *Context) parentOrHost(n *html.Node) *html.Node {
 	return c.shadowHosts[n]
 }
 
-func (c *Context) isFormDataLike(o *goja.Object) bool {
-	fd := c.vm.Get("FormData")
-	return fd != nil && c.instanceOf(o, fd)
+func (c *Context) isFormDataLike(o *js.Object) bool {
+	fd := get(c.realm.Global(), "FormData")
+	return !fd.IsUndefined() && c.instanceOf(o, fd)
 }
 
-func (c *Context) isBlobLike(o *goja.Object) bool {
-	b := c.vm.Get("Blob")
-	return b != nil && c.instanceOf(o, b)
+func (c *Context) isBlobLike(o *js.Object) bool {
+	b := get(c.realm.Global(), "Blob")
+	return !b.IsUndefined() && c.instanceOf(o, b)
 }
 
-func (c *Context) instanceOf(o *goja.Object, ctor goja.Value) bool {
-	co, ok := ctor.(*goja.Object)
+func (c *Context) instanceOf(o *js.Object, ctor js.Value) bool {
+	co, ok := asObj(ctor)
 	if !ok {
 		return false
 	}
-	proto, ok := co.Get("prototype").(*goja.Object)
+	proto, ok := asObj(get(co, "prototype"))
 	if !ok {
 		return false
 	}
-	for p := o.Prototype(); p != nil; p = p.Prototype() {
+	for p := protoOf(o); p != nil; p = protoOf(p) {
 		if p == proto {
 			return true
 		}
@@ -266,14 +266,14 @@ func (c *Context) instanceOf(o *goja.Object, ctor goja.Value) bool {
 }
 
 // copyFormData snapshots a FormData's entries as an array of [name, value].
-func (c *Context) copyFormData(o *goja.Object) goja.Value {
-	entries, ok := goja.AssertFunction(c.vm.Get("Array").(*goja.Object).Get("from"))
+func (c *Context) copyFormData(o *js.Object) js.Value {
+	entries, ok := assertFunction(get(get(c.realm.Global(), "Array").Object(), "from"))
 	if !ok {
-		return goja.Undefined()
+		return js.Undefined
 	}
-	v, err := entries(goja.Undefined(), o)
+	v, err := entries(js.Undefined, o.Value())
 	if err != nil {
-		panic(err)
+		throwErr(err)
 	}
 	return v
 }
@@ -282,18 +282,18 @@ func (c *Context) copyFormData(o *goja.Object) goja.Value {
 // custom element.
 func (c *Context) faceEntries(n *html.Node) []formEntry {
 	st := c.ce.internals[n]
-	if st == nil || st.value == nil {
+	if st == nil || st.value.IsUndefined() {
 		return nil
 	}
-	if o, ok := st.value.(*goja.Object); ok {
-		if arr, ok := o.Export().([]any); ok && !c.isBlobLike(o) {
+	if o, ok := asObj(st.value); ok {
+		if arr, ok := exportValue(o.Value()).([]any); ok && !c.isBlobLike(o) {
 			var out []formEntry
 			for i := range arr {
-				pair, _ := o.Get(strconv.Itoa(i)).(*goja.Object)
+				pair, _ := asObj(get(o, strconv.Itoa(i)))
 				if pair == nil {
 					continue
 				}
-				out = append(out, c.faceEntry(pair.Get("0").String(), pair.Get("1")))
+				out = append(out, c.faceEntry(toStr(get(pair, "0")), get(pair, "1")))
 			}
 			return out
 		}
@@ -305,11 +305,11 @@ func (c *Context) faceEntries(n *html.Node) []formEntry {
 	return []formEntry{c.faceEntry(name, st.value)}
 }
 
-func (c *Context) faceEntry(name string, v goja.Value) formEntry {
-	if o, ok := v.(*goja.Object); ok && c.isBlobLike(o) {
+func (c *Context) faceEntry(name string, v js.Value) formEntry {
+	if o, ok := asObj(v); ok && c.isBlobLike(o) {
 		return formEntry{name: name, obj: o}
 	}
-	return formEntry{name: name, value: v.String()}
+	return formEntry{name: name, value: toStr(v)}
 }
 
 // faceRefresh resets the form owner and disabled state of the
@@ -329,7 +329,7 @@ func (c *Context) faceRefresh() {
 		}
 		if d := c.isDisabled(n); d != rec.disabled {
 			rec.disabled = d
-			c.ceEnqueueCallback(n, "formDisabledCallback", c.vm.ToValue(d))
+			c.ceEnqueueCallback(n, "formDisabledCallback", js.Bool(d))
 		}
 	}
 }
@@ -352,7 +352,7 @@ func (c *Context) faceRegister(n *html.Node) {
 	}
 	if c.isDisabled(n) {
 		rec.disabled = true
-		c.ceEnqueueCallback(n, "formDisabledCallback", c.vm.ToValue(true))
+		c.ceEnqueueCallback(n, "formDisabledCallback", js.Bool(true))
 	}
 }
 
@@ -366,18 +366,19 @@ func (c *Context) installARIA(elem *class) {
 		if prop != "role" {
 			name = "aria-" + strings.ToLower(prop[4:])
 		}
-		elem.accessor(prop, func(this goja.Value) goja.Value {
+		elem.accessor(prop, func(this js.Value) (js.Value, error) {
 			if v, ok := getAttr(c.thisElement(this), name); ok {
-				return c.vm.ToValue(v)
+				return js.Str(v), nil
 			}
-			return goja.Null()
-		}, func(this goja.Value, v goja.Value) {
+			return js.Null, nil
+		}, func(this js.Value, v js.Value) error {
 			n := c.thisElement(this)
-			if goja.IsNull(v) {
+			if v.IsNull() {
 				c.removeAttribute(n, name)
-				return
+				return nil
 			}
-			c.setAttribute(n, name, v.String())
+			c.setAttribute(n, name, toStr(v))
+			return nil
 		})
 	}
 }

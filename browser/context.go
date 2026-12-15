@@ -11,8 +11,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/dop251/goja"
 	"golang.org/x/net/html"
+	"panda/js"
 )
 
 var contextSeq atomic.Int64
@@ -24,12 +24,12 @@ type Context struct {
 	ID   int64
 	page *Page
 	// rejected promises without a handler yet (reported after a checkpoint)
-	pendingRejections map[*goja.Promise]bool
+	pendingRejections map[*js.Object]bool
 	// onDispose hooks run once when the document is discarded (perf.go).
 	onDispose []func()
 	// worker is set in a dedicated worker's realm (worker.go).
 	worker   *workerState
-	vm       *goja.Runtime
+	vm       *js.Realm
 	doc      *html.Node
 	url      *url.URL
 	loaderID string
@@ -40,7 +40,7 @@ type Context struct {
 	readyState      string
 	timeOrigin      time.Time
 	inErrorDispatch bool
-	handlerProps    map[*goja.Object]map[string]goja.Value
+	handlerProps    map[*js.Object]map[string]js.Value
 
 	mutationDeliveryQueued bool
 	mutationHook           MutationHook
@@ -48,11 +48,11 @@ type Context struct {
 	customElements         map[string]*customElementDef
 	customState            map[*html.Node]string
 	ce                     ceState
-	thrower                goja.Callable
+	thrower                callable
 	quietMove              *html.Node
 	inertDocs              map[*html.Node]*html.Node // document -> template contents owner
 	dynamicMarkupBlock     int
-	attrDocs               map[*goja.Object]*html.Node
+	attrDocs               map[*js.Object]*html.Node
 	shadowInfos            map[*html.Node]*shadowInfo
 	serialShadows          func(host *html.Node) *html.Node
 	manualAssigned         map[*html.Node][]*html.Node
@@ -68,72 +68,72 @@ type Context struct {
 	emptyFragment          bool                    // the URL ends with an empty fragment ("#")
 	nextEmptyFragment      bool                    // the fragment navigation in progress is to "#"
 	docBuiltins            map[string]bool         // names on HTMLDocument.prototype's chain (doc_named.go)
-	importsInFlight        map[string]goja.Value   // module URL -> pending import() promise
-	validityObjs           map[*html.Node]*goja.Object
-	validityNodes          map[*goja.Object]*html.Node
+	importsInFlight        map[string]js.Value     // module URL -> pending import() promise
+	validityObjs           map[*html.Node]*js.Object
+	validityNodes          map[*js.Object]*html.Node
 	plainDocs              map[*html.Node]bool
-	attrNodes              map[attrKey]*goja.Object
-	tokenLists             map[*html.Node]*goja.Object
-	styleObjs              map[*html.Node]*goja.Object
-	datasets               map[*html.Node]*goja.Object
-	ranges                 []*goja.Object
-	lists                  map[*goja.Object]*listObject
-	childLists             map[*goja.Object]goja.Value
-	childrenLists          map[*goja.Object]goja.Value
+	attrNodes              map[attrKey]*js.Object
+	tokenLists             map[*html.Node]*js.Object
+	styleObjs              map[*html.Node]*js.Object
+	datasets               map[*html.Node]*js.Object
+	ranges                 []*js.Object
+	lists                  map[*js.Object]*listObject
+	childLists             map[*js.Object]js.Value
+	childrenLists          map[*js.Object]js.Value
 	cdata                  map[*html.Node]bool
 	piTarget               map[*html.Node]string
 	nodeDocs               map[*html.Node]*html.Node
 	xmlDocs                map[*html.Node]bool
 	docContentTypes        map[*html.Node]string // XML document -> content type (xml.go)
-	attrOwners             map[*goja.Object]*html.Node
-	attrNamesOf            map[*goja.Object]string
-	attrValues             map[*goja.Object]string
-	nnms                   map[*html.Node]*goja.Object
-	nnmOwners              map[*goja.Object]*html.Node
+	attrOwners             map[*js.Object]*html.Node
+	attrNamesOf            map[*js.Object]string
+	attrValues             map[*js.Object]string
+	nnms                   map[*html.Node]*js.Object
+	nnmOwners              map[*js.Object]*html.Node
 	shadowModes            map[*html.Node]string
-	docCollections         map[*html.Node]map[string]goja.Value
+	docCollections         map[*html.Node]map[string]js.Value
 	writtenAfter           map[*html.Node]bool
 	referrer               string
 	designMode             string
-	domImpl                *goja.Object
-	fonts                  goja.Value
-	mediaProps             map[*goja.Object]map[string]goja.Value
+	domImpl                *js.Object
+	fonts                  js.Value
+	mediaProps             map[*js.Object]map[string]js.Value
 	nonAsync               map[*html.Node]bool
 	dialogReturn           map[*html.Node]string
-	otherTokenLists        map[attrKey]*goja.Object
-	tokenListState         map[*goja.Object]*tokenList
+	otherTokenLists        map[attrKey]*js.Object
+	tokenListState         map[*js.Object]*tokenList
 	selection              map[*html.Node][2]int
 	indeterminate          map[*html.Node]bool
 	customValidity         map[*html.Node]string
 	userValidity           map[*html.Node]bool
 	submitting             map[*html.Node]bool
-	selectOptionLists      map[*goja.Object]goja.Value
-	optionListOwner        map[*goja.Object]*html.Node
-	formElementLists       map[*goja.Object]goja.Value
-	customRegistry         *goja.Object
+	selectOptionLists      map[*js.Object]js.Value
+	optionListOwner        map[*js.Object]*html.Node
+	formElementLists       map[*js.Object]js.Value
+	customRegistry         *js.Object
 	clicking               map[*html.Node]bool
 	dirty                  map[*html.Node]bool
 	hovered, pressed       *html.Node
 	target                 *html.Node
 	scrollRestoration      string
 	cloneDepth             int
-	navigator              *goja.Object
-	performance            *goja.Object
-	storages               map[*goja.Object]*storageMap
+	navigator              *js.Object
+	performance            *js.Object
+	storages               map[*js.Object]*storageMap
 	depth                  int
 	interrupt              *time.Timer
 	sel                    selectorState // selector.go
 
-	wrappers map[*html.Node]*goja.Object
-	nodes    map[*goja.Object]*html.Node
+	wrappers map[*html.Node]*js.Object
+	nodes    map[*js.Object]*html.Node
 	classes  map[string]*class
 
-	listeners map[*goja.Object][]*listener
-	events    map[*goja.Object]*eventState
+	listeners map[*js.Object][]*listener
+	events    map[*js.Object]*eventState
 	evr       *eventRealm // per-realm event binding state (js_events.go)
 	// eventParents links script-implemented event targets to their parent
 	// in the event path (idb.go).
-	eventParents map[*goja.Object]*goja.Object
+	eventParents map[*js.Object]*js.Object
 
 	timers   timerQueue
 	timerMap map[int]*jsTimer
@@ -149,12 +149,12 @@ type Context struct {
 	parsing        bool
 	// namedFrame resolves a child browsing context by name or index for
 	// window named access (nil value: none).
-	namedFrame func(name string) goja.Value
+	namedFrame func(name string) js.Value
 	// fr is the frame/membrane state of the realm (frames.go, membrane.go).
 	fr              *frameRealm
 	fragments       map[*html.Node]bool
 	templateContent map[*html.Node]*html.Node
-	handlerCache    map[*html.Node]map[string]goja.Value
+	handlerCache    map[*html.Node]map[string]js.Value
 	shadowRoots     map[*html.Node]*html.Node
 	shadowHosts     map[*html.Node]*html.Node
 	mutationVersion int
@@ -164,16 +164,16 @@ type Context struct {
 	hs          *htmlState // per-document HTML element state (html_elements.go)
 	writeBuffer *strings.Builder
 
-	window   *goja.Object
-	location *goja.Object
-	history  *goja.Object
-	native   *goja.Object
+	window   *js.Object
+	location *js.Object
+	history  *js.Object
+	native   *js.Object
 	helpers  jsHelpers
 
 	mutationObservers []*mutationObserver
-	modules           map[string]*goja.Object
-	modulePromises    map[string]goja.Value
-	historyState      goja.Value
+	modules           map[string]*js.Object
+	modulePromises    map[string]js.Value
+	historyState      js.Value
 	localStorage      *storageArea
 	sessionStorage    *storageArea
 
@@ -182,11 +182,11 @@ type Context struct {
 }
 
 type jsHelpers struct {
-	queueMicrotask  goja.Callable
-	structuredClone goja.Callable
-	newEvent        goja.Callable
-	domException    goja.Callable
-	newUint8Array   goja.Callable
+	queueMicrotask  callable
+	structuredClone callable
+	newEvent        callable
+	domException    callable
+	newUint8Array   callable
 }
 
 func newContext(p *Page, u *url.URL, body []byte, mimeType, loaderID string) *Context {
@@ -203,11 +203,11 @@ func newContext(p *Page, u *url.URL, body []byte, mimeType, loaderID string) *Co
 		mimeType:          mimeType,
 		readyState:        "loading",
 		timeOrigin:        time.Now(),
-		wrappers:          map[*html.Node]*goja.Object{},
-		nodes:             map[*goja.Object]*html.Node{},
+		wrappers:          map[*html.Node]*js.Object{},
+		nodes:             map[*js.Object]*html.Node{},
 		classes:           map[string]*class{},
-		listeners:         map[*goja.Object][]*listener{},
-		events:            map[*goja.Object]*eventState{},
+		listeners:         map[*js.Object][]*listener{},
+		events:            map[*js.Object]*eventState{},
 		timerMap:          map[int]*jsTimer{},
 		values:            map[*html.Node]string{},
 		checkedState:      map[*html.Node]bool{},
@@ -216,52 +216,52 @@ func newContext(p *Page, u *url.URL, body []byte, mimeType, loaderID string) *Co
 		parserScripts:     map[*html.Node]bool{},
 		fragments:         map[*html.Node]bool{},
 		templateContent:   map[*html.Node]*html.Node{},
-		handlerCache:      map[*html.Node]map[string]goja.Value{},
+		handlerCache:      map[*html.Node]map[string]js.Value{},
 		shadowRoots:       map[*html.Node]*html.Node{},
 		shadowHosts:       map[*html.Node]*html.Node{},
-		modules:           map[string]*goja.Object{},
-		modulePromises:    map[string]goja.Value{},
+		modules:           map[string]*js.Object{},
+		modulePromises:    map[string]js.Value{},
 		customElements:    map[string]*customElementDef{},
 		customState:       map[*html.Node]string{},
-		attrNodes:         map[attrKey]*goja.Object{},
-		tokenLists:        map[*html.Node]*goja.Object{},
-		styleObjs:         map[*html.Node]*goja.Object{},
-		datasets:          map[*html.Node]*goja.Object{},
-		lists:             map[*goja.Object]*listObject{},
-		childLists:        map[*goja.Object]goja.Value{},
-		childrenLists:     map[*goja.Object]goja.Value{},
+		attrNodes:         map[attrKey]*js.Object{},
+		tokenLists:        map[*html.Node]*js.Object{},
+		styleObjs:         map[*html.Node]*js.Object{},
+		datasets:          map[*html.Node]*js.Object{},
+		lists:             map[*js.Object]*listObject{},
+		childLists:        map[*js.Object]js.Value{},
+		childrenLists:     map[*js.Object]js.Value{},
 		cdata:             map[*html.Node]bool{},
 		piTarget:          map[*html.Node]string{},
 		nodeDocs:          map[*html.Node]*html.Node{},
 		xmlDocs:           map[*html.Node]bool{},
-		attrOwners:        map[*goja.Object]*html.Node{},
-		attrNamesOf:       map[*goja.Object]string{},
-		attrValues:        map[*goja.Object]string{},
-		attrDocs:          map[*goja.Object]*html.Node{},
+		attrOwners:        map[*js.Object]*html.Node{},
+		attrNamesOf:       map[*js.Object]string{},
+		attrValues:        map[*js.Object]string{},
+		attrDocs:          map[*js.Object]*html.Node{},
 		plainDocs:         map[*html.Node]bool{},
-		nnms:              map[*html.Node]*goja.Object{},
-		nnmOwners:         map[*goja.Object]*html.Node{},
+		nnms:              map[*html.Node]*js.Object{},
+		nnmOwners:         map[*js.Object]*html.Node{},
 		shadowModes:       map[*html.Node]string{},
-		docCollections:    map[*html.Node]map[string]goja.Value{},
+		docCollections:    map[*html.Node]map[string]js.Value{},
 		writtenAfter:      map[*html.Node]bool{},
 		designMode:        "off",
-		mediaProps:        map[*goja.Object]map[string]goja.Value{},
+		mediaProps:        map[*js.Object]map[string]js.Value{},
 		nonAsync:          map[*html.Node]bool{},
 		dialogReturn:      map[*html.Node]string{},
-		otherTokenLists:   map[attrKey]*goja.Object{},
-		tokenListState:    map[*goja.Object]*tokenList{},
+		otherTokenLists:   map[attrKey]*js.Object{},
+		tokenListState:    map[*js.Object]*tokenList{},
 		selection:         map[*html.Node][2]int{},
 		indeterminate:     map[*html.Node]bool{},
 		customValidity:    map[*html.Node]string{},
 		userValidity:      map[*html.Node]bool{},
 		submitting:        map[*html.Node]bool{},
-		selectOptionLists: map[*goja.Object]goja.Value{},
-		optionListOwner:   map[*goja.Object]*html.Node{},
-		formElementLists:  map[*goja.Object]goja.Value{},
+		selectOptionLists: map[*js.Object]js.Value{},
+		optionListOwner:   map[*js.Object]*html.Node{},
+		formElementLists:  map[*js.Object]js.Value{},
 		clicking:          map[*html.Node]bool{},
 		dirty:             map[*html.Node]bool{},
 		scrollRestoration: "auto",
-		storages:          map[*goja.Object]*storageMap{},
+		storages:          map[*js.Object]*storageMap{},
 	}
 	c.scriptPos = scriptPositions(body, doc)
 	c.extractTemplates(doc)
@@ -282,7 +282,7 @@ func newContext(p *Page, u *url.URL, body []byte, mimeType, loaderID string) *Co
 func (c *Context) Page() *Page { return c.page }
 
 // VM returns the JavaScript runtime. Only use it on the event loop.
-func (c *Context) VM() *goja.Runtime { return c.vm }
+func (c *Context) VM() *js.Realm { return c.realm }
 
 // Document returns the root document node.
 func (c *Context) Document() *html.Node { return c.doc }
@@ -316,9 +316,9 @@ func (c *Context) dispose() {
 	if c.disposed {
 		return
 	}
-	if c.vm != nil && c.readyState == "complete" {
-		c.dispatchSimple(c.window, "pagehide", false, false)
-		c.dispatchSimple(c.window, "unload", false, false)
+	if c.realm != nil && c.readyState == "complete" {
+		c.dispatchSimple(c.window.Value(), "pagehide", false, false)
+		c.dispatchSimple(c.window.Value(), "unload", false, false)
 	}
 	c.discardChildFrames()
 	c.disposed = true
@@ -329,8 +329,8 @@ func (c *Context) dispose() {
 	c.timers = nil
 	c.timerMap = map[int]*jsTimer{}
 	// A frame's realm stays usable by the realms holding its objects.
-	if c.vm != nil && !c.isChildBrowsingContext() {
-		c.vm.Interrupt("context disposed")
+	if c.realm != nil && !c.isChildBrowsingContext() {
+		c.realm.Runtime().Interrupt("context disposed")
 	}
 }
 
@@ -339,10 +339,10 @@ func (c *Context) dispose() {
 
 func (c *Context) install() {
 	vm := goja.New()
-	c.vm = vm
+	c.realm = vm
 	vm.SetMaxCallStackSize(2000)
 	vm.SetPromiseRejectionTracker(c.trackRejection)
-	c.window = vm.GlobalObject()
+	c.window = vm.Global()
 
 	c.installEventClasses()
 	c.installDOMClasses()
@@ -365,35 +365,35 @@ func (c *Context) install() {
 // class describes a JavaScript interface backed by Go.
 type class struct {
 	name   string
-	ctor   *goja.Object
-	proto  *goja.Object
+	ctor   *js.Object
+	proto  *js.Object
 	parent *class
 	c      *Context
 }
 
-func (c *Context) defineClass(name string, parent *class, construct func(call goja.ConstructorCall) *goja.Object) *class {
-	vm := c.vm
+func (c *Context) defineClass(name string, parent *class, construct func(call *js.Call) *js.Object) *class {
+	vm := c.realm
 	if construct == nil && parent != nil && name != "HTMLUnknownElement" && c.isHTMLElementClass(parent) {
-		construct = func(call goja.ConstructorCall) *goja.Object { return c.htmlConstruct(name, call) }
+		construct = func(call *js.Call, this *js.Object) (*js.Object, error) { return c.htmlConstruct(name, call), nil }
 	}
 	if construct == nil {
-		construct = func(call goja.ConstructorCall) *goja.Object {
-			panic(vm.NewTypeError("Illegal constructor"))
+		construct = func(call *js.Call, this *js.Object) (*js.Object, error) {
+			return nil, js.TypeError("Illegal constructor")
 		}
 	}
-	ctor := vm.ToValue(construct).(*goja.Object)
-	_ = ctor.DefineDataProperty("name", vm.ToValue(name), goja.FLAG_FALSE, goja.FLAG_TRUE, goja.FLAG_FALSE)
+	ctor := toValue(vm, construct).Object()
+	_ = defineData(ctor, "name", js.Str(name), false, true, false)
 	if strings.HasSuffix(name, "Event") && name != "Event" || name == "Event" {
 		// Event constructors take one required argument, the type.
-		_ = ctor.DefineDataProperty("length", vm.ToValue(1), goja.FLAG_FALSE, goja.FLAG_TRUE, goja.FLAG_FALSE)
+		_ = defineData(ctor, "length", js.Int(1), false, true, false)
 	}
-	proto := ctor.Get("prototype").(*goja.Object)
+	proto := get(ctor, "prototype").Object()
 	if parent != nil {
 		_ = proto.SetPrototype(parent.proto)
 		_ = ctor.SetPrototype(parent.ctor)
 	}
-	_ = proto.DefineDataPropertySymbol(goja.SymToStringTag, vm.ToValue(name), goja.FLAG_FALSE, goja.FLAG_TRUE, goja.FLAG_FALSE)
-	_ = c.window.DefineDataProperty(name, ctor, goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_FALSE)
+	_ = defineDataAtom(proto, js.SymbolToStringTag, js.Str(name), false, true, false)
+	_ = defineData(c.window, name, ctor.Value(), true, true, false)
 	cl := &class{name: name, ctor: ctor, proto: proto, parent: parent, c: c}
 	c.classes[name] = cl
 	return cl
@@ -411,22 +411,22 @@ func (c *Context) isHTMLElementClass(cl *class) bool {
 
 // method defines a method. Every call is a [CEReactions] scope: custom
 // element reactions it enqueues run before it returns.
-func (cl *class) method(name string, fn func(call goja.FunctionCall) goja.Value) *class {
+func (cl *class) method(name string, fn func(call *js.Call) js.Value) *class {
 	c := cl.c
-	wrapped := func(call goja.FunctionCall) (ret goja.Value) {
+	wrapped := func(call *js.Call) (ret js.Value, err error) {
 		if v, ok := c.forwardThis(call, name); ok { // borrowed by another realm (membrane.go)
-			return v
+			return v, nil
 		}
 		c.ce.stack = append(c.ce.stack, nil)
 		defer c.cePop()
-		return fn(call)
+		return fn(call), nil
 	}
-	f := cl.c.vm.ToValue(wrapped).(*goja.Object)
-	_ = f.DefineDataProperty("name", cl.c.vm.ToValue(name), goja.FLAG_FALSE, goja.FLAG_TRUE, goja.FLAG_FALSE)
+	f := newFn(cl.c.realm, "", wrapped).Object()
+	_ = defineData(f, "name", js.Str(name), false, true, false)
 	if n, ok := idlMethodLength[name]; ok {
-		_ = f.DefineDataProperty("length", cl.c.vm.ToValue(n), goja.FLAG_FALSE, goja.FLAG_TRUE, goja.FLAG_FALSE)
+		_ = defineData(f, "length", js.Int(int64(n)), false, true, false)
 	}
-	_ = cl.proto.DefineDataProperty(name, f, goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE)
+	_ = defineData(cl.proto, name, f.Value(), true, true, true)
 	return cl
 }
 
@@ -437,7 +437,7 @@ func (c *Context) tagClasses() {
 	for name := range c.classes {
 		names = append(names, strconv.Quote(name))
 	}
-	_, _ = c.vm.RunString(`(function (names) {
+	_, _ = c.realm.RunScript("", `(function (names) {
   // The engine's own tag on the global object hides Window.prototype's.
   if (Object.prototype.hasOwnProperty.call(globalThis, Symbol.toStringTag)) delete globalThis[Symbol.toStringTag];
   for (const n of names) {
@@ -446,7 +446,7 @@ func (c *Context) tagClasses() {
     if (p && !Object.prototype.hasOwnProperty.call(p, Symbol.toStringTag))
       Object.defineProperty(p, Symbol.toStringTag, { value: n, configurable: true });
   }
-})([` + strings.Join(names, ",") + `])`)
+})([`+strings.Join(names, ",")+`])`)
 }
 
 // idlMethodLength gives the WebIDL "length" (required argument count) of
@@ -479,65 +479,66 @@ var idlMethodLength = map[string]int{
 }
 
 func (cl *class) static(name string, v any) *class {
-	_ = cl.ctor.DefineDataProperty(name, cl.c.vm.ToValue(v), goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_TRUE)
+	_ = defineData(cl.ctor, name, toValue(cl.c.realm, v), false, false, true)
 	return cl
 }
 
 func (cl *class) constant(name string, v any) *class {
 	cl.static(name, v)
-	_ = cl.proto.DefineDataProperty(name, cl.c.vm.ToValue(v), goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_TRUE)
+	_ = defineData(cl.proto, name, toValue(cl.c.realm, v), false, false, true)
 	return cl
 }
 
-func (cl *class) getter(name string, get func(this goja.Value) goja.Value) *class {
+func (cl *class) getter(name string, get func(this js.Value) js.Value) *class {
 	return cl.accessor(name, get, nil)
 }
 
-func (cl *class) accessor(name string, get func(this goja.Value) goja.Value, set func(this goja.Value, v goja.Value)) *class {
+func (cl *class) accessor(name string, get func(this js.Value) js.Value, set func(this js.Value, v js.Value)) *class {
 	c := cl.c
 	if get != nil {
 		inner := get
-		get = func(this goja.Value) goja.Value {
+		get = func(this js.Value) (js.Value, error) {
 			if v, ok := c.forwardGet(this, name); ok { // another realm's object (membrane.go)
-				return v
+				return v, nil
 			}
-			return inner(this)
+			return inner(this), nil
 		}
 	}
 	if set != nil {
 		inner := set
-		set = func(this goja.Value, v goja.Value) {
+		set = func(this js.Value, v js.Value) error {
 			if c.forwardSet(this, name, v) {
-				return
+				return nil
 			}
 			c.ce.stack = append(c.ce.stack, nil)
 			defer c.cePop()
 			inner(this, v)
+			return nil
 		}
 	}
-	defineAccessor(cl.c.vm, cl.proto, name, get, set)
+	defineAccessor(cl.c.realm, cl.proto, name, get, set)
 	return cl
 }
 
-func defineAccessor(vm *goja.Runtime, obj *goja.Object, name string, get func(this goja.Value) goja.Value, set func(this goja.Value, v goja.Value)) {
-	var g, s goja.Value
+func defineAccessor(vm *js.Realm, obj *js.Object, name string, get func(this js.Value) js.Value, set func(this js.Value, v js.Value)) {
+	var g, s js.Value
 	if get != nil {
-		g = vm.ToValue(func(call goja.FunctionCall) goja.Value { return get(call.This) })
-		_ = g.(*goja.Object).DefineDataProperty("name", vm.ToValue("get "+name), goja.FLAG_FALSE, goja.FLAG_TRUE, goja.FLAG_FALSE)
+		g = newFn(vm, "", func(call *js.Call) (js.Value, error) { return get(call.This()), nil })
+		_ = defineData(g.Object(), "name", js.Str("get "+name), false, true, false)
 	}
 	if set != nil {
-		s = vm.ToValue(func(call goja.FunctionCall) goja.Value {
-			set(call.This, call.Argument(0))
-			return goja.Undefined()
+		s = newFn(vm, "", func(call *js.Call) (js.Value, error) {
+			set(call.This(), call.Arg(0))
+			return js.Undefined, nil
 		})
-		_ = s.(*goja.Object).DefineDataProperty("name", vm.ToValue("set "+name), goja.FLAG_FALSE, goja.FLAG_TRUE, goja.FLAG_FALSE)
+		_ = defineData(s.Object(), "name", js.Str("set "+name), false, true, false)
 	}
-	_ = obj.DefineAccessorProperty(name, g, s, goja.FLAG_TRUE, goja.FLAG_TRUE)
+	_ = defineAccessorProp(obj, name, g, s, true, true)
 }
 
 // instance creates a plain object whose prototype is the class prototype.
-func (cl *class) instance() *goja.Object {
-	o := cl.c.vm.NewObject()
+func (cl *class) instance() *js.Object {
+	o := cl.c.realm.NewObject()
 	_ = o.SetPrototype(cl.proto)
 	return o
 }
@@ -546,76 +547,76 @@ func (cl *class) instance() *goja.Object {
 // Helpers for bindings
 
 func (c *Context) throwType(format string, args ...any) {
-	panic(c.vm.NewTypeError(append([]any{format}, args...)...))
+	throwErr(js.TypeError(append([]any{format}, args...)))
 }
 
 // throwDOM throws a DOMException with the given name.
 func (c *Context) throwDOM(name, msg string) {
 	if c.helpers.domException != nil {
-		v, err := c.helpers.domException(goja.Undefined(), c.vm.ToValue(msg), c.vm.ToValue(name))
+		v, err := c.helpers.domException(js.Undefined, js.Str(msg), js.Str(name))
 		if err == nil {
-			panic(v)
+			throwErr(js.Throw(v))
 		}
 	}
-	panic(c.vm.NewGoError(fmt.Errorf("%s: %s", name, msg)))
+	throwErr(fmt.Errorf("%s: %s", name, msg))
 }
 
-func (c *Context) str(s string) goja.Value { return c.vm.ToValue(s) }
+func (c *Context) str(s string) js.Value { return js.Str(s) }
 
-func (c *Context) strOrNull(s string, ok bool) goja.Value {
+func (c *Context) strOrNull(s string, ok bool) js.Value {
 	if !ok {
-		return goja.Null()
+		return js.Null
 	}
-	return c.vm.ToValue(s)
+	return js.Str(s)
 }
 
-func argString(call goja.FunctionCall, i int) string {
-	v := call.Argument(i)
-	if goja.IsUndefined(v) {
+func argString(call *js.Call, i int) string {
+	v := call.Arg(i)
+	if v.IsUndefined() {
 		return "undefined"
 	}
-	if goja.IsNull(v) {
+	if v.IsNull() {
 		return "null"
 	}
-	return v.String()
+	return toStr(v)
 }
 
-func isNullish(v goja.Value) bool { return v == nil || goja.IsUndefined(v) || goja.IsNull(v) }
+func isNullish(v js.Value) bool { return v.IsUndefined() || v.IsNull() }
 
-func (c *Context) array(items []goja.Value) *goja.Object {
+func (c *Context) array(items []js.Value) *js.Object {
 	arr := make([]any, len(items))
 	for i, v := range items {
 		arr[i] = v
 	}
-	return c.vm.NewArray(arr...)
+	return toValue(c.realm, arr).Object()
 }
 
 // nodeList returns a static NodeList-like array of node wrappers.
-func (c *Context) nodeList(nodes []*html.Node) goja.Value {
+func (c *Context) nodeList(nodes []*html.Node) js.Value {
 	items := make([]any, len(nodes))
 	for i, n := range nodes {
 		items[i] = c.wrap(n)
 	}
-	arr := c.vm.NewArray(items...)
+	arr := toValue(c.realm, items).Object()
 	if cl := c.classes["NodeList"]; cl != nil {
 		_ = arr.SetPrototype(cl.proto)
 	}
-	return arr
+	return arr.Value()
 }
 
-func (c *Context) htmlCollection(nodes []*html.Node) goja.Value {
-	v := c.nodeList(nodes).(*goja.Object)
+func (c *Context) htmlCollection(nodes []*html.Node) js.Value {
+	v := c.nodeList(nodes).Object()
 	if cl := c.classes["HTMLCollection"]; cl != nil {
 		_ = v.SetPrototype(cl.proto)
 	}
-	return v
+	return v.Value()
 }
 
-func (c *Context) callable(v goja.Value) (goja.Callable, bool) {
+func (c *Context) callable(v js.Value) (callable, bool) {
 	if isNullish(v) {
 		return nil, false
 	}
-	return goja.AssertFunction(v)
+	return assertFunction(v)
 }
 
 // ---------------------------------------------------------------------------
@@ -623,13 +624,13 @@ func (c *Context) callable(v goja.Value) (goja.Callable, bool) {
 
 // guard runs fn as a top-level JavaScript entry point with a timeout and
 // reports uncaught exceptions.
-func (c *Context) guard(fn func() (goja.Value, error)) (goja.Value, error) {
+func (c *Context) guard(fn func() (js.Value, error)) (js.Value, error) {
 	if c.disposed {
-		return goja.Undefined(), errors.New("context disposed")
+		return js.Undefined, errors.New("context disposed")
 	}
 	if c.depth == 0 {
-		vm := c.vm
-		c.interrupt = time.AfterFunc(c.page.b.opts.ScriptTimeout, func() { vm.Interrupt("script timeout") })
+		vm := c.realm
+		c.interrupt = time.AfterFunc(c.page.b.opts.ScriptTimeout, func() { vm.Runtime().Interrupt("script timeout") })
 	}
 	c.depth++
 	popRealm := c.pushRealm(c)
@@ -639,7 +640,7 @@ func (c *Context) guard(fn func() (goja.Value, error)) (goja.Value, error) {
 	if c.depth == 0 {
 		c.interrupt.Stop()
 		if !c.disposed {
-			c.vm.ClearInterrupt()
+			c.realm.Runtime().ClearInterrupt()
 		}
 	}
 	return v, err
@@ -647,21 +648,21 @@ func (c *Context) guard(fn func() (goja.Value, error)) (goja.Value, error) {
 
 // Call invokes a JavaScript function as a top-level task and reports
 // uncaught exceptions to the page.
-func (c *Context) Call(fn goja.Callable, this goja.Value, args ...goja.Value) (goja.Value, error) {
-	v, err := c.guard(func() (goja.Value, error) { return fn(this, args...) })
+func (c *Context) Call(fn callable, this js.Value, args ...js.Value) (js.Value, error) {
+	v, err := c.guard(func() (js.Value, error) { return fn(this, args...) })
 	if err != nil {
 		c.reportException(err)
 	}
 	return v, err
 }
 
-func (c *Context) runScriptSource(src, name string) (goja.Value, error) {
+func (c *Context) runScriptSource(src, name string) (js.Value, error) {
 	prg, err := c.page.b.compile(name, src, false)
 	if err != nil {
 		c.reportException(err)
-		return nil, err
+		return js.Undefined, err
 	}
-	v, err := c.guard(func() (goja.Value, error) { return c.vm.RunProgram(prg) })
+	v, err := c.guard(func() (js.Value, error) { return c.realm.Run(prg) })
 	if err != nil {
 		c.reportException(err)
 	}
@@ -670,45 +671,45 @@ func (c *Context) runScriptSource(src, name string) (goja.Value, error) {
 
 // Evaluate runs source in the global scope without reporting exceptions to
 // the page. It is meant for automation clients.
-func (c *Context) Evaluate(src string) (goja.Value, error) {
+func (c *Context) Evaluate(src string) (js.Value, error) {
 	prg, err := c.page.b.compile("", src, false)
 	if err != nil {
-		return nil, err
+		return js.Undefined, err
 	}
-	return c.guard(func() (goja.Value, error) { return c.vm.RunProgram(prg) })
+	return c.guard(func() (js.Value, error) { return c.realm.Run(prg) })
 }
 
 // CallFunction compiles functionDeclaration and calls it with this and args,
 // without reporting exceptions to the page.
-func (c *Context) CallFunction(functionDeclaration string, this goja.Value, args ...goja.Value) (goja.Value, error) {
+func (c *Context) CallFunction(functionDeclaration string, this js.Value, args ...js.Value) (js.Value, error) {
 	fnv, err := c.Evaluate("(" + functionDeclaration + "\n)")
 	if err != nil {
-		return nil, err
+		return js.Undefined, err
 	}
-	fn, ok := goja.AssertFunction(fnv)
+	fn, ok := assertFunction(fnv)
 	if !ok {
-		return nil, errors.New("given expression does not evaluate to a function")
+		return js.Undefined, errors.New("given expression does not evaluate to a function")
 	}
-	return c.guard(func() (goja.Value, error) { return fn(this, args...) })
+	return c.guard(func() (js.Value, error) { return fn(this, args...) })
 }
 
 // reportValue reports a thrown JS value (e.g. a rejected module evaluation).
-func (c *Context) reportValue(val goja.Value) {
+func (c *Context) reportValue(val js.Value) {
 	if c.disposed {
 		return
 	}
 	msg := c.FormatValue(val, 0)
 	stack := ""
-	if o, ok := val.(*goja.Object); ok {
-		if m := o.Get("message"); m != nil && !goja.IsUndefined(m) {
+	if o, ok := asObj(val); ok {
+		if m := get(o, "message"); !m.IsUndefined() {
 			name := "Error"
-			if n := o.Get("name"); n != nil && !goja.IsUndefined(n) {
-				name = n.String()
+			if n := get(o, "name"); !n.IsUndefined() {
+				name = toStr(n)
 			}
-			msg = name + ": " + m.String()
+			msg = name + ": " + toStr(m)
 		}
-		if s := o.Get("stack"); s != nil && !goja.IsUndefined(s) {
-			stack = s.String()
+		if s := get(o, "stack"); !s.IsUndefined() {
+			stack = toStr(s)
 		}
 	}
 	c.page.emit(ExceptionEvent{Context: c, Message: msg, Stack: stack, URL: c.url.String(), Value: val})
@@ -719,8 +720,8 @@ func (c *Context) reportException(err error) {
 	if c.disposed {
 		return
 	}
-	var ex *goja.Exception
-	var intr *goja.InterruptedError
+	var ex *js.Exception
+	var intr *js.InterruptedError
 	switch {
 	case errors.As(err, &intr):
 		c.page.log.Warn("script interrupted", "reason", intr.Value(), "url", c.url.String())
@@ -729,20 +730,20 @@ func (c *Context) reportException(err error) {
 	case errors.As(err, &ex):
 		val := ex.Value()
 		msg := ex.Error()
-		if o, ok := val.(*goja.Object); ok {
-			if m := o.Get("message"); m != nil && !goja.IsUndefined(m) {
+		if o, ok := asObj(val); ok {
+			if m := get(o, "message"); !m.IsUndefined() {
 				name := "Error"
-				if n := o.Get("name"); n != nil && !goja.IsUndefined(n) {
-					name = n.String()
+				if n := get(o, "name"); !n.IsUndefined() {
+					name = toStr(n)
 				}
-				msg = name + ": " + m.String()
+				msg = name + ": " + toStr(m)
 			}
 		}
-		if o, ok := val.(*goja.Object); ok {
-			if m := o.Get("message"); m != nil {
-				if v8 := v8Message(m.String()); v8 != m.String() {
-					_ = o.Set("message", v8)
-					msg = strings.Replace(msg, m.String(), v8, 1)
+		if o, ok := asObj(val); ok {
+			if m := get(o, "message"); !m.IsUndefined() {
+				if v8 := v8Message(toStr(m)); v8 != toStr(m) {
+					_ = o.Set("message", js.Str(v8))
+					msg = strings.Replace(msg, toStr(m), v8, 1)
 				}
 			}
 		}
@@ -754,14 +755,14 @@ func (c *Context) reportException(err error) {
 		// A compile error: report a SyntaxError object.
 		text := err.Error()
 		file, line, col := errorPosition(text)
-		errVal := c.vm.ToValue(text)
-		if ctor, ok := c.vm.Get("SyntaxError").(*goja.Object); ok {
+		errVal := js.Str(text)
+		if ctor, ok := asObj(get(c.realm.Global(), "SyntaxError")); ok {
 			m := strings.TrimPrefix(text, "SyntaxError: ")
 			if i := strings.LastIndex(m, " at "); i > 0 && line > 0 {
 				m = m[:i]
 			}
-			if o, err := c.vm.New(ctor, c.vm.ToValue(m)); err == nil {
-				errVal = o
+			if o, err := construct(ctor.Value(), js.Str(m)); err == nil {
+				errVal = o.Value()
 				text = "SyntaxError: " + m
 			}
 		}
@@ -769,8 +770,8 @@ func (c *Context) reportException(err error) {
 	}
 }
 
-func (c *Context) trackRejection(p *goja.Promise, op goja.PromiseRejectionOperation) {
-	if op != goja.PromiseRejectionReject {
+func (c *Context) trackRejection(p *js.Object, op js.RejectionOp) {
+	if op != js.RejectionReject {
 		// A handler was attached after the rejection: no longer unhandled.
 		if c.pendingRejections[p] {
 			delete(c.pendingRejections, p)
@@ -780,9 +781,9 @@ func (c *Context) trackRejection(p *goja.Promise, op goja.PromiseRejectionOperat
 		return
 	}
 	// Report after the current microtask checkpoint, if still unhandled.
-	reason := p.Result()
+	reason := promiseResult(p)
 	if c.pendingRejections == nil {
-		c.pendingRejections = map[*goja.Promise]bool{}
+		c.pendingRejections = map[*js.Object]bool{}
 	}
 	c.pendingRejections[p] = true
 	c.page.post(func() {
@@ -794,12 +795,12 @@ func (c *Context) trackRejection(p *goja.Promise, op goja.PromiseRejectionOperat
 			return
 		}
 		msg := "Uncaught (in promise)"
-		if o, ok := reason.(*goja.Object); ok {
-			if m := o.Get("message"); m != nil && !goja.IsUndefined(m) {
-				msg += " " + m.String()
+		if o, ok := asObj(reason); ok {
+			if m := get(o, "message"); !m.IsUndefined() {
+				msg += " " + toStr(m)
 			}
-		} else if reason != nil {
-			msg += " " + reason.String()
+		} else if !reason.IsUndefined() {
+			msg += " " + toStr(reason)
 		}
 		ev := c.newEventObject("PromiseRejectionEvent", "unhandledrejection", false, true)
 		c.setEventField(ev, "reason", reason)
@@ -817,12 +818,12 @@ func (c *Context) trackRejection(p *goja.Promise, op goja.PromiseRejectionOperat
 
 func (c *Context) installBinding(name string) {
 	page := c.page
-	fn := func(call goja.FunctionCall) goja.Value {
-		payload := argString(call, 0)
+	fn := func(call *js.Call) (js.Value, error) {
+		payload := call.String(0)
 		page.emit(BindingCalledEvent{Context: c, Name: name, Payload: payload})
-		return goja.Undefined()
+		return js.Undefined, nil
 	}
-	_ = c.window.Set(name, fn)
+	_ = c.window.Set(name, newFn(c.realm, "", fn))
 }
 
 // ---------------------------------------------------------------------------
@@ -833,8 +834,8 @@ type jsTimer struct {
 	when     time.Time
 	interval time.Duration
 	repeat   bool
-	fn       goja.Value
-	args     []goja.Value
+	fn       js.Value
+	args     []js.Value
 	seq      int
 	index    int
 }
@@ -870,7 +871,7 @@ func (q *timerQueue) Pop() any {
 
 var seqCounter atomic.Int64
 
-func (c *Context) addTimer(fn goja.Value, delay time.Duration, repeat bool, args []goja.Value) int {
+func (c *Context) addTimer(fn js.Value, delay time.Duration, repeat bool, args []js.Value) int {
 	if delay < 0 {
 		delay = 0
 	}
@@ -925,9 +926,9 @@ func (c *Context) runDueTimers() {
 			delete(c.timerMap, t.id)
 		}
 		if fn, ok := c.callable(t.fn); ok {
-			_, _ = c.Call(fn, c.window, t.args...)
+			_, _ = c.Call(fn, c.window.Value(), t.args...)
 		} else if !isNullish(t.fn) {
-			c.runScriptSource(t.fn.String(), "")
+			c.runScriptSource(toStr(t.fn), "")
 		}
 		if c.page.pendingNav != nil {
 			return
@@ -943,6 +944,6 @@ func (c *Context) queueMicrotask(fn func()) {
 		fn()
 		return
 	}
-	cb := c.vm.ToValue(func(goja.FunctionCall) goja.Value { fn(); return goja.Undefined() })
-	_, _ = c.helpers.queueMicrotask(goja.Undefined(), cb)
+	cb := newFn(c.realm, "", func(*js.Call) (js.Value, error) { fn(); return js.Undefined, nil })
+	_, _ = c.helpers.queueMicrotask(js.Undefined, cb)
 }

@@ -7,8 +7,8 @@ import (
 	"math"
 	"strings"
 
-	"github.com/dop251/goja"
 	"golang.org/x/net/html"
+	"panda/js"
 )
 
 type mediaState struct {
@@ -119,7 +119,7 @@ func codecSupport(list []string, cd string) string {
 }
 
 func (c *Context) installHTMLMedia(media, audio, video *class) {
-	vm := c.vm
+	vm := c.realm
 	for i, k := range []string{"NETWORK_EMPTY", "NETWORK_IDLE", "NETWORK_LOADING", "NETWORK_NO_SOURCE"} {
 		media.constant(k, i)
 	}
@@ -129,85 +129,100 @@ func (c *Context) installHTMLMedia(media, audio, video *class) {
 	c.reflectURL(media, "src", "src")
 	c.reflectCrossOrigin(media)
 	c.reflectEnumerated(media, "preload", "preload", []string{"none", "metadata", "auto"}, "metadata", "metadata")
-	media.accessor("preload", func(this goja.Value) goja.Value {
+	media.accessor("preload", func(this js.Value) (js.Value, error) {
 		n := c.thisElement(this)
 		if v, ok := getAttr(n, "preload"); ok && v == "" {
-			return vm.ToValue("auto")
+			return js.Str("auto"), nil
 		}
-		return c.enumValue(n, "preload", []string{"none", "metadata", "auto"}, "metadata", "metadata")
-	}, func(this goja.Value, v goja.Value) { c.setAttribute(c.thisElement(this), "preload", v.String()) })
-	media.getter("currentSrc", func(this goja.Value) goja.Value {
+		return c.enumValue(n, "preload", []string{"none", "metadata", "auto"}, "metadata", "metadata"), nil
+	}, func(this js.Value, v js.Value) error {
+		c.setAttribute(c.thisElement(this), "preload", toStr(v))
+		return nil
+	})
+	media.getter("currentSrc", func(this js.Value) (js.Value, error) {
 		n := c.thisElement(this)
 		if v, ok := getAttr(n, "src"); ok && v != "" {
-			return vm.ToValue(c.reflectedURL(n, "src"))
+			return js.Str(c.reflectedURL(n, "src")), nil
 		}
 		for _, s := range elementChildrenTag(n, "source") {
 			if v, ok := getAttr(s, "src"); ok && v != "" {
-				return vm.ToValue(c.reflectedURL(s, "src"))
+				return js.Str(c.reflectedURL(s, "src")), nil
 			}
 		}
-		return vm.ToValue("")
+		return js.Str(""), nil
 	})
-	media.getter("srcObject", func(this goja.Value) goja.Value { return goja.Null() })
-	media.getter("error", func(this goja.Value) goja.Value { return goja.Null() })
-	media.getter("paused", func(this goja.Value) goja.Value { return vm.ToValue(c.media(c.thisElement(this)).paused) })
-	media.getter("ended", func(this goja.Value) goja.Value { return vm.ToValue(false) })
-	media.getter("seeking", func(this goja.Value) goja.Value { return vm.ToValue(false) })
-	media.getter("duration", func(this goja.Value) goja.Value { return vm.ToValue(math.NaN()) })
-	media.getter("readyState", func(this goja.Value) goja.Value { return vm.ToValue(c.media(c.thisElement(this)).readyState) })
-	media.getter("networkState", func(this goja.Value) goja.Value {
-		return vm.ToValue(c.media(c.thisElement(this)).networkState)
+	media.getter("srcObject", func(this js.Value) (js.Value, error) { return js.Null, nil })
+	media.getter("error", func(this js.Value) (js.Value, error) { return js.Null, nil })
+	media.getter("paused", func(this js.Value) (js.Value, error) { return js.Bool(c.media(c.thisElement(this)).paused), nil })
+	media.getter("ended", func(this js.Value) (js.Value, error) { return js.Bool(false), nil })
+	media.getter("seeking", func(this js.Value) (js.Value, error) { return js.Bool(false), nil })
+	media.getter("duration", func(this js.Value) (js.Value, error) { return js.Number(math.NaN()), nil })
+	media.getter("readyState", func(this js.Value) (js.Value, error) {
+		return js.Int(int64(c.media(c.thisElement(this)).readyState)), nil
+	})
+	media.getter("networkState", func(this js.Value) (js.Value, error) {
+		return js.Int(int64(c.media(c.thisElement(this)).networkState)), nil
 	})
 	for _, name := range []string{"buffered", "seekable", "played"} {
-		media.getter(name, func(this goja.Value) goja.Value {
+		media.getter(name, func(this js.Value) (js.Value, error) {
 			c.thisElement(this)
-			return c.newTimeRanges(nil)
+			return c.newTimeRanges(nil), nil
 		})
 	}
-	media.accessor("currentTime", func(this goja.Value) goja.Value { return vm.ToValue(c.media(c.thisElement(this)).currentTime) },
-		func(this goja.Value, v goja.Value) {
+	media.accessor("currentTime", func(this js.Value) (js.Value, error) { return js.Number(c.media(c.thisElement(this)).currentTime), nil },
+		func(this js.Value, v js.Value) error {
 			c.media(c.thisElement(this)).currentTime = c.finiteDouble(v)
+			return nil
 		})
-	media.accessor("volume", func(this goja.Value) goja.Value { return vm.ToValue(c.media(c.thisElement(this)).volume) },
-		func(this goja.Value, v goja.Value) {
+	media.accessor("volume", func(this js.Value) (js.Value, error) { return js.Number(c.media(c.thisElement(this)).volume), nil },
+		func(this js.Value, v js.Value) error {
 			n := c.thisElement(this)
 			f := c.finiteDouble(v)
 			if f < 0 || f > 1 {
-				c.throwDOM("IndexSizeError", "The volume provided is outside the range [0, 1].")
+				return js.DOMException("IndexSizeError", "The volume provided is outside the range [0, 1].")
 			}
 			if m := c.media(n); m.volume != f {
 				m.volume = f
 				c.queueMediaEvent(n, "volumechange")
 			}
+			return nil
 		})
-	media.accessor("muted", func(this goja.Value) goja.Value { return vm.ToValue(c.media(c.thisElement(this)).muted) },
-		func(this goja.Value, v goja.Value) {
+	media.accessor("muted", func(this js.Value) (js.Value, error) { return js.Bool(c.media(c.thisElement(this)).muted), nil },
+		func(this js.Value, v js.Value) error {
 			n := c.thisElement(this)
-			if m := c.media(n); m.muted != v.ToBoolean() {
-				m.muted = v.ToBoolean()
+			if m := c.media(n); m.muted != v.Truthy() {
+				m.muted = v.Truthy()
 				c.queueMediaEvent(n, "volumechange")
 			}
+			return nil
 		})
-	media.accessor("playbackRate", func(this goja.Value) goja.Value { return vm.ToValue(c.media(c.thisElement(this)).rate) },
-		func(this goja.Value, v goja.Value) {
+	media.accessor("playbackRate", func(this js.Value) (js.Value, error) { return js.Number(c.media(c.thisElement(this)).rate), nil },
+		func(this js.Value, v js.Value) error {
 			n := c.thisElement(this)
 			if m := c.media(n); m.rate != c.finiteDouble(v) {
 				m.rate = c.finiteDouble(v)
 				c.queueMediaEvent(n, "ratechange")
 			}
+			return nil
 		})
-	media.accessor("defaultPlaybackRate", func(this goja.Value) goja.Value {
-		return vm.ToValue(c.media(c.thisElement(this)).defRate)
-	}, func(this goja.Value, v goja.Value) { c.media(c.thisElement(this)).defRate = c.finiteDouble(v) })
-	media.accessor("preservesPitch", func(this goja.Value) goja.Value {
-		return vm.ToValue(c.media(c.thisElement(this)).preservePitch)
-	}, func(this goja.Value, v goja.Value) { c.media(c.thisElement(this)).preservePitch = v.ToBoolean() })
+	media.accessor("defaultPlaybackRate", func(this js.Value) (js.Value, error) {
+		return js.Number(c.media(c.thisElement(this)).defRate), nil
+	}, func(this js.Value, v js.Value) error {
+		c.media(c.thisElement(this)).defRate = c.finiteDouble(v)
+		return nil
+	})
+	media.accessor("preservesPitch", func(this js.Value) (js.Value, error) {
+		return js.Bool(c.media(c.thisElement(this)).preservePitch), nil
+	}, func(this js.Value, v js.Value) error {
+		c.media(c.thisElement(this)).preservePitch = v.Truthy()
+		return nil
+	})
 	c.reflectBool(media, "autoplay", "autoplay")
 	c.reflectBool(media, "loop", "loop")
 	c.reflectBool(media, "controls", "controls")
 	c.reflectBool(media, "defaultMuted", "muted")
-	media.method("play", func(call goja.FunctionCall) goja.Value {
-		n := c.thisElement(call.This)
+	media.method("play", func(call *js.Call) (js.Value, error) {
+		n := c.thisElement(call.This())
 		m := c.media(n)
 		if m.paused {
 			m.paused = false
@@ -216,79 +231,79 @@ func (c *Context) installHTMLMedia(media, audio, video *class) {
 			c.dispatchSimple(c.wrap(n), "play", false, false)
 			c.dispatchSimple(c.wrap(n), "playing", false, false)
 		}
-		return c.resolvedPromise(goja.Undefined())
+		return c.resolvedPromise(js.Undefined), nil
 	})
-	media.method("pause", func(call goja.FunctionCall) goja.Value {
-		n := c.thisElement(call.This)
+	media.method("pause", func(call *js.Call) (js.Value, error) {
+		n := c.thisElement(call.This())
 		if m := c.media(n); !m.paused {
 			m.paused = true
 			c.dispatchSimple(c.wrap(n), "pause", false, false)
 		}
-		return goja.Undefined()
+		return js.Undefined, nil
 	})
-	media.method("load", func(call goja.FunctionCall) goja.Value {
-		n := c.thisElement(call.This)
+	media.method("load", func(call *js.Call) (js.Value, error) {
+		n := c.thisElement(call.This())
 		m := c.media(n)
 		if m.networkState != 0 {
 			c.dispatchSimple(c.wrap(n), "emptied", false, false)
 		}
 		m.paused, m.readyState, m.networkState, m.currentTime = true, 0, 0, 0
-		return goja.Undefined()
+		return js.Undefined, nil
 	})
-	media.method("canPlayType", func(call goja.FunctionCall) goja.Value { return vm.ToValue(canPlayType(argString(call, 0))) })
-	media.method("fastSeek", func(call goja.FunctionCall) goja.Value {
-		c.media(c.thisElement(call.This)).currentTime = c.finiteDouble(call.Argument(0))
-		return goja.Undefined()
+	media.method("canPlayType", func(call *js.Call) (js.Value, error) { return js.Str(canPlayType(call.String(0))), nil })
+	media.method("fastSeek", func(call *js.Call) (js.Value, error) {
+		c.media(c.thisElement(call.This())).currentTime = c.finiteDouble(call.Arg(0))
+		return js.Undefined, nil
 	})
-	media.method("getStartDate", func(call goja.FunctionCall) goja.Value {
-		v, _ := vm.New(vm.Get("Date"), vm.ToValue(math.NaN()))
-		return v
+	media.method("getStartDate", func(call *js.Call) (js.Value, error) {
+		v, _ := construct(get(vm.Global(), "Date"), js.Number(math.NaN()))
+		return v.Value(), nil
 	})
 
 	c.reflectURL(video, "poster", "poster")
 	c.reflectULong(video, "width", "width", 0, false)
 	c.reflectULong(video, "height", "height", 0, false)
 	c.reflectBool(video, "playsInline", "playsinline")
-	video.getter("videoWidth", func(this goja.Value) goja.Value { return vm.ToValue(0) })
-	video.getter("videoHeight", func(this goja.Value) goja.Value { return vm.ToValue(0) })
+	video.getter("videoWidth", func(this js.Value) (js.Value, error) { return js.Int(0), nil })
+	video.getter("videoHeight", func(this js.Value) (js.Value, error) { return js.Int(0), nil })
 
-	c.legacyFactory("Audio", audio.proto, func(call goja.ConstructorCall) *html.Node {
+	c.legacyFactory("Audio", audio.proto, func(call *js.Call) *html.Node {
 		n := c.createHTMLElement("audio")
 		setAttrRaw(n, "preload", "auto")
-		if src := call.Argument(0); !goja.IsUndefined(src) {
-			setAttrRaw(n, "src", src.String())
+		if src := call.Arg(0); !src.IsUndefined() {
+			setAttrRaw(n, "src", toStr(src))
 		}
 		return n
 	})
 
 	tr := c.defineClass("TimeRanges", nil, nil)
-	tr.getter("length", func(this goja.Value) goja.Value { return vm.ToValue(len(c.timeRanges(this)) / 2) })
+	tr.getter("length", func(this js.Value) (js.Value, error) { return js.Int(int64(len(c.timeRanges(this)) / 2)), nil })
 	for i, name := range []string{"start", "end"} {
 		i := i
-		tr.method(name, func(call goja.FunctionCall) goja.Value {
-			r := c.timeRanges(call.This)
-			k := int64(toUint32(call.Argument(0)))
+		tr.method(name, func(call *js.Call) (js.Value, error) {
+			r := c.timeRanges(call.This())
+			k := int64(toUint32(call.Arg(0)))
 			if k >= int64(len(r)/2) {
-				c.throwDOM("IndexSizeError", "The index provided is greater than or equal to the number of ranges.")
+				return js.Undefined, js.DOMException("IndexSizeError", "The index provided is greater than or equal to the number of ranges.")
 			}
-			return vm.ToValue(r[2*k+int64(i)])
+			return js.Number(r[2*k+int64(i)]), nil
 		})
 	}
 }
 
 // newTimeRanges creates a TimeRanges object; r holds start/end pairs.
-func (c *Context) newTimeRanges(r []float64) goja.Value {
+func (c *Context) newTimeRanges(r []float64) js.Value {
 	o := c.classes["TimeRanges"].instance()
 	hs := c.hstate()
 	if hs.timeRanges == nil {
-		hs.timeRanges = map[*goja.Object][]float64{}
+		hs.timeRanges = map[*js.Object][]float64{}
 	}
 	hs.timeRanges[o] = r
-	return o
+	return o.Value()
 }
 
-func (c *Context) timeRanges(this goja.Value) []float64 {
-	o, _ := this.(*goja.Object)
+func (c *Context) timeRanges(this js.Value) []float64 {
+	o, _ := asObj(this)
 	r, ok := c.hstate().timeRanges[o]
 	if !ok {
 		c.throwType("Illegal invocation")
@@ -298,8 +313,8 @@ func (c *Context) timeRanges(this goja.Value) []float64 {
 
 // queueMediaEvent fires a simple event at a media element from a task.
 func (c *Context) queueMediaEvent(n *html.Node, typ string) {
-	c.addTimer(c.vm.ToValue(func(goja.FunctionCall) goja.Value {
+	c.addTimer(newFn(c.realm, "", func(*js.Call) (js.Value, error) {
 		c.dispatchSimple(c.wrap(n), typ, false, false)
-		return goja.Undefined()
+		return js.Undefined, nil
 	}), 0, false, nil)
 }

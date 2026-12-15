@@ -13,12 +13,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/dop251/goja"
 	"golang.org/x/net/html"
+	"panda/js"
 )
 
 func (c *Context) installWindow() {
-	vm := c.vm
+	vm := c.realm
 	w := c.window
 	et := c.classes["EventTarget"]
 	win := c.defineClass("Window", et, nil)
@@ -27,40 +27,37 @@ func (c *Context) installWindow() {
 	c.defineHandlerProps(win.proto, append(append([]string{}, globalEventHandlers...), windowEventHandlers...))
 
 	self := func(name string) {
-		_ = w.DefineAccessorProperty(name, vm.ToValue(func(goja.FunctionCall) goja.Value { return w }), nil, goja.FLAG_TRUE, goja.FLAG_TRUE)
+		_ = defineAccessorProp(w, name, newFn(vm, "", func(*js.Call) (js.Value, error) { return w.Value(), nil }), js.Undefined, true, true)
 	}
 	for _, name := range []string{"window", "top"} {
 		self(name)
 	}
-	ro := func(name string, get func() goja.Value) {
-		_ = w.DefineAccessorProperty(name, vm.ToValue(func(goja.FunctionCall) goja.Value { return get() }), nil, goja.FLAG_TRUE, goja.FLAG_TRUE)
+	ro := func(name string, get func() js.Value) {
+		_ = defineAccessorProp(w, name, newFn(vm, "", func(*js.Call) (js.Value, error) { return get(), nil }), js.Undefined, true, true)
 	}
-	rw := func(name string, get func() goja.Value) {
+	rw := func(name string, get func() js.Value) {
 		// Replaceable attribute: reading uses get until a script assigns.
-		var override goja.Value
-		_ = w.DefineAccessorProperty(name,
-			vm.ToValue(func(goja.FunctionCall) goja.Value {
-				if override != nil {
-					return override
-				}
-				return get()
-			}),
-			vm.ToValue(func(call goja.FunctionCall) goja.Value { override = call.Argument(0); return goja.Undefined() }),
-			goja.FLAG_TRUE, goja.FLAG_TRUE)
+		var override js.Value
+		_ = defineAccessorProp(w, name, newFn(vm, "", func(*js.Call) (js.Value, error) {
+			if !override.IsUndefined() {
+				return override, nil
+			}
+			return get(), nil
+		}), newFn(vm, "", func(call *js.Call) (js.Value, error) { override = call.Arg(0); return js.Undefined, nil }), true, true)
 	}
 	for _, name := range []string{"self", "parent", "frames"} { // [Replaceable]
-		rw(name, func() goja.Value { return w })
+		rw(name, func() js.Value { return w.Value() })
 	}
-	ro("document", func() goja.Value { return c.wrap(c.doc) })
-	ro("frameElement", func() goja.Value { return goja.Null() })
-	rw("opener", func() goja.Value { return goja.Null() })
-	ro("closed", func() goja.Value { return vm.ToValue(false) })
-	rw("length", func() goja.Value { return vm.ToValue(0) })
-	ro("origin", func() goja.Value { return vm.ToValue(c.origin()) })
-	ro("isSecureContext", func() goja.Value {
-		return vm.ToValue(c.url.Scheme == "https" || c.url.Hostname() == "localhost" || c.url.Hostname() == "127.0.0.1" || c.url.Scheme == "file")
+	ro("document", func() js.Value { return c.wrap(c.doc) })
+	ro("frameElement", func() js.Value { return js.Null })
+	rw("opener", func() js.Value { return js.Null })
+	ro("closed", func() js.Value { return js.Bool(false) })
+	rw("length", func() js.Value { return js.Int(0) })
+	ro("origin", func() js.Value { return js.Str(c.origin()) })
+	ro("isSecureContext", func() js.Value {
+		return js.Bool(c.url.Scheme == "https" || c.url.Hostname() == "localhost" || c.url.Hostname() == "127.0.0.1" || c.url.Scheme == "file")
 	})
-	ro("crossOriginIsolated", func() goja.Value { return vm.ToValue(false) })
+	ro("crossOriginIsolated", func() js.Value { return js.Bool(false) })
 	vw, vh := c.viewport()
 	prof := c.page.profile() // outer size, position and pixel ratio agree with screen
 	for name, v := range map[string]float64{"innerWidth": vw, "innerHeight": vh,
@@ -68,251 +65,242 @@ func (c *Context) installWindow() {
 		"devicePixelRatio": prof.DevicePixelRatio, "scrollX": 0, "scrollY": 0, "pageXOffset": 0, "pageYOffset": 0,
 		"screenX": 0, "screenY": float64(prof.AvailTop), "screenLeft": 0, "screenTop": float64(prof.AvailTop)} {
 		v := v
-		rw(name, func() goja.Value { return vm.ToValue(v) })
+		rw(name, func() js.Value { return js.Number(v) })
 	}
 	nameVal := ""
-	_ = w.DefineAccessorProperty("name",
-		vm.ToValue(func(goja.FunctionCall) goja.Value { return vm.ToValue(nameVal) }),
-		vm.ToValue(func(call goja.FunctionCall) goja.Value { nameVal = call.Argument(0).String(); return goja.Undefined() }),
-		goja.FLAG_TRUE, goja.FLAG_TRUE)
+	_ = defineAccessorProp(w, "name", newFn(vm, "", func(*js.Call) (js.Value, error) { return js.Str(nameVal), nil }), newFn(vm, "", func(call *js.Call) (js.Value, error) { nameVal = call.String(0); return js.Undefined, nil }), true, true)
 	status := ""
-	_ = w.DefineAccessorProperty("status",
-		vm.ToValue(func(goja.FunctionCall) goja.Value { return vm.ToValue(status) }),
-		vm.ToValue(func(call goja.FunctionCall) goja.Value { status = call.Argument(0).String(); return goja.Undefined() }),
-		goja.FLAG_TRUE, goja.FLAG_TRUE)
+	_ = defineAccessorProp(w, "status", newFn(vm, "", func(*js.Call) (js.Value, error) { return js.Str(status), nil }), newFn(vm, "", func(call *js.Call) (js.Value, error) { status = call.String(0); return js.Undefined, nil }), true, true)
 
 	c.installLocation()
-	_ = w.DefineAccessorProperty("location",
-		vm.ToValue(func(goja.FunctionCall) goja.Value { return c.location }),
-		vm.ToValue(func(call goja.FunctionCall) goja.Value {
-			_ = c.location.Set("href", call.Argument(0))
-			return goja.Undefined()
-		}),
-		goja.FLAG_FALSE, goja.FLAG_TRUE)
+	_ = defineAccessorProp(w, "location", newFn(vm, "", func(*js.Call) (js.Value, error) { return c.location.Value(), nil }), newFn(vm, "", func(call *js.Call) (js.Value, error) {
+		_ = c.location.Set("href", call.Arg(0))
+		return js.Undefined, nil
+	}), false, true)
 	c.installHistory()
-	ro("history", func() goja.Value { return c.history })
+	ro("history", func() js.Value { return c.history.Value() })
 	nav := c.installNavigator()
-	ro("navigator", func() goja.Value { return nav })
-	ro("clientInformation", func() goja.Value { return nav })
+	ro("navigator", func() js.Value { return nav.Value() })
+	ro("clientInformation", func() js.Value { return nav.Value() })
 	screen := c.installScreen()
-	rw("screen", func() goja.Value { return screen })
-	ro("customElements", func() goja.Value { return c.customRegistry })
+	rw("screen", func() js.Value { return screen.Value() })
+	ro("customElements", func() js.Value { return c.customRegistry.Value() })
 
 	// Storage
 	c.installStorage()
 	ls := c.storageObject(c.localStorage, "local")
 	ss := c.storageObject(c.sessionStorage, "session")
-	ro("localStorage", func() goja.Value { return ls })
-	ro("sessionStorage", func() goja.Value { return ss })
+	ro("localStorage", func() js.Value { return ls.Value() })
+	ro("sessionStorage", func() js.Value { return ss.Value() })
 
 	// Timers
-	timerArgs := func(call goja.FunctionCall) (goja.Value, time.Duration, []goja.Value) {
-		fn := call.Argument(0)
-		ms := call.Argument(1).ToFloat()
+	timerArgs := func(call *js.Call) (js.Value, time.Duration, []js.Value) {
+		fn := call.Arg(0)
+		ms := call.Float(1)
 		if math.IsNaN(ms) || ms < 0 {
 			ms = 0
 		}
-		var args []goja.Value
-		if len(call.Arguments) > 2 {
-			args = append(args, call.Arguments[2:]...)
+		var args []js.Value
+		if call.Len() > 2 {
+			args = append(args, call.Args()[2:]...)
 		}
-		if _, ok := goja.AssertFunction(fn); !ok {
+		if _, ok := assertFunction(fn); !ok {
 			if _, isSym := fn.(*goja.Symbol); isSym {
 				c.throwType("Failed to execute 'setTimeout' on 'Window': Cannot convert a Symbol value to a string")
 			}
-			fn = vm.ToValue(fn.String())
+			fn = js.Str(toStr(fn))
 		}
 		return fn, time.Duration(ms * float64(time.Millisecond)), args
 	}
-	_ = w.Set("setTimeout", func(call goja.FunctionCall) goja.Value {
+	_ = w.Set("setTimeout", newFn(vm, "setTimeout", func(call *js.Call) (js.Value, error) {
 		fn, d, args := timerArgs(call)
-		return vm.ToValue(c.addTimer(fn, d, false, args))
-	})
-	_ = w.Set("setInterval", func(call goja.FunctionCall) goja.Value {
+		return js.Int(int64(c.addTimer(fn, d, false, args))), nil
+	}))
+	_ = w.Set("setInterval", newFn(vm, "setInterval", func(call *js.Call) (js.Value, error) {
 		fn, d, args := timerArgs(call)
-		return vm.ToValue(c.addTimer(fn, d, true, args))
-	})
-	clear := func(call goja.FunctionCall) goja.Value {
-		c.clearTimer(int(call.Argument(0).ToInteger()))
-		return goja.Undefined()
+		return js.Int(int64(c.addTimer(fn, d, true, args))), nil
+	}))
+	clear := func(call *js.Call) (js.Value, error) {
+		c.clearTimer(int(toInt(call.Arg(0))))
+		return js.Undefined, nil
 	}
-	_ = w.Set("clearTimeout", clear)
-	_ = w.Set("clearInterval", clear)
+	_ = w.Set("clearTimeout", newFn(vm, "clearTimeout", clear))
+	_ = w.Set("clearInterval", newFn(vm, "clearInterval", clear))
 	for _, name := range []string{"setTimeout", "setInterval"} {
-		if f, ok := w.Get(name).(*goja.Object); ok {
-			_ = f.DefineDataProperty("length", vm.ToValue(1), goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_TRUE)
+		if f, ok := asObj(get(w, name)); ok {
+			_ = defineData(f, "length", js.Int(1), false, false, true)
 		}
 	}
-	_ = w.Set("requestAnimationFrame", func(call goja.FunctionCall) goja.Value {
-		fn := call.Argument(0)
-		cb, ok := goja.AssertFunction(fn)
+	_ = w.Set("requestAnimationFrame", newFn(vm, "requestAnimationFrame", func(call *js.Call) (js.Value, error) {
+		fn := call.Arg(0)
+		cb, ok := assertFunction(fn)
 		if !ok {
-			c.throwType("Failed to execute 'requestAnimationFrame' on 'Window': The callback provided as parameter 1 is not a function.")
+			return js.Undefined, js.TypeError("Failed to execute 'requestAnimationFrame' on 'Window': The callback provided as parameter 1 is not a function.")
 		}
-		wrapped := vm.ToValue(func(goja.FunctionCall) goja.Value {
-			return goja.Undefined()
+		wrapped := newFn(vm, "", func(*js.Call) (js.Value, error) {
+			return js.Undefined, nil
 		})
-		wrapped = vm.ToValue(func(goja.FunctionCall) goja.Value {
-			v, err := cb(w, vm.ToValue(c.now()))
+		wrapped = newFn(vm, "", func(*js.Call) (js.Value, error) {
+			v, err := cb(w.Value(), js.Number(c.now()))
 			if err != nil {
-				panic(err) // reported like any callback's exception
+				return js.Undefined, err // reported like any callback's exception
 			}
-			return v
+			return v, nil
 		})
-		return vm.ToValue(c.addTimer(wrapped, 16*time.Millisecond, false, nil))
-	})
-	_ = w.Set("cancelAnimationFrame", clear)
-	_ = w.Set("requestIdleCallback", func(call goja.FunctionCall) goja.Value {
-		cb, ok := goja.AssertFunction(call.Argument(0))
+		return js.Int(int64(c.addTimer(wrapped, 16*time.Millisecond, false, nil))), nil
+	}))
+	_ = w.Set("cancelAnimationFrame", newFn(vm, "cancelAnimationFrame", clear))
+	_ = w.Set("requestIdleCallback", newFn(vm, "requestIdleCallback", func(call *js.Call) (js.Value, error) {
+		cb, ok := assertFunction(call.Arg(0))
 		if !ok {
-			c.throwType("Failed to execute 'requestIdleCallback' on 'Window': parameter 1 is not of type 'IdleRequestCallback'.")
+			return js.Undefined, js.TypeError("Failed to execute 'requestIdleCallback' on 'Window': parameter 1 is not of type 'IdleRequestCallback'.")
 		}
 		deadline := vm.NewObject()
-		_ = deadline.Set("didTimeout", false)
-		_ = deadline.Set("timeRemaining", func(goja.FunctionCall) goja.Value { return vm.ToValue(50) })
-		wrapped := vm.ToValue(func(goja.FunctionCall) goja.Value {
-			v, err := cb(w, deadline)
+		_ = deadline.Set("didTimeout", js.Bool(false))
+		_ = deadline.Set("timeRemaining", newFn(vm, "timeRemaining", func(*js.Call) (js.Value, error) { return js.Int(50), nil }))
+		wrapped := newFn(vm, "", func(*js.Call) (js.Value, error) {
+			v, err := cb(w.Value(), deadline.Value())
 			if err != nil {
-				panic(err)
+				return js.Undefined, err
 			}
-			return v
+			return v, nil
 		})
-		return vm.ToValue(c.addTimer(wrapped, time.Millisecond, false, nil))
-	})
-	_ = w.Set("cancelIdleCallback", clear)
+		return js.Int(int64(c.addTimer(wrapped, time.Millisecond, false, nil))), nil
+	}))
+	_ = w.Set("cancelIdleCallback", newFn(vm, "cancelIdleCallback", clear))
 
 	// Base64
-	_ = w.Set("btoa", func(call goja.FunctionCall) goja.Value {
-		s := argString(call, 0)
+	_ = w.Set("btoa", newFn(vm, "btoa", func(call *js.Call) (js.Value, error) {
+		s := call.String(0)
 		b := make([]byte, 0, len(s))
 		for _, r := range s {
 			if r > 255 {
-				c.throwDOM("InvalidCharacterError", "Failed to execute 'btoa' on 'Window': The string to be encoded contains characters outside of the Latin1 range.")
+				return js.Undefined, js.DOMException("InvalidCharacterError", "Failed to execute 'btoa' on 'Window': The string to be encoded contains characters outside of the Latin1 range.")
 			}
 			b = append(b, byte(r))
 		}
-		return vm.ToValue(base64.StdEncoding.EncodeToString(b))
-	})
-	_ = w.Set("atob", func(call goja.FunctionCall) goja.Value {
+		return js.Str(base64.StdEncoding.EncodeToString(b)), nil
+	}))
+	_ = w.Set("atob", newFn(vm, "atob", func(call *js.Call) (js.Value, error) {
 		s := strings.Map(func(r rune) rune {
 			if r == ' ' || r == '\t' || r == '\n' || r == '\f' || r == '\r' {
 				return -1
 			}
 			return r
-		}, argString(call, 0))
+		}, call.String(0))
 		if len(s)%4 == 0 {
 			s = strings.TrimSuffix(strings.TrimSuffix(s, "="), "=")
 		}
 		if len(s)%4 == 1 {
-			c.throwDOM("InvalidCharacterError", "Failed to execute 'atob' on 'Window': The string to be decoded is not correctly encoded.")
+			return js.Undefined, js.DOMException("InvalidCharacterError", "Failed to execute 'atob' on 'Window': The string to be decoded is not correctly encoded.")
 		}
 		b, err := base64.RawStdEncoding.DecodeString(s)
 		if err != nil {
-			c.throwDOM("InvalidCharacterError", "Failed to execute 'atob' on 'Window': The string to be decoded is not correctly encoded.")
+			return js.Undefined, js.DOMException("InvalidCharacterError", "Failed to execute 'atob' on 'Window': The string to be decoded is not correctly encoded.")
 		}
 		r := make([]rune, len(b))
 		for i, x := range b {
 			r[i] = rune(x)
 		}
-		return vm.ToValue(string(r))
-	})
+		return js.Str(string(r)), nil
+	}))
 
 	// Dialogs (answered automatically, reported as page events)
-	dialog := func(typ string, def func(call goja.FunctionCall) goja.Value) func(goja.FunctionCall) goja.Value {
-		return func(call goja.FunctionCall) goja.Value {
+	dialog := func(typ string, def func(call *js.Call) js.Value) func(*js.Call) js.Value {
+		return func(call *js.Call) (js.Value, error) {
 			msg := ""
-			if len(call.Arguments) > 0 && !goja.IsUndefined(call.Arguments[0]) {
-				msg = call.Arguments[0].String()
+			if call.Len() > 0 && !call.Args()[0].IsUndefined() {
+				msg = toStr(call.Args()[0])
 			}
 			defPrompt := ""
-			if typ == "prompt" && len(call.Arguments) > 1 {
-				defPrompt = call.Arguments[1].String()
+			if typ == "prompt" && call.Len() > 1 {
+				defPrompt = toStr(call.Args()[1])
 			}
 			c.page.emit(DialogEvent{Type: typ, Message: msg, DefaultPrompt: defPrompt, URL: c.url.String()})
-			return def(call)
+			return def(call), nil
 		}
 	}
-	_ = w.Set("alert", dialog("alert", func(goja.FunctionCall) goja.Value { return goja.Undefined() }))
-	_ = w.Set("confirm", dialog("confirm", func(goja.FunctionCall) goja.Value { return vm.ToValue(c.page.dialogAccept()) }))
-	_ = w.Set("prompt", dialog("prompt", func(call goja.FunctionCall) goja.Value {
+	_ = w.Set("alert", newFn(vm, "alert", dialog("alert", func(*js.Call) (js.Value, error) { return js.Undefined, nil })))
+	_ = w.Set("confirm", newFn(vm, "confirm", dialog("confirm", func(*js.Call) (js.Value, error) { return js.Bool(c.page.dialogAccept()), nil })))
+	_ = w.Set("prompt", newFn(vm, "prompt", dialog("prompt", func(call *js.Call) (js.Value, error) {
 		if !c.page.dialogAccept() {
-			return goja.Null()
+			return js.Null, nil
 		}
 		if t := c.page.dialogPromptText(); t != "" {
-			return vm.ToValue(t)
+			return js.Str(t), nil
 		}
-		if len(call.Arguments) > 1 {
-			return call.Arguments[1]
+		if call.Len() > 1 {
+			return call.Args()[1], nil
 		}
-		return vm.ToValue("")
-	}))
-	_ = w.Set("print", func(goja.FunctionCall) goja.Value { return goja.Undefined() })
-	_ = w.Set("open", func(call goja.FunctionCall) goja.Value {
-		u := argString(call, 0)
-		if goja.IsUndefined(call.Argument(0)) {
+		return js.Str(""), nil
+	})))
+	_ = w.Set("print", newFn(vm, "print", func(*js.Call) (js.Value, error) { return js.Undefined, nil }))
+	_ = w.Set("open", newFn(vm, "open", func(call *js.Call) (js.Value, error) {
+		u := call.String(0)
+		if call.Arg(0).IsUndefined() {
 			u = "about:blank"
 		}
 		if r, err := c.resolve(u); err == nil {
 			c.page.emit(WindowOpenEvent{URL: r.String()})
 		}
-		return goja.Null()
-	})
-	noop := func(goja.FunctionCall) goja.Value { return goja.Undefined() }
+		return js.Null, nil
+	}))
+	noop := func(*js.Call) (js.Value, error) { return js.Undefined, nil }
 	for _, name := range []string{"close", "stop", "focus", "blur", "scroll", "scrollTo", "scrollBy", "moveTo",
 		"moveBy", "resizeTo", "resizeBy", "captureEvents", "releaseEvents"} {
-		_ = w.Set(name, noop)
+		_ = w.Set(name, newFn(vm, "", noop))
 	}
-	_ = w.Set("postMessage", func(call goja.FunctionCall) goja.Value {
-		data := call.Argument(0)
-		var ports goja.Value = vm.NewArray()
+	_ = w.Set("postMessage", newFn(vm, "postMessage", func(call *js.Call) (js.Value, error) {
+		data := call.Arg(0)
+		var ports js.Value = vm.NewArray().Value()
 		// polyfill.js: structured serialization with the transfer list.
-		if prep, ok := goja.AssertFunction(c.native.Get("prepareWindowMessage")); ok {
-			r, err := prep(goja.Undefined(), call.Arguments...)
+		if prep, ok := assertFunction(get(c.native, "prepareWindowMessage")); ok {
+			r, err := prep(js.Undefined, call.Args()...)
 			if err != nil {
-				panic(err)
+				return js.Undefined, err
 			}
-			o := r.ToObject(vm)
-			data, ports = o.Get("data"), o.Get("ports")
+			o := toObj(r)
+			data, ports = get(o, "data"), get(o, "ports")
 		}
 		origin := c.origin()
-		c.addTimer(vm.ToValue(func(goja.FunctionCall) goja.Value {
+		c.addTimer(newFn(vm, "", func(*js.Call) (js.Value, error) {
 			ev := c.newEventObject("MessageEvent", "message", false, false)
 			c.setEventField(ev, "data", data)
 			c.setEventField(ev, "origin", origin)
 			c.setEventField(ev, "source", w)
 			c.setEventField(ev, "ports", ports)
 			c.dispatch(w, ev)
-			return goja.Undefined()
+			return js.Undefined, nil
 		}), 0, false, nil)
-		return goja.Undefined()
-	})
-	_ = w.Set("getComputedStyle", func(call goja.FunctionCall) goja.Value {
-		n := c.nodeArg(call.Argument(0))
+		return js.Undefined, nil
+	}))
+	_ = w.Set("getComputedStyle", newFn(vm, "getComputedStyle", func(call *js.Call) (js.Value, error) {
+		n := c.nodeArg(call.Arg(0))
 		if n == nil || n.Type != html.ElementNode {
-			c.throwType("Failed to execute 'getComputedStyle' on 'Window': parameter 1 is not of type 'Element'.")
+			return js.Undefined, js.TypeError("Failed to execute 'getComputedStyle' on 'Window': parameter 1 is not of type 'Element'.")
 		}
-		return c.computedStyle(n)
-	})
-	_ = w.Set("matchMedia", func(call goja.FunctionCall) goja.Value {
-		q := argString(call, 0)
-		return c.mediaQueryList(q)
-	})
-	_ = w.Set("reportError", func(call goja.FunctionCall) goja.Value {
-		v := call.Argument(0)
-		msg := v.String()
-		if o, ok := v.(*goja.Object); ok {
-			if m := o.Get("message"); m != nil {
-				msg = m.String()
+		return c.computedStyle(n), nil
+	}))
+	_ = w.Set("matchMedia", newFn(vm, "matchMedia", func(call *js.Call) (js.Value, error) {
+		q := call.String(0)
+		return c.mediaQueryList(q), nil
+	}))
+	_ = w.Set("reportError", newFn(vm, "reportError", func(call *js.Call) (js.Value, error) {
+		v := call.Arg(0)
+		msg := toStr(v)
+		if o, ok := asObj(v); ok {
+			if m := get(o, "message"); !m.IsUndefined() {
+				msg = toStr(m)
 			}
 		}
 		c.page.emit(ExceptionEvent{Context: c, Message: msg, Value: v})
 		c.dispatchErrorEvent(msg, v)
-		return goja.Undefined()
-	})
+		return js.Undefined, nil
+	}))
 
-	_ = w.DefineDataProperty("__panda_import", vm.ToValue(func(call goja.FunctionCall) goja.Value {
-		return c.moduleImport(argString(call, 0), c.baseURL())
-	}), goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_FALSE)
+	_ = defineData(w, "__panda_import", newFn(vm, "", func(call *js.Call) (js.Value, error) {
+		return c.moduleImport(call.String(0), c.baseURL()), nil
+	}), false, false, false)
 
 	c.installConsole()
 	c.installPerformance()
@@ -323,7 +311,7 @@ func (c *Context) installWindow() {
 // Location
 
 func (c *Context) installLocation() {
-	vm := c.vm
+	vm := c.realm
 	cl := c.defineClass("Location", nil, nil)
 	loc := cl.instance()
 	c.location = loc
@@ -340,11 +328,11 @@ func (c *Context) installLocation() {
 		c.requestNavigation(&navRequest{url: u, method: http.MethodGet, referrer: entry.url.String(), replace: replace, histIndex: -1})
 	}
 	def := func(name string, get func() string, set func(v string)) {
-		var s goja.Value
+		var s js.Value
 		if set != nil {
-			s = vm.ToValue(func(call goja.FunctionCall) goja.Value { set(call.Argument(0).String()); return goja.Undefined() })
+			s = newFn(vm, "", func(call *js.Call) (js.Value, error) { set(call.String(0)); return js.Undefined, nil })
 		}
-		_ = loc.DefineAccessorProperty(name, vm.ToValue(func(goja.FunctionCall) goja.Value { return vm.ToValue(get()) }), s, goja.FLAG_FALSE, goja.FLAG_TRUE)
+		_ = defineAccessorProp(loc, name, newFn(vm, "", func(*js.Call) (js.Value, error) { return js.Str(get()), nil }), s, false, true)
 	}
 	def("href", c.href, func(v string) { navigateTo(v, false) })
 	def("origin", func() string { return urlOrigin(c.url) }, nil)
@@ -382,77 +370,78 @@ func (c *Context) installLocation() {
 		}
 		c.requestNavigation(&navRequest{url: &u, method: http.MethodGet, histIndex: -1})
 	})
-	method := func(name string, fn func(call goja.FunctionCall) goja.Value) {
-		f := vm.ToValue(fn).(*goja.Object)
-		_ = loc.DefineDataProperty(name, f, goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_TRUE)
+	method := func(name string, fn func(call *js.Call) js.Value) {
+		f := newFn(vm, "", fn).Object()
+		_ = defineData(loc, name, f.Value(), false, false, true)
 	}
-	method("assign", func(call goja.FunctionCall) goja.Value {
+	method("assign", func(call *js.Call) (js.Value, error) {
 		if v, ok := c.forwardThis(call, "assign"); ok { // another window's Location
-			return v
+			return v, nil
 		}
-		navigateTo(argString(call, 0), false)
-		return goja.Undefined()
+		navigateTo(call.String(0), false)
+		return js.Undefined, nil
 	})
-	method("replace", func(call goja.FunctionCall) goja.Value {
+	method("replace", func(call *js.Call) (js.Value, error) {
 		if v, ok := c.forwardThis(call, "replace"); ok {
-			return v
+			return v, nil
 		}
-		navigateTo(argString(call, 0), true)
-		return goja.Undefined()
+		navigateTo(call.String(0), true)
+		return js.Undefined, nil
 	})
-	method("reload", func(call goja.FunctionCall) goja.Value {
+	method("reload", func(call *js.Call) (js.Value, error) {
 		if v, ok := c.forwardThis(call, "reload"); ok {
-			return v
+			return v, nil
 		}
 		u := *c.url
 		c.requestNavigation(&navRequest{url: &u, method: http.MethodGet, replace: true, histIndex: -1})
-		return goja.Undefined()
+		return js.Undefined, nil
 	})
-	method("toString", func(call goja.FunctionCall) goja.Value { return vm.ToValue(c.url.String()) })
-	method("valueOf", func(call goja.FunctionCall) goja.Value { return loc })
-	anc, _ := vm.RunString(`(function(){ const l = []; l.contains = () => false; l.item = () => null; return l })()`)
-	_ = loc.DefineDataProperty("ancestorOrigins", anc, goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_TRUE)
+	method("toString", func(call *js.Call) (js.Value, error) { return js.Str(c.url.String()), nil })
+	method("valueOf", func(call *js.Call) (js.Value, error) { return loc.Value(), nil })
+	anc, _ := vm.RunScript("", `(function(){ const l = []; l.contains = () => false; l.item = () => null; return l })()`)
+	_ = defineData(loc, "ancestorOrigins", anc, false, false, true)
 }
 
 // ---------------------------------------------------------------------------
 // History
 
 func (c *Context) installHistory() {
-	vm := c.vm
+	vm := c.realm
 	cl := c.defineClass("History", nil, nil)
 	h := cl.instance()
 	c.history = h
-	c.historyState = goja.Null()
+	c.historyState = js.Null
 	p := c.page
-	cl.getter("length", func(goja.Value) goja.Value { return vm.ToValue(len(p.history)) })
-	cl.getter("state", func(goja.Value) goja.Value { return c.historyState })
-	cl.accessor("scrollRestoration", func(goja.Value) goja.Value { return vm.ToValue(c.scrollRestoration) },
-		func(_ goja.Value, v goja.Value) {
-			if s := v.String(); s == "auto" || s == "manual" {
+	cl.getter("length", func(js.Value) (js.Value, error) { return js.Int(int64(len(p.history))), nil })
+	cl.getter("state", func(js.Value) (js.Value, error) { return c.historyState, nil })
+	cl.accessor("scrollRestoration", func(js.Value) (js.Value, error) { return js.Str(c.scrollRestoration), nil },
+		func(_ js.Value, v js.Value) error {
+			if s := toStr(v); s == "auto" || s == "manual" {
 				c.scrollRestoration = s
 			}
+			return nil
 		})
-	change := func(call goja.FunctionCall, replace bool) {
-		state := call.Argument(0)
+	change := func(call *js.Call, replace bool) {
+		state := call.Arg(0)
 		if c.helpers.structuredClone != nil {
-			if v, err := c.helpers.structuredClone(goja.Undefined(), state); err == nil {
+			if v, err := c.helpers.structuredClone(js.Undefined, state); err == nil {
 				state = v
 			} else {
-				panic(err)
+				throwErr(err)
 			}
 		}
 		nu := *c.url
-		if raw := call.Argument(2); !isNullish(raw) {
-			u, err := c.resolve(raw.String())
+		if raw := call.Arg(2); !isNullish(raw) {
+			u, err := c.resolve(toStr(raw))
 			if err != nil {
-				c.throwDOM("SecurityError", "Failed to execute 'pushState' on 'History': A history state object with URL '"+raw.String()+"' cannot be created in a document with origin '"+c.origin()+"'.")
+				c.throwDOM("SecurityError", "Failed to execute 'pushState' on 'History': A history state object with URL '"+toStr(raw)+"' cannot be created in a document with origin '"+c.origin()+"'.")
 			}
 			if urlOrigin(u) != urlOrigin(c.url) || (u.Scheme != c.url.Scheme) {
 				c.throwDOM("SecurityError", "Failed to execute 'pushState' on 'History': A history state object with URL '"+u.String()+"' cannot be created in a document with origin '"+c.origin()+"' and URL '"+c.url.String()+"'.")
 			}
 			nu = *u
 		}
-		if !isNullish(call.Argument(2)) {
+		if !isNullish(call.Arg(2)) {
 			c.emptyFragment = false
 		}
 		c.url = &nu
@@ -474,27 +463,27 @@ func (c *Context) installHistory() {
 		}
 		p.emit(NavigatedEvent{URL: nu.String(), LoaderID: c.loaderID, Context: c, SameDocument: true})
 	}
-	cl.method("pushState", func(call goja.FunctionCall) goja.Value { change(call, false); return goja.Undefined() })
-	cl.method("replaceState", func(call goja.FunctionCall) goja.Value { change(call, true); return goja.Undefined() })
+	cl.method("pushState", func(call *js.Call) (js.Value, error) { change(call, false); return js.Undefined, nil })
+	cl.method("replaceState", func(call *js.Call) (js.Value, error) { change(call, true); return js.Undefined, nil })
 	traverse := func(delta int) {
-		c.addTimer(vm.ToValue(func(goja.FunctionCall) goja.Value {
+		c.addTimer(newFn(vm, "", func(*js.Call) (js.Value, error) {
 			p.historyGo(delta)
-			return goja.Undefined()
+			return js.Undefined, nil
 		}), 0, false, nil)
 	}
-	cl.method("back", func(call goja.FunctionCall) goja.Value { traverse(-1); return goja.Undefined() })
-	cl.method("forward", func(call goja.FunctionCall) goja.Value { traverse(1); return goja.Undefined() })
-	cl.method("go", func(call goja.FunctionCall) goja.Value {
-		traverse(int(call.Argument(0).ToInteger()))
-		return goja.Undefined()
+	cl.method("back", func(call *js.Call) (js.Value, error) { traverse(-1); return js.Undefined, nil })
+	cl.method("forward", func(call *js.Call) (js.Value, error) { traverse(1); return js.Undefined, nil })
+	cl.method("go", func(call *js.Call) (js.Value, error) {
+		traverse(int(toInt(call.Arg(0))))
+		return js.Undefined, nil
 	})
 }
 
 // ---------------------------------------------------------------------------
 // Navigator and screen
 
-func (c *Context) installNavigator() *goja.Object {
-	vm := c.vm
+func (c *Context) installNavigator() *js.Object {
+	vm := c.realm
 	cl := c.defineClass("Navigator", nil, nil)
 	nav := cl.instance()
 	prof := c.page.profile() // one coherent identity, derived from the user agent
@@ -517,44 +506,44 @@ func (c *Context) installNavigator() *goja.Object {
 	sort.Strings(keys)
 	for _, k := range keys {
 		v := props[k]
-		cl.getter(k, func(goja.Value) goja.Value {
+		cl.getter(k, func(js.Value) (js.Value, error) {
 			if v == nil {
-				return goja.Null()
+				return js.Null, nil
 			}
-			return vm.ToValue(v)
+			return toValue(vm, v), nil
 		})
 	}
 	langList := make([]any, len(prof.Languages))
 	for i, l := range prof.Languages {
 		langList[i] = l
 	}
-	langs := vm.NewArray(langList...)
-	freeze(vm, langs)
-	cl.getter("languages", func(goja.Value) goja.Value { return langs })
+	langs := toValue(vm, langList).Object()
+	freeze(vm, langs.Value())
+	cl.getter("languages", func(js.Value) (js.Value, error) { return langs.Value(), nil })
 	c.installUAData(cl, prof)
-	cl.method("javaEnabled", func(goja.FunctionCall) goja.Value { return vm.ToValue(false) })
-	cl.method("sendBeacon", func(call goja.FunctionCall) goja.Value {
-		u, err := c.resolve(argString(call, 0))
+	cl.method("javaEnabled", func(*js.Call) (js.Value, error) { return js.Bool(false), nil })
+	cl.method("sendBeacon", func(call *js.Call) (js.Value, error) {
+		u, err := c.resolve(call.String(0))
 		if err != nil {
-			c.throwType("Failed to execute 'sendBeacon' on 'Navigator': Invalid URL")
+			return js.Undefined, js.TypeError("Failed to execute 'sendBeacon' on 'Navigator': Invalid URL")
 		}
 		body := []byte{}
-		if d := call.Argument(1); !isNullish(d) {
-			body = []byte(d.String())
+		if d := call.Arg(1); !isNullish(d) {
+			body = []byte(toStr(d))
 		}
 		p := c.page
 		go func() {
 			_, _ = p.doRequest(context.Background(), resourceRequest{url: u, method: http.MethodPost, body: body, typ: "Ping",
 				headers: http.Header{"Content-Type": {"text/plain;charset=UTF-8"}}})
 		}()
-		return vm.ToValue(true)
+		return js.Bool(true), nil
 	})
 	c.navigator = nav
 	return nav
 }
 
-func (c *Context) installScreen() *goja.Object {
-	vm := c.vm
+func (c *Context) installScreen() *js.Object {
+	vm := c.realm
 	cl := c.defineClass("Screen", nil, nil)
 	s := cl.instance()
 	// A screen larger than the window, as on a real desktop (see Profile).
@@ -564,10 +553,10 @@ func (c *Context) installScreen() *goja.Object {
 		"availHeight": sh - float64(prof.AvailTop+prof.AvailBottom), "availLeft": 0, "availTop": float64(prof.AvailTop),
 		"colorDepth": float64(prof.ColorDepth), "pixelDepth": float64(prof.ColorDepth)} {
 		v := v
-		cl.getter(k, func(goja.Value) goja.Value { return vm.ToValue(v) })
+		cl.getter(k, func(js.Value) (js.Value, error) { return js.Number(v), nil })
 	}
-	orient, _ := vm.RunString(`({type: "landscape-primary", angle: 0, addEventListener(){}, removeEventListener(){}, lock(){ return Promise.resolve() }, unlock(){}})`)
-	cl.getter("orientation", func(goja.Value) goja.Value { return orient })
+	orient, _ := vm.RunScript("", `({type: "landscape-primary", angle: 0, addEventListener(){}, removeEventListener(){}, lock(){ return Promise.resolve() }, unlock(){}})`)
+	cl.getter("orientation", func(js.Value) (js.Value, error) { return orient, nil })
 	return s
 }
 
@@ -582,20 +571,20 @@ type storageMap struct {
 
 var storageMethods = map[string]bool{"getItem": true, "setItem": true, "removeItem": true, "clear": true, "key": true, "length": true}
 
-func (s *storageMap) Get(key string) goja.Value {
+func (s *storageMap) Get(key string) js.Value {
 	if storageMethods[key] {
-		return nil
+		return js.Undefined
 	}
 	if v, ok := s.area.get(key); ok {
-		return s.c.vm.ToValue(v)
+		return js.Str(v)
 	}
-	return nil
+	return js.Undefined
 }
-func (s *storageMap) Set(key string, val goja.Value) bool {
+func (s *storageMap) Set(key string, val js.Value) bool {
 	if storageMethods[key] {
 		return false
 	}
-	s.c.storageSet(s, key, val.String())
+	s.c.storageSet(s, key, toStr(val))
 	return true
 }
 func (s *storageMap) Has(key string) bool {
@@ -608,9 +597,9 @@ func (s *storageMap) Delete(key string) bool {
 }
 func (s *storageMap) Keys() []string { return s.area.list() }
 
-func (c *Context) storageObject(area *storageArea, kind string) *goja.Object {
+func (c *Context) storageObject(area *storageArea, kind string) *js.Object {
 	sm := &storageMap{c: c, area: area, kind: kind}
-	o := c.vm.NewDynamicObject(sm)
+	o := c.realm.NewDynamicObject(sm)
 	_ = o.SetPrototype(c.classes["Storage"].proto)
 	c.storages[o] = sm
 	return o
@@ -649,7 +638,7 @@ func (c *Context) storageEvent(s *storageMap, key, old string, had bool, nv *str
 		url := c.url.String()
 		p.post(func() {
 			oc := p.ctx
-			if oc == nil || oc.disposed || oc.vm == nil || oc.origin() != origin {
+			if oc == nil || oc.disposed || oc.realm == nil || oc.origin() != origin {
 				return
 			}
 			ev := oc.newEventObject("StorageEvent", "storage", false, false)
@@ -667,40 +656,39 @@ func (c *Context) storageEvent(s *storageMap, key, old string, had bool, nv *str
 }
 
 func (c *Context) installStorage() {
-	vm := c.vm
 	cl := c.defineClass("Storage", nil, nil)
-	get := func(this goja.Value) *storageMap {
-		o, _ := this.(*goja.Object)
+	get := func(this js.Value) *storageMap {
+		o, _ := asObj(this)
 		if s := c.storages[o]; s != nil {
 			return s
 		}
 		c.throwType("Illegal invocation")
 		return nil
 	}
-	cl.getter("length", func(this goja.Value) goja.Value { return vm.ToValue(len(get(this).area.list())) })
-	cl.method("getItem", func(call goja.FunctionCall) goja.Value {
-		v, ok := get(call.This).area.get(argString(call, 0))
-		return c.strOrNull(v, ok)
+	cl.getter("length", func(this js.Value) (js.Value, error) { return js.Int(int64(len(get(this).area.list()))), nil })
+	cl.method("getItem", func(call *js.Call) (js.Value, error) {
+		v, ok := get(call.This()).area.get(call.String(0))
+		return c.strOrNull(v, ok), nil
 	})
-	cl.method("setItem", func(call goja.FunctionCall) goja.Value {
-		c.storageSet(get(call.This), argString(call, 0), argString(call, 1))
-		return goja.Undefined()
+	cl.method("setItem", func(call *js.Call) (js.Value, error) {
+		c.storageSet(get(call.This()), call.String(0), call.String(1))
+		return js.Undefined, nil
 	})
-	cl.method("removeItem", func(call goja.FunctionCall) goja.Value {
-		c.storageRemove(get(call.This), argString(call, 0))
-		return goja.Undefined()
+	cl.method("removeItem", func(call *js.Call) (js.Value, error) {
+		c.storageRemove(get(call.This()), call.String(0))
+		return js.Undefined, nil
 	})
-	cl.method("clear", func(call goja.FunctionCall) goja.Value {
-		get(call.This).area.clear()
-		return goja.Undefined()
+	cl.method("clear", func(call *js.Call) (js.Value, error) {
+		get(call.This()).area.clear()
+		return js.Undefined, nil
 	})
-	cl.method("key", func(call goja.FunctionCall) goja.Value {
-		keys := get(call.This).area.list()
-		i := int(call.Argument(0).ToInteger())
+	cl.method("key", func(call *js.Call) (js.Value, error) {
+		keys := get(call.This()).area.list()
+		i := int(toInt(call.Arg(0)))
 		if i < 0 || i >= len(keys) {
-			return goja.Null()
+			return js.Null, nil
 		}
-		return vm.ToValue(keys[i])
+		return js.Str(keys[i]), nil
 	})
 }
 
@@ -708,12 +696,12 @@ func (c *Context) installStorage() {
 // Console
 
 func (c *Context) installConsole() {
-	vm := c.vm
+	vm := c.realm
 	console := vm.NewObject()
 	counts := map[string]int{}
 	timers := map[string]time.Time{}
 	group := 0
-	emit := func(level string, args []goja.Value) {
+	emit := func(level string, args []js.Value) {
 		text := c.formatConsole(args)
 		if group > 0 {
 			text = strings.Repeat("  ", group) + text
@@ -725,75 +713,75 @@ func (c *Context) installConsole() {
 		{"trace", "trace"}, {"dir", "dir"}, {"dirxml", "dirxml"}, {"table", "table"},
 	} {
 		lv := lv
-		_ = console.Set(lv.name, func(call goja.FunctionCall) goja.Value {
-			emit(lv.level, call.Arguments)
-			return goja.Undefined()
-		})
+		_ = console.Set(lv.name, newFn(vm, "", func(call *js.Call) (js.Value, error) {
+			emit(lv.level, call.Args())
+			return js.Undefined, nil
+		}))
 	}
-	_ = console.Set("assert", func(call goja.FunctionCall) goja.Value {
-		if !call.Argument(0).ToBoolean() {
-			args := append([]goja.Value{vm.ToValue("Assertion failed:")}, call.Arguments[min(1, len(call.Arguments)):]...)
+	_ = console.Set("assert", newFn(vm, "assert", func(call *js.Call) (js.Value, error) {
+		if !call.Bool(0) {
+			args := append([]js.Value{js.Str("Assertion failed:")}, call.Args()[min(1, call.Len()):]...)
 			emit("assert", args)
 		}
-		return goja.Undefined()
-	})
-	_ = console.Set("group", func(call goja.FunctionCall) goja.Value {
-		if len(call.Arguments) > 0 {
-			emit("startGroup", call.Arguments)
+		return js.Undefined, nil
+	}))
+	_ = console.Set("group", newFn(vm, "group", func(call *js.Call) (js.Value, error) {
+		if call.Len() > 0 {
+			emit("startGroup", call.Args())
 		}
 		group++
-		return goja.Undefined()
-	})
-	_ = console.Set("groupCollapsed", console.Get("group"))
-	_ = console.Set("groupEnd", func(call goja.FunctionCall) goja.Value {
+		return js.Undefined, nil
+	}))
+	_ = console.Set("groupCollapsed", get(console, "group"))
+	_ = console.Set("groupEnd", newFn(vm, "groupEnd", func(call *js.Call) (js.Value, error) {
 		if group > 0 {
 			group--
 		}
-		return goja.Undefined()
-	})
-	_ = console.Set("clear", func(call goja.FunctionCall) goja.Value { return goja.Undefined() })
-	label := func(call goja.FunctionCall) string {
-		if goja.IsUndefined(call.Argument(0)) {
+		return js.Undefined, nil
+	}))
+	_ = console.Set("clear", newFn(vm, "clear", func(call *js.Call) (js.Value, error) { return js.Undefined, nil }))
+	label := func(call *js.Call) string {
+		if call.Arg(0).IsUndefined() {
 			return "default"
 		}
-		return call.Argument(0).String()
+		return call.String(0)
 	}
-	_ = console.Set("count", func(call goja.FunctionCall) goja.Value {
+	_ = console.Set("count", newFn(vm, "count", func(call *js.Call) (js.Value, error) {
 		l := label(call)
 		counts[l]++
-		emit("count", []goja.Value{vm.ToValue(fmt.Sprintf("%s: %d", l, counts[l]))})
-		return goja.Undefined()
-	})
-	_ = console.Set("countReset", func(call goja.FunctionCall) goja.Value { delete(counts, label(call)); return goja.Undefined() })
-	_ = console.Set("time", func(call goja.FunctionCall) goja.Value { timers[label(call)] = time.Now(); return goja.Undefined() })
-	timeLog := func(end bool) func(goja.FunctionCall) goja.Value {
-		return func(call goja.FunctionCall) goja.Value {
+		emit("count", []js.Value{js.Str(fmt.Sprintf("%s: %d", l, counts[l]))})
+		return js.Undefined, nil
+	}))
+	_ = console.Set("countReset", newFn(vm, "countReset", func(call *js.Call) (js.Value, error) { delete(counts, label(call)); return js.Undefined, nil }))
+	_ = console.Set("time", newFn(vm, "time", func(call *js.Call) (js.Value, error) { timers[label(call)] = time.Now(); return js.Undefined, nil }))
+	timeLog := func(end bool) func(*js.Call) js.Value {
+		return func(call *js.Call) (js.Value, error) {
 			l := label(call)
 			if t, ok := timers[l]; ok {
-				emit("timeEnd", []goja.Value{vm.ToValue(fmt.Sprintf("%s: %.3f ms", l, float64(time.Since(t).Microseconds())/1000))})
+				emit("timeEnd", []js.Value{js.Str(fmt.Sprintf("%s: %.3f ms", l, float64(time.Since(t).Microseconds())/1000))})
 				if end {
 					delete(timers, l)
 				}
 			}
-			return goja.Undefined()
+			return js.Undefined, nil
 		}
 	}
-	_ = console.Set("timeEnd", timeLog(true))
-	_ = console.Set("timeLog", timeLog(false))
-	_ = console.Set("timeStamp", func(goja.FunctionCall) goja.Value { return goja.Undefined() })
-	_ = console.Set("profile", func(goja.FunctionCall) goja.Value { return goja.Undefined() })
-	_ = console.Set("profileEnd", func(goja.FunctionCall) goja.Value { return goja.Undefined() })
-	_ = c.window.DefineDataProperty("console", console, goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_FALSE)
+	_ = console.Set("timeEnd", newFn(vm, "timeEnd", timeLog(true)))
+	_ = console.Set("timeLog", newFn(vm, "timeLog", timeLog(false)))
+	_ = console.Set("timeStamp", newFn(vm, "timeStamp", func(*js.Call) (js.Value, error) { return js.Undefined, nil }))
+	_ = console.Set("profile", newFn(vm, "profile", func(*js.Call) (js.Value, error) { return js.Undefined, nil }))
+	_ = console.Set("profileEnd", newFn(vm, "profileEnd", func(*js.Call) (js.Value, error) { return js.Undefined, nil }))
+	_ = defineData(c.window, "console", console.Value(), true, true, false)
 }
 
 // formatConsole renders console arguments roughly like browsers do.
-func (c *Context) formatConsole(args []goja.Value) string {
+func (c *Context) formatConsole(args []js.Value) string {
 	if len(args) == 0 {
 		return ""
 	}
 	var parts []string
 	start := 0
-	if s, ok := args[0].Export().(string); ok && strings.Contains(s, "%") && len(args) > 1 {
+	if s, ok := exportValue(args[0]).(string); ok && strings.Contains(s, "%") && len(args) > 1 {
 		var sb strings.Builder
 		ai := 1
 		for i := 0; i < len(s); i++ {
@@ -804,9 +792,9 @@ func (c *Context) formatConsole(args []goja.Value) string {
 						switch s[i+1] {
 						case 'c':
 						case 'd', 'i':
-							sb.WriteString(strconv.FormatInt(args[ai].ToInteger(), 10))
+							sb.WriteString(strconv.FormatInt(toInt(args[ai]), 10))
 						case 'f':
-							sb.WriteString(formatNumber(args[ai].ToFloat()))
+							sb.WriteString(formatNumber(toNum(args[ai])))
 						default:
 							sb.WriteString(c.FormatValue(args[ai], 1))
 						}
@@ -826,7 +814,7 @@ func (c *Context) formatConsole(args []goja.Value) string {
 		start = ai
 	}
 	for _, a := range args[start:] {
-		if s, ok := a.Export().(string); ok && a.ExportType() != nil && a.ExportType().Kind() == 24 {
+		if s, ok := exportValue(a).(string); ok && a.ExportType() != nil && a.ExportType().Kind() == 24 {
 			parts = append(parts, s)
 			continue
 		}
@@ -836,24 +824,24 @@ func (c *Context) formatConsole(args []goja.Value) string {
 }
 
 // FormatValue renders a value for logs (depth limits nesting).
-func (c *Context) FormatValue(v goja.Value, depth int) string {
+func (c *Context) FormatValue(v js.Value, depth int) string {
 	switch {
-	case v == nil || goja.IsUndefined(v):
+	case v.IsUndefined():
 		return "undefined"
-	case goja.IsNull(v):
+	case v.IsNull():
 		return "null"
 	}
-	o, ok := v.(*goja.Object)
+	o, ok := asObj(v)
 	if !ok {
-		if s, ok := v.Export().(string); ok {
+		if s, ok := exportValue(v).(string); ok {
 			if depth < 2 {
 				return strconv.Quote(s)
 			}
 			return s
 		}
-		return v.String()
+		return toStr(v)
 	}
-	if n := c.nodes[o]; n != nil {
+	if n := c.nodeOfObj(o); n != nil {
 		switch n.Type {
 		case html.ElementNode:
 			s := "<" + n.Data
@@ -869,18 +857,18 @@ func (c *Context) FormatValue(v goja.Value, depth int) string {
 		}
 		return nodeName(n)
 	}
-	if _, isFn := goja.AssertFunction(o); isFn {
-		name := o.Get("name")
-		if name != nil && name.String() != "" {
-			return "ƒ " + name.String() + "()"
+	if _, isFn := assertFunction(o.Value()); isFn {
+		name := get(o, "name")
+		if !name.IsUndefined() && toStr(name) != "" {
+			return "ƒ " + toStr(name) + "()"
 		}
 		return "ƒ ()"
 	}
 	if o.ClassName() == "Error" {
-		if st := o.Get("stack"); st != nil && !goja.IsUndefined(st) {
-			return st.String()
+		if st := get(o, "stack"); !st.IsUndefined() {
+			return toStr(st)
 		}
-		return o.String()
+		return toStr(o.Value())
 	}
 	if depth <= 0 {
 		if o.ClassName() == "Array" {
@@ -889,10 +877,10 @@ func (c *Context) FormatValue(v goja.Value, depth int) string {
 		return "{...}"
 	}
 	if o.ClassName() == "Array" {
-		l := int(o.Get("length").ToInteger())
+		l := int(toInt(get(o, "length")))
 		items := make([]string, 0, min(l, 100))
 		for i := 0; i < l && i < 100; i++ {
-			items = append(items, c.FormatValue(o.Get(strconv.Itoa(i)), depth-1))
+			items = append(items, c.FormatValue(get(o, strconv.Itoa(i)), depth-1))
 		}
 		if l > 100 {
 			items = append(items, fmt.Sprintf("... %d more", l-100))
@@ -901,16 +889,16 @@ func (c *Context) FormatValue(v goja.Value, depth int) string {
 	}
 	switch o.ClassName() {
 	case "Date", "RegExp", "Promise", "Map", "Set":
-		return o.String()
+		return toStr(o.Value())
 	}
-	keys := o.Keys()
+	keys := keysOf(o)
 	items := make([]string, 0, len(keys))
 	for i, k := range keys {
 		if i >= 50 {
 			items = append(items, "...")
 			break
 		}
-		items = append(items, k+": "+c.FormatValue(o.Get(k), depth-1))
+		items = append(items, k+": "+c.FormatValue(get(o, k), depth-1))
 	}
 	return "{" + strings.Join(items, ", ") + "}"
 }
@@ -919,35 +907,35 @@ func (c *Context) FormatValue(v goja.Value, depth int) string {
 // Performance, matchMedia
 
 func (c *Context) installPerformance() {
-	vm := c.vm
+	vm := c.realm
 	et := c.classes["EventTarget"]
 	cl := c.defineClass("Performance", et, nil)
 	perf := cl.instance()
 	origin := float64(c.timeOrigin.UnixMicro()) / 1000
-	cl.method("now", func(goja.FunctionCall) goja.Value { return vm.ToValue(c.now()) })
-	cl.getter("timeOrigin", func(goja.Value) goja.Value { return vm.ToValue(origin) })
-	cl.method("toJSON", func(goja.FunctionCall) goja.Value {
+	cl.method("now", func(*js.Call) (js.Value, error) { return js.Number(c.now()), nil })
+	cl.getter("timeOrigin", func(js.Value) (js.Value, error) { return js.Number(origin), nil })
+	cl.method("toJSON", func(*js.Call) (js.Value, error) {
 		o := vm.NewObject()
-		_ = o.Set("timeOrigin", origin)
-		return o
+		_ = o.Set("timeOrigin", js.Number(origin))
+		return o.Value(), nil
 	})
-	_ = c.window.DefineDataProperty("performance", perf, goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_FALSE)
+	_ = defineData(c.window, "performance", perf.Value(), true, true, false)
 	c.performance = perf
 }
 
-func (c *Context) mediaQueryList(q string) goja.Value {
-	vm := c.vm
+func (c *Context) mediaQueryList(q string) js.Value {
+	vm := c.realm
 	matches := c.evalMediaQuery(q)
 	o := vm.NewObject()
-	_ = o.Set("media", q)
-	_ = o.Set("matches", matches)
-	_ = o.Set("onchange", goja.Null())
-	noop := func(goja.FunctionCall) goja.Value { return goja.Undefined() }
+	_ = o.Set("media", js.Str(q))
+	_ = o.Set("matches", js.Bool(matches))
+	_ = o.Set("onchange", js.Null)
+	noop := func(*js.Call) (js.Value, error) { return js.Undefined, nil }
 	for _, m := range []string{"addListener", "removeListener", "addEventListener", "removeEventListener"} {
-		_ = o.Set(m, noop)
+		_ = o.Set(m, newFn(vm, "", noop))
 	}
-	_ = o.Set("dispatchEvent", func(goja.FunctionCall) goja.Value { return vm.ToValue(true) })
-	return o
+	_ = o.Set("dispatchEvent", newFn(vm, "dispatchEvent", func(*js.Call) (js.Value, error) { return js.Bool(true), nil }))
+	return o.Value()
 }
 
 // evalMediaQuery evaluates simple media queries against the viewport.

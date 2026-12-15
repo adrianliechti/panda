@@ -3,7 +3,7 @@ package browser
 import (
 	"sync"
 
-	"github.com/dop251/goja"
+	"panda/js"
 )
 
 // Browser-wide state behind the Permissions and Clipboard APIs: permission
@@ -71,15 +71,15 @@ func (b *Browser) SetClipboard(text string) {
 
 // installClipboardNatives provides N.permissionState(name),
 // N.clipboardRead() and N.clipboardWrite(text) for clipboard.js.
-func (c *Context) installClipboardNatives(n *goja.Object) {
-	vm := c.vm
+func (c *Context) installClipboardNatives(n *js.Object) {
+	vm := c.realm
 	b := c.page.b
-	_ = n.Set("permissionState", func(call goja.FunctionCall) goja.Value {
-		return vm.ToValue(b.PermissionState(argString(call, 0)))
-	})
-	_ = n.Set("clipboardRead", func(goja.FunctionCall) goja.Value { return vm.ToValue(b.Clipboard()) })
-	_ = n.Set("clipboardWrite", func(call goja.FunctionCall) goja.Value {
-		b.SetClipboard(argString(call, 0))
-		return goja.Undefined()
-	})
+	_ = n.Set("permissionState", newFn(vm, "permissionState", func(call *js.Call) (js.Value, error) {
+		return js.Str(b.PermissionState(call.String(0))), nil
+	}))
+	_ = n.Set("clipboardRead", newFn(vm, "clipboardRead", func(*js.Call) (js.Value, error) { return js.Str(b.Clipboard()), nil }))
+	_ = n.Set("clipboardWrite", newFn(vm, "clipboardWrite", func(call *js.Call) (js.Value, error) {
+		b.SetClipboard(call.String(0))
+		return js.Undefined, nil
+	}))
 }

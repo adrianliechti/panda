@@ -7,13 +7,13 @@ import (
 	"math"
 	"strings"
 
-	"github.com/dop251/goja"
+	"panda/js"
 )
 
 // cssMediaList is a parsed media query list.
 type cssMediaList struct {
 	queries []*cssMQ
-	obj     *goja.Object
+	obj     *js.Object
 	// onChange runs after mediaText or appendMedium/deleteMedium changes
 	onChange func()
 }

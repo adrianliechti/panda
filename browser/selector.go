@@ -26,8 +26,8 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/dop251/goja"
 	"golang.org/x/net/html"
+	"panda/js"
 )
 
 // ---------------------------------------------------------------------------
@@ -2795,9 +2795,9 @@ func (c *Context) selHasCustomState(n *html.Node, name string) bool {
 // Entry points
 
 // selSetLength sets the length of the method proto[name].
-func (c *Context) selSetLength(proto *goja.Object, name string, n int) {
-	if f, ok := proto.Get(name).(*goja.Object); ok {
-		_ = f.DefineDataProperty("length", c.vm.ToValue(n), goja.FLAG_FALSE, goja.FLAG_TRUE, goja.FLAG_FALSE)
+func (c *Context) selSetLength(proto *js.Object, name string, n int) {
+	if f, ok := asObj(get(proto, name)); ok {
+		_ = defineData(f, "length", js.Int(int64(n)), false, true, false)
 	}
 }
 

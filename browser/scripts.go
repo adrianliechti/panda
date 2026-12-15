@@ -11,9 +11,9 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/dop251/goja"
 	"github.com/evanw/esbuild/pkg/api"
 	"golang.org/x/net/html"
+	"panda/js"
 )
 
 // ---------------------------------------------------------------------------
@@ -22,15 +22,15 @@ import (
 
 type programCache struct {
 	mu    sync.Mutex
-	items map[[32]byte]*goja.Program
+	items map[[32]byte]*js.Script
 	order [][32]byte
 }
 
-var progCache = &programCache{items: map[[32]byte]*goja.Program{}}
+var progCache = &programCache{items: map[[32]byte]*js.Script{}}
 
 const progCacheSize = 512
 
-func (b *Browser) compile(name, src string, strict bool) (*goja.Program, error) {
+func (b *Browser) compile(name, src string, strict bool) (*js.Script, error) {
 	key := sha256.Sum256([]byte(name + "\x00" + src))
 	progCache.mu.Lock()
 	if p := progCache.items[key]; p != nil {
@@ -39,11 +39,11 @@ func (b *Browser) compile(name, src string, strict bool) (*goja.Program, error) 
 	}
 	progCache.mu.Unlock()
 
-	prg, err := goja.Compile(name, src, strict)
+	prg, err := js.Compile(name, src)
 	if err != nil {
 		if lowered, terr := transformScript(src, name, false); terr == nil {
 			lowered = rewriteDynamicImport(lowered)
-			if p2, err2 := goja.Compile(name, lowered, strict); err2 == nil {
+			if p2, err2 := js.Compile(name, lowered); err2 == nil {
 				prg, err = p2, nil
 			}
 		}
@@ -485,7 +485,7 @@ func (c *Context) afterParsing() {
 	// load event (frames.go).
 	c.finishLoad(func() {
 		c.setReadyState("complete")
-		c.dispatchSimple(c.window, "load", false, false)
+		c.dispatchSimple(c.window.Value(), "load", false, false)
 		ev := c.newEventObject("PageTransitionEvent", "pageshow", false, false)
 		c.setEventField(ev, "persisted", false)
 		c.dispatch(c.window, ev)
@@ -796,7 +796,7 @@ func (c *Context) prefetched(n *html.Node, f *scriptFetch) *scriptFetch {
 	return f
 }
 
-var emptyProgram = goja.MustCompile("", "", false)
+var emptyProgram = must(js.Compile("", ""))
 
 // microtaskCheckpoint runs pending promise jobs (goja runs its job queue when
 // a top-level run ends).
@@ -804,7 +804,7 @@ func (c *Context) microtaskCheckpoint() {
 	if c.disposed || c.depth > 0 {
 		return
 	}
-	_, _ = c.guard(func() (goja.Value, error) { return c.vm.RunProgram(emptyProgram) })
+	_, _ = c.guard(func() (js.Value, error) { return c.realm.Run(emptyProgram) })
 }
 
 func (c *Context) setReadyState(s string) {
@@ -956,19 +956,19 @@ func (c *Context) runModule(code string, u *url.URL, inline bool) {
 		c.reportException(err)
 		return
 	}
-	if o, ok := res.(*goja.Object); ok {
-		if _, isPromise := o.Export().(*goja.Promise); isPromise {
-			then, _ := goja.AssertFunction(o.Get("then"))
-			report := c.vm.ToValue(func(call goja.FunctionCall) goja.Value {
-				c.reportValue(call.Argument(0))
-				return goja.Undefined()
+	if o, ok := asObj(res); ok {
+		if _, isPromise := exportValue(o.Value()).(*js.Object); isPromise {
+			then, _ := assertFunction(get(o, "then"))
+			report := newFn(c.realm, "", func(call *js.Call) (js.Value, error) {
+				c.reportValue(call.Arg(0))
+				return js.Undefined, nil
 			})
-			_, _ = then(o, goja.Undefined(), report)
+			_, _ = then(o.Value(), js.Undefined, report)
 		}
 	}
 }
 
-func (c *Context) loadModule(key string, u *url.URL, code string) (goja.Value, error) {
+func (c *Context) loadModule(key string, u *url.URL, code string) (js.Value, error) {
 	return c.evalModule(key, u, code)
 }
 
@@ -978,25 +978,25 @@ func (c *Context) importMap(spec string) string {
 	if n == nil {
 		return ""
 	}
-	v, err := c.vm.RunString("(" + textContent(n) + ")")
+	v, err := c.realm.RunScript("", "("+textContent(n)+")")
 	if err != nil {
 		return ""
 	}
-	o, ok := v.(*goja.Object)
+	o, ok := asObj(v)
 	if !ok {
 		return ""
 	}
-	imports, ok := o.Get("imports").(*goja.Object)
+	imports, ok := asObj(get(o, "imports"))
 	if !ok {
 		return ""
 	}
-	if t := imports.Get(spec); t != nil && !goja.IsUndefined(t) {
-		u, _ := c.resolve(t.String())
+	if t := get(imports, spec); !t.IsUndefined() {
+		u, _ := c.resolve(toStr(t))
 		return u.String()
 	}
-	for _, k := range imports.Keys() {
+	for _, k := range keysOf(imports) {
 		if strings.HasSuffix(k, "/") && strings.HasPrefix(spec, k) {
-			u, _ := c.resolve(imports.Get(k).String() + strings.TrimPrefix(spec, k))
+			u, _ := c.resolve(toStr(get(imports, k)) + strings.TrimPrefix(spec, k))
 			return u.String()
 		}
 	}

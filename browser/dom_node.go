@@ -3,8 +3,8 @@ package browser
 import (
 	"strings"
 
-	"github.com/dop251/goja"
 	"golang.org/x/net/html"
+	"panda/js"
 )
 
 const (
@@ -14,11 +14,11 @@ const (
 
 // optNodeParam reads a required `Node?` argument: missing or not a node is a
 // TypeError, null/undefined gives nil.
-func (c *Context) optNodeParam(call goja.FunctionCall, i int, method, iface string) *html.Node {
-	if len(call.Arguments) <= i {
-		c.throwType("Failed to execute '%s' on '%s': %d argument required, but only %d present.", method, iface, i+1, len(call.Arguments))
+func (c *Context) optNodeParam(call *js.Call, i int, method, iface string) *html.Node {
+	if call.Len() <= i {
+		c.throwType("Failed to execute '%s' on '%s': %d argument required, but only %d present.", method, iface, i+1, call.Len())
 	}
-	v := call.Arguments[i]
+	v := call.Args()[i]
 	if isNullish(v) {
 		return nil
 	}
@@ -199,56 +199,55 @@ func (c *Context) docForInsert(parent *html.Node) *html.Node {
 }
 
 func (c *Context) installNodeExtras(node *class) {
-	vm := c.vm
-	node.method("isSameNode", func(call goja.FunctionCall) goja.Value {
+	node.method("isSameNode", func(call *js.Call) (js.Value, error) {
 		other := c.optNodeParam(call, 0, "isSameNode", "Node")
-		return vm.ToValue(c.thisNode(call.This) == other)
+		return js.Bool(c.thisNode(call.This()) == other), nil
 	})
-	node.method("isEqualNode", func(call goja.FunctionCall) goja.Value {
+	node.method("isEqualNode", func(call *js.Call) (js.Value, error) {
 		other := c.optNodeParam(call, 0, "isEqualNode", "Node")
 		if other == nil {
-			return vm.ToValue(false)
+			return js.Bool(false), nil
 		}
-		return vm.ToValue(c.equalNodes(c.thisNode(call.This), other))
+		return js.Bool(c.equalNodes(c.thisNode(call.This()), other)), nil
 	})
-	node.method("contains", func(call goja.FunctionCall) goja.Value {
-		n := c.thisNode(call.This)
+	node.method("contains", func(call *js.Call) (js.Value, error) {
+		n := c.thisNode(call.This())
 		other := c.optNodeParam(call, 0, "contains", "Node")
 		if other == nil {
-			return vm.ToValue(false)
+			return js.Bool(false), nil
 		}
-		return vm.ToValue(containsNode(n, other))
+		return js.Bool(containsNode(n, other)), nil
 	})
-	node.getter("isConnected", func(this goja.Value) goja.Value { return vm.ToValue(c.connectedAnywhere(c.thisNode(this))) })
-	node.method("lookupNamespaceURI", func(call goja.FunctionCall) goja.Value {
-		n := c.thisNode(call.This)
-		p := call.Argument(0)
+	node.getter("isConnected", func(this js.Value) (js.Value, error) { return js.Bool(c.connectedAnywhere(c.thisNode(this))), nil })
+	node.method("lookupNamespaceURI", func(call *js.Call) (js.Value, error) {
+		n := c.thisNode(call.This())
+		p := call.Arg(0)
 		prefix, has := "", !isNullish(p)
 		if has {
-			prefix = p.String()
+			prefix = toStr(p)
 			if prefix == "" {
 				has = false
 			}
 		}
 		ns, ok := c.locateNamespace(n, prefix, has)
-		return c.strOrNull(ns, ok)
+		return c.strOrNull(ns, ok), nil
 	})
-	node.method("lookupPrefix", func(call goja.FunctionCall) goja.Value {
-		n := c.thisNode(call.This)
-		if isNullish(call.Argument(0)) || call.Argument(0).String() == "" {
-			return goja.Null()
+	node.method("lookupPrefix", func(call *js.Call) (js.Value, error) {
+		n := c.thisNode(call.This())
+		if isNullish(call.Arg(0)) || call.String(0) == "" {
+			return js.Null, nil
 		}
-		p, ok := c.locatePrefix(n, call.Argument(0).String())
-		return c.strOrNull(p, ok)
+		p, ok := c.locatePrefix(n, call.String(0))
+		return c.strOrNull(p, ok), nil
 	})
-	node.method("isDefaultNamespace", func(call goja.FunctionCall) goja.Value {
-		n := c.thisNode(call.This)
+	node.method("isDefaultNamespace", func(call *js.Call) (js.Value, error) {
+		n := c.thisNode(call.This())
 		ns := ""
-		if !isNullish(call.Argument(0)) {
-			ns = call.Argument(0).String()
+		if !isNullish(call.Arg(0)) {
+			ns = call.String(0)
 		}
 		def, _ := c.locateNamespace(n, "", false)
-		return vm.ToValue(def == ns)
+		return js.Bool(def == ns), nil
 	})
 }
 

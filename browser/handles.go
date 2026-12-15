@@ -4,7 +4,7 @@ import (
 	"strconv"
 	"sync"
 
-	"github.com/dop251/goja"
+	"panda/js"
 )
 
 // HandleTable maps remote object ids (as used by CDP) to JavaScript values
@@ -12,20 +12,20 @@ import (
 type HandleTable struct {
 	mu     sync.Mutex
 	seq    int
-	byID   map[string]goja.Value
+	byID   map[string]js.Value
 	groups map[string][]string
-	ids    map[*goja.Object]string
+	ids    map[*js.Object]string
 }
 
 func newHandleTable() *HandleTable {
-	return &HandleTable{byID: map[string]goja.Value{}, groups: map[string][]string{}, ids: map[*goja.Object]string{}}
+	return &HandleTable{byID: map[string]js.Value{}, groups: map[string][]string{}, ids: map[*js.Object]string{}}
 }
 
 // Add registers v and returns its id; the same object gets the same id.
-func (h *HandleTable) Add(ctxID int64, v goja.Value, group string) string {
+func (h *HandleTable) Add(ctxID int64, v js.Value, group string) string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if o, ok := v.(*goja.Object); ok {
+	if o, ok := asObj(v); ok {
 		if id, ok := h.ids[o]; ok {
 			return id
 		}
@@ -33,7 +33,7 @@ func (h *HandleTable) Add(ctxID int64, v goja.Value, group string) string {
 	h.seq++
 	id := strconv.FormatInt(ctxID, 10) + "." + strconv.Itoa(h.seq)
 	h.byID[id] = v
-	if o, ok := v.(*goja.Object); ok {
+	if o, ok := asObj(v); ok {
 		h.ids[o] = id
 	}
 	if group != "" {
@@ -43,7 +43,7 @@ func (h *HandleTable) Add(ctxID int64, v goja.Value, group string) string {
 }
 
 // Get looks up a value by id.
-func (h *HandleTable) Get(id string) (goja.Value, bool) {
+func (h *HandleTable) Get(id string) (js.Value, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	v, ok := h.byID[id]
@@ -55,7 +55,7 @@ func (h *HandleTable) Release(id string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if v, ok := h.byID[id]; ok {
-		if o, ok := v.(*goja.Object); ok {
+		if o, ok := asObj(v); ok {
 			delete(h.ids, o)
 		}
 	}

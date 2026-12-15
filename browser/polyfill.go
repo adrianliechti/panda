@@ -4,7 +4,7 @@ import (
 	_ "embed"
 	"fmt"
 
-	"github.com/dop251/goja"
+	"panda/js"
 )
 
 // The JavaScript part of the platform is split by area. Each file is a
@@ -54,7 +54,7 @@ var (
 
 type polyfillFile struct {
 	name string
-	prg  *goja.Program
+	prg  *js.Script
 }
 
 var polyfillPrograms = func() []polyfillFile {
@@ -79,10 +79,10 @@ var polyfillPrograms = func() []polyfillFile {
 		{"webapis.js", webapisSource},
 		{"dom.js", domPolyfillSource},
 		{"cssom.js", cssomPolyfillSource},
-		{"svg.js", svgSource}, // SVG DOM (svg.go)
+		{"svg.js", svgSource},       // SVG DOM (svg.go)
 		{"worker.js", workerSource}, // last: reshapes a worker realm's global
 	} {
-		p, err := goja.Compile("panda:"+f.name, f.src, true)
+		p, err := js.Compile("panda:"+f.name, f.src)
 		if err != nil {
 			panic(fmt.Sprintf("%s: %v", f.name, err))
 		}
@@ -99,15 +99,15 @@ func (c *Context) runPolyfill() {
 	c.installClipboardNatives(c.native)
 	c.installWorkerNatives(c.native)
 	for _, f := range polyfillPrograms {
-		fn, err := c.vm.RunProgram(f.prg)
+		fn, err := c.realm.Run(f.prg)
 		if err != nil {
 			panic(fmt.Sprintf("%s: %v", f.name, err))
 		}
-		call, ok := goja.AssertFunction(fn)
+		call, ok := assertFunction(fn)
 		if !ok {
 			panic(f.name + ": not a function")
 		}
-		if _, err := call(goja.Undefined(), c.native); err != nil {
+		if _, err := call(js.Undefined, c.native.Value()); err != nil {
 			panic(fmt.Sprintf("%s: %v", f.name, err))
 		}
 	}

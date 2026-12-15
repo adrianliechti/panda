@@ -8,7 +8,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/dop251/goja"
+	"panda/js"
 )
 
 // Resource Timing: the requests a document makes (scripts, fetch, XHR,
@@ -98,8 +98,8 @@ func timingAllowed(page *url.URL, final string, h http.Header) bool {
 // installPerfNatives provides N.takeResourceTimings(), and calls
 // N.resourceTimingsReady() (set by perf.js) from a task when new entries
 // are available.
-func (c *Context) installPerfNatives(n *goja.Object) {
-	vm := c.vm
+func (c *Context) installPerfNatives(n *js.Object) {
+	vm := c.realm
 	p := c.page
 	loader := c.loaderID
 	var mu sync.Mutex
@@ -135,8 +135,8 @@ func (c *Context) installPerfNatives(n *goja.Object) {
 					if c.disposed {
 						return
 					}
-					if fn, ok := goja.AssertFunction(c.native.Get("resourceTimingsReady")); ok {
-						if _, err := fn(goja.Undefined()); err != nil {
+					if fn, ok := assertFunction(get(c.native, "resourceTimingsReady")); ok {
+						if _, err := fn(js.Undefined); err != nil {
 							c.reportException(err)
 						}
 					}
@@ -156,7 +156,7 @@ func (c *Context) installPerfNatives(n *goja.Object) {
 		}
 		return d
 	}
-	_ = n.Set("takeResourceTimings", func(goja.FunctionCall) goja.Value {
+	_ = n.Set("takeResourceTimings", newFn(vm, "takeResourceTimings", func(*js.Call) (js.Value, error) {
 		mu.Lock()
 		list := done
 		done = nil
@@ -164,33 +164,33 @@ func (c *Context) installPerfNatives(n *goja.Object) {
 		out := make([]any, 0, len(list))
 		for _, r := range list {
 			o := vm.NewObject()
-			_ = o.Set("name", r.name)
-			_ = o.Set("initiatorType", r.initiator)
-			_ = o.Set("startTime", rel(r.start))
-			_ = o.Set("responseEnd", rel(r.end))
+			_ = o.Set("name", js.Str(r.name))
+			_ = o.Set("initiatorType", js.Str(r.initiator))
+			_ = o.Set("startTime", js.Number(rel(r.start)))
+			_ = o.Set("responseEnd", js.Number(rel(r.end)))
 			if r.failed || r.resp.IsZero() {
-				_ = o.Set("failed", true)
+				_ = o.Set("failed", js.Bool(true))
 				out = append(out, o)
 				continue
 			}
-			_ = o.Set("responseStart", rel(r.resp))
-			_ = o.Set("redirected", r.finalURL != "" && r.finalURL != r.name)
-			_ = o.Set("allowed", timingAllowed(c.url, r.finalURL, r.headers))
-			_ = o.Set("status", r.status)
-			_ = o.Set("contentType", minimizedMIME(r.headers.Get("Content-Type")))
-			_ = o.Set("contentEncoding", strings.ToLower(r.headers.Get("Content-Encoding")))
+			_ = o.Set("responseStart", js.Number(rel(r.resp)))
+			_ = o.Set("redirected", js.Bool(r.finalURL != "" && r.finalURL != r.name))
+			_ = o.Set("allowed", js.Bool(timingAllowed(c.url, r.finalURL, r.headers)))
+			_ = o.Set("status", js.Int(int64(r.status)))
+			_ = o.Set("contentType", js.Str(minimizedMIME(r.headers.Get("Content-Type"))))
+			_ = o.Set("contentEncoding", js.Str(strings.ToLower(r.headers.Get("Content-Encoding"))))
 			hdr := len("HTTP/1.1 200 OK\r\n\r\n")
 			for k, vs := range r.headers {
 				for _, v := range vs {
 					hdr += len(k) + len(v) + 4
 				}
 			}
-			_ = o.Set("headerSize", hdr)
-			_ = o.Set("bodySize", r.size)
-			_ = o.Set("secure", strings.HasPrefix(r.name, "https:"))
+			_ = o.Set("headerSize", js.Int(int64(hdr)))
+			_ = o.Set("bodySize", js.Int(int64(r.size)))
+			_ = o.Set("secure", js.Bool(strings.HasPrefix(r.name, "https:")))
 			out = append(out, o)
 		}
-		return vm.NewArray(out...)
-	})
-	_ = n.Set("documentContentType", func(goja.FunctionCall) goja.Value { return vm.ToValue(c.mimeType) })
+		return toValue(vm, out).Object().Value(), nil
+	}))
+	_ = n.Set("documentContentType", newFn(vm, "documentContentType", func(*js.Call) (js.Value, error) { return js.Str(c.mimeType), nil }))
 }

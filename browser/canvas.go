@@ -5,7 +5,7 @@ import (
 	"math"
 	"strings"
 
-	"github.com/dop251/goja"
+	"panda/js"
 )
 
 // canvasColor parses a CSS color for the 2D context (fillStyle, strokeStyle,
@@ -34,12 +34,12 @@ func canvasColor(s string) (string, bool) {
 }
 
 // installCanvasNatives adds the helpers canvas.js needs.
-func (c *Context) installCanvasNatives(n *goja.Object) {
-	_ = n.Set("canvasColor", func(call goja.FunctionCall) goja.Value {
-		s, ok := canvasColor(call.Argument(0).String())
+func (c *Context) installCanvasNatives(n *js.Object) {
+	_ = n.Set("canvasColor", newFn(c.realm, "canvasColor", func(call *js.Call) (js.Value, error) {
+		s, ok := canvasColor(call.String(0))
 		if !ok {
-			return goja.Null()
+			return js.Null, nil
 		}
-		return c.vm.ToValue(s)
-	})
+		return js.Str(s), nil
+	}))
 }

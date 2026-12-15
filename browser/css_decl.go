@@ -7,8 +7,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/dop251/goja"
 	"golang.org/x/net/html"
+	"panda/js"
 )
 
 type cssDeclKind uint8
@@ -29,7 +29,7 @@ type cssStyleDecl struct {
 	// inline: the attribute text blk was parsed from
 	inlineText string
 	parsed     bool
-	extra      map[string]goja.Value
+	extra      map[string]js.Value
 	extraKeys  []string
 }
 
@@ -203,32 +203,32 @@ func (d *cssStyleDecl) removeProperty(name string) string {
 	return old
 }
 
-func (d *cssStyleDecl) Get(key string) goja.Value {
+func (d *cssStyleDecl) Get(key string) js.Value {
 	if i, err := strconv.Atoi(key); err == nil && strconv.Itoa(i) == key {
 		ns := d.names()
 		if i >= 0 && i < len(ns) {
-			return d.c.vm.ToValue(ns[i])
+			return js.Str(ns[i])
 		}
-		return nil
+		return js.Undefined
 	}
 	if v, ok := d.extra[key]; ok {
 		return v
 	}
 	name, ok := cssJSPropName(key)
 	if !ok {
-		return nil
+		return js.Undefined
 	}
-	return d.c.vm.ToValue(d.get(name))
+	return js.Str(d.get(name))
 }
 
-func (d *cssStyleDecl) Set(key string, val goja.Value) bool {
+func (d *cssStyleDecl) Set(key string, val js.Value) bool {
 	if _, err := strconv.Atoi(key); err == nil {
 		return true
 	}
 	name, ok := cssJSPropName(key)
 	if !ok {
 		if d.extra == nil {
-			d.extra = map[string]goja.Value{}
+			d.extra = map[string]js.Value{}
 		}
 		if _, had := d.extra[key]; !had {
 			d.extraKeys = append(d.extraKeys, key)
@@ -237,8 +237,8 @@ func (d *cssStyleDecl) Set(key string, val goja.Value) bool {
 		return true
 	}
 	v := ""
-	if val != nil && !goja.IsNull(val) {
-		v = val.String()
+	if !val.IsUndefined() && !val.IsNull() {
+		v = toStr(val)
 	}
 	d.c.ceScope(func() { d.setProperty(name, v, "") })
 	return true
@@ -281,130 +281,131 @@ func (d *cssStyleDecl) Keys() []string {
 	return append(keys, d.extraKeys...)
 }
 
-func (c *Context) cssDeclObject(d *cssStyleDecl) *goja.Object {
-	o := c.vm.NewDynamicObject(d)
+func (c *Context) cssDeclObject(d *cssStyleDecl) *js.Object {
+	o := c.realm.NewDynamicObject(d)
 	_ = o.SetPrototype(c.classes["CSSStyleDeclaration"].proto)
 	c.cssState().declObjs[o] = d
 	return o
 }
 
 // cssInlineStyle returns element.style.
-func (c *Context) cssInlineStyle(n *html.Node) goja.Value {
+func (c *Context) cssInlineStyle(n *html.Node) js.Value {
 	st := c.cssState()
 	if o := st.inlineObjs[n]; o != nil {
-		return o
+		return o.Value()
 	}
 	o := c.cssDeclObject(&cssStyleDecl{c: c, kind: sdInline, n: n})
 	st.inlineObjs[n] = o
-	return o
+	return o.Value()
 }
 
 // cssRuleStyle returns rule.style.
-func (c *Context) cssRuleStyle(r *cssRule) goja.Value {
+func (c *Context) cssRuleStyle(r *cssRule) js.Value {
 	if r.styleObj != nil {
-		return r.styleObj
+		return r.styleObj.Value()
 	}
 	if r.decls == nil {
 		r.decls = &cssDeclBlock{rule: r}
 	}
 	o := c.cssDeclObject(&cssStyleDecl{c: c, kind: sdRule, rule: r})
 	r.styleObj = o
-	return o
+	return o.Value()
 }
 
 // cssComputedStyle returns a new live computed style object.
-func (c *Context) cssComputedStyle(n *html.Node, pseudo string) goja.Value {
-	return c.cssDeclObject(&cssStyleDecl{c: c, kind: sdComputed, n: n, pseudo: pseudo})
+func (c *Context) cssComputedStyle(n *html.Node, pseudo string) js.Value {
+	return c.cssDeclObject(&cssStyleDecl{c: c, kind: sdComputed, n: n, pseudo: pseudo}).Value()
 }
 
 func (c *Context) cssInstallStyleDecl() {
-	vm := c.vm
 	st := c.cssState()
 	cl := c.defineClass("CSSStyleDeclaration", nil, nil)
-	get := func(this goja.Value) *cssStyleDecl {
-		o, _ := this.(*goja.Object)
+	get := func(this js.Value) *cssStyleDecl {
+		o, _ := asObj(this)
 		if d := st.declObjs[o]; d != nil {
 			return d
 		}
 		c.throwType("Illegal invocation")
 		return nil
 	}
-	cl.accessor("cssText", func(this goja.Value) goja.Value {
+	cl.accessor("cssText", func(this js.Value) (js.Value, error) {
 		d := get(this)
 		if d.kind == sdComputed {
-			return vm.ToValue("")
+			return js.Str(""), nil
 		}
-		return vm.ToValue(d.block().cssText())
-	}, func(this goja.Value, v goja.Value) {
+		return js.Str(d.block().cssText()), nil
+	}, func(this js.Value, v js.Value) error {
 		d := get(this)
 		if d.kind == sdComputed {
-			c.throwDOM("NoModificationAllowedError", "Failed to set the 'cssText' property on 'CSSStyleDeclaration': These styles are computed, and therefore read-only.")
+			return js.DOMException("NoModificationAllowedError", "Failed to set the 'cssText' property on 'CSSStyleDeclaration': These styles are computed, and therefore read-only.")
 		}
 		s := ""
-		if !goja.IsNull(v) {
-			s = v.String()
+		if !v.IsNull() {
+			s = toStr(v)
 		}
 		d.block().setCSSText(s)
 		d.changed()
+		return nil
 	})
-	cl.getter("length", func(this goja.Value) goja.Value { return vm.ToValue(len(get(this).names())) })
-	cl.getter("parentRule", func(this goja.Value) goja.Value {
+	cl.getter("length", func(this js.Value) (js.Value, error) { return js.Int(int64(len(get(this).names()))), nil })
+	cl.getter("parentRule", func(this js.Value) (js.Value, error) {
 		d := get(this)
 		if d.kind == sdRule {
-			return c.cssRuleObject(d.rule)
+			return c.cssRuleObject(d.rule), nil
 		}
-		return goja.Null()
+		return js.Null, nil
 	})
-	cl.accessor("cssFloat", func(this goja.Value) goja.Value { return vm.ToValue(get(this).get("float")) },
-		func(this goja.Value, v goja.Value) {
+	cl.accessor("cssFloat", func(this js.Value) (js.Value, error) { return js.Str(get(this).get("float")), nil },
+		func(this js.Value, v js.Value) error {
 			s := ""
-			if !goja.IsNull(v) {
-				s = v.String()
+			if !v.IsNull() {
+				s = toStr(v)
 			}
 			get(this).setProperty("float", s, "")
+			return nil
 		})
-	cl.method("getPropertyValue", func(call goja.FunctionCall) goja.Value {
-		name := argString(call, 0)
+	cl.method("getPropertyValue", func(call *js.Call) (js.Value, error) {
+		name := call.String(0)
 		if !strings.HasPrefix(name, "--") {
 			name = strings.ToLower(name)
 		}
-		return vm.ToValue(get(call.This).get(name))
+		return js.Str(get(call.This()).get(name)), nil
 	})
-	cl.method("getPropertyPriority", func(call goja.FunctionCall) goja.Value {
-		d := get(call.This)
+	cl.method("getPropertyPriority", func(call *js.Call) (js.Value, error) {
+		d := get(call.This())
 		if d.kind == sdComputed {
-			return vm.ToValue("")
+			return js.Str(""), nil
 		}
-		name := argString(call, 0)
+		name := call.String(0)
 		if !strings.HasPrefix(name, "--") {
 			name = cssCanonicalProperty(strings.ToLower(name))
 		}
-		return vm.ToValue(d.block().priority(name))
+		return js.Str(d.block().priority(name)), nil
 	})
-	cl.method("setProperty", func(call goja.FunctionCall) goja.Value {
-		d := get(call.This)
+	cl.method("setProperty", func(call *js.Call) (js.Value, error) {
+		d := get(call.This())
 		val := ""
-		if v := call.Argument(1); !goja.IsNull(v) && !goja.IsUndefined(v) {
-			val = v.String()
-		} else if goja.IsUndefined(v) && len(call.Arguments) > 1 {
+		if v := call.Arg(1); !v.IsNull() && !v.IsUndefined() {
+			val = toStr(v)
+		} else if v.IsUndefined() && call.Len() > 1 {
 			val = "undefined"
 		}
 		prio := ""
-		if p := call.Argument(2); !goja.IsUndefined(p) && !goja.IsNull(p) {
-			prio = p.String()
+		if p := call.Arg(2); !p.IsUndefined() && !p.IsNull() {
+			prio = toStr(p)
 		}
-		d.setProperty(argString(call, 0), val, prio)
-		return goja.Undefined()
+		d.setProperty(call.String(0), val, prio)
+		return js.Undefined, nil
 	})
-	cl.method("removeProperty", func(call goja.FunctionCall) goja.Value {
-		return vm.ToValue(get(call.This).removeProperty(argString(call, 0)))
+	cl.method("removeProperty", func(call *js.Call) (js.Value, error) {
+		return js.Str(get(call.This()).removeProperty(call.String(0))), nil
 	})
-	cl.method("item", func(call goja.FunctionCall) goja.Value {
-		ns := get(call.This).names()
-		i := cssArgIndex(call.Argument(0), 0)
+	cl.method("item", func(call *js.Call) (js.Value, error) {
+		ns := get(call.This()).names()
+		i := cssArgIndex(call.Arg(0), 0)
 		if i < 0 || i >= len(ns) {
-			return vm.ToValue("")
+			return js.Str(""), nil
 		}
-		return vm.ToValue(ns[i])
+		return js.Str(ns[i]), nil
 	})
 }

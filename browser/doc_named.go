@@ -3,8 +3,8 @@ package browser
 import (
 	"strings"
 
-	"github.com/dop251/goja"
 	"golang.org/x/net/html"
+	"panda/js"
 )
 
 // docNamed backs the named properties of an HTML document (HTML "DOM tree
@@ -60,20 +60,20 @@ func (d *docNamed) lookup(key string) []*html.Node {
 	return d.index[key]
 }
 
-func (d *docNamed) Get(key string) goja.Value {
+func (d *docNamed) Get(key string) js.Value {
 	if d.c.docBuiltinName(key) {
 		// Built-in members win (and are cheap to reach: no tree walk).
-		return nil
+		return js.Undefined
 	}
 	nodes := d.lookup(key)
 	switch len(nodes) {
 	case 0:
-		return nil
+		return js.Undefined
 	case 1:
 		if isTag(nodes[0], "iframe") {
 			if f := d.c.frameOf(nodes[0]); f != nil {
-				if w, ok := d.c.wrap(nodes[0]).(*goja.Object); ok {
-					if v := w.Get("contentWindow"); v != nil && !goja.IsNull(v) {
+				if w, ok := asObj(d.c.wrap(nodes[0])); ok {
+					if v := get(w, "contentWindow"); !v.IsUndefined() && !v.IsNull() {
 						return v
 					}
 				}
@@ -87,18 +87,18 @@ func (d *docNamed) Get(key string) goja.Value {
 	})
 }
 
-func (d *docNamed) Set(key string, val goja.Value) bool { return false }
-func (d *docNamed) Has(key string) bool                 { return d.Get(key) != nil }
-func (d *docNamed) Delete(key string) bool              { return false }
-func (d *docNamed) Keys() []string                      { return nil }
+func (d *docNamed) Set(key string, val js.Value) bool { return false }
+func (d *docNamed) Has(key string) bool               { return !d.Get(key).IsUndefined() }
+func (d *docNamed) Delete(key string) bool            { return false }
+func (d *docNamed) Keys() []string                    { return nil }
 
 // docWrapped inserts the named properties object of an HTML document.
-func (c *Context) docWrapped(o *goja.Object, doc *html.Node) {
+func (c *Context) docWrapped(o *js.Object, doc *html.Node) {
 	if c.xmlDocs[doc] || c.fragments[doc] {
 		return
 	}
-	d := c.vm.NewDynamicObject(&docNamed{c: c, doc: doc})
-	_ = d.SetPrototype(o.Prototype())
+	d := c.realm.NewDynamicObject(&docNamed{c: c, doc: doc})
+	_ = d.SetPrototype(protoOf(o))
 	_ = o.SetPrototype(d)
 }
 
@@ -106,9 +106,9 @@ func (c *Context) docWrapped(o *goja.Object, doc *html.Node) {
 func (c *Context) docBuiltinName(key string) bool {
 	if c.docBuiltins == nil {
 		c.docBuiltins = map[string]bool{}
-		v, err := c.vm.RunString(`(function (p) { const s = []; for (; p; p = Object.getPrototypeOf(p)) s.push(...Object.getOwnPropertyNames(p)); return s.join("\n"); })(HTMLDocument.prototype)`)
+		v, err := c.realm.RunScript("", `(function (p) { const s = []; for (; p; p = Object.getPrototypeOf(p)) s.push(...Object.getOwnPropertyNames(p)); return s.join("\n"); })(HTMLDocument.prototype)`)
 		if err == nil {
-			for _, k := range strings.Split(v.String(), "\n") {
+			for _, k := range strings.Split(toStr(v), "\n") {
 				c.docBuiltins[k] = true
 			}
 		}

@@ -1,8 +1,8 @@
 package browser
 
 import (
-	"github.com/dop251/goja"
 	"golang.org/x/net/html"
+	"panda/js"
 )
 
 // All DOM mutations made through the JavaScript API go through these
@@ -30,8 +30,8 @@ type mutationRegistration struct {
 }
 
 type mutationObserver struct {
-	obj      *goja.Object
-	callback goja.Callable
+	obj      *js.Object
+	callback callable
 	regs     []mutationRegistration
 	records  []mutationRecord
 }
@@ -125,73 +125,73 @@ func (c *Context) deliverMutations() {
 		}
 		recs := c.recordsToJS(mo.records)
 		mo.records = nil
-		_, _ = c.Call(mo.callback, mo.obj, recs, mo.obj)
+		_, _ = c.Call(mo.callback, mo.obj.Value(), recs, mo.obj.Value())
 	}
 }
 
-func (c *Context) recordsToJS(recs []mutationRecord) goja.Value {
-	items := make([]goja.Value, len(recs))
+func (c *Context) recordsToJS(recs []mutationRecord) js.Value {
+	items := make([]js.Value, len(recs))
 	cl := c.classes["MutationRecord"]
 	for i, r := range recs {
 		o := cl.instance()
-		_ = o.Set("type", r.typ)
+		_ = o.Set("type", js.Str(r.typ))
 		_ = o.Set("target", c.wrap(r.target))
 		_ = o.Set("addedNodes", c.nodeList(r.added))
 		_ = o.Set("removedNodes", c.nodeList(r.removed))
 		_ = o.Set("previousSibling", c.wrap(r.prev))
 		_ = o.Set("nextSibling", c.wrap(r.next))
 		if r.attrName != "" {
-			_ = o.Set("attributeName", r.attrName)
+			_ = o.Set("attributeName", js.Str(r.attrName))
 		} else {
-			_ = o.Set("attributeName", goja.Null())
+			_ = o.Set("attributeName", js.Null)
 		}
-		_ = o.Set("attributeNamespace", goja.Null())
+		_ = o.Set("attributeNamespace", js.Null)
 		if r.oldValue != nil {
-			_ = o.Set("oldValue", *r.oldValue)
+			_ = o.Set("oldValue", js.Str(*r.oldValue))
 		} else {
-			_ = o.Set("oldValue", goja.Null())
+			_ = o.Set("oldValue", js.Null)
 		}
-		items[i] = o
+		items[i] = o.Value()
 	}
-	return c.array(items)
+	return c.array(items).Value()
 }
 
 func (c *Context) installMutationObserver() {
-	vm := c.vm
+	vm := c.realm
 	c.defineClass("MutationRecord", nil, nil)
-	var mos map[*goja.Object]*mutationObserver = map[*goja.Object]*mutationObserver{}
-	cl := c.defineClass("MutationObserver", nil, func(call goja.ConstructorCall) *goja.Object {
-		fn, ok := goja.AssertFunction(call.Argument(0))
+	var mos map[*js.Object]*mutationObserver = map[*js.Object]*mutationObserver{}
+	cl := c.defineClass("MutationObserver", nil, func(call *js.Call, this *js.Object) (*js.Object, error) {
+		fn, ok := assertFunction(call.Arg(0))
 		if !ok {
-			c.throwType("Failed to construct 'MutationObserver': parameter 1 is not of type 'MutationCallback'.")
+			return nil, js.TypeError("Failed to construct 'MutationObserver': parameter 1 is not of type 'MutationCallback'.")
 		}
-		mos[call.This] = &mutationObserver{obj: call.This, callback: fn}
-		return nil
+		mos[this] = &mutationObserver{obj: this, callback: fn}
+		return nil, nil
 	})
-	get := func(this goja.Value) *mutationObserver {
-		o, _ := this.(*goja.Object)
+	get := func(this js.Value) *mutationObserver {
+		o, _ := asObj(this)
 		mo := mos[o]
 		if mo == nil {
 			c.throwType("Illegal invocation")
 		}
 		return mo
 	}
-	cl.method("observe", func(call goja.FunctionCall) goja.Value {
-		mo := get(call.This)
-		target := c.nodeArg(call.Argument(0))
+	cl.method("observe", func(call *js.Call) (js.Value, error) {
+		mo := get(call.This())
+		target := c.nodeArg(call.Arg(0))
 		if target == nil {
-			c.throwType("Failed to execute 'observe' on 'MutationObserver': parameter 1 is not of type 'Node'.")
+			return js.Undefined, js.TypeError("Failed to execute 'observe' on 'MutationObserver': parameter 1 is not of type 'Node'.")
 		}
 		var opts observerOptions
-		o, _ := call.Argument(1).(*goja.Object)
-		has := func(k string) bool { return o != nil && o.Get(k) != nil && !goja.IsUndefined(o.Get(k)) }
-		b := func(k string) bool { return has(k) && o.Get(k).ToBoolean() }
+		o, _ := asObj(call.Arg(1))
+		has := func(k string) bool { return o != nil && !get(o, k).IsUndefined() && !get(o, k).IsUndefined() }
+		b := func(k string) bool { return has(k) && get(o, k).Truthy() }
 		opts.childList, opts.subtree = b("childList"), b("subtree")
 		opts.attributes, opts.characterData = b("attributes"), b("characterData")
 		opts.attributeOldValue, opts.characterDataOldValue = b("attributeOldValue"), b("characterDataOldValue")
 		if has("attributeFilter") {
 			var f []string
-			_ = vm.ExportTo(o.Get("attributeFilter"), &f)
+			_ = vm.ExportTo(get(o, "attributeFilter"), &f)
 			opts.attributeFilter = f
 			if !has("attributes") {
 				opts.attributes = true
@@ -204,12 +204,12 @@ func (c *Context) installMutationObserver() {
 			opts.characterData = true
 		}
 		if !opts.childList && !opts.attributes && !opts.characterData {
-			c.throwType("Failed to execute 'observe' on 'MutationObserver': The options object must set at least one of 'attributes', 'characterData', or 'childList' to true.")
+			return js.Undefined, js.TypeError("Failed to execute 'observe' on 'MutationObserver': The options object must set at least one of 'attributes', 'characterData', or 'childList' to true.")
 		}
 		for i := range mo.regs {
 			if mo.regs[i].target == target {
 				mo.regs[i].opts = opts
-				return goja.Undefined()
+				return js.Undefined, nil
 			}
 		}
 		mo.regs = append(mo.regs, mutationRegistration{target: target, opts: opts})
@@ -222,10 +222,10 @@ func (c *Context) installMutationObserver() {
 		if !registered {
 			c.mutationObservers = append(c.mutationObservers, mo)
 		}
-		return goja.Undefined()
+		return js.Undefined, nil
 	})
-	cl.method("disconnect", func(call goja.FunctionCall) goja.Value {
-		mo := get(call.This)
+	cl.method("disconnect", func(call *js.Call) (js.Value, error) {
+		mo := get(call.This())
 		mo.regs = nil
 		mo.records = nil
 		for i, x := range c.mutationObservers {
@@ -234,15 +234,15 @@ func (c *Context) installMutationObserver() {
 				break
 			}
 		}
-		return goja.Undefined()
+		return js.Undefined, nil
 	})
-	cl.method("takeRecords", func(call goja.FunctionCall) goja.Value {
-		mo := get(call.This)
+	cl.method("takeRecords", func(call *js.Call) (js.Value, error) {
+		mo := get(call.This())
 		v := c.recordsToJS(mo.records)
 		mo.records = nil
-		return v
+		return v, nil
 	})
-	_ = c.window.Set("WebKitMutationObserver", cl.ctor)
+	_ = c.window.Set("WebKitMutationObserver", cl.ctor.Value())
 }
 
 // ---------------------------------------------------------------------------

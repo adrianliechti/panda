@@ -1,8 +1,8 @@
 package browser
 
 import (
-	"github.com/dop251/goja"
 	"golang.org/x/net/html"
+	"panda/js"
 )
 
 // mediaTrackMutation runs the <track> insertion steps: when a track element
@@ -19,13 +19,13 @@ func (c *Context) mediaTrackMutation(rec *mutationRecord) {
 			continue
 		}
 		media, track := t, n
-		c.addTimer(c.vm.ToValue(func(goja.FunctionCall) goja.Value {
-			if fn, ok := goja.AssertFunction(c.native.Get("trackInserted")); ok {
-				if _, err := fn(goja.Undefined(), c.wrap(media), c.wrap(track)); err != nil {
+		c.addTimer(newFn(c.realm, "", func(*js.Call) (js.Value, error) {
+			if fn, ok := assertFunction(get(c.native, "trackInserted")); ok {
+				if _, err := fn(js.Undefined, c.wrap(media), c.wrap(track)); err != nil {
 					c.reportException(err)
 				}
 			}
-			return goja.Undefined()
+			return js.Undefined, nil
 		}), 0, false, nil)
 	}
 }

@@ -4,8 +4,8 @@ package browser
 // dialog focusing steps.
 
 import (
-	"github.com/dop251/goja"
 	"golang.org/x/net/html"
+	"panda/js"
 )
 
 // dialogFocusDelegate returns the element the dialog focusing steps focus:
@@ -84,9 +84,9 @@ func (c *Context) closeDialog(d *html.Node, result *string) {
 			c.focusTo(prev, false)
 		}
 	}
-	c.addTimer(c.vm.ToValue(func(goja.FunctionCall) goja.Value {
+	c.addTimer(newFn(c.realm, "", func(*js.Call) (js.Value, error) {
 		c.dispatchSimple(c.wrap(d), "close", false, false)
-		return goja.Undefined()
+		return js.Undefined, nil
 	}), 0, false, nil)
 }
 
@@ -107,36 +107,38 @@ func isShadowIncludingAncestor(c *Context, a, n *html.Node) bool {
 }
 
 func (c *Context) installHTMLDialog(dialog *class) {
-	vm := c.vm
-	dialog.accessor("returnValue", func(this goja.Value) goja.Value {
-		return vm.ToValue(c.dialogReturn[c.thisElement(this)])
-	}, func(this goja.Value, v goja.Value) { c.dialogReturn[c.thisElement(this)] = v.String() })
-	dialog.method("show", func(call goja.FunctionCall) goja.Value {
-		c.showDialog(c.thisElement(call.This), false)
-		return goja.Undefined()
+	dialog.accessor("returnValue", func(this js.Value) (js.Value, error) {
+		return js.Str(c.dialogReturn[c.thisElement(this)]), nil
+	}, func(this js.Value, v js.Value) error {
+		c.dialogReturn[c.thisElement(this)] = toStr(v)
+		return nil
 	})
-	dialog.method("showModal", func(call goja.FunctionCall) goja.Value {
-		c.showDialog(c.thisElement(call.This), true)
-		return goja.Undefined()
+	dialog.method("show", func(call *js.Call) (js.Value, error) {
+		c.showDialog(c.thisElement(call.This()), false)
+		return js.Undefined, nil
 	})
-	closeWith := func(call goja.FunctionCall) goja.Value {
-		n := c.thisElement(call.This)
+	dialog.method("showModal", func(call *js.Call) (js.Value, error) {
+		c.showDialog(c.thisElement(call.This()), true)
+		return js.Undefined, nil
+	})
+	closeWith := func(call *js.Call) (js.Value, error) {
+		n := c.thisElement(call.This())
 		var result *string
-		if v := call.Argument(0); !goja.IsUndefined(v) {
-			s := v.String()
+		if v := call.Arg(0); !v.IsUndefined() {
+			s := toStr(v)
 			result = &s
 		}
 		c.closeDialog(n, result)
-		return goja.Undefined()
+		return js.Undefined, nil
 	}
 	dialog.method("close", closeWith)
-	dialog.method("requestClose", func(call goja.FunctionCall) goja.Value {
-		n := c.thisElement(call.This)
+	dialog.method("requestClose", func(call *js.Call) (js.Value, error) {
+		n := c.thisElement(call.This())
 		if !hasAttr(n, "open") {
-			return goja.Undefined()
+			return js.Undefined, nil
 		}
 		if !c.dispatchSimple(c.wrap(n), "cancel", false, true) {
-			return goja.Undefined()
+			return js.Undefined, nil
 		}
 		return closeWith(call)
 	})

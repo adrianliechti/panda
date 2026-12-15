@@ -3,8 +3,8 @@ package browser
 import (
 	"strings"
 
-	"github.com/dop251/goja"
 	"golang.org/x/net/html"
+	"panda/js"
 )
 
 // Shadow DOM: attaching shadow roots (DOM §4.2.2.2), declarative shadow
@@ -131,99 +131,98 @@ func (c *Context) attachDeclarativeShadows(n, host *html.Node) {
 	}
 }
 
-func (c *Context) parseShadowInit(v goja.Value) shadowInit {
-	o, ok := v.(*goja.Object)
+func (c *Context) parseShadowInit(v js.Value) shadowInit {
+	o, ok := asObj(v)
 	if !ok {
 		c.throwType("Failed to execute 'attachShadow' on 'Element': parameter 1 is not of type 'ShadowRootInit'.")
 	}
 	var init shadowInit
-	m := o.Get("mode")
-	if m == nil || goja.IsUndefined(m) {
+	m := get(o, "mode")
+	if m.IsUndefined() {
 		c.throwType("Failed to execute 'attachShadow' on 'Element': Failed to read the 'mode' property from 'ShadowRootInit': Required member is undefined.")
 	}
-	init.mode = m.String()
+	init.mode = toStr(m)
 	if init.mode != "open" && init.mode != "closed" {
 		c.throwType("Failed to execute 'attachShadow' on 'Element': Failed to read the 'mode' property from 'ShadowRootInit': The provided value '%s' is not a valid enum value of type ShadowRootMode.", init.mode)
 	}
-	b := func(k string) bool { v := o.Get(k); return v != nil && v.ToBoolean() }
+	b := func(k string) bool { v := get(o, k); return !v.IsUndefined() && v.Truthy() }
 	init.delegatesFocus = b("delegatesFocus")
 	init.clonable = b("clonable")
 	init.serializable = b("serializable")
-	if sa := o.Get("slotAssignment"); sa != nil && !goja.IsUndefined(sa) {
-		switch sa.String() {
+	if sa := get(o, "slotAssignment"); !sa.IsUndefined() {
+		switch toStr(sa) {
 		case "manual":
 			init.manualSlots = true
 		case "named":
 		default:
-			c.throwType("Failed to execute 'attachShadow' on 'Element': The provided value '%s' is not a valid enum value of type SlotAssignmentMode.", sa.String())
+			c.throwType("Failed to execute 'attachShadow' on 'Element': The provided value '%s' is not a valid enum value of type SlotAssignmentMode.", toStr(sa))
 		}
 	}
 	return init
 }
 
 func (c *Context) installShadowDOM(elem, shadow *class) {
-	vm := c.vm
-	elem.method("attachShadow", func(call goja.FunctionCall) goja.Value {
-		n := c.thisElement(call.This)
-		init := c.parseShadowInit(call.Argument(0))
+	elem.method("attachShadow", func(call *js.Call) (js.Value, error) {
+		n := c.thisElement(call.This())
+		init := c.parseShadowInit(call.Arg(0))
 		root, msg := c.attachShadowRoot(n, init)
 		if msg != "" {
-			c.throwDOM("NotSupportedError", "Failed to execute 'attachShadow' on 'Element': "+msg)
+			return js.Undefined, js.DOMException("NotSupportedError", "Failed to execute 'attachShadow' on 'Element': "+msg)
 		}
-		return c.wrap(root)
+		return c.wrap(root), nil
 	})
-	elem.getter("shadowRoot", func(this goja.Value) goja.Value {
+	elem.getter("shadowRoot", func(this js.Value) (js.Value, error) {
 		n := c.thisElement(this)
 		if r := c.shadowRoots[n]; r != nil && c.shadowModes[r] == "open" {
-			return c.wrap(r)
+			return c.wrap(r), nil
 		}
-		return goja.Null()
+		return js.Null, nil
 	})
-	elem.getter("assignedSlot", func(this goja.Value) goja.Value {
+	elem.getter("assignedSlot", func(this js.Value) (js.Value, error) {
 		n := c.thisNode(this)
 		s := c.assignedSlot(n)
 		if s == nil {
-			return goja.Null()
+			return js.Null, nil
 		}
 		// Only slots in open shadow roots are revealed.
 		if r := rootOf(s); c.shadowModes[r] != "open" {
-			return goja.Null()
+			return js.Null, nil
 		}
-		return c.wrap(s)
+		return c.wrap(s), nil
 	})
 
-	shadow.getter("host", func(this goja.Value) goja.Value { return c.wrap(c.shadowHosts[c.thisNode(this)]) })
-	shadow.getter("mode", func(this goja.Value) goja.Value { return vm.ToValue(c.shadowModes[c.thisNode(this)]) })
-	shadow.getter("delegatesFocus", func(this goja.Value) goja.Value {
-		return vm.ToValue(c.shadowOf(c.thisNode(this)).delegatesFocus)
+	shadow.getter("host", func(this js.Value) (js.Value, error) { return c.wrap(c.shadowHosts[c.thisNode(this)]), nil })
+	shadow.getter("mode", func(this js.Value) (js.Value, error) { return js.Str(c.shadowModes[c.thisNode(this)]), nil })
+	shadow.getter("delegatesFocus", func(this js.Value) (js.Value, error) {
+		return js.Bool(c.shadowOf(c.thisNode(this)).delegatesFocus), nil
 	})
-	shadow.getter("clonable", func(this goja.Value) goja.Value { return vm.ToValue(c.shadowOf(c.thisNode(this)).clonable) })
-	shadow.getter("serializable", func(this goja.Value) goja.Value {
-		return vm.ToValue(c.shadowOf(c.thisNode(this)).serializable)
+	shadow.getter("clonable", func(this js.Value) (js.Value, error) { return js.Bool(c.shadowOf(c.thisNode(this)).clonable), nil })
+	shadow.getter("serializable", func(this js.Value) (js.Value, error) {
+		return js.Bool(c.shadowOf(c.thisNode(this)).serializable), nil
 	})
-	shadow.getter("slotAssignment", func(this goja.Value) goja.Value {
+	shadow.getter("slotAssignment", func(this js.Value) (js.Value, error) {
 		if c.shadowOf(c.thisNode(this)).manualSlots {
-			return vm.ToValue("manual")
+			return js.Str("manual"), nil
 		}
-		return vm.ToValue("named")
+		return js.Str("named"), nil
 	})
-	shadow.method("getHTML", func(call goja.FunctionCall) goja.Value {
-		return vm.ToValue(c.getHTML(c.thisNode(call.This), call.Argument(0)))
+	shadow.method("getHTML", func(call *js.Call) (js.Value, error) {
+		return js.Str(c.getHTML(c.thisNode(call.This()), call.Arg(0))), nil
 	})
 }
 
 // getHTML implements Element/ShadowRoot getHTML(options).
-func (c *Context) getHTML(n *html.Node, opts goja.Value) string {
+func (c *Context) getHTML(n *html.Node, opts js.Value) string {
 	serializable := false
 	include := map[*html.Node]bool{}
-	if o, ok := opts.(*goja.Object); ok {
-		if v := o.Get("serializableShadowRoots"); v != nil {
-			serializable = v.ToBoolean()
+	if o, ok := asObj(opts); ok {
+		if v := get(o, "serializableShadowRoots"); !v.IsUndefined() {
+			serializable = v.Truthy()
 		}
-		if v, ok := o.Get("shadowRoots").(*goja.Object); ok {
-			if arr, ok := v.Export().([]any); ok {
+		if v, ok := asObj(get(o, "shadowRoots")); ok {
+			if arr, ok := exportValue(v.Value()).([]any); ok {
 				for i := range arr {
-					if r := c.nodeArg(v.Get(itoaPos(i))); r != nil {
+					if r := c.nodeArg(get(v, itoaPos(i))); r != nil {
 						include[r] = true
 					}
 				}
@@ -397,13 +396,13 @@ func (c *Context) flattenedSlottables(s *html.Node) []*html.Node {
 }
 
 func (c *Context) installSlots(slot *class) {
-	vm := c.vm
-	assigned := func(call goja.FunctionCall, elementsOnly bool) goja.Value {
-		s := c.thisElement(call.This)
+	vm := c.realm
+	assigned := func(call *js.Call, elementsOnly bool) js.Value {
+		s := c.thisElement(call.This())
 		flatten := false
-		if o, ok := call.Argument(0).(*goja.Object); ok {
-			if v := o.Get("flatten"); v != nil {
-				flatten = v.ToBoolean()
+		if o, ok := asObj(call.Arg(0)); ok {
+			if v := get(o, "flatten"); !v.IsUndefined() {
+				flatten = v.Truthy()
 			}
 		}
 		var list []*html.Node
@@ -419,21 +418,21 @@ func (c *Context) installSlots(slot *class) {
 			}
 			out = append(out, c.wrap(n))
 		}
-		return vm.NewArray(out...)
+		return toValue(vm, out).Object().Value()
 	}
-	slot.method("assignedNodes", func(call goja.FunctionCall) goja.Value { return assigned(call, false) })
-	slot.method("assignedElements", func(call goja.FunctionCall) goja.Value { return assigned(call, true) })
-	slot.method("assign", func(call goja.FunctionCall) goja.Value {
-		s := c.thisElement(call.This)
+	slot.method("assignedNodes", func(call *js.Call) (js.Value, error) { return assigned(call, false), nil })
+	slot.method("assignedElements", func(call *js.Call) (js.Value, error) { return assigned(call, true), nil })
+	slot.method("assign", func(call *js.Call) (js.Value, error) {
+		s := c.thisElement(call.This())
 		if c.manualAssigned == nil {
 			c.manualAssigned = map[*html.Node][]*html.Node{}
 		}
 		var nodes []*html.Node
 		seen := map[*html.Node]bool{}
-		for _, a := range call.Arguments {
+		for _, a := range call.Args() {
 			n := c.nodeArg(a)
 			if n == nil || (n.Type != html.ElementNode && n.Type != html.TextNode) {
-				c.throwType("Failed to execute 'assign' on 'HTMLSlotElement': The provided value is not of type '(Element or Text)'.")
+				return js.Undefined, js.TypeError("Failed to execute 'assign' on 'HTMLSlotElement': The provided value is not of type '(Element or Text)'.")
 			}
 			if seen[n] {
 				continue
@@ -455,6 +454,6 @@ func (c *Context) installSlots(slot *class) {
 		}
 		c.manualAssigned[s] = nodes
 		c.mutationVersion++
-		return goja.Undefined()
+		return js.Undefined, nil
 	})
 }

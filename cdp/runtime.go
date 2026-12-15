@@ -10,8 +10,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/dop251/goja"
 	"golang.org/x/net/html"
+	"panda/js"
 
 	"panda/browser"
 )
@@ -78,11 +78,11 @@ func runtimeEnable(r *request) (any, error) {
 var nodeTypeNames = map[html.NodeType]string{html.DocumentNode: "#document", html.TextNode: "#text", html.CommentNode: "#comment"}
 
 // remote converts v to a CDP RemoteObject. It must run on the page loop.
-func (ec *execContext) remote(v goja.Value, byValue bool, group string) (map[string]any, error) {
-	if v == nil || goja.IsUndefined(v) {
+func (ec *execContext) remote(v js.Value, byValue bool, group string) (map[string]any, error) {
+	if v.IsUndefined() {
 		return map[string]any{"type": "undefined"}, nil
 	}
-	if goja.IsNull(v) {
+	if v.IsNull() {
 		return map[string]any{"type": "object", "subtype": "null", "value": nil}, nil
 	}
 	if sym, ok := v.(*goja.Symbol); ok {
@@ -92,9 +92,9 @@ func (ec *execContext) remote(v goja.Value, byValue bool, group string) (map[str
 		}
 		return ro, nil
 	}
-	o, isObj := v.(*goja.Object)
+	o, isObj := asObj(v)
 	if !isObj {
-		switch x := v.Export().(type) {
+		switch x := exportValue(v).(type) {
 		case string:
 			return map[string]any{"type": "string", "value": x}, nil
 		case bool:
@@ -115,7 +115,7 @@ func (ec *execContext) remote(v goja.Value, byValue bool, group string) (map[str
 			return nil, err
 		}
 		typ := "object"
-		if _, fn := goja.AssertFunction(o); fn {
+		if _, fn := assertFunction(o.Value()); fn {
 			typ = "function"
 		}
 		ro := map[string]any{"type": typ}
@@ -130,12 +130,12 @@ func (ec *execContext) remote(v goja.Value, byValue bool, group string) (map[str
 	className := ec.className(o)
 	ro["className"] = className
 	c := ec.ctx
-	if n := c.NodeOf(o); n != nil {
+	if n := c.NodeOf(o.Value()); n != nil {
 		ro["subtype"] = "node"
 		ro["description"] = nodeDescription(n)
 		return ro, nil
 	}
-	if _, fn := goja.AssertFunction(o); fn {
+	if _, fn := assertFunction(o.Value()); fn {
 		ro["type"] = "function"
 		ro["className"] = "Function"
 		ro["description"] = ec.funcSource(o)
@@ -144,7 +144,7 @@ func (ec *execContext) remote(v goja.Value, byValue bool, group string) (map[str
 	switch o.ClassName() {
 	case "Array":
 		ro["subtype"] = "array"
-		ro["description"] = fmt.Sprintf("%s(%d)", className, o.Get("length").ToInteger())
+		ro["description"] = fmt.Sprintf("%s(%d)", className, toInt(get(o, "length")))
 	case "Error":
 		ro["subtype"] = "error"
 		ro["description"] = errorDescription(o)
@@ -156,8 +156,8 @@ func (ec *execContext) remote(v goja.Value, byValue bool, group string) (map[str
 		ro["description"] = safeString(o)
 	case "Map", "Set", "WeakMap", "WeakSet":
 		ro["subtype"] = strings.ToLower(o.ClassName())
-		if sz := o.Get("size"); sz != nil && !goja.IsUndefined(sz) {
-			ro["description"] = fmt.Sprintf("%s(%d)", o.ClassName(), sz.ToInteger())
+		if sz := get(o, "size"); !sz.IsUndefined() {
+			ro["description"] = fmt.Sprintf("%s(%d)", o.ClassName(), toInt(sz))
 		} else {
 			ro["description"] = o.ClassName()
 		}
@@ -166,11 +166,11 @@ func (ec *execContext) remote(v goja.Value, byValue bool, group string) (map[str
 		ro["description"] = "Promise"
 	case "ArrayBuffer":
 		ro["subtype"] = "arraybuffer"
-		ro["description"] = fmt.Sprintf("ArrayBuffer(%d)", o.Get("byteLength").ToInteger())
+		ro["description"] = fmt.Sprintf("ArrayBuffer(%d)", toInt(get(o, "byteLength")))
 	default:
-		if strings.HasSuffix(className, "Array") && o.Get("BYTES_PER_ELEMENT") != nil && !goja.IsUndefined(o.Get("BYTES_PER_ELEMENT")) {
+		if strings.HasSuffix(className, "Array") && !get(o, "BYTES_PER_ELEMENT").IsUndefined() && !get(o, "BYTES_PER_ELEMENT").IsUndefined() {
 			ro["subtype"] = "typedarray"
-			ro["description"] = fmt.Sprintf("%s(%d)", className, o.Get("length").ToInteger())
+			ro["description"] = fmt.Sprintf("%s(%d)", className, toInt(get(o, "length")))
 		} else {
 			ro["description"] = className
 		}
@@ -192,63 +192,63 @@ func numberObject(x float64) map[string]any {
 	return map[string]any{"type": "number", "value": x, "description": strconv.FormatFloat(x, 'g', -1, 64)}
 }
 
-func (ec *execContext) className(o *goja.Object) (name string) {
+func (ec *execContext) className(o *js.Object) (name string) {
 	defer func() {
 		if recover() != nil {
 			name = o.ClassName()
 		}
 	}()
-	if p := o.Prototype(); p != nil {
-		if ctor, ok := p.Get("constructor").(*goja.Object); ok {
-			if n := ctor.Get("name"); n != nil && n.String() != "" {
-				return n.String()
+	if p := protoOf(o); p != nil {
+		if ctor, ok := asObj(get(p, "constructor")); ok {
+			if n := get(ctor, "name"); !n.IsUndefined() && toStr(n) != "" {
+				return toStr(n)
 			}
 		}
 	}
 	return o.ClassName()
 }
 
-func (ec *execContext) funcSource(o *goja.Object) string {
+func (ec *execContext) funcSource(o *js.Object) string {
 	h := ec.t.helpersFor(ec.ctx)
 	if h.funcStr != nil {
-		if v, err := h.funcStr(o); err == nil {
-			return v.String()
+		if v, err := h.funcStr(o.Value()); err == nil {
+			return toStr(v)
 		}
 	}
 	return "function () { [native code] }"
 }
 
-func safeString(o *goja.Object) (s string) {
+func safeString(o *js.Object) (s string) {
 	defer func() {
 		if recover() != nil {
 			s = o.ClassName()
 		}
 	}()
-	return o.String()
+	return toStr(o.Value())
 }
 
 var gojaFrameSuffix = regexp.MustCompile(`:(\d+):(\d+)\(\d+\)`)
 
 // errorDescription renders an error like V8 does: "Name: message\n    at ...".
-func errorDescription(o *goja.Object) (desc string) {
+func errorDescription(o *js.Object) (desc string) {
 	defer func() {
 		if recover() != nil {
 			desc = "Error"
 		}
 	}()
 	head := "Error"
-	if n := o.Get("name"); n != nil && !goja.IsUndefined(n) {
-		head = n.String()
+	if n := get(o, "name"); !n.IsUndefined() {
+		head = toStr(n)
 	}
-	if m := o.Get("message"); m != nil && !goja.IsUndefined(m) && m.String() != "" {
-		head += ": " + m.String()
+	if m := get(o, "message"); !m.IsUndefined() && toStr(m) != "" {
+		head += ": " + toStr(m)
 	}
-	st := o.Get("stack")
-	if st == nil || goja.IsUndefined(st) {
+	st := get(o, "stack")
+	if st.IsUndefined() {
 		return head
 	}
 	var frames []string
-	for _, line := range strings.Split(st.String(), "\n") {
+	for _, line := range strings.Split(toStr(st), "\n") {
 		line = strings.TrimSpace(line)
 		if strings.HasPrefix(line, "at ") {
 			frames = append(frames, "    "+gojaFrameSuffix.ReplaceAllString(line, ":$1:$2"))
@@ -287,19 +287,19 @@ func nodeDescription(n *html.Node) string {
 }
 
 // jsonValue serializes v with the pristine JSON.stringify.
-func (ec *execContext) jsonValue(v goja.Value) (any, error) {
+func (ec *execContext) jsonValue(v js.Value) (any, error) {
 	h := ec.t.helpersFor(ec.ctx)
 	if h.stringify == nil {
-		return v.Export(), nil
+		return exportValue(v), nil
 	}
-	s, err := h.stringify(goja.Undefined(), v)
+	s, err := h.stringify(js.Undefined, v)
 	if err != nil {
 		return nil, serverError("Object reference chain is too long")
 	}
-	if s == nil || goja.IsUndefined(s) {
+	if s.IsUndefined() {
 		return nil, nil
 	}
-	return json.RawMessage(s.String()), nil
+	return json.RawMessage(toStr(s)), nil
 }
 
 // ---------------------------------------------------------------------------
@@ -314,30 +314,30 @@ func (ec *execContext) exceptionDetails(err error) map[string]any {
 		"columnNumber":       0,
 		"executionContextId": ec.id,
 	}
-	var thrown goja.Value
-	var ex *goja.Exception
+	var thrown js.Value
+	var ex *js.Exception
 	var syn *goja.CompilerSyntaxError
-	var intr *goja.InterruptedError
+	var intr *js.InterruptedError
 	switch {
 	case errors.As(err, &ex):
 		thrown = ex.Value()
 	case errors.As(err, &syn):
-		if v, e2 := vm.New(vm.Get("SyntaxError"), vm.ToValue(syn.Message)); e2 == nil {
-			thrown = v
+		if v, e2 := construct(get(vm.Global(), "SyntaxError"), js.Str(syn.Message)); e2 == nil {
+			thrown = v.Value()
 		}
 		d["lineNumber"] = syn.File.Position(syn.Offset).Line - 1
 		d["columnNumber"] = syn.File.Position(syn.Offset).Column - 1
 	case errors.As(err, &intr):
 		d["text"] = "Execution was terminated"
 	default:
-		if v, e2 := vm.New(vm.Get("Error"), vm.ToValue(err.Error())); e2 == nil {
-			thrown = v
+		if v, e2 := construct(get(vm.Global(), "Error"), js.Str(err.Error())); e2 == nil {
+			thrown = v.Value()
 		}
 	}
-	if thrown != nil {
+	if !thrown.IsUndefined() {
 		ro, _ := ec.remote(thrown, false, "")
 		d["exception"] = ro
-		if o, ok := thrown.(*goja.Object); !ok || o.ClassName() != "Error" {
+		if o, ok := asObj(thrown); !ok || o.ClassName() != "Error" {
 			d["text"] = "Uncaught"
 		}
 	}
@@ -355,9 +355,9 @@ type evalOpts struct {
 
 // finishEval turns a completion into a reply, waiting for promises if asked.
 // It runs on the page loop.
-func (ec *execContext) finishEval(r *request, v goja.Value, err error, o evalOpts) {
+func (ec *execContext) finishEval(r *request, v js.Value, err error, o evalOpts) {
 	if err != nil {
-		var ex *goja.Exception
+		var ex *js.Exception
 		ro := map[string]any{"type": "undefined"}
 		if errors.As(err, &ex) {
 			ro, _ = ec.remote(ex.Value(), false, o.group)
@@ -366,8 +366,8 @@ func (ec *execContext) finishEval(r *request, v goja.Value, err error, o evalOpt
 		return
 	}
 	if o.awaitPromise {
-		if po, ok := v.(*goja.Object); ok {
-			if p, ok := po.Export().(*goja.Promise); ok {
+		if po, ok := asObj(v); ok {
+			if p, ok := exportValue(po.Value()).(*js.Object); ok {
 				ec.awaitPromise(r, po, p, o)
 				return
 			}
@@ -381,14 +381,14 @@ func (ec *execContext) finishEval(r *request, v goja.Value, err error, o evalOpt
 	r.reply(map[string]any{"result": ro}, nil)
 }
 
-func (ec *execContext) awaitPromise(r *request, po *goja.Object, p *goja.Promise, o evalOpts) {
-	settle := func(val goja.Value, rejected bool) {
+func (ec *execContext) awaitPromise(r *request, po *js.Object, p *js.Object, o evalOpts) {
+	settle := func(val js.Value, rejected bool) {
 		if rejected {
 			ro, _ := ec.remote(val, false, o.group)
-			d := ec.exceptionDetails(&goja.Exception{})
+			d := ec.exceptionDetails(&js.Exception{})
 			d["exception"] = ro
 			d["text"] = "Uncaught (in promise)"
-			if obj, ok := val.(*goja.Object); ok && obj.ClassName() == "Error" {
+			if obj, ok := asObj(val); ok && obj.ClassName() == "Error" {
 				d["text"] = "Uncaught (in promise) " + errorDescription(obj)
 			}
 			r.reply(map[string]any{"result": ro, "exceptionDetails": d}, nil)
@@ -401,18 +401,18 @@ func (ec *execContext) awaitPromise(r *request, po *goja.Object, p *goja.Promise
 		}
 		r.reply(map[string]any{"result": ro}, nil)
 	}
-	switch p.State() {
-	case goja.PromiseStateFulfilled:
-		settle(p.Result(), false)
+	switch promiseState(p) {
+	case js.PromiseFulfilled:
+		settle(promiseResult(p), false)
 		return
-	case goja.PromiseStateRejected:
+	case js.PromiseRejected:
 		// Mark as handled, then report.
 		h := ec.t.helpersFor(ec.ctx)
 		if h.then != nil {
-			noop := ec.ctx.VM().ToValue(func(goja.FunctionCall) goja.Value { return goja.Undefined() })
-			_, _ = h.then(po, noop, noop)
+			noop := newFn(ec.ctx.VM(), "", func(*js.Call) (js.Value, error) { return js.Undefined, nil })
+			_, _ = h.then(po.Value(), noop, noop)
 		}
-		settle(p.Result(), true)
+		settle(promiseResult(p), true)
 		return
 	}
 	t := ec.t
@@ -428,21 +428,21 @@ func (ec *execContext) awaitPromise(r *request, po *goja.Object, p *goja.Promise
 		t.mu.Unlock()
 	}
 	vm := ec.ctx.VM()
-	onFul := vm.ToValue(func(call goja.FunctionCall) goja.Value {
+	onFul := newFn(vm, "", func(call *js.Call) (js.Value, error) {
 		done()
-		settle(call.Argument(0), false)
-		return goja.Undefined()
+		settle(call.Arg(0), false)
+		return js.Undefined, nil
 	})
-	onRej := vm.ToValue(func(call goja.FunctionCall) goja.Value {
+	onRej := newFn(vm, "", func(call *js.Call) (js.Value, error) {
 		done()
-		settle(call.Argument(0), true)
-		return goja.Undefined()
+		settle(call.Arg(0), true)
+		return js.Undefined, nil
 	})
 	h := t.helpersFor(ec.ctx)
 	if h.then != nil {
-		_, _ = h.then(po, onFul, onRej)
-	} else if then, ok := goja.AssertFunction(po.Get("then")); ok {
-		_, _ = then(po, onFul, onRej)
+		_, _ = h.then(po.Value(), onFul, onRej)
+	} else if then, ok := assertFunction(get(po, "then")); ok {
+		_, _ = then(po.Value(), onFul, onRej)
 	}
 }
 
@@ -530,33 +530,33 @@ type callArgument struct {
 
 var unserializableRe = regexp.MustCompile(`^(NaN|-?Infinity|-0|-?\d+n)$`)
 
-func (ec *execContext) argValue(a callArgument) (goja.Value, error) {
+func (ec *execContext) argValue(a callArgument) (js.Value, error) {
 	vm := ec.ctx.VM()
 	switch {
 	case a.ObjectID != "":
 		ref := ec.t.object(a.ObjectID)
 		if ref == nil {
-			return nil, serverError("Could not find object with given id")
+			return js.Undefined, serverError("Could not find object with given id")
 		}
 		if ref.ec.ctx != ec.ctx {
-			return nil, serverError("Argument should belong to the same JavaScript world as target object")
+			return js.Undefined, serverError("Argument should belong to the same JavaScript world as target object")
 		}
 		return ref.v, nil
 	case a.UnserializableValue != "":
 		if !unserializableRe.MatchString(a.UnserializableValue) {
-			return nil, serverError("Couldn't parse value object in call argument")
+			return js.Undefined, serverError("Couldn't parse value object in call argument")
 		}
-		return vm.RunString(a.UnserializableValue)
+		return vm.RunScript("", a.UnserializableValue)
 	case len(a.Value) > 0:
 		h := ec.t.helpersFor(ec.ctx)
 		if h.parse != nil {
-			return h.parse(goja.Undefined(), vm.ToValue(string(a.Value)))
+			return h.parse(js.Undefined, js.Str(string(a.Value)))
 		}
 		var x any
 		_ = json.Unmarshal(a.Value, &x)
-		return vm.ToValue(x), nil
+		return toValue(vm, x), nil
 	}
-	return goja.Undefined(), nil
+	return js.Undefined, nil
 }
 
 func runtimeCallFunctionOn(r *request) (any, error) {
@@ -574,7 +574,7 @@ func runtimeCallFunctionOn(r *request) (any, error) {
 		return nil, err
 	}
 	t := r.s.target
-	var this goja.Value = goja.Undefined()
+	var this js.Value = js.Undefined
 	var ec *execContext
 	if p.ObjectID != "" {
 		ref := t.object(p.ObjectID)
@@ -598,7 +598,7 @@ func runtimeCallFunctionOn(r *request) (any, error) {
 	o := evalOpts{byValue: p.ReturnByValue, awaitPromise: p.AwaitPromise, group: p.ObjectGroup}
 	var argErr error
 	if err := ec.onLoop(func(c *browser.Context) {
-		args := make([]goja.Value, 0, len(p.Arguments))
+		args := make([]js.Value, 0, len(p.Arguments))
 		for _, a := range p.Arguments {
 			v, err := ec.argValue(a)
 			if err != nil {
@@ -636,7 +636,7 @@ func runtimeGetProperties(r *request) (any, error) {
 	var out []any
 	var ferr error
 	err := ec.onLoop(func(c *browser.Context) {
-		o, ok := ref.v.(*goja.Object)
+		o, ok := asObj(ref.v)
 		if !ok {
 			return
 		}
@@ -644,34 +644,34 @@ func runtimeGetProperties(r *request) (any, error) {
 		if h.props == nil {
 			return
 		}
-		res, err := h.props(goja.Undefined(), o, c.VM().ToValue(p.OwnProperties), c.VM().ToValue(p.AccessorPropertiesOnly))
+		res, err := h.props(js.Undefined, o.Value(), js.Bool(p.OwnProperties), js.Bool(p.AccessorPropertiesOnly))
 		if err != nil {
 			ferr = serverError(err.Error())
 			return
 		}
-		arr := res.(*goja.Object)
-		n := int(arr.Get("length").ToInteger())
+		arr := res.Object()
+		n := int(toInt(get(arr, "length")))
 		for i := 0; i < n; i++ {
-			e := arr.Get(strconv.Itoa(i)).(*goja.Object)
-			name := e.Get("0").String()
-			d := e.Get("1").(*goja.Object)
-			own := e.Get("2").ToBoolean()
+			e := get(arr, strconv.Itoa(i)).Object()
+			name := toStr(get(e, "0"))
+			d := get(e, "1").Object()
+			own := get(e, "2").Truthy()
 			prop := map[string]any{
 				"name":         name,
-				"configurable": d.Get("configurable").ToBoolean(),
-				"enumerable":   d.Get("enumerable").ToBoolean(),
+				"configurable": get(d, "configurable").Truthy(),
+				"enumerable":   get(d, "enumerable").Truthy(),
 				"isOwn":        own,
 			}
-			if g := d.Get("get"); g != nil && !goja.IsUndefined(g) {
+			if g := get(d, "get"); !g.IsUndefined() {
 				prop["get"], _ = ec.remote(g, false, ref.group)
 			}
-			if s := d.Get("set"); s != nil && !goja.IsUndefined(s) {
+			if s := get(d, "set"); !s.IsUndefined() {
 				prop["set"], _ = ec.remote(s, false, ref.group)
 			}
 			if _, isAcc := prop["get"]; !isAcc {
 				if _, isSet := prop["set"]; !isSet {
-					prop["value"], _ = ec.remote(d.Get("value"), false, ref.group)
-					prop["writable"] = d.Get("writable").ToBoolean()
+					prop["value"], _ = ec.remote(get(d, "value"), false, ref.group)
+					prop["writable"] = get(d, "writable").Truthy()
 				}
 			}
 			out = append(out, prop)
@@ -719,7 +719,7 @@ func runtimeCompileScript(r *request) (any, error) {
 	}
 	var details map[string]any
 	_ = ec.onLoop(func(c *browser.Context) {
-		if _, err := goja.Compile(p.SourceURL, p.Expression, false); err != nil {
+		if _, err := js.Compile(p.SourceURL, p.Expression); err != nil {
 			details = ec.exceptionDetails(err)
 		}
 	})

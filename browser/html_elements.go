@@ -7,8 +7,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/dop251/goja"
 	"golang.org/x/net/html"
+	"panda/js"
 )
 
 // htmlState is per-document state of HTML elements that isn't stored in
@@ -18,19 +18,19 @@ type htmlState struct {
 	hasOverride    map[*html.Node]bool
 	selInit        map[*html.Node]bool // selects whose selectedness was set up
 	optDirty       map[*html.Node]bool // option dirtiness
-	selectedOpts   map[*goja.Object]goja.Value
-	fieldsetLists  map[*goja.Object]goja.Value
-	formControls   map[*goja.Object]*formControlsDyn
-	datalistOpts   map[*goja.Object]goja.Value
+	selectedOpts   map[*js.Object]js.Value
+	fieldsetLists  map[*js.Object]js.Value
+	formControls   map[*js.Object]*formControlsDyn
+	datalistOpts   map[*js.Object]js.Value
 	resetting      map[*html.Node]bool
 	cleanValue     map[*html.Node]bool // input value carried over a type change, not dirty
 	selDir         map[*html.Node]string
 	selChange      map[*html.Node]bool // selectionchange event scheduled
-	files          map[*html.Node]goja.Value
-	sameObj        map[*html.Node]map[string]goja.Value
+	files          map[*html.Node]js.Value
+	sameObj        map[*html.Node]map[string]js.Value
 	dialogFocus    map[*html.Node]*html.Node // previously focused element of open dialogs
 	media          map[*html.Node]*mediaState
-	timeRanges     map[*goja.Object][]float64
+	timeRanges     map[*js.Object][]float64
 }
 
 func (c *Context) hstate() *htmlState {
@@ -40,16 +40,16 @@ func (c *Context) hstate() *htmlState {
 			hasOverride:    map[*html.Node]bool{},
 			selInit:        map[*html.Node]bool{},
 			optDirty:       map[*html.Node]bool{},
-			selectedOpts:   map[*goja.Object]goja.Value{},
-			fieldsetLists:  map[*goja.Object]goja.Value{},
-			formControls:   map[*goja.Object]*formControlsDyn{},
-			datalistOpts:   map[*goja.Object]goja.Value{},
+			selectedOpts:   map[*js.Object]js.Value{},
+			fieldsetLists:  map[*js.Object]js.Value{},
+			formControls:   map[*js.Object]*formControlsDyn{},
+			datalistOpts:   map[*js.Object]js.Value{},
 			resetting:      map[*html.Node]bool{},
 			cleanValue:     map[*html.Node]bool{},
 			selDir:         map[*html.Node]string{},
 			selChange:      map[*html.Node]bool{},
-			files:          map[*html.Node]goja.Value{},
-			sameObj:        map[*html.Node]map[string]goja.Value{},
+			files:          map[*html.Node]js.Value{},
+			sameObj:        map[*html.Node]map[string]js.Value{},
 			dialogFocus:    map[*html.Node]*html.Node{},
 		}
 	}
@@ -69,36 +69,35 @@ func (c *Context) resetOutput(n *html.Node) {
 
 // legacyFactory defines a legacy factory function (new Image(), new
 // Option(), new Audio()) creating elements with the given prototype.
-func (c *Context) legacyFactory(name string, proto *goja.Object, build func(call goja.ConstructorCall) *html.Node) {
-	vm := c.vm
-	create := vm.ToValue(func(call goja.FunctionCall) goja.Value {
-		return c.wrap(build(goja.ConstructorCall{Arguments: call.Arguments}))
+func (c *Context) legacyFactory(name string, proto *js.Object, build func(call *js.Call) *html.Node) {
+	vm := c.realm
+	create := newFn(vm, "", func(call *js.Call) (js.Value, error) {
+		return c.wrap(build(*js.Call{Arguments: call.Args()})), nil
 	})
 	// A script function, so that calling it without new can be detected.
-	mk, err := vm.RunString(`(function (make, msg) {
-		return function ` + name + `(...args) {
+	mk, err := vm.RunScript("", `(function (make, msg) {
+		return function `+name+`(...args) {
 			if (new.target === undefined) throw new TypeError(msg);
 			return make(...args);
 		};
 	})`)
 	if err != nil {
-		panic(err)
+		throwErr(err)
 	}
-	fn, _ := goja.AssertFunction(mk)
-	v, err := fn(goja.Undefined(), create, vm.ToValue("Failed to construct '"+name+"': Please use the 'new' operator, this DOM object constructor cannot be called as a function."))
+	fn, _ := assertFunction(mk)
+	v, err := fn(js.Undefined, create, js.Str("Failed to construct '"+name+"': Please use the 'new' operator, this DOM object constructor cannot be called as a function."))
 	if err != nil {
-		panic(err)
+		throwErr(err)
 	}
-	ctor := v.(*goja.Object)
-	_ = ctor.DefineDataProperty("prototype", proto, goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_FALSE)
-	_ = c.window.DefineDataProperty(name, ctor, goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_FALSE)
+	ctor := v.Object()
+	_ = defineData(ctor, "prototype", proto.Value(), false, false, false)
+	_ = defineData(c.window, name, ctor.Value(), true, true, false)
 }
 
 // installHTMLElementsExtra completes the HTML element interfaces. It runs
 // after installMiscElements and installFormElements, so its definitions
 // take precedence.
 func (c *Context) installHTMLElementsExtra(sub func(string) *class) {
-	vm := c.vm
 	c.installFormCollections()
 	c.installHTMLTables(sub)
 	c.installHTMLMedia(sub("HTMLMediaElement"), sub("HTMLAudioElement"), sub("HTMLVideoElement"))
@@ -112,7 +111,7 @@ func (c *Context) installHTMLElementsExtra(sub func(string) *class) {
 	c.reflectStrings(area, "alt", "coords", "shape", "target", "download", "ping", "rel")
 	c.reflectReferrerPolicy(area)
 	c.reflectBool(area, "noHref", "nohref")
-	area.getter("relList", func(this goja.Value) goja.Value { return c.tokenList(c.thisElement(this), "rel") })
+	area.getter("relList", func(this js.Value) (js.Value, error) { return c.tokenList(c.thisElement(this), "rel"), nil })
 
 	// Reflected URLs.
 	for _, p := range []struct{ cl, prop, attr string }{
@@ -128,70 +127,76 @@ func (c *Context) installHTMLElementsExtra(sub func(string) *class) {
 	}
 	for _, name := range []string{"HTMLInputElement", "HTMLButtonElement"} {
 		cl := sub(name)
-		cl.accessor("formAction", func(this goja.Value) goja.Value {
+		cl.accessor("formAction", func(this js.Value) (js.Value, error) {
 			n := c.thisElement(this)
 			if v, ok := getAttr(n, "formaction"); ok && v != "" {
-				return vm.ToValue(c.reflectedURL(n, "formaction"))
+				return js.Str(c.reflectedURL(n, "formaction")), nil
 			}
-			return vm.ToValue(c.url.String())
-		}, func(this goja.Value, v goja.Value) { c.setAttribute(c.thisElement(this), "formaction", v.String()) })
+			return js.Str(c.url.String()), nil
+		}, func(this js.Value, v js.Value) error {
+			c.setAttribute(c.thisElement(this), "formaction", toStr(v))
+			return nil
+		})
 		c.reflectEnumerated(cl, "formEnctype", "formenctype", formEnctypes, "", "application/x-www-form-urlencoded")
 		c.reflectEnumerated(cl, "formMethod", "formmethod", []string{"get", "post", "dialog"}, "", "get")
 	}
 
 	// <option>
 	opt := sub("HTMLOptionElement")
-	c.legacyFactory("Option", opt.proto, func(call goja.ConstructorCall) *html.Node {
+	c.legacyFactory("Option", opt.proto, func(call *js.Call) *html.Node {
 		n := c.createHTMLElement("option")
-		if t := call.Argument(0); !goja.IsUndefined(t) && t.String() != "" {
-			n.AppendChild(newText(t.String()))
+		if t := call.Arg(0); !t.IsUndefined() && toStr(t) != "" {
+			n.AppendChild(newText(toStr(t)))
 		}
-		if v := call.Argument(1); !goja.IsUndefined(v) {
-			setAttrRaw(n, "value", v.String())
+		if v := call.Arg(1); !v.IsUndefined() {
+			setAttrRaw(n, "value", toStr(v))
 		}
-		if call.Argument(2).ToBoolean() {
+		if call.Bool(2) {
 			setAttrRaw(n, "selected", "")
 		}
-		c.selectedState[n] = call.Argument(3).ToBoolean()
+		c.selectedState[n] = call.Bool(3)
 		return n
 	})
-	opt.getter("index", func(this goja.Value) goja.Value {
+	opt.getter("index", func(this js.Value) (js.Value, error) {
 		n := c.thisElement(this)
 		if s := c.selectOf(n); s != nil {
 			for i, o := range c.selectOptions(s) {
 				if o == n {
-					return vm.ToValue(i)
+					return js.Int(int64(i)), nil
 				}
 			}
 		}
-		return vm.ToValue(0)
+		return js.Int(0), nil
 	})
 	dl := sub("HTMLDataListElement")
-	dl.getter("options", func(this goja.Value) goja.Value {
+	dl.getter("options", func(this js.Value) (js.Value, error) {
 		n := c.thisElement(this)
-		o := this.(*goja.Object)
+		o := this.Object()
 		hs := c.hstate()
-		if v := hs.datalistOpts[o]; v != nil {
-			return v
+		if v := hs.datalistOpts[o]; !v.IsUndefined() {
+			return v, nil
 		}
 		v := c.liveCollection(func() []*html.Node {
 			return findAll(n, func(x *html.Node) bool { return x != n && isTag(x, "option") })
 		})
 		hs.datalistOpts[o] = v
-		return v
+		return v, nil
 	})
 
 	// <base>
-	sub("HTMLBaseElement").accessor("href", func(this goja.Value) goja.Value {
+	sub("HTMLBaseElement").accessor("href", func(this js.Value) (js.Value, error) {
 		v := attr(c.thisElement(this), "href")
 		fb, err := whatwgParse(c.fallbackBaseURL().String(), nil)
 		if err == nil {
 			if u, err := whatwgParse(v, fb); err == nil {
-				return vm.ToValue(u.String())
+				return js.Str(u.String()), nil
 			}
 		}
-		return vm.ToValue(v)
-	}, func(this goja.Value, v goja.Value) { c.setAttribute(c.thisElement(this), "href", v.String()) })
+		return js.Str(v), nil
+	}, func(this js.Value, v js.Value) error {
+		c.setAttribute(c.thisElement(this), "href", toStr(v))
+		return nil
+	})
 
 	// <img>
 	img := sub("HTMLImageElement")
@@ -203,13 +208,13 @@ func (c *Context) installHTMLElementsExtra(sub func(string) *class) {
 	c.reflectStrings(img, "name", "align", "border", "lowsrc")
 	c.reflectULong(img, "hspace", "hspace", 0, false)
 	c.reflectULong(img, "vspace", "vspace", 0, false)
-	c.legacyFactory("Image", img.proto, func(call goja.ConstructorCall) *html.Node {
+	c.legacyFactory("Image", img.proto, func(call *js.Call) *html.Node {
 		n := c.createHTMLElement("img")
-		if len(call.Arguments) > 0 && !goja.IsUndefined(call.Arguments[0]) {
-			setAttrRaw(n, "width", strconv.FormatUint(uint64(toUint32(call.Arguments[0])), 10))
+		if call.Len() > 0 && !call.Args()[0].IsUndefined() {
+			setAttrRaw(n, "width", strconv.FormatUint(uint64(toUint32(call.Args()[0])), 10))
 		}
-		if len(call.Arguments) > 1 && !goja.IsUndefined(call.Arguments[1]) {
-			setAttrRaw(n, "height", strconv.FormatUint(uint64(toUint32(call.Arguments[1])), 10))
+		if call.Len() > 1 && !call.Args()[1].IsUndefined() {
+			setAttrRaw(n, "height", strconv.FormatUint(uint64(toUint32(call.Args()[1])), 10))
 		}
 		return n
 	})
@@ -220,20 +225,20 @@ func (c *Context) installHTMLElementsExtra(sub func(string) *class) {
 	c.reflectReferrerPolicy(link)
 	c.reflectStrings(link, "rel", "as", "media", "type", "hreflang", "integrity", "imageSrcset", "imageSizes", "charset", "rev", "target")
 	c.reflectEnumerated(link, "fetchPriority", "fetchpriority", []string{"high", "low", "auto"}, "auto", "auto")
-	link.getter("sizes", func(this goja.Value) goja.Value { return c.tokenList(c.thisElement(this), "sizes") })
-	link.getter("blocking", func(this goja.Value) goja.Value { return c.tokenList(c.thisElement(this), "blocking") })
+	link.getter("sizes", func(this js.Value) (js.Value, error) { return c.tokenList(c.thisElement(this), "sizes"), nil })
+	link.getter("blocking", func(this js.Value) (js.Value, error) { return c.tokenList(c.thisElement(this), "blocking"), nil })
 
 	// <script>
 	script := sub("HTMLScriptElement")
 	c.reflectCrossOrigin(script)
 	c.reflectReferrerPolicy(script)
 	c.reflectEnumerated(script, "fetchPriority", "fetchpriority", []string{"high", "low", "auto"}, "auto", "auto")
-	script.getter("blocking", func(this goja.Value) goja.Value { return c.tokenList(c.thisElement(this), "blocking") })
+	script.getter("blocking", func(this js.Value) (js.Value, error) { return c.tokenList(c.thisElement(this), "blocking"), nil })
 
 	// <embed>
 	embed := sub("HTMLEmbedElement")
 	c.reflectStrings(embed, "type", "width", "height", "name", "align")
-	embed.method("getSVGDocument", func(call goja.FunctionCall) goja.Value { return goja.Null() })
+	embed.method("getSVGDocument", func(call *js.Call) (js.Value, error) { return js.Null, nil })
 
 	// <object>
 	obj := sub("HTMLObjectElement")
@@ -242,7 +247,7 @@ func (c *Context) installHTMLElementsExtra(sub func(string) *class) {
 	c.reflectULong(obj, "hspace", "hspace", 0, false)
 	c.reflectULong(obj, "vspace", "vspace", 0, false)
 	c.reflectBool(obj, "declare", "declare")
-	obj.method("getSVGDocument", func(call goja.FunctionCall) goja.Value { return goja.Null() })
+	obj.method("getSVGDocument", func(call *js.Call) (js.Value, error) { return js.Null, nil })
 
 	// <param>
 	param := sub("HTMLParamElement")
@@ -277,8 +282,8 @@ func (c *Context) installHTMLElementsExtra(sub func(string) *class) {
 	c.reflectULong(mq, "scrollDelay", "scrolldelay", 85, false)
 	c.reflectBool(mq, "trueSpeed", "truespeed")
 	c.reflectLong(mq, "loop", "loop", -1)
-	mq.method("start", func(call goja.FunctionCall) goja.Value { return goja.Undefined() })
-	mq.method("stop", func(call goja.FunctionCall) goja.Value { return goja.Undefined() })
+	mq.method("start", func(call *js.Call) (js.Value, error) { return js.Undefined, nil })
+	mq.method("stop", func(call *js.Call) (js.Value, error) { return js.Undefined, nil })
 
 	// <source>
 	source := sub("HTMLSourceElement")
@@ -294,33 +299,35 @@ func (c *Context) installHTMLElementsExtra(sub func(string) *class) {
 	for i, k := range []string{"NONE", "LOADING", "LOADED", "ERROR"} {
 		track.constant(k, i)
 	}
-	track.getter("readyState", func(this goja.Value) goja.Value { return vm.ToValue(0) })
+	track.getter("readyState", func(this js.Value) (js.Value, error) { return js.Int(0), nil })
 
 	// <output>
 	out := sub("HTMLOutputElement")
-	out.accessor("value", func(this goja.Value) goja.Value { return vm.ToValue(textContent(c.thisElement(this))) },
-		func(this goja.Value, v goja.Value) {
+	out.accessor("value", func(this js.Value) (js.Value, error) { return js.Str(textContent(c.thisElement(this))), nil },
+		func(this js.Value, v js.Value) error {
 			n := c.thisElement(this)
 			hs := c.hstate()
 			if !hs.hasOverride[n] {
 				hs.outputOverride[n] = textContent(n)
 				hs.hasOverride[n] = true
 			}
-			c.setTextContent(n, v.String())
+			c.setTextContent(n, toStr(v))
+			return nil
 		})
-	out.accessor("defaultValue", func(this goja.Value) goja.Value {
+	out.accessor("defaultValue", func(this js.Value) (js.Value, error) {
 		n := c.thisElement(this)
 		if hs := c.hstate(); hs.hasOverride[n] {
-			return vm.ToValue(hs.outputOverride[n])
+			return js.Str(hs.outputOverride[n]), nil
 		}
-		return vm.ToValue(textContent(n))
-	}, func(this goja.Value, v goja.Value) {
+		return js.Str(textContent(n)), nil
+	}, func(this js.Value, v js.Value) error {
 		n := c.thisElement(this)
 		if hs := c.hstate(); hs.hasOverride[n] {
-			hs.outputOverride[n] = v.String()
-			return
+			hs.outputOverride[n] = toStr(v)
+			return nil
 		}
-		c.setTextContent(n, v.String())
+		c.setTextContent(n, toStr(v))
+		return nil
 	})
 
 	// <meter> and <progress>
@@ -357,9 +364,10 @@ func (c *Context) installHTMLElementsExtra(sub func(string) *class) {
 	}
 	for _, p := range []string{"value", "min", "max", "low", "high", "optimum"} {
 		p := p
-		meter.accessor(p, func(this goja.Value) goja.Value { return vm.ToValue(meterVal(c.thisElement(this), p)) },
-			func(this goja.Value, v goja.Value) {
+		meter.accessor(p, func(this js.Value) (js.Value, error) { return js.Number(meterVal(c.thisElement(this), p)), nil },
+			func(this js.Value, v js.Value) error {
 				c.setAttribute(c.thisElement(this), p, formatNumber(c.finiteDouble(v)))
+				return nil
 			})
 	}
 	progress := sub("HTMLProgressElement")
@@ -376,25 +384,27 @@ func (c *Context) installHTMLElementsExtra(sub func(string) *class) {
 		}
 		return min(f, progMax(n))
 	}
-	progress.accessor("value", func(this goja.Value) goja.Value { return vm.ToValue(progVal(c.thisElement(this))) },
-		func(this goja.Value, v goja.Value) {
+	progress.accessor("value", func(this js.Value) (js.Value, error) { return js.Number(progVal(c.thisElement(this))), nil },
+		func(this js.Value, v js.Value) error {
 			c.setAttribute(c.thisElement(this), "value", formatNumber(c.finiteDouble(v)))
+			return nil
 		})
-	progress.accessor("max", func(this goja.Value) goja.Value { return vm.ToValue(progMax(c.thisElement(this))) },
-		func(this goja.Value, v goja.Value) {
+	progress.accessor("max", func(this js.Value) (js.Value, error) { return js.Number(progMax(c.thisElement(this))), nil },
+		func(this js.Value, v js.Value) error {
 			if f := c.finiteDouble(v); f > 0 {
 				c.setAttribute(c.thisElement(this), "max", formatNumber(f))
 			}
+			return nil
 		})
-	progress.getter("position", func(this goja.Value) goja.Value {
+	progress.getter("position", func(this js.Value) (js.Value, error) {
 		n := c.thisElement(this)
 		if !hasAttr(n, "value") {
-			return vm.ToValue(-1)
+			return js.Int(-1), nil
 		}
-		return vm.ToValue(progVal(n) / progMax(n))
+		return js.Number(progVal(n) / progMax(n)), nil
 	})
 	for _, cl := range []*class{meter, progress, out} {
-		cl.getter("labels", func(this goja.Value) goja.Value { return c.staticNodeList(c.labelsFor(c.thisElement(this))) })
+		cl.getter("labels", func(this js.Value) (js.Value, error) { return c.staticNodeList(c.labelsFor(c.thisElement(this))), nil })
 	}
 
 	// Tables
@@ -453,7 +463,6 @@ func (c *Context) createHTMLElement(tag string) *html.Node {
 // HTMLHyperlinkElementUtils (<a>, <area>)
 
 func (c *Context) installHyperlinkUtils(cl *class) {
-	vm := c.vm
 	hrefURL := func(n *html.Node) *wURL {
 		v, ok := getAttr(n, "href")
 		if !ok {
@@ -461,20 +470,23 @@ func (c *Context) installHyperlinkUtils(cl *class) {
 		}
 		return c.parseURLW(v)
 	}
-	href := func(this goja.Value) goja.Value {
+	href := func(this js.Value) (js.Value, error) {
 		n := c.thisElement(this)
 		if u := hrefURL(n); u != nil {
-			return vm.ToValue(u.String())
+			return js.Str(u.String()), nil
 		}
-		return vm.ToValue(attr(n, "href"))
+		return js.Str(attr(n, "href")), nil
 	}
-	cl.accessor("href", href, func(this goja.Value, v goja.Value) { c.setAttribute(c.thisElement(this), "href", v.String()) })
-	cl.method("toString", func(call goja.FunctionCall) goja.Value { return href(call.This) })
-	cl.getter("origin", func(this goja.Value) goja.Value {
+	cl.accessor("href", href, func(this js.Value, v js.Value) error {
+		c.setAttribute(c.thisElement(this), "href", toStr(v))
+		return nil
+	})
+	cl.method("toString", func(call *js.Call) (js.Value, error) { return href(call.This()) })
+	cl.getter("origin", func(this js.Value) (js.Value, error) {
 		if u := hrefURL(c.thisElement(this)); u != nil {
-			return vm.ToValue(u.origin())
+			return js.Str(u.origin()), nil
 		}
-		return vm.ToValue("")
+		return js.Str(""), nil
 	})
 	part := func(u *wURL, name string) string {
 		switch name {
@@ -512,33 +524,34 @@ func (c *Context) installHyperlinkUtils(cl *class) {
 	}
 	for _, name := range []string{"protocol", "username", "password", "host", "hostname", "port", "pathname", "search", "hash"} {
 		name := name
-		cl.accessor(name, func(this goja.Value) goja.Value {
+		cl.accessor(name, func(this js.Value) (js.Value, error) {
 			u := hrefURL(c.thisElement(this))
 			if u == nil {
 				if name == "protocol" {
-					return vm.ToValue(":")
+					return js.Str(":"), nil
 				}
-				return vm.ToValue("")
+				return js.Str(""), nil
 			}
-			return vm.ToValue(part(u, name))
-		}, func(this goja.Value, v goja.Value) {
+			return js.Str(part(u, name)), nil
+		}, func(this js.Value, v js.Value) error {
 			n := c.thisElement(this)
 			u := hrefURL(n)
 			if u == nil {
-				return
+				return nil
 			}
 			switch name {
 			case "username", "password", "port":
 				if u.cannotHaveCredentials() {
-					return
+					return nil
 				}
 			case "host", "hostname", "pathname":
 				if u.opaque {
-					return
+					return nil
 				}
 			}
-			u.set(name, v.String(), false)
+			u.set(name, toStr(v), false)
 			c.setAttribute(n, "href", u.String())
+			return nil
 		})
 	}
 }

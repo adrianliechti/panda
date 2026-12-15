@@ -1,16 +1,11 @@
-// Package ax computes an accessibility tree (roles, accessible names, values
-// and states, using Chrome's role names) from a panda document. It backs the
-// CDP Accessibility domain and the agent's page-state view.
-//
-// All functions must be called on the page's event loop (inside Page.Do).
 package ax
 
 import (
 	"strconv"
 	"strings"
 
-	"github.com/dop251/goja"
 	"golang.org/x/net/html"
+	"panda/js"
 
 	"panda/browser"
 )
@@ -121,7 +116,7 @@ func (b *Builder) Tree() *Node {
 
 func (b *Builder) title() string {
 	if v, err := b.c.Evaluate("document.title"); err == nil {
-		return v.String()
+		return toStr(v)
 	}
 	return ""
 }
@@ -591,7 +586,7 @@ func (b *Builder) focusable(n *html.Node) bool {
 
 func (b *Builder) optionSelected(n *html.Node) bool {
 	v, err := b.c.CallFunction("function () { return this.selected }", b.c.Wrap(n))
-	return err == nil && v.ToBoolean()
+	return err == nil && v.Truthy()
 }
 
 func (b *Builder) value(n *html.Node, node *Node) string {
@@ -625,24 +620,24 @@ func (b *Builder) selectedLabels(sel *html.Node) string {
 	if err != nil {
 		return ""
 	}
-	return collapse(v.String())
+	return collapse(toStr(v))
 }
 
 // Options returns the option labels of a select element (for summaries).
 func (b *Builder) Options(sel *html.Node, max int) []string {
 	v, err := b.c.CallFunction("function (m) { return Array.from(this.options).slice(0, m).map(o => (o.label || o.text).trim()) }",
-		b.c.Wrap(sel), b.c.VM().ToValue(max))
+		b.c.Wrap(sel), js.Int(int64(max)))
 	if err != nil {
 		return nil
 	}
 	var out []string
-	if o, ok := v.(*goja.Object); ok {
+	if o, ok := asObj(v); ok {
 		for i := 0; ; i++ {
-			x := o.Get(strconv.Itoa(i))
-			if x == nil || goja.IsUndefined(x) {
+			x := get(o, strconv.Itoa(i))
+			if x.IsUndefined() {
 				break
 			}
-			out = append(out, x.String())
+			out = append(out, toStr(x))
 		}
 	}
 	return out

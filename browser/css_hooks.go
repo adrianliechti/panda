@@ -6,93 +6,95 @@ package browser
 import (
 	"strings"
 
-	"github.com/dop251/goja"
 	"golang.org/x/net/html"
+	"panda/js"
 )
 
 // cssInstallElementSheets defines HTMLLinkElement.sheet, HTMLStyleElement.sheet
 // and HTMLStyleElement.disabled.
 func (c *Context) cssInstallElementSheets(link, style *class) {
-	vm := c.vm
-	link.getter("sheet", func(this goja.Value) goja.Value {
+	link.getter("sheet", func(this js.Value) (js.Value, error) {
 		s := c.cssLinkSheet(c.thisElement(this))
 		if s == nil {
-			return goja.Null()
+			return js.Null, nil
 		}
-		return c.cssSheetObject(s)
+		return c.cssSheetObject(s), nil
 	})
 	// [PutForwards=value] DOMTokenList
-	style.accessor("blocking", func(this goja.Value) goja.Value {
-		return c.tokenList(c.thisElement(this), "blocking")
-	}, func(this goja.Value, v goja.Value) {
-		c.setAttribute(c.thisElement(this), "blocking", v.String())
+	style.accessor("blocking", func(this js.Value) (js.Value, error) {
+		return c.tokenList(c.thisElement(this), "blocking"), nil
+	}, func(this js.Value, v js.Value) error {
+		c.setAttribute(c.thisElement(this), "blocking", toStr(v))
+		return nil
 	})
-	style.getter("sheet", func(this goja.Value) goja.Value {
+	style.getter("sheet", func(this js.Value) (js.Value, error) {
 		s := c.cssStyleSheetFor(c.thisElement(this))
 		if s == nil {
-			return goja.Null()
+			return js.Null, nil
 		}
-		return c.cssSheetObject(s)
+		return c.cssSheetObject(s), nil
 	})
-	style.accessor("disabled", func(this goja.Value) goja.Value {
+	style.accessor("disabled", func(this js.Value) (js.Value, error) {
 		s := c.cssStyleSheetFor(c.thisElement(this))
-		return vm.ToValue(s != nil && s.disabled)
-	}, func(this goja.Value, v goja.Value) {
+		return js.Bool(s != nil && s.disabled), nil
+	}, func(this js.Value, v js.Value) error {
 		s := c.cssStyleSheetFor(c.thisElement(this))
-		if s != nil && s.disabled != v.ToBoolean() {
-			s.disabled = v.ToBoolean()
+		if s != nil && s.disabled != v.Truthy() {
+			s.disabled = v.Truthy()
 			c.cssChanged()
 		}
+		return nil
 	})
 }
 
 // cssInstallRootSheets defines styleSheets and adoptedStyleSheets on
 // Document or ShadowRoot.
 func (c *Context) cssInstallRootSheets(cl *class) {
-	cl.getter("styleSheets", func(this goja.Value) goja.Value {
-		return c.cssStyleSheets(c.thisNode(this))
+	cl.getter("styleSheets", func(this js.Value) (js.Value, error) {
+		return c.cssStyleSheets(c.thisNode(this)), nil
 	})
-	cl.accessor("adoptedStyleSheets", func(this goja.Value) goja.Value {
-		return c.cssAdoptedArray(c.thisNode(this))
-	}, func(this goja.Value, v goja.Value) {
+	cl.accessor("adoptedStyleSheets", func(this js.Value) (js.Value, error) {
+		return c.cssAdoptedArray(c.thisNode(this)).Value(), nil
+	}, func(this js.Value, v js.Value) error {
 		c.cssSetAdopted(c.thisNode(this), v)
+		return nil
 	})
 }
 
-func (c *Context) cssAdoptedArray(root *html.Node) *goja.Object {
+func (c *Context) cssAdoptedArray(root *html.Node) *js.Object {
 	st := c.cssState()
 	if a := st.adoptedArr[root]; a != nil {
 		return a
 	}
-	a := c.vm.NewArray()
+	a := c.realm.NewArray()
 	st.adoptedArr[root] = a
 	return a
 }
 
 // cssSetAdopted implements the adoptedStyleSheets setter.
-func (c *Context) cssSetAdopted(root *html.Node, v goja.Value) {
-	vm := c.vm
+func (c *Context) cssSetAdopted(root *html.Node, v js.Value) {
+	vm := c.realm
 	if isNullish(v) {
 		c.throwType("Failed to set the 'adoptedStyleSheets' property: The provided value cannot be converted to a sequence.")
 	}
-	o, ok := v.(*goja.Object)
+	o, ok := asObj(v)
 	if !ok {
 		c.throwType("Failed to set the 'adoptedStyleSheets' property: The provided value cannot be converted to a sequence.")
 	}
-	from, _ := goja.AssertFunction(vm.Get("Array").(*goja.Object).Get("from"))
-	lst, err := from(goja.Undefined(), o)
+	from, _ := assertFunction(get(get(vm.Global(), "Array").Object(), "from"))
+	lst, err := from(js.Undefined, o.Value())
 	if err != nil {
-		panic(err)
+		throwErr(err)
 	}
-	arr := lst.(*goja.Object)
-	n := int(arr.Get("length").ToInteger())
+	arr := lst.Object()
+	n := int(toInt(get(arr, "length")))
 	var sheets []*cssSheet
 	for i := 0; i < n; i++ {
-		item := arr.Get(itoa(i))
+		item := get(arr, itoa(i))
 		s := c.cssSheetOf(item)
 		if s == nil {
-			if o, ok := item.(*goja.Object); ok {
-				if t := o.GetSymbol(goja.SymToStringTag); t != nil && t.String() == "CSSStyleSheet" {
+			if o, ok := asObj(item); ok {
+				if t := o.GetSymbol(js.SymbolToStringTag); !t.IsUndefined() && toStr(t) == "CSSStyleSheet" {
 					// another realm's sheet
 					sheets = append(sheets, &cssSheet{})
 					continue
@@ -103,7 +105,7 @@ func (c *Context) cssSetAdopted(root *html.Node, v goja.Value) {
 		sheets = append(sheets, s)
 	}
 	target := c.cssAdoptedArray(root)
-	_ = target.Set("length", 0)
+	_ = target.Set("length", js.Int(0))
 	defer c.cssChanged()
 	doc := c.ownerDocument(root)
 	if root.Type == html.DocumentNode && c.shadowHosts[root] == nil {
@@ -116,7 +118,7 @@ func (c *Context) cssSetAdopted(root *html.Node, v goja.Value) {
 		if s.constructorDoc != doc && !(s.constructorDoc == c.doc && doc == c.doc) {
 			c.throwDOM("NotAllowedError", "Sharing constructed stylesheets in multiple documents is not allowed")
 		}
-		_ = target.Set(itoa(i), s.obj)
+		_ = target.Set(itoa(i), s.obj.Value())
 	}
 }
 
@@ -149,10 +151,10 @@ func (c *Context) cssAdoptedSheets(root *html.Node) []*cssSheet {
 	if a == nil {
 		return nil
 	}
-	n := int(a.Get("length").ToInteger())
+	n := int(toInt(get(a, "length")))
 	var out []*cssSheet
 	for i := 0; i < n; i++ {
-		if s := c.cssSheetOf(a.Get(itoa(i))); s != nil && s.constructed {
+		if s := c.cssSheetOf(get(a, itoa(i))); s != nil && s.constructed {
 			out = append(out, s)
 		}
 	}
@@ -160,7 +162,7 @@ func (c *Context) cssAdoptedSheets(root *html.Node) []*cssSheet {
 }
 
 // cssCheckVisibility implements Element.checkVisibility(options).
-func (c *Context) cssCheckVisibility(n *html.Node, opts goja.Value) bool {
+func (c *Context) cssCheckVisibility(n *html.Node, opts js.Value) bool {
 	if n == nil || !c.isRendered(n) {
 		return false
 	}
@@ -168,12 +170,12 @@ func (c *Context) cssCheckVisibility(n *html.Node, opts goja.Value) bool {
 		return false
 	}
 	flag := func(names ...string) bool {
-		o, ok := opts.(*goja.Object)
+		o, ok := asObj(opts)
 		if !ok {
 			return false
 		}
 		for _, name := range names {
-			if v := o.Get(name); v != nil && v.ToBoolean() {
+			if v := get(o, name); !v.IsUndefined() && v.Truthy() {
 				return true
 			}
 		}
@@ -300,44 +302,44 @@ func (c *Context) cssQueueEvent(n *html.Node, typ string, check func() bool) {
 // ---------------------------------------------------------------------------
 // Natives for cssom.js
 
-func (c *Context) cssNatives() *goja.Object {
-	vm := c.vm
+func (c *Context) cssNatives() *js.Object {
+	vm := c.realm
 	p := vm.NewObject()
-	_ = p.Set("supports", func(call goja.FunctionCall) goja.Value {
-		if len(call.Arguments) >= 2 {
-			name := argString(call, 0)
-			value := argString(call, 1)
+	_ = p.Set("supports", newFn(vm, "supports", func(call *js.Call) (js.Value, error) {
+		if call.Len() >= 2 {
+			name := call.String(0)
+			value := call.String(1)
 			if !strings.HasPrefix(name, "--") {
 				name = strings.ToLower(name)
 				if !cssKnownProperty(name) {
-					return vm.ToValue(false)
+					return js.Bool(false), nil
 				}
 			}
-			return vm.ToValue(cssSupportsDecl(name, cssTrimWS(cssParseComponents(value))))
+			return js.Bool(cssSupportsDecl(name, cssTrimWS(cssParseComponents(value)))), nil
 		}
-		text := argString(call, 0)
+		text := call.String(0)
 		if r, ok := cssParseSupports(cssParseComponents(text)); ok {
-			return vm.ToValue(r)
+			return js.Bool(r), nil
 		}
 		if r, ok := cssParseSupports(cssParseComponents("(" + text + ")")); ok {
-			return vm.ToValue(r)
+			return js.Bool(r), nil
 		}
-		return vm.ToValue(false)
-	})
-	_ = p.Set("mediaMatches", func(call goja.FunctionCall) goja.Value {
-		return vm.ToValue(c.cssMediaMatches(cssParseMediaListText(argString(call, 0))))
-	})
-	_ = p.Set("mediaText", func(call goja.FunctionCall) goja.Value {
-		return vm.ToValue(cssParseMediaListText(argString(call, 0)).text())
-	})
-	_ = p.Set("computed", func(call goja.FunctionCall) goja.Value {
-		n := c.nodeArg(call.Argument(0))
+		return js.Bool(false), nil
+	}))
+	_ = p.Set("mediaMatches", newFn(vm, "mediaMatches", func(call *js.Call) (js.Value, error) {
+		return js.Bool(c.cssMediaMatches(cssParseMediaListText(call.String(0)))), nil
+	}))
+	_ = p.Set("mediaText", newFn(vm, "mediaText", func(call *js.Call) (js.Value, error) {
+		return js.Str(cssParseMediaListText(call.String(0)).text()), nil
+	}))
+	_ = p.Set("computed", newFn(vm, "computed", func(call *js.Call) (js.Value, error) {
+		n := c.nodeArg(call.Arg(0))
 		if n == nil || n.Type != html.ElementNode {
-			c.throwType("Failed to execute 'getComputedStyle' on 'Window': parameter 1 is not of type 'Element'.")
+			return js.Undefined, js.TypeError("Failed to execute 'getComputedStyle' on 'Window': parameter 1 is not of type 'Element'.")
 		}
 		pseudo := ""
-		if v := call.Argument(1); !isNullish(v) {
-			pseudo = strings.ToLower(strings.TrimSpace(v.String()))
+		if v := call.Arg(1); !isNullish(v) {
+			pseudo = strings.ToLower(strings.TrimSpace(toStr(v)))
 			pseudo = strings.TrimPrefix(strings.TrimPrefix(pseudo, ":"), ":")
 			switch pseudo {
 			case "before", "after", "marker", "placeholder", "first-line", "first-letter", "selection", "backdrop", "file-selector-button":
@@ -346,44 +348,44 @@ func (c *Context) cssNatives() *goja.Object {
 				pseudo = "invalid"
 			}
 		}
-		return c.cssComputedStyle(n, pseudo)
-	})
-	_ = p.Set("registerProperty", func(call goja.FunctionCall) goja.Value {
-		o, ok := call.Argument(0).(*goja.Object)
+		return c.cssComputedStyle(n, pseudo), nil
+	}))
+	_ = p.Set("registerProperty", newFn(vm, "registerProperty", func(call *js.Call) (js.Value, error) {
+		o, ok := asObj(call.Arg(0))
 		if !ok {
-			c.throwType("Failed to execute 'registerProperty' on 'CSS': parameter 1 is not of type 'PropertyDefinition'.")
+			return js.Undefined, js.TypeError("Failed to execute 'registerProperty' on 'CSS': parameter 1 is not of type 'PropertyDefinition'.")
 		}
-		name := o.Get("name")
-		if name == nil || goja.IsUndefined(name) {
-			c.throwType("Failed to execute 'registerProperty' on 'CSS': required member name is undefined.")
+		name := get(o, "name")
+		if name.IsUndefined() {
+			return js.Undefined, js.TypeError("Failed to execute 'registerProperty' on 'CSS': required member name is undefined.")
 		}
-		inh := o.Get("inherits")
-		if inh == nil || goja.IsUndefined(inh) {
-			c.throwType("Failed to execute 'registerProperty' on 'CSS': required member inherits is undefined.")
+		inh := get(o, "inherits")
+		if inh.IsUndefined() {
+			return js.Undefined, js.TypeError("Failed to execute 'registerProperty' on 'CSS': required member inherits is undefined.")
 		}
-		nm := name.String()
+		nm := toStr(name)
 		if !strings.HasPrefix(nm, "--") {
-			c.throwDOM("SyntaxError", "The name provided is not a valid custom property name.")
+			return js.Undefined, js.DOMException("SyntaxError", "The name provided is not a valid custom property name.")
 		}
 		st := c.cssState()
 		if st.registered == nil {
 			st.registered = map[string]*cssRegProp{}
 		}
 		if st.registered[nm] != nil {
-			c.throwDOM("InvalidModificationError", "The name provided has already been registered.")
+			return js.Undefined, js.DOMException("InvalidModificationError", "The name provided has already been registered.")
 		}
-		rp := &cssRegProp{syntax: "*", inherits: inh.ToBoolean()}
-		if s := o.Get("syntax"); s != nil && !goja.IsUndefined(s) {
-			rp.syntax = s.String()
+		rp := &cssRegProp{syntax: "*", inherits: inh.Truthy()}
+		if s := get(o, "syntax"); !s.IsUndefined() {
+			rp.syntax = toStr(s)
 		}
-		if iv := o.Get("initialValue"); iv != nil && !goja.IsUndefined(iv) {
-			rp.initial, rp.hasInitial = strings.TrimSpace(iv.String()), true
+		if iv := get(o, "initialValue"); !iv.IsUndefined() {
+			rp.initial, rp.hasInitial = strings.TrimSpace(toStr(iv)), true
 		} else if rp.syntax != "*" {
-			c.throwDOM("SyntaxError", "An initial value must be provided if the syntax is not '*'")
+			return js.Undefined, js.DOMException("SyntaxError", "An initial value must be provided if the syntax is not '*'")
 		}
 		st.registered[nm] = rp
 		c.cssChanged()
-		return goja.Undefined()
-	})
+		return js.Undefined, nil
+	}))
 	return p
 }

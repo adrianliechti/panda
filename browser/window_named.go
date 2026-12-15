@@ -1,8 +1,8 @@
 package browser
 
 import (
-	"github.com/dop251/goja"
 	"golang.org/x/net/html"
+	"panda/js"
 )
 
 // windowNamed is the WindowProperties object of the window's prototype
@@ -42,21 +42,21 @@ func (w *windowNamed) lookup(key string) []*html.Node {
 	return w.index[key]
 }
 
-func (w *windowNamed) Get(key string) goja.Value {
+func (w *windowNamed) Get(key string) js.Value {
 	// Named property visibility: a name defined further up the chain
 	// (EventTarget.prototype, Object.prototype) is not shadowed.
-	if et := w.c.classes["EventTarget"]; et != nil && et.proto.Get(key) != nil {
-		return nil
+	if et := w.c.classes["EventTarget"]; et != nil && !get(et.proto, key).IsUndefined() {
+		return js.Undefined
 	}
 	if w.c.namedFrame != nil {
-		if v := w.c.namedFrame(key); v != nil {
+		if v := w.c.namedFrame(key); !v.IsUndefined() {
 			return v
 		}
 	}
 	nodes := w.lookup(key)
 	switch len(nodes) {
 	case 0:
-		return nil
+		return js.Undefined
 	case 1:
 		return w.c.wrap(nodes[0])
 	}
@@ -64,16 +64,16 @@ func (w *windowNamed) Get(key string) goja.Value {
 	return c.liveCollection(func() []*html.Node { return (&windowNamed{c: c}).lookup(key) })
 }
 
-func (w *windowNamed) Set(key string, val goja.Value) bool { return false }
-func (w *windowNamed) Has(key string) bool                 { return w.Get(key) != nil }
-func (w *windowNamed) Delete(key string) bool              { return false }
-func (w *windowNamed) Keys() []string                      { return nil }
+func (w *windowNamed) Set(key string, val js.Value) bool { return false }
+func (w *windowNamed) Has(key string) bool               { return !w.Get(key).IsUndefined() }
+func (w *windowNamed) Delete(key string) bool            { return false }
+func (w *windowNamed) Keys() []string                    { return nil }
 
 // installWindowNamed inserts the named properties object between
 // Window.prototype and EventTarget.prototype.
 func (c *Context) installWindowNamed() {
 	win := c.classes["Window"]
-	obj := c.vm.NewDynamicObject(&windowNamed{c: c})
+	obj := c.realm.NewDynamicObject(&windowNamed{c: c})
 	_ = obj.SetPrototype(c.classes["EventTarget"].proto)
 	_ = win.proto.SetPrototype(obj)
 }

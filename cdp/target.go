@@ -9,8 +9,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/dop251/goja"
 	"golang.org/x/net/html"
+	"panda/js"
 
 	"panda/browser"
 )
@@ -29,17 +29,17 @@ type execContext struct {
 
 type objRef struct {
 	ec    *execContext
-	v     goja.Value
+	v     js.Value
 	group string
 }
 
 // helpers are pristine built-ins captured before page scripts run.
 type helpers struct {
-	stringify goja.Callable
-	parse     goja.Callable
-	then      goja.Callable
-	props     goja.Callable
-	funcStr   goja.Callable
+	stringify callable
+	parse     callable
+	then      callable
+	props     callable
+	funcStr   callable
 }
 
 type target struct {
@@ -200,9 +200,9 @@ func (t *target) contextCreated(c *browser.Context) {
 		}
 		return out;
 	}), Function.prototype.toString]`); err == nil {
-		if arr, ok := v.(*goja.Object); ok {
-			get := func(i int) goja.Callable {
-				f, _ := goja.AssertFunction(arr.Get(strconv.Itoa(i)))
+		if arr, ok := asObj(v); ok {
+			get := func(i int) callable {
+				f, _ := assertFunction(get(arr, strconv.Itoa(i)))
 				return f
 			}
 			h.stringify, h.parse, h.then, h.props, h.funcStr = get(0), get(1), get(2), get(3), get(4)
@@ -325,7 +325,7 @@ func (t *target) helpersFor(c *browser.Context) *helpers {
 // ---------------------------------------------------------------------------
 // Remote objects
 
-func (t *target) addObject(ec *execContext, v goja.Value, group string) string {
+func (t *target) addObject(ec *execContext, v js.Value, group string) string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.objSeq++
@@ -548,7 +548,7 @@ func (t *target) exceptionEvent(e browser.ExceptionEvent) {
 		"url":                e.URL,
 		"executionContextId": ec.id,
 	}
-	if e.Value != nil {
+	if !e.Value.IsUndefined() {
 		ro, _ := ec.remote(e.Value, false, "")
 		details["exception"] = ro
 	} else {

@@ -5,8 +5,8 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/dop251/goja"
 	"golang.org/x/net/html"
+	"panda/js"
 )
 
 // MouseInit carries pointer details for synthesized mouse events.
@@ -18,7 +18,7 @@ type MouseInit struct {
 	Modifiers  int // CDP bit field: Alt=1, Ctrl=2, Meta=4, Shift=8
 }
 
-func (c *Context) mouseEvent(class, typ string, n *html.Node, m MouseInit, trusted bool) *goja.Object {
+func (c *Context) mouseEvent(class, typ string, n *html.Node, m MouseInit, trusted bool) *js.Object {
 	bubbles := typ != "mouseenter" && typ != "mouseleave" && typ != "pointerenter" && typ != "pointerleave"
 	cancelable := typ != "mouseenter" && typ != "mouseleave" && typ != "pointerenter" && typ != "pointerleave"
 	ev := c.newEventObject(class, typ, bubbles, cancelable)
@@ -30,7 +30,7 @@ func (c *Context) mouseEvent(class, typ string, n *html.Node, m MouseInit, trust
 		b := c.box(n)
 		x, y = b.x+b.w/2, b.y+b.h/2
 	}
-	set := func(k string, v any) { es.fields[k] = c.vm.ToValue(v) }
+	set := func(k string, v any) { es.fields[k] = toValue(c.realm, v) }
 	for _, k := range []string{"clientX", "x", "pageX", "screenX"} {
 		set(k, x)
 	}
@@ -84,7 +84,7 @@ func (c *Context) clickFromScript(n *html.Node) {
 // activation target on the event's path (js_events.go, events_activation.go).
 func (c *Context) dispatchClick(n *html.Node, m MouseInit, trusted bool) {
 	ev := c.mouseEvent("PointerEvent", "click", n, m, trusted)
-	c.dispatch(c.wrap(n).(*goja.Object), ev)
+	c.dispatch(c.wrap(n).Object(), ev)
 }
 
 func (c *Context) activationTarget(n *html.Node) *html.Node {
@@ -160,9 +160,9 @@ func (c *Context) activate(act, target *html.Node, checkedChanged bool) {
 			c.setAttribute(d, "open", "")
 		}
 		dn := d
-		c.addTimer(c.vm.ToValue(func(goja.FunctionCall) goja.Value {
+		c.addTimer(newFn(c.realm, "", func(*js.Call) (js.Value, error) {
 			c.dispatchSimple(c.wrap(dn), "toggle", false, false)
-			return goja.Undefined()
+			return js.Undefined, nil
 		}), 0, false, nil)
 	}
 }
@@ -191,7 +191,7 @@ func (c *Context) fireInputEvent(n *html.Node, typ, inputType, data string) bool
 	if data != "" {
 		c.setEventField(ev, "data", data)
 	}
-	return c.dispatch(c.wrap(n).(*goja.Object), ev)
+	return c.dispatch(c.wrap(n).Object(), ev)
 }
 
 // ---------------------------------------------------------------------------
@@ -220,23 +220,23 @@ func (c *Context) MouseEvent(kind string, m MouseInit) {
 	case "mouseMoved":
 		if target != c.hovered {
 			if c.hovered != nil && c.isConnected(c.hovered) {
-				c.dispatch(c.wrap(c.hovered).(*goja.Object), c.mouseEvent("PointerEvent", "pointerout", c.hovered, m, true))
-				c.dispatch(c.wrap(c.hovered).(*goja.Object), c.mouseEvent("MouseEvent", "mouseout", c.hovered, m, true))
-				c.dispatch(c.wrap(c.hovered).(*goja.Object), c.mouseEvent("MouseEvent", "mouseleave", c.hovered, m, true))
+				c.dispatch(c.wrap(c.hovered).Object(), c.mouseEvent("PointerEvent", "pointerout", c.hovered, m, true))
+				c.dispatch(c.wrap(c.hovered).Object(), c.mouseEvent("MouseEvent", "mouseout", c.hovered, m, true))
+				c.dispatch(c.wrap(c.hovered).Object(), c.mouseEvent("MouseEvent", "mouseleave", c.hovered, m, true))
 			}
 			c.hovered = target
-			c.dispatch(c.wrap(target).(*goja.Object), c.mouseEvent("PointerEvent", "pointerover", target, m, true))
-			c.dispatch(c.wrap(target).(*goja.Object), c.mouseEvent("MouseEvent", "mouseover", target, m, true))
-			c.dispatch(c.wrap(target).(*goja.Object), c.mouseEvent("MouseEvent", "mouseenter", target, m, true))
+			c.dispatch(c.wrap(target).Object(), c.mouseEvent("PointerEvent", "pointerover", target, m, true))
+			c.dispatch(c.wrap(target).Object(), c.mouseEvent("MouseEvent", "mouseover", target, m, true))
+			c.dispatch(c.wrap(target).Object(), c.mouseEvent("MouseEvent", "mouseenter", target, m, true))
 		}
-		c.dispatch(c.wrap(target).(*goja.Object), c.mouseEvent("PointerEvent", "pointermove", target, m, true))
-		c.dispatch(c.wrap(target).(*goja.Object), c.mouseEvent("MouseEvent", "mousemove", target, m, true))
+		c.dispatch(c.wrap(target).Object(), c.mouseEvent("PointerEvent", "pointermove", target, m, true))
+		c.dispatch(c.wrap(target).Object(), c.mouseEvent("MouseEvent", "mousemove", target, m, true))
 	case "mousePressed":
 		c.mouseAt(target, "pressed", m)
 	case "mouseReleased":
 		c.mouseAt(target, "released", m)
 	case "mouseWheel":
-		c.dispatch(c.wrap(target).(*goja.Object), c.mouseEvent("WheelEvent", "wheel", target, m, true))
+		c.dispatch(c.wrap(target).Object(), c.mouseEvent("WheelEvent", "wheel", target, m, true))
 	}
 }
 
@@ -247,8 +247,8 @@ func (c *Context) mouseAt(target *html.Node, phase string, m MouseInit) {
 			m.Buttons = 2
 		}
 		c.pressed = target
-		ok := c.dispatch(c.wrap(target).(*goja.Object), c.mouseEvent("PointerEvent", "pointerdown", target, m, true))
-		ok = c.dispatch(c.wrap(target).(*goja.Object), c.mouseEvent("MouseEvent", "mousedown", target, m, true)) && ok
+		ok := c.dispatch(c.wrap(target).Object(), c.mouseEvent("PointerEvent", "pointerdown", target, m, true))
+		ok = c.dispatch(c.wrap(target).Object(), c.mouseEvent("MouseEvent", "mousedown", target, m, true)) && ok
 		if ok {
 			// Focus the nearest focusable ancestor, or blur.
 			focused := false
@@ -265,8 +265,8 @@ func (c *Context) mouseAt(target *html.Node, phase string, m MouseInit) {
 		}
 		return
 	}
-	c.dispatch(c.wrap(target).(*goja.Object), c.mouseEvent("PointerEvent", "pointerup", target, m, true))
-	c.dispatch(c.wrap(target).(*goja.Object), c.mouseEvent("MouseEvent", "mouseup", target, m, true))
+	c.dispatch(c.wrap(target).Object(), c.mouseEvent("PointerEvent", "pointerup", target, m, true))
+	c.dispatch(c.wrap(target).Object(), c.mouseEvent("MouseEvent", "mouseup", target, m, true))
 	pressed := c.pressed
 	c.pressed = nil
 	if pressed == nil {
@@ -284,16 +284,16 @@ func (c *Context) mouseAt(target *html.Node, phase string, m MouseInit) {
 		return
 	}
 	if m.Button == 2 {
-		c.dispatch(c.wrap(clickTarget).(*goja.Object), c.mouseEvent("PointerEvent", "contextmenu", clickTarget, m, true))
+		c.dispatch(c.wrap(clickTarget).Object(), c.mouseEvent("PointerEvent", "contextmenu", clickTarget, m, true))
 		return
 	}
 	if m.Button != 0 {
-		c.dispatch(c.wrap(clickTarget).(*goja.Object), c.mouseEvent("PointerEvent", "auxclick", clickTarget, m, true))
+		c.dispatch(c.wrap(clickTarget).Object(), c.mouseEvent("PointerEvent", "auxclick", clickTarget, m, true))
 		return
 	}
 	c.dispatchClick(clickTarget, m, true)
 	if m.ClickCount == 2 {
-		c.dispatch(c.wrap(clickTarget).(*goja.Object), c.mouseEvent("MouseEvent", "dblclick", clickTarget, m, true))
+		c.dispatch(c.wrap(clickTarget).Object(), c.mouseEvent("MouseEvent", "dblclick", clickTarget, m, true))
 	}
 }
 
@@ -307,11 +307,11 @@ type KeyInit struct {
 	Repeat    bool
 }
 
-func (c *Context) keyboardEvent(typ string, k KeyInit) *goja.Object {
+func (c *Context) keyboardEvent(typ string, k KeyInit) *js.Object {
 	ev := c.newEventObject("KeyboardEvent", typ, true, true)
 	es := c.events[ev]
 	es.composed = true
-	set := func(name string, v any) { es.fields[name] = c.vm.ToValue(v) }
+	set := func(name string, v any) { es.fields[name] = toValue(c.realm, v) }
 	set("key", k.Key)
 	set("code", k.Code)
 	set("keyCode", k.KeyCode)
@@ -348,12 +348,12 @@ func (c *Context) KeyDown(k KeyInit) {
 	if t == nil {
 		return
 	}
-	ok := c.dispatch(c.wrap(t).(*goja.Object), c.keyboardEvent("keydown", k))
+	ok := c.dispatch(c.wrap(t).Object(), c.keyboardEvent("keydown", k))
 	if !ok || c.disposed {
 		return
 	}
 	if k.Text != "" && k.Modifiers&(2|4) == 0 {
-		if !c.dispatch(c.wrap(t).(*goja.Object), c.keyboardEvent("keypress", k)) {
+		if !c.dispatch(c.wrap(t).Object(), c.keyboardEvent("keypress", k)) {
 			return
 		}
 		if k.Text == "\r" || k.Text == "\n" {
@@ -384,7 +384,7 @@ func (c *Context) KeyDown(k KeyInit) {
 // KeyUp dispatches keyup to the focused element.
 func (c *Context) KeyUp(k KeyInit) {
 	if t := c.keyTarget(); t != nil {
-		c.dispatch(c.wrap(t).(*goja.Object), c.keyboardEvent("keyup", k))
+		c.dispatch(c.wrap(t).Object(), c.keyboardEvent("keyup", k))
 	}
 }
 
@@ -586,7 +586,7 @@ func (c *Context) fragmentNavigate(u *url.URL, histIndex int) {
 		p.history = append(p.history[:p.histIdx+1], historyEntry{url: &nu, ctx: c})
 		p.histIdx = len(p.history) - 1
 	}
-	c.historyState = goja.Null()
+	c.historyState = js.Null
 	p.emit(NavigatedEvent{URL: nu.String(), LoaderID: c.loaderID, Context: c, SameDocument: true})
 	c.target = nil // the indicated part follows the new fragment
 	if id := nu.Fragment; id != "" {
@@ -595,16 +595,16 @@ func (c *Context) fragmentNavigate(u *url.URL, histIndex int) {
 		}
 	}
 	// popstate now, hashchange in a queued task (js_events.go).
-	c.fireHistoryEvents(goja.Null(), old, c.href(), old != c.href())
+	c.fireHistoryEvents(js.Null, old, c.href(), old != c.href())
 }
 
-func (c *Context) popState(u *url.URL, state goja.Value) {
+func (c *Context) popState(u *url.URL, state js.Value) {
 	c.emptyFragment = false
 	old := c.url
 	nu := *u
 	c.url = &nu
-	if state == nil {
-		state = goja.Null()
+	if state.IsUndefined() {
+		state = js.Null
 	}
 	c.historyState = state
 	c.page.emit(NavigatedEvent{URL: nu.String(), LoaderID: c.loaderID, Context: c, SameDocument: true})

@@ -8,8 +8,8 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/dop251/goja"
 	"golang.org/x/net/html"
+	"panda/js"
 )
 
 var inputTypes = map[string]bool{
@@ -536,16 +536,16 @@ func anyRequired(nodes []*html.Node) bool {
 var emailRe = mustRe(`^[a-zA-Z0-9.!#$%&'*+/=?^_` + "`" + `{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$`)
 
 func (c *Context) jsRegexMatch(pattern, s string) bool {
-	re, err := c.vm.New(c.vm.Get("RegExp"), c.vm.ToValue(pattern), c.vm.ToValue("u"))
+	re, err := construct(get(c.realm.Global(), "RegExp"), js.Str(pattern), js.Str("u"))
 	if err != nil {
 		return true
 	}
-	test, ok := goja.AssertFunction(re.Get("test"))
+	test, ok := assertFunction(get(re, "test"))
 	if !ok {
 		return true
 	}
-	r, err := test(re, c.vm.ToValue(s))
-	return err != nil || r.ToBoolean()
+	r, err := test(re.Value(), js.Str(s))
+	return err != nil || r.Truthy()
 }
 
 func (c *Context) validationMessage(n *html.Node) string {
@@ -601,30 +601,30 @@ func (c *Context) checkValidity(n *html.Node) bool {
 }
 
 // validityObject returns n's ValidityState, a live view of its validity.
-func (c *Context) validityObject(n *html.Node) goja.Value {
+func (c *Context) validityObject(n *html.Node) js.Value {
 	if c.validityObjs == nil {
-		c.validityObjs = map[*html.Node]*goja.Object{}
-		c.validityNodes = map[*goja.Object]*html.Node{}
+		c.validityObjs = map[*html.Node]*js.Object{}
+		c.validityNodes = map[*js.Object]*html.Node{}
 	}
 	if o := c.validityObjs[n]; o != nil {
-		return o
+		return o.Value()
 	}
 	o := c.classes["ValidityState"].instance()
 	c.validityObjs[n] = o
 	c.validityNodes[o] = n
-	return o
+	return o.Value()
 }
 
 func (c *Context) installValidityState() {
 	vs := c.defineClass("ValidityState", nil, nil)
 	flag := func(name string, get func(v validity) bool) {
-		vs.getter(name, func(this goja.Value) goja.Value {
-			o, _ := this.(*goja.Object)
+		vs.getter(name, func(this js.Value) (js.Value, error) {
+			o, _ := asObj(this)
 			n := c.validityNodes[o]
 			if n == nil {
-				c.throwType("Illegal invocation")
+				return js.Undefined, js.TypeError("Illegal invocation")
 			}
-			return c.vm.ToValue(get(c.validityOf(n)))
+			return js.Bool(get(c.validityOf(n))), nil
 		})
 	}
 	flag("valueMissing", func(v validity) bool { return v.valueMissing })
@@ -645,8 +645,8 @@ func (c *Context) installValidityState() {
 
 type formEntry struct {
 	name, value string
-	file        bool         // an (unselected) file input: an empty File
-	obj         *goja.Object // a Blob/File value (form-associated custom elements)
+	file        bool       // an (unselected) file input: an empty File
+	obj         *js.Object // a Blob/File value (form-associated custom elements)
 }
 
 func (c *Context) formDataSet(form, submitter *html.Node) []formEntry {
@@ -741,7 +741,7 @@ func (c *Context) requestSubmit(form, submitter *html.Node) {
 		c.setEventField(ev, "submitter", c.wrap(submitter))
 	}
 	c.submitting[form] = true
-	ok := c.dispatch(c.wrap(form).(*goja.Object), ev)
+	ok := c.dispatch(c.wrap(form).Object(), ev)
 	delete(c.submitting, form)
 	if !ok {
 		return
@@ -799,10 +799,10 @@ func (c *Context) submitForm(form, submitter *html.Node) {
 	enctype, _ := pick("formenctype", "enctype")
 	enctype = strings.ToLower(enctype)
 	entries := c.formDataSet(form, submitter)
-	fd := c.vm.NewObject()
+	fd := c.realm.NewObject()
 	_ = fd
 	ev := c.newEventObject("Event", "formdata", true, false)
-	c.dispatch(c.wrap(form).(*goja.Object), ev)
+	c.dispatch(c.wrap(form).Object(), ev)
 
 	// The browsing context the form targets (formtarget/target/<base target>).
 	navTarget := c.hyperlinkTarget(form, "target")
@@ -895,32 +895,32 @@ func (c *Context) resetForm(form *html.Node) {
 // Bindings
 
 func (c *Context) installFormElements() {
-	vm := c.vm
+	vm := c.realm
 	c.installValidityState()
 	controls := []string{"HTMLInputElement", "HTMLTextAreaElement", "HTMLSelectElement", "HTMLButtonElement",
 		"HTMLFieldSetElement", "HTMLOutputElement", "HTMLObjectElement"}
 	for _, name := range controls {
 		cl := c.classes[name]
-		cl.getter("form", func(this goja.Value) goja.Value { return c.wrap(c.formOwner(c.thisElement(this))) })
-		cl.getter("validity", func(this goja.Value) goja.Value { return c.validityObject(c.thisElement(this)) })
-		cl.getter("willValidate", func(this goja.Value) goja.Value { return vm.ToValue(c.willValidate(c.thisElement(this))) })
-		cl.getter("validationMessage", func(this goja.Value) goja.Value {
-			return vm.ToValue(c.validationMessage(c.thisElement(this)))
+		cl.getter("form", func(this js.Value) (js.Value, error) { return c.wrap(c.formOwner(c.thisElement(this))), nil })
+		cl.getter("validity", func(this js.Value) (js.Value, error) { return c.validityObject(c.thisElement(this)), nil })
+		cl.getter("willValidate", func(this js.Value) (js.Value, error) { return js.Bool(c.willValidate(c.thisElement(this))), nil })
+		cl.getter("validationMessage", func(this js.Value) (js.Value, error) {
+			return js.Str(c.validationMessage(c.thisElement(this))), nil
 		})
-		cl.method("checkValidity", func(call goja.FunctionCall) goja.Value {
-			return vm.ToValue(c.checkValidity(c.thisElement(call.This)))
+		cl.method("checkValidity", func(call *js.Call) (js.Value, error) {
+			return js.Bool(c.checkValidity(c.thisElement(call.This()))), nil
 		})
-		cl.method("reportValidity", func(call goja.FunctionCall) goja.Value {
-			return vm.ToValue(c.checkValidity(c.thisElement(call.This)))
+		cl.method("reportValidity", func(call *js.Call) (js.Value, error) {
+			return js.Bool(c.checkValidity(c.thisElement(call.This()))), nil
 		})
-		cl.method("setCustomValidity", func(call goja.FunctionCall) goja.Value {
-			c.customValidity[c.thisElement(call.This)] = argString(call, 0)
-			return goja.Undefined()
+		cl.method("setCustomValidity", func(call *js.Call) (js.Value, error) {
+			c.customValidity[c.thisElement(call.This())] = call.String(0)
+			return js.Undefined, nil
 		})
 		if name != "HTMLFieldSetElement" && name != "HTMLObjectElement" && name != "HTMLOutputElement" {
-			cl.getter("labels", func(this goja.Value) goja.Value {
+			cl.getter("labels", func(this js.Value) (js.Value, error) {
 				n := c.thisElement(this)
-				return c.staticNodeList(c.labelsFor(n))
+				return c.staticNodeList(c.labelsFor(n)), nil
 			})
 		}
 		c.reflectString(cl, "name", "name")
@@ -939,33 +939,41 @@ func (c *Context) installFormElements() {
 
 	// <input>
 	input := c.classes["HTMLInputElement"]
-	input.accessor("type", func(this goja.Value) goja.Value { return vm.ToValue(inputType(c.thisElement(this))) },
-		func(this goja.Value, v goja.Value) { c.setAttribute(c.thisElement(this), "type", v.String()) })
-	input.accessor("value", func(this goja.Value) goja.Value {
+	input.accessor("type", func(this js.Value) (js.Value, error) { return js.Str(inputType(c.thisElement(this))), nil },
+		func(this js.Value, v js.Value) error {
+			c.setAttribute(c.thisElement(this), "type", toStr(v))
+			return nil
+		})
+	input.accessor("value", func(this js.Value) (js.Value, error) {
 		n := c.thisElement(this)
 		if inputType(n) == "file" {
-			return vm.ToValue("")
+			return js.Str(""), nil
 		}
-		return vm.ToValue(c.controlValue(n))
-	}, func(this goja.Value, v goja.Value) {
+		return js.Str(c.controlValue(n)), nil
+	}, func(this js.Value, v js.Value) error {
 		s := ""
-		if !goja.IsNull(v) {
-			s = v.String()
+		if !v.IsNull() {
+			s = toStr(v)
 		}
 		c.setControlValue(c.thisElement(this), s)
+		return nil
 	})
 	c.reflectString(input, "defaultValue", "value")
-	input.accessor("checked", func(this goja.Value) goja.Value { return vm.ToValue(c.isChecked(c.thisElement(this))) },
-		func(this goja.Value, v goja.Value) { c.setChecked(c.thisElement(this), v.ToBoolean()) })
+	input.accessor("checked", func(this js.Value) (js.Value, error) { return js.Bool(c.isChecked(c.thisElement(this))), nil },
+		func(this js.Value, v js.Value) error {
+			c.setChecked(c.thisElement(this), v.Truthy())
+			return nil
+		})
 	c.reflectBool(input, "defaultChecked", "checked")
-	input.accessor("indeterminate", func(this goja.Value) goja.Value { return vm.ToValue(c.indeterminate[c.thisElement(this)]) },
-		func(this goja.Value, v goja.Value) {
-			if n := c.thisElement(this); v.ToBoolean() {
+	input.accessor("indeterminate", func(this js.Value) (js.Value, error) { return js.Bool(c.indeterminate[c.thisElement(this)]), nil },
+		func(this js.Value, v js.Value) error {
+			if n := c.thisElement(this); v.Truthy() {
 				c.indeterminate[n] = true
 			} else {
 				delete(c.indeterminate, n)
 			}
 			c.mutationVersion++
+			return nil
 		})
 	for _, a := range []string{"placeholder", "min", "max", "step", "pattern", "accept", "alt", "autocomplete", "dirName", "inputMode"} {
 		c.reflectString(input, a, strings.ToLower(a))
@@ -979,64 +987,73 @@ func (c *Context) installFormElements() {
 	c.reflectULong(input, "size", "size", 20, true)
 	c.reflectULong(input, "width", "width", 0, false)
 	c.reflectULong(input, "height", "height", 0, false)
-	input.getter("list", func(this goja.Value) goja.Value {
+	input.getter("list", func(this js.Value) (js.Value, error) {
 		n := c.thisElement(this)
 		id := attr(n, "list")
 		if id == "" {
-			return goja.Null()
+			return js.Null, nil
 		}
-		return c.wrap(findFirst(rootOf(n), func(x *html.Node) bool { return isTag(x, "datalist") && attr(x, "id") == id }))
+		return c.wrap(findFirst(rootOf(n), func(x *html.Node) bool { return isTag(x, "datalist") && attr(x, "id") == id })), nil
 	})
-	input.accessor("files", func(this goja.Value) goja.Value {
+	input.accessor("files", func(this js.Value) (js.Value, error) {
 		n := c.thisElement(this)
 		if inputType(n) != "file" {
-			return goja.Null()
+			return js.Null, nil
 		}
 		hs := c.hstate()
 		if l, ok := hs.files[n]; ok {
-			return l
+			return l, nil
 		}
-		var l goja.Value = goja.Null()
-		if mk, ok := goja.AssertFunction(c.native.Get("makeFileList")); ok {
-			if v, err := mk(goja.Undefined(), vm.NewArray()); err == nil {
+		var l js.Value = js.Null
+		if mk, ok := assertFunction(get(c.native, "makeFileList")); ok {
+			if v, err := mk(js.Undefined, vm.NewArray().Value()); err == nil {
 				l = v
 			}
 		}
 		hs.files[n] = l
-		return l
-	}, func(this goja.Value, v goja.Value) {
+		return l, nil
+	}, func(this js.Value, v js.Value) error {
 		n := c.thisElement(this)
-		if inputType(n) != "file" || goja.IsNull(v) || goja.IsUndefined(v) {
-			return
+		if inputType(n) != "file" || v.IsNull() || v.IsUndefined() {
+			return nil
 		}
-		if o, ok := v.(*goja.Object); ok {
-			if fl, ok := vm.Get("FileList").(*goja.Object); ok && o.Prototype() != nil {
-				if p, ok := fl.Get("prototype").(*goja.Object); ok && p == o.Prototype() {
-					c.hstate().files[n] = o
+		if o, ok := asObj(v); ok {
+			if fl, ok := asObj(get(vm.Global(), "FileList")); ok && protoOf(o) != nil {
+				if p, ok := asObj(get(fl, "prototype")); ok && p == protoOf(o) {
+					c.hstate().files[n] = o.Value()
 				}
 			}
 		}
+		return nil
 	})
 	c.installInputValueAs(input)
 	c.installSelectionAPI(input)
-	input.method("stepUp", func(call goja.FunctionCall) goja.Value {
-		c.stepInput(c.thisElement(call.This), 1, call.Argument(0))
-		return goja.Undefined()
+	input.method("stepUp", func(call *js.Call) (js.Value, error) {
+		c.stepInput(c.thisElement(call.This()), 1, call.Arg(0))
+		return js.Undefined, nil
 	})
-	input.method("stepDown", func(call goja.FunctionCall) goja.Value {
-		c.stepInput(c.thisElement(call.This), -1, call.Argument(0))
-		return goja.Undefined()
+	input.method("stepDown", func(call *js.Call) (js.Value, error) {
+		c.stepInput(c.thisElement(call.This()), -1, call.Arg(0))
+		return js.Undefined, nil
 	})
-	input.method("showPicker", func(call goja.FunctionCall) goja.Value { return goja.Undefined() })
+	input.method("showPicker", func(call *js.Call) (js.Value, error) { return js.Undefined, nil })
 
 	// <textarea>
 	ta := c.classes["HTMLTextAreaElement"]
-	ta.accessor("value", func(this goja.Value) goja.Value { return vm.ToValue(c.controlValue(c.thisElement(this))) },
-		func(this goja.Value, v goja.Value) { c.setControlValue(c.thisElement(this), htmlString(v)) })
-	ta.accessor("defaultValue", func(this goja.Value) goja.Value { return vm.ToValue(childTextContent(c.thisElement(this))) },
-		func(this goja.Value, v goja.Value) { c.setTextContent(c.thisElement(this), v.String()) })
-	ta.getter("textLength", func(this goja.Value) goja.Value { return vm.ToValue(utf16Len(c.controlValue(c.thisElement(this)))) })
-	ta.getter("type", func(this goja.Value) goja.Value { return vm.ToValue("textarea") })
+	ta.accessor("value", func(this js.Value) (js.Value, error) { return js.Str(c.controlValue(c.thisElement(this))), nil },
+		func(this js.Value, v js.Value) error {
+			c.setControlValue(c.thisElement(this), htmlString(v))
+			return nil
+		})
+	ta.accessor("defaultValue", func(this js.Value) (js.Value, error) { return js.Str(childTextContent(c.thisElement(this))), nil },
+		func(this js.Value, v js.Value) error {
+			c.setTextContent(c.thisElement(this), toStr(v))
+			return nil
+		})
+	ta.getter("textLength", func(this js.Value) (js.Value, error) {
+		return js.Int(int64(utf16Len(c.controlValue(c.thisElement(this))))), nil
+	})
+	ta.getter("type", func(this js.Value) (js.Value, error) { return js.Str("textarea"), nil })
 	for _, a := range []string{"placeholder", "wrap", "autocomplete", "dirName"} {
 		c.reflectString(ta, a, strings.ToLower(a))
 	}
@@ -1050,36 +1067,40 @@ func (c *Context) installFormElements() {
 
 	// <select>
 	sel := c.classes["HTMLSelectElement"]
-	sel.accessor("value", func(this goja.Value) goja.Value { return vm.ToValue(c.controlValue(c.thisElement(this))) },
-		func(this goja.Value, v goja.Value) { c.setControlValue(c.thisElement(this), htmlString(v)) })
-	sel.accessor("selectedIndex", func(this goja.Value) goja.Value { return vm.ToValue(c.selectedIndex(c.thisElement(this))) },
-		func(this goja.Value, v goja.Value) {
-			c.setSelectedIndex(c.thisElement(this), int(toInt32(v)))
+	sel.accessor("value", func(this js.Value) (js.Value, error) { return js.Str(c.controlValue(c.thisElement(this))), nil },
+		func(this js.Value, v js.Value) error {
+			c.setControlValue(c.thisElement(this), htmlString(v))
+			return nil
 		})
-	sel.getter("type", func(this goja.Value) goja.Value {
+	sel.accessor("selectedIndex", func(this js.Value) (js.Value, error) { return js.Int(int64(c.selectedIndex(c.thisElement(this)))), nil },
+		func(this js.Value, v js.Value) error {
+			c.setSelectedIndex(c.thisElement(this), int(toInt32(v)))
+			return nil
+		})
+	sel.getter("type", func(this js.Value) (js.Value, error) {
 		if hasAttr(c.thisElement(this), "multiple") {
-			return vm.ToValue("select-multiple")
+			return js.Str("select-multiple"), nil
 		}
-		return vm.ToValue("select-one")
+		return js.Str("select-one"), nil
 	})
-	optionsOf := func(this goja.Value) goja.Value {
+	optionsOf := func(this js.Value) (js.Value, error) {
 		n := c.thisElement(this)
-		o := this.(*goja.Object)
-		if v := c.selectOptionLists[o]; v != nil {
-			return v
+		o := this.Object()
+		if v := c.selectOptionLists[o]; !v.IsUndefined() {
+			return v, nil
 		}
 		v := c.newOptionsCollection(n)
 		c.selectOptionLists[o] = v
-		c.optionListOwner[v.(*goja.Object)] = n
-		return v
+		c.optionListOwner[v.Object()] = n
+		return v, nil
 	}
 	sel.getter("options", optionsOf)
-	sel.getter("selectedOptions", func(this goja.Value) goja.Value {
+	sel.getter("selectedOptions", func(this js.Value) (js.Value, error) {
 		n := c.thisElement(this)
-		o := this.(*goja.Object)
+		o := this.Object()
 		hs := c.hstate()
-		if v := hs.selectedOpts[o]; v != nil {
-			return v
+		if v := hs.selectedOpts[o]; !v.IsUndefined() {
+			return v, nil
 		}
 		v := c.liveCollection(func() []*html.Node {
 			var out []*html.Node
@@ -1091,110 +1112,131 @@ func (c *Context) installFormElements() {
 			return out
 		})
 		hs.selectedOpts[o] = v
-		return v
+		return v, nil
 	})
-	sel.accessor("length", func(this goja.Value) goja.Value { return vm.ToValue(len(c.selectOptions(c.thisElement(this)))) },
-		func(this goja.Value, v goja.Value) { c.setOptionsLength(c.thisElement(this), v) })
+	sel.accessor("length", func(this js.Value) (js.Value, error) {
+		return js.Int(int64(len(c.selectOptions(c.thisElement(this))))), nil
+	},
+		func(this js.Value, v js.Value) error {
+			c.setOptionsLength(c.thisElement(this), v)
+			return nil
+		})
 	c.reflectBool(sel, "multiple", "multiple")
 	c.reflectBool(sel, "required", "required")
 	c.reflectULong(sel, "size", "size", 0, false)
 	c.reflectString(sel, "autocomplete", "autocomplete")
-	sel.method("item", func(call goja.FunctionCall) goja.Value {
-		opts := c.selectOptions(c.thisElement(call.This))
-		i := int64(toUint32(call.Argument(0)))
+	sel.method("item", func(call *js.Call) (js.Value, error) {
+		opts := c.selectOptions(c.thisElement(call.This()))
+		i := int64(toUint32(call.Arg(0)))
 		if i >= int64(len(opts)) {
-			return goja.Null()
+			return js.Null, nil
 		}
-		return c.wrap(opts[i])
+		return c.wrap(opts[i]), nil
 	})
-	sel.method("namedItem", func(call goja.FunctionCall) goja.Value {
-		name := argString(call, 0)
-		for _, o := range c.selectOptions(c.thisElement(call.This)) {
+	sel.method("namedItem", func(call *js.Call) (js.Value, error) {
+		name := call.String(0)
+		for _, o := range c.selectOptions(c.thisElement(call.This())) {
 			if attr(o, "id") == name || attr(o, "name") == name {
-				return c.wrap(o)
+				return c.wrap(o), nil
 			}
 		}
-		return goja.Null()
+		return js.Null, nil
 	})
-	sel.method("add", func(call goja.FunctionCall) goja.Value {
-		c.addOption(c.thisElement(call.This), call)
-		return goja.Undefined()
+	sel.method("add", func(call *js.Call) (js.Value, error) {
+		c.addOption(c.thisElement(call.This()), call)
+		return js.Undefined, nil
 	})
-	sel.method("remove", func(call goja.FunctionCall) goja.Value {
-		n := c.thisElement(call.This)
-		if len(call.Arguments) == 0 {
+	sel.method("remove", func(call *js.Call) (js.Value, error) {
+		n := c.thisElement(call.This())
+		if call.Len() == 0 {
 			c.removeNode(n)
-			return goja.Undefined()
+			return js.Undefined, nil
 		}
-		c.removeOptionAt(n, call.Argument(0))
-		return goja.Undefined()
+		c.removeOptionAt(n, call.Arg(0))
+		return js.Undefined, nil
 	})
-	sel.method("showPicker", func(call goja.FunctionCall) goja.Value { return goja.Undefined() })
+	sel.method("showPicker", func(call *js.Call) (js.Value, error) { return js.Undefined, nil })
 	oc := c.classes["HTMLOptionsCollection"]
-	ownerOf := func(this goja.Value) *html.Node {
-		o, _ := this.(*goja.Object)
+	ownerOf := func(this js.Value) *html.Node {
+		o, _ := asObj(this)
 		if n := c.optionListOwner[o]; n != nil {
 			return n
 		}
 		c.throwType("Illegal invocation")
 		return nil
 	}
-	oc.method("add", func(call goja.FunctionCall) goja.Value {
-		c.addOption(ownerOf(call.This), call)
-		return goja.Undefined()
+	oc.method("add", func(call *js.Call) (js.Value, error) {
+		c.addOption(ownerOf(call.This()), call)
+		return js.Undefined, nil
 	})
-	oc.method("remove", func(call goja.FunctionCall) goja.Value {
-		c.removeOptionAt(ownerOf(call.This), call.Argument(0))
-		return goja.Undefined()
+	oc.method("remove", func(call *js.Call) (js.Value, error) {
+		c.removeOptionAt(ownerOf(call.This()), call.Arg(0))
+		return js.Undefined, nil
 	})
-	oc.accessor("length", func(this goja.Value) goja.Value { return vm.ToValue(len(c.selectOptions(ownerOf(this)))) },
-		func(this goja.Value, v goja.Value) { c.setOptionsLength(ownerOf(this), v) })
-	oc.accessor("selectedIndex", func(this goja.Value) goja.Value { return vm.ToValue(c.selectedIndex(ownerOf(this))) },
-		func(this goja.Value, v goja.Value) {
+	oc.accessor("length", func(this js.Value) (js.Value, error) { return js.Int(int64(len(c.selectOptions(ownerOf(this))))), nil },
+		func(this js.Value, v js.Value) error {
+			c.setOptionsLength(ownerOf(this), v)
+			return nil
+		})
+	oc.accessor("selectedIndex", func(this js.Value) (js.Value, error) { return js.Int(int64(c.selectedIndex(ownerOf(this)))), nil },
+		func(this js.Value, v js.Value) error {
 			c.setSelectedIndex(ownerOf(this), int(toInt32(v)))
+			return nil
 		})
 
 	// <option>
 	opt := c.classes["HTMLOptionElement"]
-	opt.accessor("value", func(this goja.Value) goja.Value { return vm.ToValue(c.optionValue(c.thisElement(this))) },
-		func(this goja.Value, v goja.Value) { c.setAttribute(c.thisElement(this), "value", v.String()) })
-	opt.accessor("text", func(this goja.Value) goja.Value { return vm.ToValue(c.optionText(c.thisElement(this))) },
-		func(this goja.Value, v goja.Value) { c.setTextContent(c.thisElement(this), v.String()) })
-	opt.accessor("label", func(this goja.Value) goja.Value {
+	opt.accessor("value", func(this js.Value) (js.Value, error) { return js.Str(c.optionValue(c.thisElement(this))), nil },
+		func(this js.Value, v js.Value) error {
+			c.setAttribute(c.thisElement(this), "value", toStr(v))
+			return nil
+		})
+	opt.accessor("text", func(this js.Value) (js.Value, error) { return js.Str(c.optionText(c.thisElement(this))), nil },
+		func(this js.Value, v js.Value) error {
+			c.setTextContent(c.thisElement(this), toStr(v))
+			return nil
+		})
+	opt.accessor("label", func(this js.Value) (js.Value, error) {
 		n := c.thisElement(this)
 		if v, ok := getAttr(n, "label"); ok {
-			return vm.ToValue(v)
+			return js.Str(v), nil
 		}
-		return vm.ToValue(c.optionText(n))
-	}, func(this goja.Value, v goja.Value) { c.setAttribute(c.thisElement(this), "label", v.String()) })
-	opt.accessor("selected", func(this goja.Value) goja.Value { return vm.ToValue(c.optionSelected(c.thisElement(this))) },
-		func(this goja.Value, v goja.Value) { c.setOptionSelected(c.thisElement(this), v.ToBoolean()) })
+		return js.Str(c.optionText(n)), nil
+	}, func(this js.Value, v js.Value) error {
+		c.setAttribute(c.thisElement(this), "label", toStr(v))
+		return nil
+	})
+	opt.accessor("selected", func(this js.Value) (js.Value, error) { return js.Bool(c.optionSelected(c.thisElement(this))), nil },
+		func(this js.Value, v js.Value) error {
+			c.setOptionSelected(c.thisElement(this), v.Truthy())
+			return nil
+		})
 	c.reflectBool(opt, "defaultSelected", "selected")
 	c.reflectBool(opt, "disabled", "disabled")
-	opt.getter("index", func(this goja.Value) goja.Value {
+	opt.getter("index", func(this js.Value) (js.Value, error) {
 		n := c.thisElement(this)
 		if s := c.selectOf(n); s != nil {
 			for i, o := range c.selectOptions(s) {
 				if o == n {
-					return vm.ToValue(i)
+					return js.Int(int64(i)), nil
 				}
 			}
 		}
-		return vm.ToValue(0)
+		return js.Int(0), nil
 	})
-	opt.getter("form", func(this goja.Value) goja.Value {
+	opt.getter("form", func(this js.Value) (js.Value, error) {
 		if s := c.selectOf(c.thisElement(this)); s != nil {
-			return c.wrap(c.formOwner(s))
+			return c.wrap(c.formOwner(s)), nil
 		}
-		return goja.Null()
+		return js.Null, nil
 	})
 	og := c.classes["HTMLOptGroupElement"]
 	c.reflectBool(og, "disabled", "disabled")
 	c.reflectString(og, "label", "label")
 	dl := c.classes["HTMLDataListElement"]
-	dl.getter("options", func(this goja.Value) goja.Value {
+	dl.getter("options", func(this js.Value) (js.Value, error) {
 		n := c.thisElement(this)
-		return c.liveCollection(func() []*html.Node { return findAll(n, func(x *html.Node) bool { return isTag(x, "option") }) })
+		return c.liveCollection(func() []*html.Node { return findAll(n, func(x *html.Node) bool { return isTag(x, "option") }) }), nil
 	})
 
 	// <button>
@@ -1205,13 +1247,16 @@ func (c *Context) installFormElements() {
 
 	// <form>
 	form := c.classes["HTMLFormElement"]
-	form.accessor("action", func(this goja.Value) goja.Value {
+	form.accessor("action", func(this js.Value) (js.Value, error) {
 		n := c.thisElement(this)
 		if v, ok := getAttr(n, "action"); ok && v != "" {
-			return vm.ToValue(c.resolveAttrURL(n, "action"))
+			return js.Str(c.resolveAttrURL(n, "action")), nil
 		}
-		return vm.ToValue(c.url.String())
-	}, func(this goja.Value, v goja.Value) { c.setAttribute(c.thisElement(this), "action", v.String()) })
+		return js.Str(c.url.String()), nil
+	}, func(this js.Value, v js.Value) error {
+		c.setAttribute(c.thisElement(this), "action", toStr(v))
+		return nil
+	})
 	c.reflectEnum(form, "method", "method", []string{"get", "post", "dialog"}, "get", "get")
 	c.reflectEnum(form, "enctype", "enctype", []string{"application/x-www-form-urlencoded", "multipart/form-data", "text/plain"},
 		"application/x-www-form-urlencoded", "application/x-www-form-urlencoded")
@@ -1223,70 +1268,72 @@ func (c *Context) installFormElements() {
 	c.reflectString(form, "acceptCharset", "accept-charset")
 	c.reflectString(form, "autocomplete", "autocomplete")
 	c.reflectBool(form, "noValidate", "novalidate")
-	form.getter("relList", func(this goja.Value) goja.Value { return c.tokenList(c.thisElement(this), "rel") })
-	form.getter("elements", func(this goja.Value) goja.Value {
+	form.getter("relList", func(this js.Value) (js.Value, error) { return c.tokenList(c.thisElement(this), "rel"), nil })
+	form.getter("elements", func(this js.Value) (js.Value, error) {
 		n := c.thisElement(this)
-		o := this.(*goja.Object)
-		if v := c.formElementLists[o]; v != nil {
-			return v
+		o := this.Object()
+		if v := c.formElementLists[o]; !v.IsUndefined() {
+			return v, nil
 		}
 		v := c.newFormControls(n, func() []*html.Node { return c.listedElements(n) })
 		c.formElementLists[o] = v
-		return v
+		return v, nil
 	})
-	form.getter("length", func(this goja.Value) goja.Value { return vm.ToValue(len(c.listedElements(c.thisElement(this)))) })
-	form.method("submit", func(call goja.FunctionCall) goja.Value {
-		c.submitForm(c.thisElement(call.This), nil)
-		return goja.Undefined()
+	form.getter("length", func(this js.Value) (js.Value, error) {
+		return js.Int(int64(len(c.listedElements(c.thisElement(this))))), nil
 	})
-	form.method("requestSubmit", func(call goja.FunctionCall) goja.Value {
-		f := c.thisElement(call.This)
+	form.method("submit", func(call *js.Call) (js.Value, error) {
+		c.submitForm(c.thisElement(call.This()), nil)
+		return js.Undefined, nil
+	})
+	form.method("requestSubmit", func(call *js.Call) (js.Value, error) {
+		f := c.thisElement(call.This())
 		var submitter *html.Node
-		if !isNullish(call.Argument(0)) {
-			submitter = c.nodeArg(call.Argument(0))
+		if !isNullish(call.Arg(0)) {
+			submitter = c.nodeArg(call.Arg(0))
 			if submitter == nil || !c.isSubmitButton(submitter) {
-				c.throwType("Failed to execute 'requestSubmit' on 'HTMLFormElement': The specified element is not a submit button.")
+				return js.Undefined, js.TypeError("Failed to execute 'requestSubmit' on 'HTMLFormElement': The specified element is not a submit button.")
 			}
 			if c.formOwner(submitter) != f {
-				c.throwDOM("NotFoundError", "The specified element is not owned by this form element.")
+				return js.Undefined, js.DOMException("NotFoundError", "The specified element is not owned by this form element.")
 			}
 		}
 		c.requestSubmit(f, submitter)
-		return goja.Undefined()
+		return js.Undefined, nil
 	})
-	form.method("reset", func(call goja.FunctionCall) goja.Value {
-		c.resetForm(c.thisElement(call.This))
-		return goja.Undefined()
+	form.method("reset", func(call *js.Call) (js.Value, error) {
+		c.resetForm(c.thisElement(call.This()))
+		return js.Undefined, nil
 	})
-	form.method("checkValidity", func(call goja.FunctionCall) goja.Value {
+	form.method("checkValidity", func(call *js.Call) (js.Value, error) {
 		ok := true
-		for _, n := range c.listedElements(c.thisElement(call.This)) {
+		for _, n := range c.listedElements(c.thisElement(call.This())) {
 			if !c.checkValidity(n) {
 				ok = false
 			}
 		}
-		return vm.ToValue(ok)
+		return js.Bool(ok), nil
 	})
-	_ = form.proto.Set("reportValidity", form.proto.Get("checkValidity"))
+	_ = form.proto.Set("reportValidity", get(form.proto, "checkValidity"))
 
 	// <label>
 	label := c.classes["HTMLLabelElement"]
 	c.reflectString(label, "htmlFor", "for")
-	label.getter("control", func(this goja.Value) goja.Value { return c.wrap(c.labelControl(c.thisElement(this))) })
-	label.getter("form", func(this goja.Value) goja.Value {
+	label.getter("control", func(this js.Value) (js.Value, error) { return c.wrap(c.labelControl(c.thisElement(this))), nil })
+	label.getter("form", func(this js.Value) (js.Value, error) {
 		if ctl := c.labelControl(c.thisElement(this)); ctl != nil {
-			return c.wrap(c.formOwner(ctl))
+			return c.wrap(c.formOwner(ctl)), nil
 		}
-		return goja.Null()
+		return js.Null, nil
 	})
 	fs := c.classes["HTMLFieldSetElement"]
-	fs.getter("type", func(this goja.Value) goja.Value { return vm.ToValue("fieldset") })
-	fs.getter("elements", func(this goja.Value) goja.Value {
+	fs.getter("type", func(this js.Value) (js.Value, error) { return js.Str("fieldset"), nil })
+	fs.getter("elements", func(this js.Value) (js.Value, error) {
 		n := c.thisElement(this)
-		o := this.(*goja.Object)
+		o := this.Object()
 		hs := c.hstate()
-		if v := hs.fieldsetLists[o]; v != nil {
-			return v
+		if v := hs.fieldsetLists[o]; !v.IsUndefined() {
+			return v, nil
 		}
 		v := c.liveCollection(func() []*html.Node {
 			return findAll(n, func(x *html.Node) bool {
@@ -1294,20 +1341,23 @@ func (c *Context) installFormElements() {
 			})
 		})
 		hs.fieldsetLists[o] = v
-		return v
+		return v, nil
 	})
-	c.classes["HTMLLegendElement"].getter("form", func(this goja.Value) goja.Value {
+	c.classes["HTMLLegendElement"].getter("form", func(this js.Value) (js.Value, error) {
 		n := c.thisElement(this)
 		if p := n.Parent; p != nil && isTag(p, "fieldset") {
-			return c.wrap(c.formOwner(p))
+			return c.wrap(c.formOwner(p)), nil
 		}
-		return goja.Null()
+		return js.Null, nil
 	})
 	out := c.classes["HTMLOutputElement"]
-	out.accessor("value", func(this goja.Value) goja.Value { return vm.ToValue(textContent(c.thisElement(this))) },
-		func(this goja.Value, v goja.Value) { c.setTextContent(c.thisElement(this), v.String()) })
-	out.getter("type", func(this goja.Value) goja.Value { return vm.ToValue("output") })
-	out.getter("htmlFor", func(this goja.Value) goja.Value { return c.tokenList(c.thisElement(this), "for") })
+	out.accessor("value", func(this js.Value) (js.Value, error) { return js.Str(textContent(c.thisElement(this))), nil },
+		func(this js.Value, v js.Value) error {
+			c.setTextContent(c.thisElement(this), toStr(v))
+			return nil
+		})
+	out.getter("type", func(this js.Value) (js.Value, error) { return js.Str("output"), nil })
+	out.getter("htmlFor", func(this js.Value) (js.Value, error) { return c.tokenList(c.thisElement(this), "for"), nil })
 }
 
 func (c *Context) isSubmitButton(n *html.Node) bool {

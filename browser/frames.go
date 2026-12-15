@@ -10,8 +10,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/dop251/goja"
 	"golang.org/x/net/html"
+	"panda/js"
 )
 
 // Nested browsing contexts.
@@ -218,7 +218,7 @@ func (f *frame) newDocument(u *url.URL, body []byte, mimeType string, creator *C
 		old.dispose()
 	}
 	nc.install()
-	if old != nil && old.fr != nil && old.fr.initialBlank && old.vm != nil {
+	if old != nil && old.fr != nil && old.fr.initialBlank && old.realm != nil {
 		nc.adoptWindowListeners(old)
 	}
 	return nc
@@ -450,7 +450,7 @@ func (c *Context) frameFragmentNavigate(u *url.URL) {
 	c.nextEmptyFragment = false
 	nu := *u
 	c.url = &nu
-	c.historyState = goja.Null()
+	c.historyState = js.Null
 	c.target = nil
 	if id := nu.Fragment; id != "" {
 		if t := findFirst(c.doc, func(n *html.Node) bool { return attr(n, "id") == id || (isTag(n, "a") && attr(n, "name") == id) }); t != nil {
@@ -458,12 +458,12 @@ func (c *Context) frameFragmentNavigate(u *url.URL) {
 		}
 	}
 	newURL := c.href()
-	c.addTimer(c.vm.ToValue(func(goja.FunctionCall) goja.Value {
+	c.addTimer(newFn(c.realm, "", func(*js.Call) (js.Value, error) {
 		ev := c.newEventObject("HashChangeEvent", "hashchange", false, false)
 		c.setEventField(ev, "oldURL", old)
 		c.setEventField(ev, "newURL", newURL)
 		c.dispatch(c.window, ev)
-		return goja.Undefined()
+		return js.Undefined, nil
 	}), 0, false, nil)
 }
 
@@ -582,7 +582,7 @@ func (c *Context) frameOf(n *html.Node) *frame {
 // framesConnected creates browsing contexts for the frame elements of a
 // subtree that became connected.
 func (c *Context) framesConnected(n *html.Node) {
-	if c.disposed || c.vm == nil || c.bctx() == nil {
+	if c.disposed || c.realm == nil || c.bctx() == nil {
 		return
 	}
 	var els []*html.Node
@@ -719,22 +719,22 @@ func (c *Context) discardChildFrames() {
 
 // windowFor returns how browsing context f's window is seen from c: c's own
 // global object, or a WindowProxy.
-func (c *Context) windowFor(f *frame) goja.Value {
+func (c *Context) windowFor(f *frame) js.Value {
 	if f == nil || f.ctx == nil {
-		return goja.Null()
+		return js.Null
 	}
 	if f.ctx == c {
-		return c.window
+		return c.window.Value()
 	}
 	r := c.fx()
 	if p := r.winProxies[f]; p != nil {
-		return p
+		return p.Value()
 	}
-	p := c.vm.NewDynamicObject(&windowProxy{c: c, f: f})
+	p := c.realm.NewDynamicObject(&windowProxy{c: c, f: f})
 	_ = p.SetPrototype(nil)
 	r.winProxies[f] = p
 	r.winFrames[p] = f
-	return p
+	return p.Value()
 }
 
 var crossOriginWindowProps = map[string]bool{"window": true, "self": true, "location": true, "close": true,
@@ -749,51 +749,51 @@ type windowProxy struct {
 
 func (w *windowProxy) target() *Context {
 	s := w.f.ctx
-	if s == nil || s.vm == nil || s.window == nil {
+	if s == nil || s.realm == nil || s.window == nil {
 		return nil
 	}
 	return s
 }
 
-func (w *windowProxy) crossOriginNamed(s *Context, key string) goja.Value {
+func (w *windowProxy) crossOriginNamed(s *Context, key string) js.Value {
 	if s.namedFrame == nil {
-		return nil
+		return js.Undefined
 	}
 	return s.namedFrame(key)
 }
 
-func (w *windowProxy) Get(key string) goja.Value {
+func (w *windowProxy) Get(key string) js.Value {
 	s := w.target()
 	if s == nil {
-		return nil
+		return js.Undefined
 	}
 	if s == w.c {
-		return s.window.Get(key)
+		return get(s.window, key)
 	}
 	if !sameOrigin(w.c, s) && key == "location" {
 		return w.c.crossOriginLocation(w.f)
 	}
 	if !sameOrigin(w.c, s) && !crossOriginWindowProps[key] {
-		if v := w.crossOriginNamed(s, key); v != nil {
+		if v := w.crossOriginNamed(s, key); !v.IsUndefined() {
 			return w.c.importValue(s, v)
 		}
 		if key == "then" {
-			return nil
+			return js.Undefined
 		}
 		w.c.throwDOM("SecurityError", fmt.Sprintf("Failed to read a named property '%s' from 'Window': Blocked a frame with origin \"%s\" from accessing a cross-origin frame.", key, w.c.origin()))
 	}
-	var v goja.Value
+	var v js.Value
 	w.c.callIn(s, func() {
 		defer w.c.pushRealm(w.c)()
-		v = s.window.Get(key)
+		v = get(s.window, key)
 	})
-	if v == nil {
-		return nil
+	if v.IsUndefined() {
+		return js.Undefined
 	}
 	return w.c.importValue(s, v)
 }
 
-func (w *windowProxy) Set(key string, val goja.Value) bool {
+func (w *windowProxy) Set(key string, val js.Value) bool {
 	s := w.target()
 	if s == nil {
 		return false
@@ -805,7 +805,7 @@ func (w *windowProxy) Set(key string, val goja.Value) bool {
 	w.c.callIn(s, func() {
 		defer w.c.pushRealm(w.c)()
 		if err := s.window.Set(key, v); err != nil {
-			panic(err)
+			throwErr(err)
 		}
 	})
 	return true
@@ -817,7 +817,7 @@ func (w *windowProxy) Has(key string) bool {
 		return false
 	}
 	if !sameOrigin(w.c, s) {
-		if crossOriginWindowProps[key] || w.crossOriginNamed(s, key) != nil {
+		if crossOriginWindowProps[key] || !w.crossOriginNamed(s, key).IsUndefined() {
 			return true
 		}
 		if key == "then" {
@@ -855,7 +855,7 @@ func (w *windowProxy) Keys() []string {
 		return keys
 	}
 	var keys []string
-	w.c.callIn(s, func() { keys = s.window.Keys() })
+	w.c.callIn(s, func() { keys = keysOf(s.window) })
 	return keys
 }
 
@@ -863,122 +863,116 @@ func (w *windowProxy) Keys() []string {
 // tree, the HTMLIFrameElement/HTMLFrameElement content accessors and window
 // named access to child frames. It runs at the end of installWindow.
 func (c *Context) installFrameWindow() {
-	vm := c.vm
+	vm := c.realm
 	w := c.window
-	get := func(name string, fn func() goja.Value) {
-		_ = w.DefineAccessorProperty(name, vm.ToValue(func(goja.FunctionCall) goja.Value { return fn() }), nil, goja.FLAG_TRUE, goja.FLAG_TRUE)
+	get := func(name string, fn func() js.Value) {
+		_ = defineAccessorProp(w, name, newFn(vm, "", func(*js.Call) (js.Value, error) { return fn(), nil }), js.Undefined, true, true)
 	}
-	replaceable := func(name string, fn func() goja.Value) {
-		var override goja.Value
-		_ = w.DefineAccessorProperty(name,
-			vm.ToValue(func(goja.FunctionCall) goja.Value {
-				if override != nil {
-					return override
-				}
-				return fn()
-			}),
-			vm.ToValue(func(call goja.FunctionCall) goja.Value { override = call.Argument(0); return goja.Undefined() }),
-			goja.FLAG_TRUE, goja.FLAG_TRUE)
+	replaceable := func(name string, fn func() js.Value) {
+		var override js.Value
+		_ = defineAccessorProp(w, name, newFn(vm, "", func(*js.Call) (js.Value, error) {
+			if !override.IsUndefined() {
+				return override, nil
+			}
+			return fn(), nil
+		}), newFn(vm, "", func(call *js.Call) (js.Value, error) { override = call.Arg(0); return js.Undefined, nil }), true, true)
 	}
-	get("top", func() goja.Value {
+	get("top", func() js.Value {
 		if f := c.bctx(); f != nil {
 			return c.windowFor(f.top())
 		}
-		return w
+		return w.Value()
 	})
-	replaceable("parent", func() goja.Value { // [Replaceable]
+	replaceable("parent", func() js.Value { // [Replaceable]
 		if f := c.bctx(); f != nil && f.parent != nil {
 			return c.windowFor(f.parent)
 		}
-		return w
+		return w.Value()
 	})
-	get("frameElement", func() goja.Value {
+	get("frameElement", func() js.Value {
 		f := c.bctx()
 		if f == nil || f.element == nil || f.owner == nil || f.discarded || f.owner.disposed || !sameOrigin(c, f.owner) {
-			return goja.Null()
+			return js.Null
 		}
 		return c.importValue(f.owner, f.owner.wrap(f.element))
 	})
-	replaceable("opener", func() goja.Value {
+	replaceable("opener", func() js.Value {
 		if f := c.bctx(); f != nil && f.opener != nil && !f.opener.discarded {
 			return c.windowFor(f.opener)
 		}
-		return goja.Null()
+		return js.Null
 	})
-	get("closed", func() goja.Value {
+	get("closed", func() js.Value {
 		f := c.bctx()
-		return vm.ToValue(f != nil && f.discarded)
+		return js.Bool(f != nil && f.discarded)
 	})
-	replaceable("length", func() goja.Value { return vm.ToValue(len(c.childFrames())) })
-	_ = w.DefineAccessorProperty("name",
-		vm.ToValue(func(goja.FunctionCall) goja.Value {
-			if f := c.bctx(); f != nil {
-				return vm.ToValue(f.name)
-			}
-			return vm.ToValue("")
-		}),
-		vm.ToValue(func(call goja.FunctionCall) goja.Value {
-			if f := c.bctx(); f != nil {
-				f.name = argString(call, 0)
-			}
-			return goja.Undefined()
-		}),
-		goja.FLAG_TRUE, goja.FLAG_TRUE)
+	replaceable("length", func() js.Value { return js.Int(int64(len(c.childFrames()))) })
+	_ = defineAccessorProp(w, "name", newFn(vm, "", func(*js.Call) (js.Value, error) {
+		if f := c.bctx(); f != nil {
+			return js.Str(f.name), nil
+		}
+		return js.Str(""), nil
+	}), newFn(vm, "", func(call *js.Call) (js.Value, error) {
+		if f := c.bctx(); f != nil {
+			f.name = call.String(0)
+		}
+		return js.Undefined, nil
+	}), true, true)
 
-	replaceable("event", func() goja.Value {
-		if c.fr != nil && c.fr.currentEvent != nil {
+	replaceable("event", func() js.Value {
+		if c.fr != nil && !c.fr.currentEvent.IsUndefined() {
 			return c.fr.currentEvent
 		}
-		return goja.Undefined()
+		return js.Undefined
 	})
-	_ = w.Set("postMessage", func(call goja.FunctionCall) goja.Value {
+	_ = w.Set("postMessage", newFn(vm, "postMessage", func(call *js.Call) (js.Value, error) {
 		c.postMessage(call)
-		return goja.Undefined()
-	})
-	_ = w.Set("open", func(call goja.FunctionCall) goja.Value {
+		return js.Undefined, nil
+	}))
+	_ = w.Set("open", newFn(vm, "open", func(call *js.Call) (js.Value, error) {
 		return c.windowOpen(call)
-	})
-	_ = w.Set("close", func(call goja.FunctionCall) goja.Value {
+	}))
+	_ = w.Set("close", newFn(vm, "close", func(call *js.Call) (js.Value, error) {
 		if f := c.bctx(); f != nil && f.popup && f.ctx == c {
 			f.discard()
 		}
-		return goja.Undefined()
-	})
+		return js.Undefined, nil
+	}))
 
-	c.namedFrame = func(key string) goja.Value {
+	c.namedFrame = func(key string) js.Value {
 		kids := c.childFrames()
 		if len(kids) == 0 {
-			return nil
+			return js.Undefined
 		}
 		if i, err := strconv.Atoi(key); err == nil && strconv.Itoa(i) == key {
 			if i >= 0 && i < len(kids) {
 				return c.windowFor(kids[i])
 			}
-			return nil
+			return js.Undefined
 		}
 		if key == "" {
-			return nil
+			return js.Undefined
 		}
 		for _, f := range kids {
 			if f.name == key {
 				return c.windowFor(f)
 			}
 		}
-		return nil
+		return js.Undefined
 	}
 
-	contentWindow := func(this goja.Value) goja.Value {
+	contentWindow := func(this js.Value) (js.Value, error) {
 		if f := c.frameOf(c.nodeArg(this)); f != nil {
-			return c.windowFor(f)
+			return c.windowFor(f), nil
 		}
-		return goja.Null()
+		return js.Null, nil
 	}
-	contentDocument := func(this goja.Value) goja.Value {
+	contentDocument := func(this js.Value) (js.Value, error) {
 		f := c.frameOf(c.nodeArg(this))
 		if f == nil || f.ctx == nil || !sameOrigin(c, f.ctx) {
-			return goja.Null()
+			return js.Null, nil
 		}
-		return c.importValue(f.ctx, f.ctx.wrap(f.ctx.doc))
+		return c.importValue(f.ctx, f.ctx.wrap(f.ctx.doc)), nil
 	}
 	for _, name := range []string{"HTMLIFrameElement", "HTMLFrameElement"} {
 		if cl := c.classes[name]; cl != nil {
@@ -989,15 +983,15 @@ func (c *Context) installFrameWindow() {
 }
 
 // postMessage queues a MessageEvent on c's window, from the calling realm.
-func (c *Context) postMessage(call goja.FunctionCall) {
+func (c *Context) postMessage(call *js.Call) {
 	src := c.incumbent()
 	targetOrigin := "/"
-	if o, ok := call.Argument(1).(*goja.Object); ok && !isNullish(o) {
-		if t := o.Get("targetOrigin"); t != nil && !goja.IsUndefined(t) {
-			targetOrigin = t.String()
+	if o, ok := asObj(call.Arg(1)); ok && !isNullish(o.Value()) {
+		if t := get(o, "targetOrigin"); !t.IsUndefined() {
+			targetOrigin = toStr(t)
 		}
-	} else if a := call.Argument(1); !goja.IsUndefined(a) {
-		targetOrigin = a.String()
+	} else if a := call.Arg(1); !a.IsUndefined() {
+		targetOrigin = toStr(a)
 	}
 	switch targetOrigin {
 	case "*":
@@ -1014,90 +1008,90 @@ func (c *Context) postMessage(call goja.FunctionCall) {
 			return
 		}
 	}
-	vm := c.vm
-	data := call.Argument(0)
-	var ports goja.Value = vm.NewArray()
+	vm := c.realm
+	data := call.Arg(0)
+	var ports js.Value = vm.NewArray().Value()
 	// With a transfer list, serialize in the caller's realm, where the
 	// transferred objects (MessagePorts...) live; the result is imported.
-	transfer := call.Argument(2)
-	if o, ok := call.Argument(1).(*goja.Object); ok {
-		transfer = o.Get("transfer")
+	transfer := call.Arg(2)
+	if o, ok := asObj(call.Arg(1)); ok {
+		transfer = get(o, "transfer")
 	}
 	var prepIn *Context
-	if t, ok := transfer.(*goja.Object); ok && t.Get("length") != nil && t.Get("length").ToInteger() > 0 &&
+	if t, ok := asObj(transfer); ok && !get(t, "length").IsUndefined() && toInt(get(t, "length")) > 0 &&
 		src != c && !src.disposed && src.native != nil {
 		prepIn = src
 	}
 	if prepIn != nil {
-		prep, _ := goja.AssertFunction(prepIn.native.Get("prepareWindowMessage"))
-		args := prepIn.importArgs(c, call.Arguments)
-		var r goja.Value
+		prep, _ := assertFunction(get(prepIn.native, "prepareWindowMessage"))
+		args := prepIn.importArgs(c, call.Args())
+		var r js.Value
 		c.callIn(prepIn, func() {
 			if prep == nil {
 				return
 			}
-			v, err := prep(goja.Undefined(), args...)
+			v, err := prep(js.Undefined, args...)
 			if err != nil {
-				panic(err)
+				throwErr(err)
 			}
 			r = v
 		})
-		if o, ok := c.importValue(prepIn, r).(*goja.Object); ok {
-			data, ports = o.Get("data"), o.Get("ports")
+		if o, ok := asObj(c.importValue(prepIn, r)); ok {
+			data, ports = get(o, "data"), get(o, "ports")
 		}
-	} else if prep, ok := goja.AssertFunction(c.native.Get("prepareWindowMessage")); ok {
+	} else if prep, ok := assertFunction(get(c.native, "prepareWindowMessage")); ok {
 		// polyfill.js: structured serialization with the transfer list.
-		r, err := prep(goja.Undefined(), call.Arguments...)
+		r, err := prep(js.Undefined, call.Args()...)
 		if err != nil {
-			panic(err)
+			throwErr(err)
 		}
-		o := r.ToObject(vm)
-		data, ports = o.Get("data"), o.Get("ports")
+		o := toObj(r)
+		data, ports = get(o, "data"), get(o, "ports")
 	} else if c.helpers.structuredClone != nil {
-		v, err := c.helpers.structuredClone(goja.Undefined(), data)
+		v, err := c.helpers.structuredClone(js.Undefined, data)
 		if err != nil {
-			panic(err)
+			throwErr(err)
 		}
 		data = v
 	}
 	origin := src.origin()
-	var source goja.Value = goja.Null()
+	var source js.Value = js.Null
 	if f := src.bctx(); f != nil && !src.disposed { // a dead incumbent realm has no window
 		source = c.windowFor(f)
 	}
-	c.addTimer(vm.ToValue(func(goja.FunctionCall) goja.Value {
+	c.addTimer(newFn(vm, "", func(*js.Call) (js.Value, error) {
 		ev := c.newEventObject("MessageEvent", "message", false, false)
 		c.setEventField(ev, "data", data)
 		c.setEventField(ev, "origin", origin)
 		c.setEventField(ev, "source", source)
 		c.setEventField(ev, "ports", ports)
 		c.dispatch(c.window, ev)
-		return goja.Undefined()
+		return js.Undefined, nil
 	}), 0, false, nil)
 }
 
 // windowOpen implements window.open(url, target, features).
-func (c *Context) windowOpen(call goja.FunctionCall) goja.Value {
+func (c *Context) windowOpen(call *js.Call) (js.Value, error) {
 	raw := ""
-	if a := call.Argument(0); !isNullish(a) {
-		raw = a.String()
+	if a := call.Arg(0); !isNullish(a) {
+		raw = toStr(a)
 	}
 	entry := c.incumbent()
 	u := aboutBlankURL
 	if strings.TrimSpace(raw) != "" {
 		r, err := entry.resolve(raw)
 		if err != nil {
-			c.throwDOM("SyntaxError", "Failed to execute 'open' on 'Window': Unable to open a window with invalid URL '"+raw+"'.")
+			return js.Undefined, js.DOMException("SyntaxError", "Failed to execute 'open' on 'Window': Unable to open a window with invalid URL '"+raw+"'.")
 		}
 		u = r
 	}
 	target := "_blank"
-	if a := call.Argument(1); !isNullish(a) && a.String() != "" {
-		target = a.String()
+	if a := call.Arg(1); !isNullish(a) && toStr(a) != "" {
+		target = toStr(a)
 	}
 	noopener, noreferrer := false, false
-	if a := call.Argument(2); !isNullish(a) {
-		for _, tok := range strings.FieldsFunc(strings.ToLower(a.String()), func(r rune) bool { return r == ',' || r == ' ' }) {
+	if a := call.Arg(2); !isNullish(a) {
+		for _, tok := range strings.FieldsFunc(strings.ToLower(toStr(a)), func(r rune) bool { return r == ',' || r == ' ' }) {
 			k, v, _ := strings.Cut(tok, "=")
 			on := v != "no" && v != "0" && v != "false"
 			if k == "noopener" && on {
@@ -1137,14 +1131,14 @@ func (c *Context) windowOpen(call goja.FunctionCall) goja.Value {
 		}
 		nf = c.openAuxiliary(req, name, noopener)
 		if noopener {
-			return goja.Null()
+			return js.Null, nil
 		}
-		return c.windowFor(nf)
+		return c.windowFor(nf), nil
 	}
 	if !isAboutBlank(u) || strings.TrimSpace(raw) != "" {
 		nf.requestNavigation(req, c)
 	}
-	return c.windowFor(nf)
+	return c.windowFor(nf), nil
 }
 
 // hyperlinkTarget is the browsing context name a link or form targets: its
@@ -1162,31 +1156,31 @@ func (c *Context) hyperlinkTarget(n *html.Node, attrName string) string {
 // dispatchForeignEvent dispatches an event object of another realm (seen
 // here as a proxy) at a target of c: the dispatch runs in c with its own
 // event state; cancelation is reported back to the event's realm.
-func (c *Context) dispatchForeignEvent(target, ev *goja.Object) (goja.Value, bool) {
-	src, t := c.foreignTarget(ev)
+func (c *Context) dispatchForeignEvent(target, ev *js.Object) (js.Value, bool) {
+	src, t := c.foreignTarget(ev.Value())
 	if t == nil {
-		return nil, false
+		return js.Undefined, false
 	}
 	aes := src.events[t]
 	if aes == nil {
-		return nil, false
+		return js.Undefined, false
 	}
 	if aes.dispatching || !aes.initialized {
 		c.throwDOM("InvalidStateError", "The event is already being dispatched or not initialized.")
 	}
 	es := &eventState{typ: aes.typ, bubbles: aes.bubbles, cancelable: aes.cancelable, composed: aes.composed,
-		initialized: true, timeStamp: aes.timeStamp, class: aes.class, fields: map[string]goja.Value{}}
+		initialized: true, timeStamp: aes.timeStamp, class: aes.class, fields: map[string]js.Value{}}
 	for k, v := range aes.fields {
 		es.fields[k] = c.importValue(src, v)
 	}
 	c.events[ev] = es
 	aes.trusted = false
 	aes.dispatching = true
-	aes.target = src.importValue(c, target)
+	aes.target = src.importValue(c, target.Value())
 	func() {
 		defer func() {
 			aes.dispatching = false
-			aes.currentTarget = nil
+			aes.currentTarget = js.Undefined
 			aes.phase = 0
 			delete(c.events, ev)
 		}()
@@ -1195,16 +1189,16 @@ func (c *Context) dispatchForeignEvent(target, ev *goja.Object) (goja.Value, boo
 	if es.defaultPrevented {
 		aes.defaultPrevented = true
 	}
-	return c.vm.ToValue(!aes.defaultPrevented), true
+	return js.Bool(!aes.defaultPrevented), true
 }
 
 // enterListener sets window.event of the listener's realm (DOM "inner
 // invoke") for the duration of the call; the returned func restores it.
-func (c *Context) enterListener(fn goja.Value, ev *goja.Object) func() {
+func (c *Context) enterListener(fn js.Value, ev *js.Object) func() {
 	realm := c
-	var cur goja.Value = ev
+	var cur js.Value = ev.Value()
 	if src, t := c.foreignTarget(fn); t != nil {
-		realm, cur = src, src.importValue(c, ev)
+		realm, cur = src, src.importValue(c, ev.Value())
 	}
 	r := realm.fx()
 	prev := r.currentEvent
@@ -1288,8 +1282,8 @@ func frameDocRoot(c *Context, n *html.Node) *html.Node {
 // frameset elements (onblur, onload, onmessage...) to the Window of the
 // element's node document: ok reports a reflected handler, w is nil when
 // that document has no window (DOMParser documents...).
-func (c *Context) reflectingWindow(t *goja.Object, typ string) (w *goja.Object, ok bool) {
-	n := c.nodes[t]
+func (c *Context) reflectingWindow(t *js.Object, typ string) (w *js.Object, ok bool) {
+	n := c.nodeOfObj(t)
 	if n == nil || n.Type != html.ElementNode || n.Namespace != "" || !isTag(n, "body", "frameset") {
 		return nil, false
 	}
@@ -1340,12 +1334,12 @@ func (c *Context) frameViewport() (float64, float64, bool) {
 // crossOriginLocation is the view of a cross-origin frame's Location: only
 // replace() and the href setter are usable, everything else throws a
 // SecurityError. One object per (frame, realm), with a null prototype.
-func (c *Context) crossOriginLocation(f *frame) goja.Value {
+func (c *Context) crossOriginLocation(f *frame) js.Value {
 	r := c.fx()
 	if l := r.xoLocations[f]; l != nil {
-		return l
+		return l.Value()
 	}
-	vm := c.vm
+	vm := c.realm
 	l := vm.NewObject()
 	_ = l.SetPrototype(nil)
 	deny := func(what string) {
@@ -1365,27 +1359,27 @@ func (c *Context) crossOriginLocation(f *frame) goja.Value {
 	for _, name := range []string{"hash", "host", "hostname", "origin", "pathname", "port", "protocol", "search",
 		"username", "password", "ancestorOrigins", "assign", "reload", "toString", "valueOf"} {
 		name := name
-		_ = l.DefineAccessorProperty(name,
-			vm.ToValue(func(goja.FunctionCall) goja.Value { deny("read a named property '" + name + "' from"); return nil }),
-			vm.ToValue(func(goja.FunctionCall) goja.Value { deny("set a named property '" + name + "' on"); return nil }),
-			goja.FLAG_FALSE, goja.FLAG_TRUE)
+		_ = defineAccessorProp(l, name, newFn(vm, "", func(*js.Call) (js.Value, error) {
+			deny("read a named property '" + name + "' from")
+			return js.Undefined, nil
+		}), newFn(vm, "", func(*js.Call) (js.Value, error) {
+			deny("set a named property '" + name + "' on")
+			return js.Undefined, nil
+		}), false, true)
 	}
-	_ = l.DefineAccessorProperty("href",
-		vm.ToValue(func(goja.FunctionCall) goja.Value { deny("read a named property 'href' from"); return nil }),
-		vm.ToValue(func(call goja.FunctionCall) goja.Value {
-			navigate(call.Argument(0).String(), false)
-			return goja.Undefined()
-		}),
-		goja.FLAG_FALSE, goja.FLAG_TRUE)
-	_ = l.DefineDataProperty("replace", vm.ToValue(func(call goja.FunctionCall) goja.Value {
-		navigate(call.Argument(0).String(), true)
-		return goja.Undefined()
-	}), goja.FLAG_FALSE, goja.FLAG_TRUE, goja.FLAG_FALSE)
+	_ = defineAccessorProp(l, "href", newFn(vm, "", func(*js.Call) (js.Value, error) { deny("read a named property 'href' from"); return js.Undefined, nil }), newFn(vm, "", func(call *js.Call) (js.Value, error) {
+		navigate(call.String(0), false)
+		return js.Undefined, nil
+	}), false, true)
+	_ = defineData(l, "replace", newFn(vm, "", func(call *js.Call) (js.Value, error) {
+		navigate(call.String(0), true)
+		return js.Undefined, nil
+	}), false, true, false)
 	if r.xoLocations == nil {
-		r.xoLocations = map[*frame]*goja.Object{}
+		r.xoLocations = map[*frame]*js.Object{}
 	}
 	r.xoLocations[f] = l
-	return l
+	return l.Value()
 }
 
 // installFrameHelpers adds the native helpers polyfill.js uses to reach the
@@ -1396,23 +1390,23 @@ func (c *Context) installFrameHelpers() {
 	if c.native == nil {
 		return
 	}
-	_ = c.native.Set("bcPost", func(call goja.FunctionCall) goja.Value {
-		name, value, origin := call.Argument(0), call.Argument(1), call.Argument(2)
+	_ = c.native.Set("bcPost", newFn(c.realm, "bcPost", func(call *js.Call) (js.Value, error) {
+		name, value, origin := call.Arg(0), call.Arg(1), call.Arg(2)
 		for _, d := range append([]*Context{c.page.ctx}, c.page.frameContexts()...) {
-			if d == nil || d == c || d.disposed || d.vm == nil || d.native == nil || d.origin() != c.origin() {
+			if d == nil || d == c || d.disposed || d.realm == nil || d.native == nil || d.origin() != c.origin() {
 				continue
 			}
-			deliver, ok := goja.AssertFunction(d.native.Get("bcDeliver"))
+			deliver, ok := assertFunction(get(d.native, "bcDeliver"))
 			if !ok {
 				continue
 			}
 			v := d.importValue(c, value)
 			c.callIn(d, func() {
-				if _, err := deliver(goja.Undefined(), name, v, origin); err != nil {
-					panic(err)
+				if _, err := deliver(js.Undefined, name, v, origin); err != nil {
+					throwErr(err)
 				}
 			})
 		}
-		return goja.Undefined()
-	})
+		return js.Undefined, nil
+	}))
 }

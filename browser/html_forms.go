@@ -7,8 +7,8 @@ package browser
 import (
 	"strconv"
 
-	"github.com/dop251/goja"
 	"golang.org/x/net/html"
+	"panda/js"
 )
 
 // formNamedItems returns the listed elements of a form's collection whose
@@ -30,7 +30,7 @@ type formControlsDyn struct {
 	form *html.Node
 }
 
-func (d *formControlsDyn) Get(key string) goja.Value {
+func (d *formControlsDyn) Get(key string) js.Value {
 	if key == "length" {
 		return d.listObject.Get(key)
 	}
@@ -40,35 +40,35 @@ func (d *formControlsDyn) Get(key string) goja.Value {
 	return d.named(key)
 }
 
-func (d *formControlsDyn) named(key string) goja.Value {
+func (d *formControlsDyn) named(key string) js.Value {
 	if key == "" {
-		return nil
+		return js.Undefined
 	}
 	m := formNamedItems(d.items(), key)
 	switch len(m) {
 	case 0:
-		return nil
+		return js.Undefined
 	case 1:
 		return d.c.wrap(m[0])
 	}
 	return d.c.radioNodeList(d.listObject, key)
 }
 
-func (d *formControlsDyn) Has(key string) bool { return d.Get(key) != nil }
+func (d *formControlsDyn) Has(key string) bool { return !d.Get(key).IsUndefined() }
 
 // radioNodeList is a live list of the items of l named key.
-func (c *Context) radioNodeList(l *listObject, key string) goja.Value {
+func (c *Context) radioNodeList(l *listObject, key string) js.Value {
 	return c.newList("RadioNodeList", true, false, func() []*html.Node { return formNamedItems(l.items(), key) })
 }
 
-func (c *Context) newFormControls(form *html.Node, compute func() []*html.Node) goja.Value {
+func (c *Context) newFormControls(form *html.Node, compute func() []*html.Node) js.Value {
 	l := &listObject{c: c, compute: compute, live: true, named: true, version: -1}
 	d := &formControlsDyn{listObject: l, form: form}
-	o := c.vm.NewDynamicObject(d)
+	o := c.realm.NewDynamicObject(d)
 	_ = o.SetPrototype(c.classes["HTMLFormControlsCollection"].proto)
 	c.lists[o] = l
 	c.hstate().formControls[o] = d
-	return o
+	return o.Value()
 }
 
 // formNamed is inserted in a form wrapper's prototype chain: it exposes
@@ -87,20 +87,20 @@ func (f *formNamed) items() []*html.Node {
 	return f.list.items()
 }
 
-func (f *formNamed) Get(key string) goja.Value {
+func (f *formNamed) Get(key string) js.Value {
 	if key == "" {
-		return nil
+		return js.Undefined
 	}
 	if i, err := strconv.Atoi(key); err == nil {
 		if items := f.items(); i >= 0 && i < len(items) && strconv.Itoa(i) == key {
 			return f.c.wrap(items[i])
 		}
-		return nil
+		return js.Undefined
 	}
 	m := formNamedItems(f.items(), key)
 	switch len(m) {
 	case 0:
-		return nil
+		return js.Undefined
 	case 1:
 		return f.c.wrap(m[0])
 	}
@@ -108,10 +108,10 @@ func (f *formNamed) Get(key string) goja.Value {
 	return f.c.radioNodeList(f.list, key)
 }
 
-func (f *formNamed) Set(string, goja.Value) bool { return false }
-func (f *formNamed) Has(key string) bool         { return f.Get(key) != nil }
-func (f *formNamed) Delete(string) bool          { return false }
-func (f *formNamed) Keys() []string              { return nil }
+func (f *formNamed) Set(string, js.Value) bool { return false }
+func (f *formNamed) Has(key string) bool       { return !f.Get(key).IsUndefined() }
+func (f *formNamed) Delete(string) bool        { return false }
+func (f *formNamed) Keys() []string            { return nil }
 
 // selectIndexed gives a select its indexed properties (its options).
 type selectIndexed struct {
@@ -119,31 +119,31 @@ type selectIndexed struct {
 	sel *html.Node
 }
 
-func (s *selectIndexed) Get(key string) goja.Value {
+func (s *selectIndexed) Get(key string) js.Value {
 	if i, err := strconv.Atoi(key); err == nil && strconv.Itoa(i) == key && i >= 0 {
 		if opts := s.c.selectOptions(s.sel); i < len(opts) {
 			return s.c.wrap(opts[i])
 		}
 	}
-	return nil
+	return js.Undefined
 }
 
-func (s *selectIndexed) Set(string, goja.Value) bool { return false }
-func (s *selectIndexed) Has(key string) bool         { return s.Get(key) != nil }
-func (s *selectIndexed) Delete(string) bool          { return false }
-func (s *selectIndexed) Keys() []string              { return nil }
+func (s *selectIndexed) Set(string, js.Value) bool { return false }
+func (s *selectIndexed) Has(key string) bool       { return !s.Get(key).IsUndefined() }
+func (s *selectIndexed) Delete(string) bool        { return false }
+func (s *selectIndexed) Keys() []string            { return nil }
 
 // formWrapped sets up a new form wrapper's named and indexed properties,
 // or a select wrapper's indexed ones.
-func (c *Context) formWrapped(o *goja.Object) {
-	n := c.nodes[o]
-	var d *goja.Object
+func (c *Context) formWrapped(o *js.Object) {
+	n := c.nodeOfObj(o)
+	var d *js.Object
 	if n.Data == "select" {
-		d = c.vm.NewDynamicObject(&selectIndexed{c: c, sel: n})
+		d = c.realm.NewDynamicObject(&selectIndexed{c: c, sel: n})
 	} else {
-		d = c.vm.NewDynamicObject(&formNamed{c: c, form: n})
+		d = c.realm.NewDynamicObject(&formNamed{c: c, form: n})
 	}
-	_ = d.SetPrototype(o.Prototype())
+	_ = d.SetPrototype(protoOf(o))
 	_ = o.SetPrototype(d)
 }
 
@@ -154,7 +154,7 @@ type optionsDyn struct {
 	sel *html.Node
 }
 
-func (d *optionsDyn) Set(key string, val goja.Value) bool {
+func (d *optionsDyn) Set(key string, val js.Value) bool {
 	c := d.c
 	if key == "length" {
 		c.setOptionsLength(d.sel, val)
@@ -165,7 +165,7 @@ func (d *optionsDyn) Set(key string, val goja.Value) bool {
 		return false
 	}
 	opts := c.selectOptions(d.sel)
-	if goja.IsNull(val) || goja.IsUndefined(val) {
+	if val.IsNull() || val.IsUndefined() {
 		if i < len(opts) {
 			c.removeNode(opts[i])
 		}
@@ -192,16 +192,16 @@ func (d *optionsDyn) Set(key string, val goja.Value) bool {
 	return true
 }
 
-func (c *Context) newOptionsCollection(sel *html.Node) goja.Value {
+func (c *Context) newOptionsCollection(sel *html.Node) js.Value {
 	l := &listObject{c: c, compute: func() []*html.Node { return c.selectOptions(sel) }, live: true, named: true, version: -1}
-	o := c.vm.NewDynamicObject(&optionsDyn{listObject: l, sel: sel})
+	o := c.realm.NewDynamicObject(&optionsDyn{listObject: l, sel: sel})
 	_ = o.SetPrototype(c.classes["HTMLOptionsCollection"].proto)
 	c.lists[o] = l
-	return o
+	return o.Value()
 }
 
 // setOptionsLength implements the length setter of select and its options.
-func (c *Context) setOptionsLength(sel *html.Node, v goja.Value) {
+func (c *Context) setOptionsLength(sel *html.Node, v js.Value) {
 	want := int64(toUint32(v))
 	opts := c.selectOptions(sel)
 	if want > 100000 {
@@ -219,15 +219,15 @@ func (c *Context) setOptionsLength(sel *html.Node, v goja.Value) {
 }
 
 // addOption implements select.add() and HTMLOptionsCollection.add().
-func (c *Context) addOption(sel *html.Node, call goja.FunctionCall) {
-	el := c.nodeArg(call.Argument(0))
+func (c *Context) addOption(sel *html.Node, call *js.Call) {
+	el := c.nodeArg(call.Arg(0))
 	if el == nil || !isTag(el, "option", "optgroup") {
 		c.throwType("Failed to execute 'add' on 'HTMLSelectElement': The provided value is not of type '(HTMLOptGroupElement or HTMLOptionElement)'.")
 	}
 	if containsNode(el, sel) {
 		c.throwDOM("HierarchyRequestError", "The new child element contains the parent.")
 	}
-	before := call.Argument(1)
+	before := call.Arg(1)
 	var ref *html.Node
 	if b := c.nodeArg(before); b != nil {
 		if b == sel || !containsNode(sel, b) {
@@ -251,7 +251,7 @@ func (c *Context) addOption(sel *html.Node, call goja.FunctionCall) {
 }
 
 // removeOptionAt removes the option at index (a WebIDL long).
-func (c *Context) removeOptionAt(sel *html.Node, index goja.Value) {
+func (c *Context) removeOptionAt(sel *html.Node, index js.Value) {
 	opts := c.selectOptions(sel)
 	if i := int(toInt32(index)); i >= 0 && i < len(opts) {
 		c.removeNode(opts[i])
@@ -259,34 +259,34 @@ func (c *Context) removeOptionAt(sel *html.Node, index goja.Value) {
 }
 
 func (c *Context) installFormCollections() {
-	vm := c.vm
 	fcc := c.classes["HTMLFormControlsCollection"]
-	fcc.method("namedItem", func(call goja.FunctionCall) goja.Value {
-		o, _ := call.This.(*goja.Object)
+	fcc.method("namedItem", func(call *js.Call) (js.Value, error) {
+		o, _ := asObj(call.This())
 		d := c.hstate().formControls[o]
 		if d == nil {
-			c.throwType("Illegal invocation")
+			return js.Undefined, js.TypeError("Illegal invocation")
 		}
-		if v := d.named(argString(call, 0)); v != nil {
-			return v
+		if v := d.named(call.String(0)); !v.IsUndefined() {
+			return v, nil
 		}
-		return goja.Null()
+		return js.Null, nil
 	})
 	rnl := c.classes["RadioNodeList"]
-	rnl.accessor("value", func(this goja.Value) goja.Value {
+	rnl.accessor("value", func(this js.Value) (js.Value, error) {
 		for _, n := range c.listItems(this) {
 			if isTag(n, "input") && inputType(n) == "radio" && c.isChecked(n) {
-				return vm.ToValue(c.controlValue(n))
+				return js.Str(c.controlValue(n)), nil
 			}
 		}
-		return vm.ToValue("")
-	}, func(this goja.Value, v goja.Value) {
-		s := v.String()
+		return js.Str(""), nil
+	}, func(this js.Value, v js.Value) error {
+		s := toStr(v)
 		for _, n := range c.listItems(this) {
 			if isTag(n, "input") && inputType(n) == "radio" && c.controlValue(n) == s {
 				c.setChecked(n, true)
-				return
+				return nil
 			}
 		}
+		return nil
 	})
 }

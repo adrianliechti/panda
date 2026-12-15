@@ -34,7 +34,7 @@ import (
 	"math/big"
 	"strings"
 
-	"github.com/dop251/goja"
+	"panda/js"
 )
 
 // wcKey is the material of an asymmetric CryptoKey: one of the fields is set.
@@ -120,11 +120,11 @@ func wcCurve(name string) elliptic.Curve {
 
 func wcCurveSize(c elliptic.Curve) int { return (c.Params().BitSize + 7) / 8 }
 
-func wcBytes(v goja.Value) []byte {
+func wcBytes(v js.Value) []byte {
 	if isNullish(v) {
 		return nil
 	}
-	if b, ok := v.Export().(goja.ArrayBuffer); ok {
+	if b, ok := exportValue(v).(goja.ArrayBuffer); ok {
 		return b.Bytes()
 	}
 	return bytesOf(v)
@@ -531,28 +531,28 @@ func wcEcPoint(cv elliptic.Curve, data []byte) (*ecdsa.PublicKey, bool) {
 // ---------------------------------------------------------------------------
 // Natives
 
-func (c *Context) installWebCrypto(n *goja.Object) {
-	vm := c.vm
-	set := func(name string, fn func(goja.FunctionCall) goja.Value) { _ = n.Set(name, fn) }
-	ab := func(b []byte) goja.Value {
+func (c *Context) installWebCrypto(n *js.Object) {
+	vm := c.realm
+	set := func(name string, fn func(*js.Call) js.Value) { _ = n.Set(name, newFn(vm, "", fn)) }
+	ab := func(b []byte) js.Value {
 		if b == nil {
 			b = []byte{}
 		}
-		return vm.ToValue(vm.NewArrayBuffer(b))
+		return vm.NewArrayBuffer(b).Value()
 	}
-	handle := func(k *wcKey) goja.Value { return vm.ToValue(k) }
+	handle := func(k *wcKey) js.Value { return toValue(vm, k) }
 	opErr := func(msg string) { c.throwDOM("OperationError", msg) }
 	dataErr := func(msg string) { c.throwDOM("DataError", msg) }
-	arg := func(call goja.FunctionCall, i int) []byte { return wcBytes(call.Argument(i)) }
-	key := func(call goja.FunctionCall, i int) *wcKey {
-		k, ok := call.Argument(i).Export().(*wcKey)
+	arg := func(call *js.Call, i int) []byte { return wcBytes(call.Arg(i)) }
+	key := func(call *js.Call, i int) *wcKey {
+		k, ok := exportValue(call.Arg(i)).(*wcKey)
 		if !ok || k == nil {
 			c.throwDOM("InvalidAccessError", "The key is not usable for this operation.")
 		}
 		return k
 	}
-	hashOf := func(call goja.FunctionCall, i int) func() hash.Hash {
-		h := wcHashFunc(argString(call, i))
+	hashOf := func(call *js.Call, i int) func() hash.Hash {
+		h := wcHashFunc(call.String(i))
 		if h == nil {
 			c.throwDOM("NotSupportedError", "Algorithm: Unrecognized name")
 		}
@@ -570,56 +570,56 @@ func (c *Context) installWebCrypto(n *goja.Object) {
 		}
 		return b
 	}
-	b64 := func(v goja.Value, size int, minimal bool) []byte {
+	b64 := func(v js.Value, size int, minimal bool) []byte {
 		if isNullish(v) {
 			dataErr("The JWK is missing a required member.")
 		}
-		b, err := wcB64(v.String())
+		b, err := wcB64(toStr(v))
 		if err != nil || len(b) == 0 || (size > 0 && len(b) != size) || (minimal && b[0] == 0) {
 			dataErr("The JWK member is not a valid base64url-encoded value.")
 		}
 		return b
 	}
 
-	set("wcRandom", func(call goja.FunctionCall) goja.Value {
-		b := make([]byte, int(call.Argument(0).ToInteger()))
+	set("wcRandom", func(call *js.Call) (js.Value, error) {
+		b := make([]byte, int(toInt(call.Arg(0))))
 		_, _ = rand.Read(b)
-		return ab(b)
+		return ab(b), nil
 	})
-	set("wcDigest", func(call goja.FunctionCall) goja.Value {
-		return ab(digest(hashOf(call, 0), arg(call, 1)))
+	set("wcDigest", func(call *js.Call) (js.Value, error) {
+		return ab(digest(hashOf(call, 0), arg(call, 1))), nil
 	})
-	set("wcB64Decode", func(call goja.FunctionCall) goja.Value {
-		b, err := wcB64(argString(call, 0))
+	set("wcB64Decode", func(call *js.Call) (js.Value, error) {
+		b, err := wcB64(call.String(0))
 		if err != nil {
-			return goja.Null()
+			return js.Null, nil
 		}
-		return ab(b)
+		return ab(b), nil
 	})
-	set("wcB64Encode", func(call goja.FunctionCall) goja.Value {
-		return vm.ToValue(wcB64Enc(arg(call, 0)))
+	set("wcB64Encode", func(call *js.Call) (js.Value, error) {
+		return js.Str(wcB64Enc(arg(call, 0))), nil
 	})
 
 	// HMAC (hash, key, data) / (hash, key, signature, data)
-	set("wcHmac", func(call goja.FunctionCall) goja.Value {
+	set("wcHmac", func(call *js.Call) (js.Value, error) {
 		m := hmac.New(hashOf(call, 0), arg(call, 1))
 		m.Write(arg(call, 2))
-		return ab(m.Sum(nil))
+		return ab(m.Sum(nil)), nil
 	})
-	set("wcHmacVerify", func(call goja.FunctionCall) goja.Value {
+	set("wcHmacVerify", func(call *js.Call) (js.Value, error) {
 		m := hmac.New(hashOf(call, 0), arg(call, 1))
 		m.Write(arg(call, 3))
-		return vm.ToValue(hmac.Equal(m.Sum(nil), arg(call, 2)))
+		return js.Bool(hmac.Equal(m.Sum(nil), arg(call, 2))), nil
 	})
 
 	// AES-CBC (encrypt, key, iv, data)
-	set("wcAesCbc", func(call goja.FunctionCall) goja.Value {
+	set("wcAesCbc", func(call *js.Call) (js.Value, error) {
 		block := aesBlock(arg(call, 1))
 		iv, data := arg(call, 2), arg(call, 3)
 		if len(iv) != 16 {
 			opErr("The AES-CBC iv must be 16 bytes.")
 		}
-		if call.Argument(0).ToBoolean() {
+		if call.Bool(0) {
 			pad := 16 - len(data)%16
 			buf := make([]byte, len(data)+pad)
 			copy(buf, data)
@@ -627,7 +627,7 @@ func (c *Context) installWebCrypto(n *goja.Object) {
 				buf[i] = byte(pad)
 			}
 			cipher.NewCBCEncrypter(block, iv).CryptBlocks(buf, buf)
-			return ab(buf)
+			return ab(buf), nil
 		}
 		if len(data) == 0 || len(data)%16 != 0 {
 			opErr("The AES-CBC ciphertext is not a whole number of blocks.")
@@ -643,12 +643,12 @@ func (c *Context) installWebCrypto(n *goja.Object) {
 				opErr("The AES-CBC padding is invalid.")
 			}
 		}
-		return ab(out[:len(out)-pad])
+		return ab(out[:len(out)-pad]), nil
 	})
 	// AES-CTR (key, counter, length, data)
-	set("wcAesCtr", func(call goja.FunctionCall) goja.Value {
+	set("wcAesCtr", func(call *js.Call) (js.Value, error) {
 		block := aesBlock(arg(call, 0))
-		ctr, length, data := arg(call, 1), int(call.Argument(2).ToInteger()), arg(call, 3)
+		ctr, length, data := arg(call, 1), int(toInt(call.Arg(2))), arg(call, 3)
 		if len(ctr) != 16 {
 			opErr("The AES-CTR counter must be 16 bytes.")
 		}
@@ -659,12 +659,12 @@ func (c *Context) installWebCrypto(n *goja.Object) {
 		if !ok {
 			opErr("The data is too long for the AES-CTR counter.")
 		}
-		return ab(out)
+		return ab(out), nil
 	})
 	// AES-GCM (encrypt, key, iv, additionalData, tagLength, data)
-	set("wcAesGcm", func(call goja.FunctionCall) goja.Value {
+	set("wcAesGcm", func(call *js.Call) (js.Value, error) {
 		block := aesBlock(arg(call, 1))
-		iv, aad, tl, data := arg(call, 2), arg(call, 3), int(call.Argument(4).ToInteger())/8, arg(call, 5)
+		iv, aad, tl, data := arg(call, 2), arg(call, 3), int(toInt(call.Arg(4)))/8, arg(call, 5)
 		if len(iv) == 0 {
 			opErr("The AES-GCM iv must not be empty.")
 		}
@@ -672,9 +672,9 @@ func (c *Context) installWebCrypto(n *goja.Object) {
 		if err != nil {
 			opErr(err.Error())
 		}
-		if call.Argument(0).ToBoolean() {
+		if call.Bool(0) {
 			sealed := g.Seal(nil, iv, data, aad)
-			return ab(sealed[:len(data)+tl])
+			return ab(sealed[:len(data)+tl]), nil
 		}
 		if len(data) < tl {
 			opErr("The AES-GCM ciphertext is shorter than its tag.")
@@ -684,7 +684,7 @@ func (c *Context) installWebCrypto(n *goja.Object) {
 			if err != nil {
 				opErr("The AES-GCM tag does not match.")
 			}
-			return ab(pt)
+			return ab(pt), nil
 		}
 		// A truncated tag: decrypt with the keystream, then check the
 		// leftmost bits of the recomputed tag.
@@ -696,17 +696,17 @@ func (c *Context) installWebCrypto(n *goja.Object) {
 		if subtle.ConstantTimeCompare(full[:tl], tag) != 1 {
 			opErr("The AES-GCM tag does not match.")
 		}
-		return ab(pt)
+		return ab(pt), nil
 	})
 	// AES-KW (wrap, key, data)
-	set("wcAesKw", func(call goja.FunctionCall) goja.Value {
+	set("wcAesKw", func(call *js.Call) (js.Value, error) {
 		block := aesBlock(arg(call, 1))
 		data := arg(call, 2)
-		if call.Argument(0).ToBoolean() {
+		if call.Bool(0) {
 			if len(data) < 16 || len(data)%8 != 0 {
 				opErr("AES-KW wraps a multiple of 8 bytes, at least 16.")
 			}
-			return ab(wcKeyWrap(block, data))
+			return ab(wcKeyWrap(block, data)), nil
 		}
 		if len(data) < 24 || len(data)%8 != 0 {
 			opErr("The AES-KW wrapped key is not a valid length.")
@@ -715,38 +715,38 @@ func (c *Context) installWebCrypto(n *goja.Object) {
 		if !ok {
 			opErr("The AES-KW integrity check failed.")
 		}
-		return ab(out)
+		return ab(out), nil
 	})
 
 	// PBKDF2 (hash, password, salt, iterations, bytes); HKDF (hash, key, salt, info, bytes)
-	set("wcPbkdf2", func(call goja.FunctionCall) goja.Value {
+	set("wcPbkdf2", func(call *js.Call) (js.Value, error) {
 		h := hashOf(call, 0)
-		size := int(call.Argument(4).ToInteger())
+		size := int(toInt(call.Arg(4)))
 		if size == 0 {
-			return ab(nil)
+			return ab(nil), nil
 		}
-		out, err := pbkdf2.Key(h, string(arg(call, 1)), arg(call, 2), int(call.Argument(3).ToInteger()), size)
+		out, err := pbkdf2.Key(h, string(arg(call, 1)), arg(call, 2), int(toInt(call.Arg(3))), size)
 		if err != nil {
 			opErr(err.Error())
 		}
-		return ab(out)
+		return ab(out), nil
 	})
-	set("wcHkdf", func(call goja.FunctionCall) goja.Value {
+	set("wcHkdf", func(call *js.Call) (js.Value, error) {
 		h := hashOf(call, 0)
-		size := int(call.Argument(4).ToInteger())
+		size := int(toInt(call.Arg(4)))
 		if size == 0 {
-			return ab(nil)
+			return ab(nil), nil
 		}
 		out, err := hkdf.Key(h, arg(call, 1), arg(call, 2), string(arg(call, 3)), size)
 		if err != nil {
 			opErr(err.Error())
 		}
-		return ab(out)
+		return ab(out), nil
 	})
 
 	// RSA
-	set("wcRsaGenerate", func(call goja.FunctionCall) goja.Value {
-		bits := int(call.Argument(0).ToInteger())
+	set("wcRsaGenerate", func(call *js.Call) (js.Value, error) {
+		bits := int(toInt(call.Arg(0)))
 		e := new(big.Int).SetBytes(arg(call, 1))
 		if bits < 256 || bits > 4096 || bits%8 != 0 {
 			opErr("The RSA modulus length must be a multiple of 8 between 256 and 4096.")
@@ -764,46 +764,46 @@ func (c *Context) installWebCrypto(n *goja.Object) {
 		if err != nil {
 			opErr(err.Error())
 		}
-		return vm.NewArray(handle(&wcKey{rsaPriv: k}), handle(&wcKey{rsaPub: &k.PublicKey}))
+		return vm.NewArray(handle(&wcKey{rsaPriv: k}), handle(&wcKey{rsaPub: &k.PublicKey})).Value(), nil
 	})
-	set("wcRsaInfo", func(call goja.FunctionCall) goja.Value {
+	set("wcRsaInfo", func(call *js.Call) (js.Value, error) {
 		pub := key(call, 0).rsaPublic()
 		if pub == nil {
-			c.throwType("not an RSA key")
+			return js.Undefined, js.TypeError("not an RSA key")
 		}
-		return vm.NewArray(pub.N.BitLen(), ab(big.NewInt(int64(pub.E)).Bytes()))
+		return vm.NewArray(js.Int(int64(pub.N.BitLen())), ab(big.NewInt(int64(pub.E)).Bytes())).Value(), nil
 	})
 	// (hash, key, data) / (hash, key, signature, data)
-	set("wcRsaPkcs1Sign", func(call goja.FunctionCall) goja.Value {
-		name := argString(call, 0)
+	set("wcRsaPkcs1Sign", func(call *js.Call) (js.Value, error) {
+		name := call.String(0)
 		h, k := hashOf(call, 0), key(call, 1)
 		if k.rsaPriv == nil {
-			c.throwDOM("InvalidAccessError", "The key is not a private key.")
+			return js.Undefined, js.DOMException("InvalidAccessError", "The key is not a private key.")
 		}
 		em, ok := wcPkcs1Encode(name, digest(h, arg(call, 2)), (k.rsaPriv.N.BitLen()+7)/8)
 		if !ok {
 			opErr("The RSA modulus is too short for this hash.")
 		}
-		return ab(wcRsaPrivateOp(k.rsaPriv, em))
+		return ab(wcRsaPrivateOp(k.rsaPriv, em)), nil
 	})
-	set("wcRsaPkcs1Verify", func(call goja.FunctionCall) goja.Value {
-		name := argString(call, 0)
+	set("wcRsaPkcs1Verify", func(call *js.Call) (js.Value, error) {
+		name := call.String(0)
 		h, k := hashOf(call, 0), key(call, 1)
 		pub := k.rsaPublic()
 		m, ok := wcRsaPublicOp(pub, arg(call, 2))
 		if !ok {
-			return vm.ToValue(false)
+			return js.Bool(false), nil
 		}
 		em, ok := wcPkcs1Encode(name, digest(h, arg(call, 3)), len(m))
-		return vm.ToValue(ok && subtle.ConstantTimeCompare(em, m) == 1)
+		return js.Bool(ok && subtle.ConstantTimeCompare(em, m) == 1), nil
 	})
 	// (hash, key, saltLength, data) / (hash, key, saltLength, signature, data)
-	set("wcRsaPssSign", func(call goja.FunctionCall) goja.Value {
+	set("wcRsaPssSign", func(call *js.Call) (js.Value, error) {
 		h, k := hashOf(call, 0), key(call, 1)
 		if k.rsaPriv == nil {
-			c.throwDOM("InvalidAccessError", "The key is not a private key.")
+			return js.Undefined, js.DOMException("InvalidAccessError", "The key is not a private key.")
 		}
-		sLen := call.Argument(2).ToInteger()
+		sLen := toInt(call.Arg(2))
 		modBits := k.rsaPriv.N.BitLen()
 		if sLen < 0 || sLen > int64(modBits) {
 			opErr("The salt is too long for this key.")
@@ -814,61 +814,61 @@ func (c *Context) installWebCrypto(n *goja.Object) {
 		if !ok {
 			opErr("The salt is too long for this key.")
 		}
-		return ab(wcRsaPrivateOp(k.rsaPriv, em))
+		return ab(wcRsaPrivateOp(k.rsaPriv, em)), nil
 	})
-	set("wcRsaPssVerify", func(call goja.FunctionCall) goja.Value {
+	set("wcRsaPssVerify", func(call *js.Call) (js.Value, error) {
 		h, k := hashOf(call, 0), key(call, 1)
 		pub := k.rsaPublic()
-		sLen := call.Argument(2).ToInteger()
+		sLen := toInt(call.Arg(2))
 		m, ok := wcRsaPublicOp(pub, arg(call, 3))
 		if !ok || sLen < 0 || sLen > int64(len(m))*8 {
-			return vm.ToValue(false)
+			return js.Bool(false), nil
 		}
 		emBits := pub.N.BitLen() - 1
 		emLen := (emBits + 7) / 8
 		for _, b := range m[:len(m)-emLen] {
 			if b != 0 {
-				return vm.ToValue(false)
+				return js.Bool(false), nil
 			}
 		}
-		return vm.ToValue(wcPssVerify(h, digest(h, arg(call, 4)), m[len(m)-emLen:], emBits, int(sLen)))
+		return js.Bool(wcPssVerify(h, digest(h, arg(call, 4)), m[len(m)-emLen:], emBits, int(sLen))), nil
 	})
 	// (encrypt, hash, key, label, data)
-	set("wcRsaOaep", func(call goja.FunctionCall) goja.Value {
+	set("wcRsaOaep", func(call *js.Call) (js.Value, error) {
 		h, k, label, data := hashOf(call, 1), key(call, 2), arg(call, 3), arg(call, 4)
 		var out []byte
 		var err error
-		if call.Argument(0).ToBoolean() {
+		if call.Bool(0) {
 			out, err = rsa.EncryptOAEP(h(), rand.Reader, k.rsaPublic(), data, label)
 		} else {
 			if k.rsaPriv == nil {
-				c.throwDOM("InvalidAccessError", "The key is not a private key.")
+				return js.Undefined, js.DOMException("InvalidAccessError", "The key is not a private key.")
 			}
 			out, err = rsa.DecryptOAEP(h(), rand.Reader, k.rsaPriv, data, label)
 		}
 		if err != nil {
 			opErr(err.Error())
 		}
-		return ab(out)
+		return ab(out), nil
 	})
 
 	// EC (ECDSA and ECDH)
-	set("wcEcGenerate", func(call goja.FunctionCall) goja.Value {
-		cv := wcCurve(argString(call, 0))
+	set("wcEcGenerate", func(call *js.Call) (js.Value, error) {
+		cv := wcCurve(call.String(0))
 		if cv == nil {
-			c.throwDOM("NotSupportedError", "Unsupported named curve.")
+			return js.Undefined, js.DOMException("NotSupportedError", "Unsupported named curve.")
 		}
 		k, err := ecdsa.GenerateKey(cv, rand.Reader)
 		if err != nil {
 			opErr(err.Error())
 		}
-		return vm.NewArray(handle(&wcKey{ecPriv: k}), handle(&wcKey{ecPub: &k.PublicKey}))
+		return vm.NewArray(handle(&wcKey{ecPriv: k}), handle(&wcKey{ecPub: &k.PublicKey})).Value(), nil
 	})
 	// (hash, key, data) / (hash, key, signature, data)
-	set("wcEcSign", func(call goja.FunctionCall) goja.Value {
+	set("wcEcSign", func(call *js.Call) (js.Value, error) {
 		h, k := hashOf(call, 0), key(call, 1)
 		if k.ecPriv == nil {
-			c.throwDOM("InvalidAccessError", "The key is not a private key.")
+			return js.Undefined, js.DOMException("InvalidAccessError", "The key is not a private key.")
 		}
 		r, s, err := ecdsa.Sign(rand.Reader, k.ecPriv, digest(h, arg(call, 2)))
 		if err != nil {
@@ -878,24 +878,24 @@ func (c *Context) installWebCrypto(n *goja.Object) {
 		out := make([]byte, 2*size)
 		r.FillBytes(out[:size])
 		s.FillBytes(out[size:])
-		return ab(out)
+		return ab(out), nil
 	})
-	set("wcEcVerify", func(call goja.FunctionCall) goja.Value {
+	set("wcEcVerify", func(call *js.Call) (js.Value, error) {
 		h, k := hashOf(call, 0), key(call, 1)
 		if k.ecPub == nil {
-			c.throwDOM("InvalidAccessError", "The key is not a public key.")
+			return js.Undefined, js.DOMException("InvalidAccessError", "The key is not a public key.")
 		}
 		sig := arg(call, 2)
 		size := wcCurveSize(k.ecPub.Curve)
 		if len(sig) != 2*size {
-			return vm.ToValue(false)
+			return js.Bool(false), nil
 		}
 		r := new(big.Int).SetBytes(sig[:size])
 		s := new(big.Int).SetBytes(sig[size:])
-		return vm.ToValue(ecdsa.Verify(k.ecPub, digest(h, arg(call, 3)), r, s))
+		return js.Bool(ecdsa.Verify(k.ecPub, digest(h, arg(call, 3)), r, s)), nil
 	})
 	// (privateKey, publicKey) -> the whole shared secret (ECDH or X25519)
-	set("wcDerive", func(call goja.FunctionCall) goja.Value {
+	set("wcDerive", func(call *js.Call) (js.Value, error) {
 		a, b := key(call, 0), key(call, 1)
 		var out []byte
 		var err error
@@ -911,58 +911,58 @@ func (c *Context) installWebCrypto(n *goja.Object) {
 		case a.xPriv != nil && b.xPub != nil:
 			out, err = a.xPriv.ECDH(b.xPub)
 		default:
-			c.throwDOM("InvalidAccessError", "The keys don't agree on an algorithm.")
+			return js.Undefined, js.DOMException("InvalidAccessError", "The keys don't agree on an algorithm.")
 		}
 		if err != nil {
 			opErr(err.Error())
 		}
-		return ab(out)
+		return ab(out), nil
 	})
 
 	// Ed25519 and X25519
-	set("wcEdGenerate", func(call goja.FunctionCall) goja.Value {
+	set("wcEdGenerate", func(call *js.Call) (js.Value, error) {
 		pub, priv, err := ed25519.GenerateKey(rand.Reader)
 		if err != nil {
 			opErr(err.Error())
 		}
-		return vm.NewArray(handle(&wcKey{edPriv: priv}), handle(&wcKey{edPub: pub}))
+		return vm.NewArray(handle(&wcKey{edPriv: priv}), handle(&wcKey{edPub: pub})).Value(), nil
 	})
-	set("wcEdSign", func(call goja.FunctionCall) goja.Value {
+	set("wcEdSign", func(call *js.Call) (js.Value, error) {
 		k := key(call, 0)
 		if k.edPriv == nil {
-			c.throwDOM("InvalidAccessError", "The key is not a private key.")
+			return js.Undefined, js.DOMException("InvalidAccessError", "The key is not a private key.")
 		}
-		return ab(ed25519.Sign(k.edPriv, arg(call, 1)))
+		return ab(ed25519.Sign(k.edPriv, arg(call, 1))), nil
 	})
-	set("wcEdVerify", func(call goja.FunctionCall) goja.Value {
+	set("wcEdVerify", func(call *js.Call) (js.Value, error) {
 		k := key(call, 0)
 		sig := arg(call, 1)
 		if k.edPub == nil || len(sig) != ed25519.SignatureSize || wcIsSmallOrder(k.edPub) || wcIsSmallOrder(sig[:32]) {
-			return vm.ToValue(false)
+			return js.Bool(false), nil
 		}
-		return vm.ToValue(ed25519.Verify(k.edPub, arg(call, 2), sig))
+		return js.Bool(ed25519.Verify(k.edPub, arg(call, 2), sig)), nil
 	})
-	set("wcXGenerate", func(call goja.FunctionCall) goja.Value {
+	set("wcXGenerate", func(call *js.Call) (js.Value, error) {
 		k, err := ecdh.X25519().GenerateKey(rand.Reader)
 		if err != nil {
 			opErr(err.Error())
 		}
-		return vm.NewArray(handle(&wcKey{xPriv: k}), handle(&wcKey{xPub: k.PublicKey()}))
+		return vm.NewArray(handle(&wcKey{xPriv: k}), handle(&wcKey{xPub: k.PublicKey()})).Value(), nil
 	})
 
 	// Import: (kind, der, curve) with kind RSA, EC, Ed25519 or X25519.
-	set("wcImportSpki", func(call goja.FunctionCall) goja.Value {
+	set("wcImportSpki", func(call *js.Call) (js.Value, error) {
 		pub, err := x509.ParsePKIXPublicKey(arg(call, 1))
 		if err != nil {
 			dataErr("Invalid SubjectPublicKeyInfo.")
 		}
-		k := wcFromPublic(pub, argString(call, 0), argString(call, 2))
+		k := wcFromPublic(pub, call.String(0), call.String(2))
 		if k == nil {
 			dataErr("The key is not of the requested algorithm.")
 		}
-		return handle(k)
+		return handle(k), nil
 	})
-	set("wcImportPkcs8", func(call goja.FunctionCall) goja.Value {
+	set("wcImportPkcs8", func(call *js.Call) (js.Value, error) {
 		der := arg(call, 1)
 		if !wcDerSingle(der) {
 			dataErr("Invalid PrivateKeyInfo.")
@@ -971,46 +971,46 @@ func (c *Context) installWebCrypto(n *goja.Object) {
 		if err != nil {
 			dataErr("Invalid PrivateKeyInfo.")
 		}
-		k := wcFromPrivate(priv, argString(call, 0), argString(call, 2))
+		k := wcFromPrivate(priv, call.String(0), call.String(2))
 		if k == nil {
 			dataErr("The key is not of the requested algorithm.")
 		}
-		return handle(k)
+		return handle(k), nil
 	})
 	// (curve, point): an uncompressed or compressed point.
-	set("wcImportEcRaw", func(call goja.FunctionCall) goja.Value {
-		cv := wcCurve(argString(call, 0))
+	set("wcImportEcRaw", func(call *js.Call) (js.Value, error) {
+		cv := wcCurve(call.String(0))
 		if cv == nil {
-			c.throwDOM("NotSupportedError", "Unsupported named curve.")
+			return js.Undefined, js.DOMException("NotSupportedError", "Unsupported named curve.")
 		}
 		pub, ok := wcEcPoint(cv, arg(call, 1))
 		if !ok {
 			dataErr("The point is not a valid public key of this curve.")
 		}
-		return handle(&wcKey{ecPub: pub})
+		return handle(&wcKey{ecPub: pub}), nil
 	})
 	// (kind, bytes)
-	set("wcImportOkpRaw", func(call goja.FunctionCall) goja.Value {
+	set("wcImportOkpRaw", func(call *js.Call) (js.Value, error) {
 		data := arg(call, 1)
 		if len(data) != 32 {
 			dataErr("The key must be 32 bytes.")
 		}
-		if argString(call, 0) == "Ed25519" {
-			return handle(&wcKey{edPub: append(ed25519.PublicKey(nil), data...)})
+		if call.String(0) == "Ed25519" {
+			return handle(&wcKey{edPub: append(ed25519.PublicKey(nil), data...)}), nil
 		}
 		pub, err := ecdh.X25519().NewPublicKey(data)
 		if err != nil {
 			dataErr(err.Error())
 		}
-		return handle(&wcKey{xPub: pub})
+		return handle(&wcKey{xPub: pub}), nil
 	})
 	// (n, e, d, p, q, dp, dq, qi): base64url strings, or undefined.
-	set("wcImportRsaJwk", func(call goja.FunctionCall) goja.Value {
+	set("wcImportRsaJwk", func(call *js.Call) (js.Value, error) {
 		num := func(i int, minimal bool) *big.Int {
-			if isNullish(call.Argument(i)) {
+			if isNullish(call.Arg(i)) {
 				return nil
 			}
-			return new(big.Int).SetBytes(b64(call.Argument(i), 0, minimal))
+			return new(big.Int).SetBytes(b64(call.Arg(i), 0, minimal))
 		}
 		nn, e := num(0, true), num(1, true)
 		if nn == nil || e == nil {
@@ -1022,7 +1022,7 @@ func (c *Context) installWebCrypto(n *goja.Object) {
 		pub := rsa.PublicKey{N: nn, E: int(e.Int64())}
 		d := num(2, false)
 		if d == nil {
-			return handle(&wcKey{rsaPub: &pub})
+			return handle(&wcKey{rsaPub: &pub}), nil
 		}
 		p, q, dp, dq, qi := num(3, false), num(4, false), num(5, false), num(6, false), num(7, false)
 		if p == nil || q == nil || dp == nil || dq == nil || qi == nil {
@@ -1040,54 +1040,54 @@ func (c *Context) installWebCrypto(n *goja.Object) {
 			dataErr("The JWK is not a valid RSA private key.")
 		}
 		k.Precompute()
-		return handle(&wcKey{rsaPriv: k})
+		return handle(&wcKey{rsaPriv: k}), nil
 	})
 	// (curve, x, y, d)
-	set("wcImportEcJwk", func(call goja.FunctionCall) goja.Value {
-		cv := wcCurve(argString(call, 0))
+	set("wcImportEcJwk", func(call *js.Call) (js.Value, error) {
+		cv := wcCurve(call.String(0))
 		if cv == nil {
-			c.throwDOM("NotSupportedError", "Unsupported named curve.")
+			return js.Undefined, js.DOMException("NotSupportedError", "Unsupported named curve.")
 		}
 		size := wcCurveSize(cv)
-		raw := append([]byte{4}, b64(call.Argument(1), size, false)...)
-		raw = append(raw, b64(call.Argument(2), size, false)...)
-		if isNullish(call.Argument(3)) {
+		raw := append([]byte{4}, b64(call.Arg(1), size, false)...)
+		raw = append(raw, b64(call.Arg(2), size, false)...)
+		if isNullish(call.Arg(3)) {
 			pub, err := ecdsa.ParseUncompressedPublicKey(cv, raw)
 			if err != nil {
 				dataErr("The point is not a valid public key of this curve.")
 			}
-			return handle(&wcKey{ecPub: pub})
+			return handle(&wcKey{ecPub: pub}), nil
 		}
-		priv, err := ecdsa.ParseRawPrivateKey(cv, b64(call.Argument(3), size, false))
+		priv, err := ecdsa.ParseRawPrivateKey(cv, b64(call.Arg(3), size, false))
 		if err != nil {
 			dataErr("Invalid EC private key.")
 		}
 		if pb, err := priv.PublicKey.Bytes(); err != nil || !bytes.Equal(pb, raw) {
 			dataErr("The JWK's x and y are not its d's public key.")
 		}
-		return handle(&wcKey{ecPriv: priv})
+		return handle(&wcKey{ecPriv: priv}), nil
 	})
 	// (kind, x, d)
-	set("wcImportOkpJwk", func(call goja.FunctionCall) goja.Value {
-		x := b64(call.Argument(1), 32, false)
-		ed := argString(call, 0) == "Ed25519"
-		if isNullish(call.Argument(2)) {
+	set("wcImportOkpJwk", func(call *js.Call) (js.Value, error) {
+		x := b64(call.Arg(1), 32, false)
+		ed := call.String(0) == "Ed25519"
+		if isNullish(call.Arg(2)) {
 			if ed {
-				return handle(&wcKey{edPub: ed25519.PublicKey(x)})
+				return handle(&wcKey{edPub: ed25519.PublicKey(x)}), nil
 			}
 			pub, err := ecdh.X25519().NewPublicKey(x)
 			if err != nil {
 				dataErr(err.Error())
 			}
-			return handle(&wcKey{xPub: pub})
+			return handle(&wcKey{xPub: pub}), nil
 		}
-		d := b64(call.Argument(2), 32, false)
+		d := b64(call.Arg(2), 32, false)
 		if ed {
 			priv := ed25519.NewKeyFromSeed(d)
 			if !bytes.Equal(priv[32:], x) {
 				dataErr("The JWK's x is not its d's public key.")
 			}
-			return handle(&wcKey{edPriv: priv})
+			return handle(&wcKey{edPriv: priv}), nil
 		}
 		priv, err := ecdh.X25519().NewPrivateKey(d)
 		if err != nil {
@@ -1096,20 +1096,20 @@ func (c *Context) installWebCrypto(n *goja.Object) {
 		if !bytes.Equal(priv.PublicKey().Bytes(), x) {
 			dataErr("The JWK's x is not its d's public key.")
 		}
-		return handle(&wcKey{xPriv: priv})
+		return handle(&wcKey{xPriv: priv}), nil
 	})
 
 	// Export: (format, key) with format spki, pkcs8, raw or jwk. JS checks
 	// the key's type fits the format first; jwk returns the key's members.
-	set("wcExport", func(call goja.FunctionCall) goja.Value {
+	set("wcExport", func(call *js.Call) (js.Value, error) {
 		k := key(call, 1)
-		switch argString(call, 0) {
+		switch call.String(0) {
 		case "spki":
 			der, err := x509.MarshalPKIXPublicKey(k.public())
 			if err != nil {
 				opErr(err.Error())
 			}
-			return ab(der)
+			return ab(der), nil
 		case "pkcs8":
 			var der []byte
 			var err error
@@ -1121,7 +1121,7 @@ func (c *Context) installWebCrypto(n *goja.Object) {
 			if err != nil {
 				opErr(err.Error())
 			}
-			return ab(der)
+			return ab(der), nil
 		case "raw":
 			switch {
 			case k.ecPub != nil:
@@ -1129,15 +1129,15 @@ func (c *Context) installWebCrypto(n *goja.Object) {
 				if err != nil {
 					opErr(err.Error())
 				}
-				return ab(b)
+				return ab(b), nil
 			case k.edPub != nil:
-				return ab(append([]byte(nil), k.edPub...))
+				return ab(append([]byte(nil), k.edPub...)), nil
 			case k.xPub != nil:
-				return ab(k.xPub.Bytes())
+				return ab(k.xPub.Bytes()), nil
 			}
 		case "jwk":
 			o := vm.NewObject()
-			put := func(name string, b []byte) { _ = o.Set(name, wcB64Enc(b)) }
+			put := func(name string, b []byte) { _ = o.Set(name, js.Str(wcB64Enc(b))) }
 			switch {
 			case k.rsaPub != nil || k.rsaPriv != nil:
 				pub := k.rsaPublic()
@@ -1180,9 +1180,9 @@ func (c *Context) installWebCrypto(n *goja.Object) {
 				put("x", k.xPriv.PublicKey().Bytes())
 				put("d", k.xPriv.Bytes())
 			}
-			return o
+			return o.Value(), nil
 		}
-		c.throwDOM("NotSupportedError", "The key can't be exported in this format.")
-		return nil
+		return js.Undefined, js.DOMException("NotSupportedError", "The key can't be exported in this format.")
+		return js.Undefined, nil
 	})
 }

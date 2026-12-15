@@ -11,7 +11,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/dop251/goja"
+	"panda/js"
 )
 
 // Page is a browser tab. All document and JavaScript state is owned by the
@@ -68,7 +68,7 @@ type InitScript struct {
 
 type historyEntry struct {
 	url   *url.URL
-	state goja.Value
+	state js.Value
 	ctx   *Context
 }
 
@@ -201,7 +201,7 @@ func (p *Page) Do(fn func(c *Context)) error {
 		return ErrPageClosed
 	}
 	if panicVal != nil {
-		if ex, ok := panicVal.(*goja.Exception); ok {
+		if ex, ok := panicVal.(*js.Exception); ok {
 			return ex
 		}
 		if err, ok := panicVal.(error); ok {
@@ -758,8 +758,8 @@ func (p *Page) runTask(fn func()) {
 			c := p.ctx
 			if c != nil {
 				c.depth = 0
-				if c.vm != nil {
-					c.vm.ClearInterrupt()
+				if c.realm != nil {
+					c.realm.Runtime().ClearInterrupt()
 				}
 			}
 			p.emit(ExceptionEvent{Context: c, Message: fmt.Sprintf("internal error: %v", r), Stack: stack})
