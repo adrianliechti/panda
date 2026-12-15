@@ -117,7 +117,12 @@ func makeTime(h, m, s, ms float64) float64 {
 	if math.IsNaN(h) || math.IsNaN(m) || math.IsNaN(s) || math.IsNaN(ms) || math.IsInf(h, 0) || math.IsInf(m, 0) || math.IsInf(s, 0) || math.IsInf(ms, 0) {
 		return math.NaN()
 	}
-	return ((toIntegerF(h)*msPerHour + toIntegerF(m)*msPerMinute) + toIntegerF(s)*msPerSecond) + toIntegerF(ms)
+	// explicit float64 conversions round each product (no fused multiply-add,
+	// which Go may otherwise emit on arm64): the spec uses IEEE arithmetic
+	hh := float64(toIntegerF(h) * msPerHour)
+	mm := float64(toIntegerF(m) * msPerMinute)
+	ss := float64(toIntegerF(s) * msPerSecond)
+	return ((hh + mm) + ss) + toIntegerF(ms)
 }
 
 // makeDay implements §21.4.1.29 MakeDay.
@@ -144,7 +149,7 @@ func makeDate(day, t float64) float64 {
 	if math.IsNaN(day) || math.IsNaN(t) || math.IsInf(day, 0) || math.IsInf(t, 0) {
 		return math.NaN()
 	}
-	tv := day*msPerDay + t
+	tv := float64(day*msPerDay) + t // no fused multiply-add (see makeTime)
 	if math.IsInf(tv, 0) {
 		return math.NaN()
 	}

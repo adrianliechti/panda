@@ -503,6 +503,26 @@ func (r *Runtime) formatStack(sites []callSiteInfo) string {
 }
 
 // captureStack stores the current stack trace in o.stack.
+// captureErrorStack captures the stack for an object created by an error
+// constructor, omitting the constructor like V8: frames up to and including
+// new.target (so subclass constructors are hidden too), or just the
+// constructor's own native frame when it was called as a function.
+func (r *Runtime) captureErrorStack(o, newTarget *Object) {
+	var skip *Object
+	if n := len(r.frames); n > 0 && r.frames[n-1].code == nil {
+		skip = r.frames[n-1].fnObj
+	}
+	if newTarget != nil {
+		for i := len(r.frames) - 1; i >= 0; i-- {
+			if r.frames[i].fnObj == newTarget {
+				skip = newTarget
+				break
+			}
+		}
+	}
+	r.captureStack(o, skip)
+}
+
 func (r *Runtime) captureStack(o *Object, skipUntil *Object) {
 	if r.inPrepareStack {
 		return

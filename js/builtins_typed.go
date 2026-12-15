@@ -808,12 +808,14 @@ func (r *Runtime) constructTypedArray(kind taKind, args []Value, nt *Object) *Ob
 	var vals []Value
 	if using := r.getMethod(first, symIterator); using.k != KindUndefined {
 		if fo.class == classArray && r.isPlainArrayIteration(fo) {
-			vals = make([]Value, len(fo.arr))
-			for i, v := range fo.arr {
-				if v.k == kindEmpty {
-					v = Undefined
+			rec := iterRecord{arr: fo}
+			vals = make([]Value, 0, int(arrayLen(fo)))
+			for {
+				v, ok := r.iterStep(&rec)
+				if !ok {
+					break
 				}
-				vals[i] = v
+				vals = append(vals, v)
 			}
 		} else {
 			r.forEachIter(r.getIteratorFromMethod(first, using), func(v Value) { vals = append(vals, v) })

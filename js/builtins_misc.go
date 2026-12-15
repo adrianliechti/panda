@@ -307,7 +307,7 @@ func (r *Runtime) initDOMException() {
 		}
 		o := r.ordinaryCreateFromConstructor(nt, proto, classError)
 		o.internal = &domExceptionData{name: name, message: msg}
-		r.captureStack(o, nil)
+		r.captureErrorStack(o, nt)
 		return objVal(o)
 	}, proto)
 	r.setOwn(r.global, r.atoms.internGo("DOMException"), objVal(ctor), propHidden)

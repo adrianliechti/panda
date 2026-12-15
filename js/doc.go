@@ -35,6 +35,13 @@
 // top-level scripts and of sloppy functions called without a receiver, and
 // the globalThis property.
 //
+// Inside a native, c.Realm() (and CurrentRealm) is the native's own realm;
+// c.CallerRealm() is the realm of the nearest script frame below it (the
+// accessing code, also for natives used as proxy traps), nil when called
+// from Go. Natives made by Object.DefineFunc and DefineGetter belong to the
+// realm of the object they are defined on. Promise jobs run in their
+// handler's realm; Realm.EnqueueJob queues a Go job in a given realm.
+//
 // # Values
 //
 // Value is a small tagged struct (24 bytes), passed by value. Its zero value

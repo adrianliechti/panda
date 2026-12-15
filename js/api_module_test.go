@@ -2,6 +2,7 @@ package js
 
 import (
 	"errors"
+	"fmt"
 	"path"
 	"reflect"
 	"strings"
@@ -355,5 +356,48 @@ func TestDefineFuncRealm(t *testing.T) {
 		r.push(Object.getPrototypeOf(n.t) === Function.prototype, Object.getPrototypeOf(gf) === Function.prototype); r.join()`).String()
 	if got != "true,true,true,true,true,true" {
 		t.Errorf("got %s", got)
+	}
+}
+
+func TestCallerRealm(t *testing.T) {
+	rt := New()
+	a, b := rt.NewRealm(), rt.NewRealm()
+	a.SetData("A")
+	b.SetData("B")
+	var log []string
+	name := func(re *Realm) string {
+		if re == nil {
+			return "nil"
+		}
+		return fmt.Sprint(re.Data())
+	}
+	f := a.NewFunction("f", 0, func(c *Call) (Value, error) {
+		log = append(log, name(c.CallerRealm())+"/"+name(c.Realm()))
+		return Undefined, nil
+	})
+	b.Global().Set("f", objVal(f))
+	// a proxy whose get trap is a native of realm A
+	handler := a.NewObject()
+	handler.DefineFunc("get", 3, func(c *Call) (Value, error) {
+		log = append(log, "trap:"+name(c.CallerRealm()))
+		return Int(1), nil
+	}, FlagsDefault)
+	b.Global().Set("handler", objVal(handler))
+	mustRun(t, b, `f(); [0].forEach(f); Reflect.apply(f, null, []); new Proxy({}, handler).x`)
+	if _, err := f.Call(Undefined); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(log, ","); got != "B/A,B/A,B/A,trap:B,nil/A" {
+		t.Errorf("got %s", got)
+	}
+
+	// SetThis changes what the native sees
+	g := b.NewFunction("g", 0, func(c *Call) (Value, error) {
+		c.SetThis(Int(7))
+		return c.This(), nil
+	})
+	b.Global().Set("g", objVal(g))
+	if v := mustRun(t, b, `g.call({})`); v.String() != "7" {
+		t.Errorf("SetThis: %v", v)
 	}
 }

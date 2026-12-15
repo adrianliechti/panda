@@ -308,9 +308,11 @@ func (r *Runtime) initMapSet() {
 			panic(r.newTypeError("Set.prototype.add is not a function"))
 		}
 		if it.k == KindObject && r.isPlainArrayIteration(it.obj()) && adder.k == KindObject && adder.obj() == r.setAdd {
-			for _, v := range it.obj().arr {
-				if v.k == kindEmpty {
-					v = Undefined
+			rec := iterRecord{arr: it.obj()}
+			for {
+				v, ok := r.iterStep(&rec)
+				if !ok {
+					break
 				}
 				m.set(v, v)
 			}
