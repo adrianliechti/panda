@@ -146,7 +146,6 @@ func (r *Runtime) initURIFunctions() {
 		}
 		return strVal(newStringU16(u))
 	})
-	r.initDOMException()
 }
 
 func decodeBase64Lenient(s []byte) []byte {

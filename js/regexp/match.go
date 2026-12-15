@@ -1,14 +1,29 @@
 package regexp
 
-import "unicode"
+import (
+	"strings"
+	"unicode"
+)
 
-// Regexp is a compiled ECMAScript regular expression.
+// Regexp is a compiled ECMAScript regular expression. It is immutable and
+// may be used concurrently (each match uses its own Machine).
 type Regexp struct {
-	prog    matchFn
+	prog    []inst
+	classes []*class
+	lits    []lit
+	brefs   [][]int
+	nregs   int
 	ngroups int
 	names   []string
 	flags   Flags
-	first   int // literal first code unit, or -1
+	unicode bool
+
+	// prefilters (see candidate)
+	prefix   lit       // literal every match starts with (may be empty)
+	first    firstInfo // possible first code units of a match at index > 0
+	useFirst bool
+	anchored bool // only index 0 can match
+	required lit  // literal every match contains (may be empty)
 }
 
 // NumGroups returns the number of capturing groups.
@@ -28,24 +43,6 @@ func (re *Regexp) HasNamedGroups() bool {
 	return false
 }
 
-type state struct {
-	in      []uint16
-	caps    []int
-	steps   int
-	check   func()
-	unicode bool
-}
-
-func (s *state) tick() {
-	s.steps++
-	if s.steps&0x3fff == 0 && s.check != nil {
-		s.check()
-	}
-}
-
-type cont func(pos int) bool
-type matchFn func(s *state, pos int, k cont) bool
-
 // Compile compiles a pattern (UTF-16 code units) with the given flags.
 func Compile(pattern []uint16, flags string) (*Regexp, error) {
 	f, err := ParseFlags(flags)
@@ -56,104 +53,80 @@ func Compile(pattern []uint16, flags string) (*Regexp, error) {
 	if err != nil {
 		return nil, err
 	}
-	c := &compiler{unicode: f.Unicode || f.UnicodeSets}
-	re := &Regexp{ngroups: p.ngroups, names: p.names[:p.ngroups+1], flags: f, first: -1}
-	re.prog = c.compile(n, f, false)
+	um := f.Unicode || f.UnicodeSets
+	c := &compiler{unicode: um}
+	c.gen(n, f, false)
+	c.emit(inst{op: opMatch})
+	re := &Regexp{prog: c.prog, classes: c.classes, lits: c.lits, brefs: c.brefs, nregs: c.nregs,
+		ngroups: p.ngroups, names: p.names[:p.ngroups+1], flags: f, unicode: um}
 	if !f.IgnoreCase {
-		re.first = literalFirst(n)
+		u, _ := c.literalPrefix(n)
+		re.prefix = makeLit(u)
+	}
+	if len(re.prefix.u) == 0 {
+		fi := c.firstOf(n, f)
+		if !fi.any && !fi.null {
+			re.first, re.useFirst = fi, true
+			re.anchored = fi.set == [4]uint64{} && !fi.high
+		}
+		if !f.IgnoreCase {
+			var best []uint16
+			c.requiredLiteral(n, &best)
+			re.required = makeLit(best)
+		}
 	}
 	return re, nil
 }
 
-func literalFirst(n *node) int {
+// requiredLiteral finds the longest literal run that every match of n
+// contains (outside lookarounds, alternations and optional parts).
+func (c *compiler) requiredLiteral(n *node, best *[]uint16) {
 	switch n.kind {
-	case nChar:
-		if n.c < 0xd800 || (n.c >= 0xe000 && n.c <= 0xffff) {
-			return int(n.c)
-		}
 	case nSeq:
-		if len(n.subs) > 0 {
-			return literalFirst(n.subs[0])
+		var run []uint16
+		flush := func() {
+			if len(run) > len(*best) {
+				*best = append([]uint16(nil), run...)
+			}
+			run = run[:0]
+		}
+		for _, s := range n.subs {
+			if s.kind == nChar && s.c < 0x10000 && !(c.unicode && s.c >= 0xd800 && s.c <= 0xdfff) {
+				run = append(run, uint16(s.c))
+				continue
+			}
+			flush()
+			c.requiredLiteral(s, best)
+		}
+		flush()
+	case nChar:
+		if len(*best) == 0 && n.c < 0x10000 && !(c.unicode && n.c >= 0xd800 && n.c <= 0xdfff) {
+			*best = []uint16{uint16(n.c)}
 		}
 	case nGroup:
-		return literalFirst(n.subs[0])
+		c.requiredLiteral(n.subs[0], best)
 	case nRepeat:
-		if n.min > 0 {
-			return literalFirst(n.subs[0])
+		if n.min >= 1 {
+			c.requiredLiteral(n.subs[0], best)
 		}
 	}
-	return -1
 }
 
 // Match runs the matcher starting at index start (trying successive
 // positions unless sticky). It returns the capture array (2*(n+1) ints,
 // -1 for unmatched) or nil. check, if non-nil, is called periodically
 // during matching (used for interrupts); it may panic to abort.
-//
-// A compiled Regexp is immutable and may be used concurrently.
 func (re *Regexp) Match(input []uint16, start int, sticky bool, check func()) []int {
-	s := &state{in: input, caps: make([]int, 2*(re.ngroups+1)), check: check, unicode: re.flags.Unicode || re.flags.UnicodeSets}
-	for i := start; i <= len(input); {
-		if re.first >= 0 && !sticky {
-			// skip to the next occurrence of the literal first unit
-			j := i
-			for j < len(input) && input[j] != uint16(re.first) {
-				j++
-			}
-			if j >= len(input) {
-				return nil
-			}
-			i = j
-		}
-		for k := range s.caps {
-			s.caps[k] = -1
-		}
-		end := -1
-		if re.prog(s, i, func(e int) bool { end = e; return true }) {
-			s.caps[0] = i
-			s.caps[1] = end
-			return s.caps
-		}
-		if sticky {
-			return nil
-		}
-		if s.unicode && i+1 < len(input) && isHigh(input[i]) && isLow(input[i+1]) {
-			i += 2
-		} else {
-			i++
-		}
+	m := &Machine{}
+	caps := m.Exec(re, "", input, start, sticky, check)
+	if caps == nil {
+		return nil
 	}
-	return nil
+	return append([]int(nil), caps...)
 }
 
 func isHigh(c uint16) bool { return c >= 0xd800 && c <= 0xdbff }
 func isLow(c uint16) bool  { return c >= 0xdc00 && c <= 0xdfff }
-
-func (s *state) readFwd(pos int) (rune, int) {
-	if pos >= len(s.in) {
-		return -1, 0
-	}
-	c := s.in[pos]
-	if s.unicode && isHigh(c) && pos+1 < len(s.in) && isLow(s.in[pos+1]) {
-		return 0x10000 + (rune(c)-0xd800)<<10 + rune(s.in[pos+1]-0xdc00), 2
-	}
-	return rune(c), 1
-}
-
-func (s *state) readBack(pos int) (rune, int) {
-	if pos <= 0 || pos > len(s.in) {
-		return -1, 0
-	}
-	c := s.in[pos-1]
-	if s.unicode && isLow(c) && pos-2 >= 0 && isHigh(s.in[pos-2]) {
-		return 0x10000 + (rune(s.in[pos-2])-0xd800)<<10 + rune(c-0xdc00), 2
-	}
-	return rune(c), 1
-}
-
-type compiler struct {
-	unicode bool
-}
 
 // canonicalize implements §22.2.2.7.3 Canonicalize.
 func canonicalize(c rune, unicodeMode bool) rune {
@@ -183,8 +156,7 @@ func canonicalize(c rune, unicodeMode bool) rune {
 		return c
 	}
 	u := unicode.ToUpper(c)
-	if special, ok := upperSpecial[c]; ok {
-		_ = special
+	if upperSpecial[c] {
 		return c
 	}
 	if c >= 128 && u < 128 {
@@ -202,178 +174,8 @@ var upperSpecial = map[rune]bool{
 
 func isLineTerm(c uint16) bool { return c == '\n' || c == '\r' || c == 0x2028 || c == 0x2029 }
 
-func (c *compiler) compile(n *node, f Flags, back bool) matchFn {
-	switch n.kind {
-	case nEmpty:
-		return func(s *state, pos int, k cont) bool { return k(pos) }
-	case nChar, nSet, nAny:
-		if n.kind == nSet && len(n.set.strs) > 0 {
-			return c.compileStringSet(n.set, f, back)
-		}
-		test := c.charTest(n, f)
-		if back {
-			return func(s *state, pos int, k cont) bool {
-				s.tick()
-				ch, w := s.readBack(pos)
-				if w == 0 || !test(ch) {
-					return false
-				}
-				return k(pos - w)
-			}
-		}
-		return func(s *state, pos int, k cont) bool {
-			s.tick()
-			ch, w := s.readFwd(pos)
-			if w == 0 || !test(ch) {
-				return false
-			}
-			return k(pos + w)
-		}
-	case nSeq:
-		ms := make([]matchFn, len(n.subs))
-		for i, sub := range n.subs {
-			ms[i] = c.compile(sub, f, back)
-		}
-		if back {
-			for i, j := 0, len(ms)-1; i < j; i, j = i+1, j-1 {
-				ms[i], ms[j] = ms[j], ms[i]
-			}
-		}
-		return seqOf(ms)
-	case nAlt:
-		ms := make([]matchFn, len(n.subs))
-		for i, sub := range n.subs {
-			ms[i] = c.compile(sub, f, back)
-		}
-		return func(s *state, pos int, k cont) bool {
-			for _, m := range ms {
-				if m(s, pos, k) {
-					return true
-				}
-			}
-			return false
-		}
-	case nGroup:
-		inner := c.compile(n.subs[0], f, back)
-		i := n.idx
-		return func(s *state, pos int, k cont) bool {
-			return inner(s, pos, func(e int) bool {
-				os, oe := s.caps[2*i], s.caps[2*i+1]
-				if back {
-					s.caps[2*i], s.caps[2*i+1] = e, pos
-				} else {
-					s.caps[2*i], s.caps[2*i+1] = pos, e
-				}
-				if k(e) {
-					return true
-				}
-				s.caps[2*i], s.caps[2*i+1] = os, oe
-				return false
-			})
-		}
-	case nBackref:
-		return c.compileBackref(n, f, back)
-	case nBOL:
-		multi := f.Multiline
-		return func(s *state, pos int, k cont) bool {
-			if pos == 0 || (multi && isLineTerm(s.in[pos-1])) {
-				return k(pos)
-			}
-			return false
-		}
-	case nEOL:
-		multi := f.Multiline
-		return func(s *state, pos int, k cont) bool {
-			if pos == len(s.in) || (multi && isLineTerm(s.in[pos])) {
-				return k(pos)
-			}
-			return false
-		}
-	case nWordB, nNotWordB:
-		want := n.kind == nWordB
-		extra := c.unicode && f.IgnoreCase
-		isWord := func(s *state, i int) bool {
-			if i < 0 || i >= len(s.in) {
-				return false
-			}
-			ch := s.in[i]
-			if ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9' || ch == '_' {
-				return true
-			}
-			return extra && (ch == 0x17f || ch == 0x212a)
-		}
-		return func(s *state, pos int, k cont) bool {
-			a := isWord(s, pos-1)
-			b := isWord(s, pos)
-			if (a != b) == want {
-				return k(pos)
-			}
-			return false
-		}
-	case nLook:
-		inner := c.compile(n.subs[0], f, n.behind)
-		neg := n.neg
-		return func(s *state, pos int, k cont) bool {
-			saved := append([]int(nil), s.caps...)
-			ok := inner(s, pos, func(int) bool { return true })
-			if neg {
-				copy(s.caps, saved)
-				if ok {
-					return false
-				}
-				return k(pos)
-			}
-			if !ok {
-				return false
-			}
-			if k(pos) {
-				return true
-			}
-			copy(s.caps, saved)
-			return false
-		}
-	case nRepeat:
-		return c.compileRepeat(n, f, back)
-	case nMods:
-		nf := f
-		if n.addMods.IgnoreCase {
-			nf.IgnoreCase = true
-		}
-		if n.addMods.Multiline {
-			nf.Multiline = true
-		}
-		if n.addMods.DotAll {
-			nf.DotAll = true
-		}
-		if n.remMods.IgnoreCase {
-			nf.IgnoreCase = false
-		}
-		if n.remMods.Multiline {
-			nf.Multiline = false
-		}
-		if n.remMods.DotAll {
-			nf.DotAll = false
-		}
-		return c.compile(n.subs[0], nf, back)
-	}
-	panic("regexp: unknown node")
-}
-
-func seqOf(ms []matchFn) matchFn {
-	switch len(ms) {
-	case 0:
-		return func(s *state, pos int, k cont) bool { return k(pos) }
-	case 1:
-		return ms[0]
-	}
-	first := ms[0]
-	rest := seqOf(ms[1:])
-	return func(s *state, pos int, k cont) bool {
-		return first(s, pos, func(p int) bool { return rest(s, p, k) })
-	}
-}
-
-// charTest returns a predicate for single-character atoms.
+// charTest returns a predicate for single-character atoms (used to build
+// classes; the bitmap answers code points below 256).
 func (c *compiler) charTest(n *node, f Flags) func(rune) bool {
 	icase := f.IgnoreCase
 	um := c.unicode
@@ -415,208 +217,317 @@ func (c *compiler) charTest(n *node, f Flags) func(rune) bool {
 	}
 }
 
-func (c *compiler) compileStringSet(set *charSet, f Flags, back bool) matchFn {
-	single := &node{kind: nSet, set: &charSet{ranges: set.ranges}}
-	sm := c.compile(single, f, back)
-	strs := set.strs
-	icase := f.IgnoreCase
-	um := c.unicode
-	return func(s *state, pos int, k cont) bool {
-		for _, str := range strs {
-			p := pos
-			ok := true
-			if back {
-				for i := len(str) - 1; i >= 0; i-- {
-					ch, w := s.readBack(p)
-					if w == 0 || !(ch == str[i] || icase && canonicalize(ch, um) == canonicalize(str[i], um)) {
-						ok = false
-						break
-					}
-					p -= w
-				}
-			} else {
-				for _, want := range str {
-					ch, w := s.readFwd(p)
-					if w == 0 || !(ch == want || icase && canonicalize(ch, um) == canonicalize(want, um)) {
-						ok = false
-						break
-					}
-					p += w
-				}
-			}
-			if ok && k(p) {
-				return true
-			}
-		}
-		if len(set.ranges) == 0 {
-			return false
-		}
-		return sm(s, pos, k)
-	}
+// ---------------------------------------------------------------------------
+// classes and literals
+
+// class is a compiled character class: a bitmap for code points below 256
+// plus a predicate for the rest.
+type class struct {
+	lo   [4]uint64
+	test func(rune) bool
+	// hiNone: no code point >= 256 is a member
+	hiNone bool
 }
 
-func (c *compiler) compileBackref(n *node, f Flags, back bool) matchFn {
-	idxs := n.names
-	if idxs == nil {
-		idxs = []int{n.idx}
+func (cl *class) has(c rune) bool {
+	if c < 256 {
+		return cl.lo[c>>6]&(1<<(uint(c)&63)) != 0
 	}
-	icase := f.IgnoreCase
-	um := c.unicode
-	return func(s *state, pos int, k cont) bool {
-		st, en := -1, -1
-		for _, i := range idxs {
-			if s.caps[2*i] >= 0 && s.caps[2*i+1] >= 0 {
-				st, en = s.caps[2*i], s.caps[2*i+1]
-				break
+	return !cl.hiNone && cl.test(c)
+}
+
+func newClass(test func(rune) bool, hiNone bool) *class {
+	cl := &class{test: test, hiNone: hiNone}
+	for c := rune(0); c < 256; c++ {
+		if test(c) {
+			cl.lo[c>>6] |= 1 << (uint(c) & 63)
+		}
+	}
+	return cl
+}
+
+// lit is a literal string of code units.
+type lit struct {
+	u     []uint16
+	s     string // the same as an ASCII string, when ascii
+	ascii bool
+}
+
+func makeLit(u []uint16) lit {
+	l := lit{u: u, ascii: true}
+	b := make([]byte, len(u))
+	for i, c := range u {
+		if c >= 128 {
+			l.ascii = false
+			return l
+		}
+		b[i] = byte(c)
+	}
+	l.s = string(b)
+	return l
+}
+
+// ---------------------------------------------------------------------------
+// first-character analysis
+
+// firstInfo describes the code units a match can start with.
+type firstInfo struct {
+	set  [4]uint64 // units < 256
+	high bool      // some unit >= 256
+	null bool      // may match the empty string
+	any  bool      // unknown
+}
+
+func (a *firstInfo) union(b firstInfo) {
+	for i := range a.set {
+		a.set[i] |= b.set[i]
+	}
+	a.high = a.high || b.high
+	a.any = a.any || b.any
+}
+
+func (c *compiler) firstOf(n *node, f Flags) firstInfo {
+	switch n.kind {
+	case nEmpty, nEOL, nWordB, nNotWordB, nLook:
+		return firstInfo{null: true}
+	case nBOL:
+		if f.Multiline {
+			return firstInfo{null: true}
+		}
+		// only matches at index 0, which is always tried
+		return firstInfo{}
+	case nChar, nSet:
+		if n.kind == nSet && len(n.set.strs) > 0 {
+			return firstInfo{any: true}
+		}
+		if n.kind == nChar && !f.IgnoreCase {
+			var fi firstInfo
+			if ch := n.c; ch < 256 {
+				fi.set[ch>>6] |= 1 << (uint(ch) & 63)
+			} else {
+				fi.high = true
+			}
+			return fi
+		}
+		cl := c.classFor(n, f)
+		return firstInfo{set: cl.lo, high: !cl.hiNone}
+	case nAny:
+		return firstInfo{any: true}
+	case nSeq:
+		var acc firstInfo
+		for _, s := range n.subs {
+			fi := c.firstOf(s, f)
+			acc.union(fi)
+			if !fi.null {
+				return acc
 			}
 		}
-		if st < 0 {
-			return k(pos)
+		acc.null = true
+		return acc
+	case nAlt:
+		var acc firstInfo
+		for _, s := range n.subs {
+			fi := c.firstOf(s, f)
+			acc.union(fi)
+			acc.null = acc.null || fi.null
 		}
-		l := en - st
-		var from int
-		if back {
-			if pos-l < 0 {
-				return false
+		return acc
+	case nGroup:
+		return c.firstOf(n.subs[0], f)
+	case nMods:
+		return c.firstOf(n.subs[0], modFlags(n, f))
+	case nRepeat:
+		if n.max == 0 {
+			return firstInfo{null: true}
+		}
+		fi := c.firstOf(n.subs[0], f)
+		if n.min == 0 {
+			fi.null = true
+		}
+		return fi
+	}
+	return firstInfo{any: true}
+}
+
+// literalPrefix returns the literal code units every match starts with;
+// complete reports that n matches exactly that literal.
+func (c *compiler) literalPrefix(n *node) (u []uint16, complete bool) {
+	switch n.kind {
+	case nEmpty:
+		return nil, true
+	case nChar:
+		if n.c < 0x10000 && !(c.unicode && n.c >= 0xd800 && n.c <= 0xdfff) {
+			return []uint16{uint16(n.c)}, true
+		}
+		return nil, false
+	case nGroup:
+		return c.literalPrefix(n.subs[0])
+	case nSeq:
+		var out []uint16
+		for _, s := range n.subs {
+			p, comp := c.literalPrefix(s)
+			out = append(out, p...)
+			if !comp {
+				return out, false
 			}
-			from = pos - l
+		}
+		return out, true
+	case nRepeat:
+		if n.min >= 1 {
+			p, comp := c.literalPrefix(n.subs[0])
+			return p, comp && n.min == 1 && n.max == 1
+		}
+	}
+	return nil, false
+}
+
+func modFlags(n *node, f Flags) Flags {
+	nf := f
+	if n.addMods.IgnoreCase {
+		nf.IgnoreCase = true
+	}
+	if n.addMods.Multiline {
+		nf.Multiline = true
+	}
+	if n.addMods.DotAll {
+		nf.DotAll = true
+	}
+	if n.remMods.IgnoreCase {
+		nf.IgnoreCase = false
+	}
+	if n.remMods.Multiline {
+		nf.Multiline = false
+	}
+	if n.remMods.DotAll {
+		nf.DotAll = false
+	}
+	return nf
+}
+
+// ---------------------------------------------------------------------------
+// search
+
+// Exec matches re against the input starting at index start (trying
+// successive positions unless sticky). The input is the ASCII string s
+// when u is nil, else the UTF-16 code units u. It returns the capture
+// array (2*(n+1) ints, -1 for unmatched), owned by m and valid until its
+// next use, or nil. check, if non-nil, is called periodically (for
+// interrupts) and may panic to abort.
+func (m *Machine) Exec(re *Regexp, s string, u []uint16, start int, sticky bool, check func()) []int {
+	m.setInput(re, s, u, check)
+	defer m.release()
+	n := m.n
+	if l := &re.required; len(l.u) > 0 && start <= n && !m.contains(l, start) {
+		return nil
+	}
+	for i := start; i <= n; {
+		if !sticky {
+			if i = m.candidate(i); i < 0 {
+				return nil
+			}
+		}
+		m.stack = m.stack[:0]
+		if m.run(0, i) {
+			m.caps[0] = i
+			m.caps[1] = m.end
+			return m.caps
+		}
+		if sticky {
+			return nil
+		}
+		if m.wide && re.unicode && i+1 < n && isHigh(m.u[i]) && isLow(m.u[i+1]) {
+			i += 2
 		} else {
-			if pos+l > len(s.in) {
-				return false
-			}
-			from = pos
+			i++
 		}
-		for i := 0; i < l; i++ {
-			a, b := s.in[st+i], s.in[from+i]
-			if a == b {
+	}
+	return nil
+}
+
+// candidate returns the next index >= i where a match may start, or -1.
+func (m *Machine) candidate(i int) int {
+	re := m.re
+	n := m.n
+	if p := &re.prefix; len(p.u) > 0 {
+		if !m.wide {
+			if !p.ascii {
+				return -1
+			}
+			j := strings.Index(m.s[i:], p.s)
+			if j < 0 {
+				return -1
+			}
+			return i + j
+		}
+		u := m.u
+		c0 := p.u[0]
+	outer:
+		for j := i; j+len(p.u) <= n; j++ {
+			if u[j] != c0 {
 				continue
 			}
-			if !icase || canonicalize(rune(a), um) != canonicalize(rune(b), um) {
-				return false
+			for k := 1; k < len(p.u); k++ {
+				if u[j+k] != p.u[k] {
+					continue outer
+				}
+			}
+			return j
+		}
+		return -1
+	}
+	if !re.useFirst || i == 0 {
+		return i
+	}
+	if re.anchored {
+		return -1
+	}
+	set := &re.first.set
+	if !m.wide {
+		s := m.s
+		for ; i < n; i++ {
+			c := s[i]
+			if set[c>>6]&(1<<(c&63)) != 0 {
+				return i
 			}
 		}
-		if back {
-			return k(pos - l)
-		}
-		return k(pos + l)
+		return -1
 	}
+	high := re.first.high
+	for j := i; j < n; j++ {
+		c := m.u[j]
+		if c < 256 {
+			if set[c>>6]&(1<<(c&63)) != 0 {
+				return j
+			}
+		} else if high {
+			if j > i && re.unicode && isLow(c) && isHigh(m.u[j-1]) {
+				continue // inside a surrogate pair
+			}
+			return j
+		}
+	}
+	return -1
 }
 
-func (c *compiler) compileRepeat(n *node, f Flags, back bool) matchFn {
-	atomNode := n.subs[0]
-	min, max, greedy := n.min, n.max, n.greedy
-	gf, gl := n.gfirst, n.glast
-	// fast path for single-character atoms
-	if (atomNode.kind == nChar || atomNode.kind == nAny || (atomNode.kind == nSet && len(atomNode.set.strs) == 0)) && gl <= gf {
-		test := c.charTest(atomNode, f)
-		return func(s *state, pos int, k cont) bool {
-			// collect positions after 0..n matches
-			var stackBuf [64]int
-			positions := stackBuf[:0]
-			positions = append(positions, pos)
-			p := pos
-			for max < 0 || len(positions)-1 < max {
-				s.tick()
-				var ch rune
-				var w int
-				if back {
-					ch, w = s.readBack(p)
-				} else {
-					ch, w = s.readFwd(p)
-				}
-				if w == 0 || !test(ch) {
-					break
-				}
-				if back {
-					p -= w
-				} else {
-					p += w
-				}
-				positions = append(positions, p)
-				if !greedy && len(positions)-1 >= min {
-					// lazy: try continuation as soon as min reached
-					break
-				}
-			}
-			if len(positions)-1 < min {
-				return false
-			}
-			if greedy {
-				for i := len(positions) - 1; i >= min; i-- {
-					if k(positions[i]) {
-						return true
-					}
-				}
-				return false
-			}
-			// lazy: try k at min, then extend one at a time
-			i := min
-			p = positions[i]
-			for {
-				if k(p) {
-					return true
-				}
-				if max >= 0 && i >= max {
-					return false
-				}
-				s.tick()
-				var ch rune
-				var w int
-				if back {
-					ch, w = s.readBack(p)
-				} else {
-					ch, w = s.readFwd(p)
-				}
-				if w == 0 || !test(ch) {
-					return false
-				}
-				if back {
-					p -= w
-				} else {
-					p += w
-				}
-				i++
-			}
-		}
+// contains reports whether the literal occurs in the input at or after
+// index from.
+func (m *Machine) contains(l *lit, from int) bool {
+	if !m.wide {
+		return l.ascii && strings.Contains(m.s[from:], l.s)
 	}
-	atom := c.compile(atomNode, f, back)
-	var rec func(s *state, pos, count int, k cont) bool
-	rec = func(s *state, pos, count int, k cont) bool {
-		if max >= 0 && count >= max {
-			return k(pos)
+	u := m.u
+	c0 := l.u[0]
+outer:
+	for j := from; j+len(l.u) <= m.n; j++ {
+		if u[j] != c0 {
+			continue
 		}
-		tryAtom := func() bool {
-			var saved []int
-			if gl > gf {
-				saved = append(saved, s.caps[2*gf:2*gl]...)
-				for i := 2 * gf; i < 2*gl; i++ {
-					s.caps[i] = -1
-				}
+		for k := 1; k < len(l.u); k++ {
+			if u[j+k] != l.u[k] {
+				continue outer
 			}
-			ok := atom(s, pos, func(e int) bool {
-				if e == pos && count >= min {
-					return false
-				}
-				return rec(s, e, count+1, k)
-			})
-			if !ok && saved != nil {
-				copy(s.caps[2*gf:2*gl], saved)
-			}
-			return ok
 		}
-		if count < min {
-			return tryAtom()
-		}
-		if greedy {
-			if tryAtom() {
-				return true
-			}
-			return k(pos)
-		}
-		if k(pos) {
-			return true
-		}
-		return tryAtom()
+		return true
 	}
-	return func(s *state, pos int, k cont) bool { return rec(s, pos, 0, k) }
+	return false
 }

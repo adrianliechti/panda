@@ -23,6 +23,7 @@ func (r *Runtime) initBuiltins() {
 	r.initGlobals()
 	r.initSymbol()
 	r.initErrors()
+	r.initDOMException() // after initErrors: DOMException.prototype inherits Error.prototype
 	r.initIterators()
 	r.initArray()
 	r.initString()

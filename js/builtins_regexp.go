@@ -14,6 +14,16 @@ type regexpData struct {
 	re     *regexp.Regexp
 	source *String
 	flags  string
+	// parsed flags
+	global, sticky, fullUnicode, hasIndices bool
+}
+
+func newRegexpData(re *regexp.Regexp, source *String, flags string) *regexpData {
+	return &regexpData{re: re, source: source, flags: flags,
+		global:      strings.IndexByte(flags, 'g') >= 0,
+		sticky:      strings.IndexByte(flags, 'y') >= 0,
+		fullUnicode: strings.ContainsAny(flags, "uv"),
+		hasIndices:  strings.IndexByte(flags, 'd') >= 0}
 }
 
 // regexpCache holds compiled regular expressions shared by all runtimes
@@ -84,7 +94,7 @@ func (r *Runtime) regexpInitialize(o *Object, pattern, flags Value) *Object {
 		f = r.toString(flags).String()
 	}
 	re := r.compileRegExp(p, f)
-	o.internal = &regexpData{re: re, source: p, flags: f}
+	o.internal = newRegexpData(re, p, f)
 	if !r.set(o, atomLastIndex, Number(0), objVal(o)) {
 		r.throwReadOnly(o, atomLastIndex)
 	}
@@ -102,7 +112,7 @@ func (r *Runtime) newRegExpFromLiteral(pattern, flags *String) *Object {
 	o := r.newObjectProto(r.regexpProto, classRegExp)
 	r.addProp(o, atomLastIndex, Number(0), propWritable)
 	re := r.compileRegExp(pattern, flags.String())
-	o.internal = &regexpData{re: re, source: pattern, flags: flags.String()}
+	o.internal = newRegexpData(re, pattern, flags.String())
 	return o
 }
 
@@ -142,7 +152,11 @@ func (r *Runtime) initRegExp() {
 		if this.k != KindObject {
 			panic(r.newTypeError("RegExp.prototype.test called on incompatible receiver"))
 		}
-		res := r.regexpExec(this.obj(), r.toString(arg(args, 0)))
+		s := r.toString(arg(args, 0))
+		if d := r.fastRegExp(this.obj()); d != nil {
+			return Bool(r.fastExec(this.obj(), d, s) != nil)
+		}
+		res := r.regexpExec(this.obj(), s)
 		return Bool(res.k != KindNull)
 	})
 	r.defineFunc(proto, "toString", 0, func(r *Runtime, this Value, args []Value) Value {
@@ -233,6 +247,24 @@ func (r *Runtime) initRegExp() {
 		}
 		rx := this.obj()
 		s := r.toString(arg(args, 0))
+		if d := r.fastRegExp(rx); d != nil && d.global {
+			rx.slots[0] = Number(0)
+			var vals []Value
+			for {
+				caps := r.fastExec(rx, d, s)
+				if caps == nil {
+					break
+				}
+				vals = append(vals, strVal(r.substr(s, caps[0], caps[1])))
+				if caps[0] == caps[1] {
+					rx.slots[0] = Number(float64(advanceStringIndex(s, int64(caps[1]), d.fullUnicode)))
+				}
+			}
+			if len(vals) == 0 {
+				return Null
+			}
+			return objVal(r.newArrayFrom(vals))
+		}
 		flags := r.toString(r.get(rx, atomFlags, this)).String()
 		if !strings.Contains(flags, "g") {
 			return r.regexpExec(rx, s)
@@ -334,6 +366,68 @@ func (r *Runtime) initRegExp() {
 		}
 		return r.regexpSplit(this.obj(), r.toString(arg(args, 0)), arg(args, 1))
 	})
+	// snapshot for the fast paths (fastRegExp)
+	r.regexpInstShape = r.rootShape.withProp(atomLastIndex, propWritable)
+	r.regexpProtoShape = proto.shape
+	r.regexpProtoSlots = append([]Value(nil), proto.slots...)
+	r.regexpCtorShape = ctor.shape
+	r.regexpCtorSlots = append([]Value(nil), ctor.slots...)
+}
+
+// fastRegExp returns the data of rx when the observable steps of the
+// RegExp algorithms cannot run user code: rx is an unmodified RegExp
+// instance of the current realm (only a numeric lastIndex) and
+// RegExp.prototype and the RegExp constructor are unmodified. The callers
+// then skip property lookups, the flags getters and result arrays.
+func (r *Runtime) fastRegExp(rx *Object) *regexpData {
+	d, ok := rx.internal.(*regexpData)
+	if !ok || rx.shape != r.regexpInstShape || rx.proto != r.regexpProto || rx.slots[0].k != KindNumber {
+		return nil
+	}
+	if p := r.regexpProto; p.shape != r.regexpProtoShape || !sameSlots(p.slots, r.regexpProtoSlots) {
+		return nil
+	}
+	if c := r.regexpCtor; c.shape != r.regexpCtorShape || !sameSlots(c.slots, r.regexpCtorSlots) {
+		return nil
+	}
+	return d
+}
+
+func sameSlots(a, b []Value) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].p != b[i].p || a[i].k != b[i].k {
+			return false
+		}
+	}
+	return true
+}
+
+// fastExec is RegExpBuiltinExec for fastRegExp objects, returning the
+// capture array (valid until the next match) instead of a result object.
+func (r *Runtime) fastExec(rx *Object, d *regexpData, s *String) []int {
+	li := 0
+	if d.global || d.sticky {
+		f := rx.slots[0].n
+		switch {
+		case f > float64(s.Len()):
+			rx.slots[0] = Number(0)
+			return nil
+		case f > 0:
+			li = int(f)
+		}
+	}
+	caps := r.regexpMatch(d.re, s, li, d.sticky)
+	if d.global || d.sticky {
+		if caps == nil {
+			rx.slots[0] = Number(0)
+		} else {
+			rx.slots[0] = Number(float64(caps[1]))
+		}
+	}
+	return caps
 }
 
 type regexpStringIter struct {
@@ -437,8 +531,7 @@ func (r *Runtime) regexpBuiltinExec(rx *Object, s *String) Value {
 		}
 		return Null
 	}
-	in := r.regexpInput(s)
-	caps := d.re.Match(in, int(li), sticky, r.checkFn)
+	caps := r.regexpMatch(d.re, s, int(li), sticky)
 	if caps == nil {
 		if global || sticky {
 			r.setLastIndex(rx, 0)
@@ -452,7 +545,7 @@ func (r *Runtime) regexpBuiltinExec(rx *Object, s *String) Value {
 	vals := make([]Value, n+1)
 	for i := 0; i <= n; i++ {
 		if caps[2*i] >= 0 {
-			vals[i] = strVal(s.Substring(caps[2*i], caps[2*i+1]))
+			vals[i] = strVal(r.substr(s, caps[2*i], caps[2*i+1]))
 		}
 	}
 	a := r.newArrayFrom(vals)
@@ -515,6 +608,9 @@ func (r *Runtime) regexpReplace(rx *Object, s *String, replaceValue Value) *Stri
 	var replStr *String
 	if !functional {
 		replStr = r.toString(replaceValue)
+	}
+	if d := r.fastRegExp(rx); d != nil {
+		return r.fastReplace(rx, d, s, replaceValue, replStr)
 	}
 	flags := r.toString(r.get(rx, atomFlags, objVal(rx))).String()
 	global := strings.Contains(flags, "g")
@@ -588,6 +684,16 @@ func (r *Runtime) regexpReplace(rx *Object, s *String, replaceValue Value) *Stri
 
 // regexpSplit implements §22.2.6.14 RegExp.prototype[@@split].
 func (r *Runtime) regexpSplit(rx *Object, s *String, limit Value) Value {
+	if d := r.fastRegExp(rx); d != nil && (limit.k == KindUndefined || limit.k == KindNumber) {
+		lim := uint32(0xffffffff)
+		if limit.k != KindUndefined {
+			lim = r.toUint32(limit)
+		}
+		if lim == 0 {
+			return objVal(r.newArrayFrom([]Value{}))
+		}
+		return r.fastSplit(d, s, lim)
+	}
 	c := r.speciesConstructor(rx, r.regexpCtor)
 	flags := r.toString(r.get(rx, atomFlags, objVal(rx))).String()
 	unicodeMatching := strings.ContainsAny(flags, "uv")
@@ -642,7 +748,7 @@ func (r *Runtime) regexpSplit(rx *Object, s *String, limit Value) Value {
 		}
 		q = p
 	}
-	vals = append(vals, strVal(s.Substring(p, size)))
+	vals = append(vals, strVal(r.substr(s, p, size)))
 	return objVal(r.newArrayFrom(vals))
 }
 
@@ -752,14 +858,177 @@ func hex2(v int) string {
 
 func hex4(v int) string { return hex2(v>>8) + hex2(v&0xff) }
 
-// regexpInput returns the UTF-16 code units of s for matching. The last
-// conversion is cached so that global / sticky loops over one string do not
-// convert it again on every exec.
-func (r *Runtime) regexpInput(s *String) []uint16 {
-	if s == r.reInputStr {
-		return r.reInputU16
+// regexpMatch runs re on s from index start with the runtime's machine.
+// The capture array is only valid until the next match.
+func (r *Runtime) regexpMatch(re *regexp.Regexp, s *String, start int, sticky bool) []int {
+	if r.reMachine == nil {
+		r.reMachine = &regexp.Machine{}
 	}
-	u := s.U16()
-	r.reInputStr, r.reInputU16 = s, u
-	return u
+	s.flatten()
+	if s.u == nil {
+		return r.reMachine.Exec(re, s.a, nil, start, sticky, r.checkFn)
+	}
+	return r.reMachine.Exec(re, "", s.u, start, sticky, r.checkFn)
+}
+
+// fastReplace is RegExp.prototype[@@replace] for fastRegExp objects: all
+// matches are found first (as the specification requires), then the
+// replacements are computed without result objects.
+func (r *Runtime) fastReplace(rx *Object, d *regexpData, s *String, replaceValue Value, replStr *String) *String {
+	ng := d.re.NumGroups()
+	stride := 2 * (ng + 1)
+	var local [64]int
+	buf := local[:0]
+	if d.global {
+		rx.slots[0] = Number(0)
+	}
+	for {
+		caps := r.fastExec(rx, d, s)
+		if caps == nil {
+			break
+		}
+		buf = append(buf, caps...)
+		if !d.global {
+			break
+		}
+		if caps[0] == caps[1] {
+			rx.slots[0] = Number(float64(advanceStringIndex(s, int64(caps[1]), d.fullUnicode)))
+		}
+	}
+	if len(buf) == 0 {
+		return s
+	}
+	n := s.Len()
+	hasNamed := d.re.HasNamedGroups()
+	simple := replStr != nil && replStr.IndexOf(dollarString, 0) < 0
+	// an ordinary function cannot retain its argument slice (arguments
+	// objects and rest parameters copy it)
+	reusableArgs := false
+	if replStr == nil {
+		if cl, ok := replaceValue.obj().internal.(*closure); ok && !cl.code.isGen && !cl.code.isAsync {
+			reusableArgs = true
+		}
+	}
+	var args []Value
+	var b stringBuilder
+	nextPos := 0
+	for k := 0; k+stride <= len(buf); k += stride {
+		c := buf[k : k+stride]
+		pos := c[0]
+		var repl *String
+		if simple {
+			repl = replStr
+		} else {
+			matched := r.substr(s, c[0], c[1])
+			args = append(args[:0], strVal(matched))
+			for i := 1; i <= ng; i++ {
+				if c[2*i] >= 0 {
+					args = append(args, strVal(r.substr(s, c[2*i], c[2*i+1])))
+				} else {
+					args = append(args, Undefined)
+				}
+			}
+			named := Undefined
+			if hasNamed {
+				named = r.namedGroups(d, args)
+			}
+			if replStr == nil {
+				args = append(args, Number(float64(pos)), strVal(s))
+				if hasNamed {
+					args = append(args, named)
+				}
+				cargs := args
+				if !reusableArgs {
+					args = nil // the callee may keep its arguments
+				}
+				repl = r.toString(r.call(replaceValue, Undefined, cargs...))
+			} else {
+				repl = r.getSubstitution(matched, s, pos, args[1:1+ng], named, replStr)
+			}
+		}
+		if pos >= nextPos {
+			b.writeString(s.Substring(nextPos, pos))
+			b.writeString(repl)
+			nextPos = c[1]
+		}
+	}
+	if nextPos < n {
+		b.writeString(s.Substring(nextPos, n))
+	}
+	return b.String()
+}
+
+var dollarString = sharedString("$")
+
+// namedGroups builds the groups object of a match from its capture
+// values (vals[i] is group i).
+func (r *Runtime) namedGroups(d *regexpData, vals []Value) Value {
+	names := d.re.GroupNames()
+	g := r.newObjectProto(nil, classObject)
+	for i := 1; i < len(names) && i < len(vals); i++ {
+		if names[i] == "" {
+			continue
+		}
+		k := r.atoms.internGo(names[i])
+		if vals[i].k == KindUndefined {
+			if _, has := r.getOwnProperty(g, k); has {
+				continue // duplicate named group that did not participate
+			}
+		}
+		r.createDataProperty(g, k, vals[i])
+	}
+	return objVal(g)
+}
+
+// fastSplit is RegExp.prototype[@@split] for fastRegExp objects: instead
+// of a sticky splitter tried at every index, the matcher searches.
+func (r *Runtime) fastSplit(d *regexpData, s *String, lim uint32) Value {
+	size := s.Len()
+	var vals []Value
+	if size == 0 {
+		if r.regexpMatch(d.re, s, 0, true) != nil {
+			return objVal(r.newArrayFrom([]Value{}))
+		}
+		return objVal(r.newArrayFrom([]Value{strVal(s)}))
+	}
+	ng := d.re.NumGroups()
+	p, q := 0, 0
+	for q < size {
+		caps := r.regexpMatch(d.re, s, q, false)
+		if caps == nil || caps[0] >= size {
+			break
+		}
+		q = caps[0]
+		e := min(caps[1], size)
+		if e == p {
+			q = int(advanceStringIndex(s, int64(q), d.fullUnicode))
+			continue
+		}
+		vals = append(vals, strVal(r.substr(s, p, q)))
+		if uint32(len(vals)) == lim {
+			return objVal(r.newArrayFrom(vals))
+		}
+		for i := 1; i <= ng; i++ {
+			if caps[2*i] >= 0 {
+				vals = append(vals, strVal(r.substr(s, caps[2*i], caps[2*i+1])))
+			} else {
+				vals = append(vals, Undefined)
+			}
+			if uint32(len(vals)) == lim {
+				return objVal(r.newArrayFrom(vals))
+			}
+		}
+		p = e
+		q = p
+	}
+	vals = append(vals, strVal(r.substr(s, p, size)))
+	return objVal(r.newArrayFrom(vals))
+}
+
+// substr is s.Substring that reuses the cached one-unit strings.
+func (r *Runtime) substr(s *String, i, j int) *String {
+	if j-i == 1 {
+		return r.charString(s.At(i))
+	}
+	return s.Substring(i, j)
 }

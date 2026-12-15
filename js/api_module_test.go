@@ -265,3 +265,75 @@ func TestExoticNotHandled(t *testing.T) {
 		t.Errorf("log = %q", log)
 	}
 }
+
+func TestJobRealms(t *testing.T) {
+	rt := New()
+	re := rt.NewRealm()
+	re.SetData("frame")
+	var fetchData []any
+	rt.SetModuleFetcher(func(r *Realm, spec, ref string, done func(string, string, error)) {
+		fetchData = append(fetchData, r.Data())
+		done("x.js", "export default 1", nil)
+	})
+	var loadErr error
+	loaded := false
+	re.LoadModule("main.js", `await null; const m = await import('./x.js'); globalThis.ok = m.default;`, func(ns *Object, err error) {
+		loadErr, loaded = err, true
+	})
+	rt.RunJobs()
+	if !loaded || loadErr != nil {
+		t.Fatalf("loaded=%v err=%v", loaded, loadErr)
+	}
+	if len(fetchData) != 1 || fetchData[0] != "frame" {
+		t.Errorf("fetch realm data: %v", fetchData)
+	}
+	if v, _ := re.Global().Get("ok"); v.String() != "1" {
+		t.Errorf("ok = %v", v)
+	}
+
+	// reaction jobs run in the handler's realm, whoever resolves
+	main := rt.Realm()
+	var seen []string
+	tag := func(name string) Func {
+		return func(c *Call) (Value, error) {
+			if rt.CurrentRealm() == re {
+				seen = append(seen, name+":frame")
+			} else if rt.CurrentRealm() == main {
+				seen = append(seen, name+":main")
+			}
+			return Undefined, nil
+		}
+	}
+	main.Global().Set("probeMain", objVal(main.NewFunction("probeMain", 0, tag("m"))))
+	re.Global().Set("probeFrame", objVal(re.NewFunction("probeFrame", 0, tag("f"))))
+	re.Global().Set("mainProbe", mustRun(t, main, `probeMain`))
+	mustRun(t, re, `Promise.resolve().then(probeFrame); Promise.resolve().then(mainProbe); (async () => { await 0; probeFrame() })()`)
+	if strings.Join(seen, ",") != "f:frame,m:main,f:frame" {
+		t.Errorf("job realms: %v", seen)
+	}
+
+	// syntax errors are created in the target realm
+	_, err := re.RunScript("bad.js", "var = ;")
+	var exc *Exception
+	if !errors.As(err, &exc) {
+		t.Fatalf("err = %v", err)
+	}
+	re.Global().Set("err", exc.Value())
+	if v := mustRun(t, re, `err instanceof SyntaxError`); v.String() != "true" {
+		t.Errorf("SyntaxError realm: %v", v)
+	}
+}
+
+func TestDOMExceptionPrototype(t *testing.T) {
+	rt := New()
+	for i, re := range []*Realm{rt.Realm(), rt.NewRealm()} {
+		re.Global().Set("thrower", objVal(re.NewFunction("thrower", 0, func(c *Call) (Value, error) {
+			return Undefined, DOMException("NotFoundError", "gone")
+		})))
+		got := mustRun(t, re, `[Object.getPrototypeOf(DOMException.prototype) === Error.prototype, typeof new DOMException('x').toString,
+			new DOMException('x') instanceof Error, (() => { try { thrower() } catch (e) { return e instanceof Error && e instanceof DOMException && e.toString() } })()].join()`).String()
+		if got != "true,function,true,NotFoundError: gone" {
+			t.Errorf("realm %d: %s", i, got)
+		}
+	}
+}

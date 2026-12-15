@@ -1009,7 +1009,7 @@ func (r *Runtime) runFinalizers() {
 			}
 		}
 		reg.cells = kept
-		r.enqueueJob(func() {
+		r.enqueueJobIn(realmOf(reg.cleanup.obj()), func() {
 			r.call(reg.cleanup, Undefined, cell.held)
 		})
 	}

@@ -6,8 +6,6 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/dop251/goja"
-
 	"panda/js"
 )
 
@@ -175,86 +173,11 @@ func pandaPageStartup(scripts []*js.Script) error {
 	return nil
 }
 
-var gojaPolyfillPrograms []*goja.Program
-
-func gojaPrograms(tb testing.TB) []*goja.Program {
-	if gojaPolyfillPrograms == nil {
-		for _, f := range loadPolyfills(tb) {
-			p, err := goja.Compile("panda:"+f[0], f[1], true)
-			if err != nil {
-				tb.Fatalf("%s: %v", f[0], err)
-			}
-			gojaPolyfillPrograms = append(gojaPolyfillPrograms, p)
-		}
-	}
-	return gojaPolyfillPrograms
-}
-
-func gojaPageStartup(progs []*goja.Program) error {
-	vm := goja.New()
-	g := &gojaPage{vm: vm}
-	ctors := map[string]*goja.Object{}
-	protos := map[string]*goja.Object{}
-	for _, pc := range pageClasses {
-		name := pc[0]
-		ctor := vm.ToValue(func(call goja.ConstructorCall) *goja.Object { return call.This }).(*goja.Object)
-		_ = ctor.DefineDataProperty("name", vm.ToValue(name), goja.FLAG_FALSE, goja.FLAG_TRUE, goja.FLAG_FALSE)
-		proto := ctor.Get("prototype").(*goja.Object)
-		if p := pc[1]; p != "" {
-			_ = proto.SetPrototype(protos[p])
-			_ = ctor.SetPrototype(ctors[p])
-		}
-		_ = proto.DefineDataPropertySymbol(goja.SymToStringTag, vm.ToValue(name), goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_TRUE)
-		_ = vm.GlobalObject().DefineDataProperty(name, ctor, goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_FALSE)
-		ctors[name], protos[name] = ctor, proto
-		for j := 0; j < 4; j++ {
-			g.method(proto, fmt.Sprintf("%sM%d", name, j), func(call goja.FunctionCall) goja.Value { return goja.Undefined() })
-			g.accessor(proto, fmt.Sprintf("%sG%d", name, j), func(goja.Value) goja.Value { return goja.Undefined() }, nil)
-		}
-		for j := 0; j < 2; j++ {
-			g.accessor(proto, fmt.Sprintf("%sA%d", name, j), func(goja.Value) goja.Value { return goja.Undefined() }, func(goja.Value, goja.Value) {})
-		}
-	}
-	inst := func(name string) *goja.Object {
-		o := vm.NewObject()
-		_ = o.SetPrototype(protos[name])
-		return o
-	}
-	glob := vm.GlobalObject()
-	_ = glob.Set("window", glob)
-	_ = glob.Set("self", glob)
-	_ = glob.Set("document", inst("Document"))
-	_ = glob.Set("navigator", inst("Navigator"))
-	_ = glob.Set("location", inst("Location"))
-	if _, err := vm.RunString(pagePrelude); err != nil {
-		return err
-	}
-	n := vm.NewObject()
-	for _, name := range nativeNames {
-		_ = n.Set(name, func(goja.FunctionCall) goja.Value { return goja.Undefined() })
-	}
-	_ = n.Set("isWorker", false)
-	for i, p := range progs {
-		fn, err := vm.RunProgram(p)
-		if err != nil {
-			return fmt.Errorf("%s: %w", polyfillOrder[i], err)
-		}
-		call, _ := goja.AssertFunction(fn)
-		if _, err := call(goja.Undefined(), n); err != nil {
-			return fmt.Errorf("%s: %w", polyfillOrder[i], err)
-		}
-	}
-	return nil
-}
-
-// TestPageStartup checks that both engines run all polyfills against the
-// stub environment.
+// TestPageStartup checks that panda runs all polyfills against the stub
+// environment (goja_test.go checks goja).
 func TestPageStartup(t *testing.T) {
 	if err := pandaPageStartup(pandaScripts(t)); err != nil {
 		t.Errorf("panda: %v", err)
-	}
-	if err := gojaPageStartup(gojaPrograms(t)); err != nil {
-		t.Errorf("goja: %v", err)
 	}
 }
 
@@ -264,17 +187,6 @@ func BenchmarkPageStartupPanda(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		if err := pandaPageStartup(scripts); err != nil {
-			b.Fatal(err)
-		}
-	}
-}
-
-func BenchmarkPageStartupGoja(b *testing.B) {
-	progs := gojaPrograms(b)
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		if err := gojaPageStartup(progs); err != nil {
 			b.Fatal(err)
 		}
 	}
