@@ -17,6 +17,7 @@ type Call struct {
 	args      []Value
 	newTarget *Object
 	fn        *Object
+	depth     int // len(r.frames) during the call (its own frame is on top)
 }
 
 // Runtime returns the runtime executing the call.
@@ -27,6 +28,33 @@ func (c *Call) Realm() *Realm { return (*Realm)(c.r.realm) }
 
 // This returns the this value ([[Call]]); undefined for [[Construct]].
 func (c *Call) This() Value { return c.this }
+
+// SetThis replaces the receiver seen by later This and ThisObject calls (for
+// example a wrapper unwrapping a WindowProxy before the brand check). It
+// does not change anything on the JavaScript side.
+func (c *Call) SetThis(v Value) { c.this = v }
+
+// CallerRealm returns the realm of the nearest script (non-native) frame
+// below this call: the realm of the code that called the native, directly
+// or through other natives (a proxy trap, an accessor, Reflect.apply...).
+// Realm and CurrentRealm return the native's own realm instead. It is nil
+// when no script is on the stack (called from Go, or from a job).
+func (c *Call) CallerRealm() *Realm {
+	fs := c.r.frames
+	for i := min(c.depth, len(fs)) - 2; i >= 0; i-- {
+		fr := fs[i]
+		if fr.code == nil {
+			continue // native frame
+		}
+		if fr.clo != nil && fr.clo.realm != nil {
+			return (*Realm)(fr.clo.realm)
+		}
+		if re := realmOf(fr.fnObj); re != nil {
+			return (*Realm)(re)
+		}
+	}
+	return nil
+}
 
 // Callee returns the function object being called.
 func (c *Call) Callee() *Object { return c.fn }
@@ -221,6 +249,7 @@ func (r *Runtime) callHost(f *Object, nf *nativeFunc, fn Func, this Value, args 
 	c.args = args
 	c.newTarget = newTarget
 	c.fn = f
+	c.depth = n
 	v, err := fn(c)
 	c.args = nil
 	c.this = Undefined
