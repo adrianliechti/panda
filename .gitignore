@@ -1,0 +1,14 @@
+# build output
+/bin/
+*.test
+*.prof
+*.out
+
+# scratch files left at the top level by test runs
+/*.txt
+/*.log
+
+# editors / OS
+.DS_Store
+.idea/
+.vscode/

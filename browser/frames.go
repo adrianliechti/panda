@@ -1,0 +1,1415 @@
+package browser
+
+import (
+	"fmt"
+	"math"
+	"net/http"
+	"net/url"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/dop251/goja"
+	"golang.org/x/net/html"
+)
+
+// Nested browsing contexts.
+//
+// A frame is a browsing context: the page's top-level one, an iframe/frame
+// element's, or a popup opened by window.open. It outlives the documents it
+// shows: each navigation creates a new Context (document + JS realm) and
+// replaces frame.ctx. All contexts of a page run on the page's event loop;
+// values crossing realms go through the membrane (membrane.go), and windows
+// of other browsing contexts are seen through WindowProxy objects that always
+// forward to the frame's current Window.
+
+type frame struct {
+	page      *Page
+	ctx       *Context   // current document
+	parent    *frame     // nil for top-level browsing contexts
+	owner     *Context   // document holding element
+	element   *html.Node // iframe/frame element (child frames)
+	name      string
+	opener    *frame
+	popup     bool
+	discarded bool
+	navSeq    int
+	delaying  *Context // document whose load event this frame delays
+	creating  bool     // building the initial about:blank document
+	group     int      // browsing context group of a top-level frame (noopener popups get their own)
+}
+
+// pageFrames is the page-wide frame state (owned by the event loop).
+type pageFrames struct {
+	top    *frame
+	popups []*frame
+	realms []*Context // incumbent realm stack (see pushRealm)
+	groups int        // last browsing context group id
+}
+
+func (p *Page) pf() *pageFrames {
+	if p.fx == nil {
+		p.fx = &pageFrames{}
+	}
+	return p.fx
+}
+
+// bctx returns the browsing context showing c, or nil.
+func (c *Context) bctx() *frame {
+	if c.fr == nil {
+		return nil
+	}
+	return c.fr.frame
+}
+
+func (f *frame) top() *frame {
+	for f.parent != nil {
+		f = f.parent
+	}
+	return f
+}
+
+// attachTopContext makes c the document of the page's top-level browsing
+// context. It is called before c's realm is installed.
+func (p *Page) attachTopContext(c *Context) {
+	pf := p.pf()
+	if pf.top == nil {
+		pf.top = &frame{page: p}
+	}
+	pf.top.ctx = c
+	c.fx().frame = pf.top
+}
+
+// frameContexts lists the live documents of the page's child frames and
+// popups (not the top-level document).
+func (p *Page) frameContexts() []*Context {
+	var out []*Context
+	var walk func(c *Context)
+	walk = func(c *Context) {
+		if c == nil || c.disposed || c.fr == nil {
+			return
+		}
+		for _, f := range c.fr.children {
+			if !f.discarded && f.ctx != nil && !f.ctx.disposed {
+				out = append(out, f.ctx)
+				walk(f.ctx)
+			}
+		}
+	}
+	walk(p.ctx)
+	if p.fx != nil {
+		for _, f := range p.fx.popups {
+			if !f.discarded && f.ctx != nil && !f.ctx.disposed {
+				out = append(out, f.ctx)
+				walk(f.ctx)
+			}
+		}
+	}
+	return append(out, p.workerContexts()...) // worker realms (worker.go)
+}
+
+// runAllTimers runs the due timers of every document of the page, the
+// documents with the earliest timers first.
+func (p *Page) runAllTimers() {
+	if p.fx != nil {
+		p.fx.realms = p.fx.realms[:0] // no script runs between tasks
+	}
+	cs := p.frameContexts()
+	if c := p.ctx; c != nil && !c.disposed {
+		cs = append([]*Context{c}, cs...)
+	}
+	if len(cs) > 1 {
+		sort.SliceStable(cs, func(i, j int) bool {
+			a, b := cs[i].timers, cs[j].timers
+			if len(a) == 0 || len(b) == 0 {
+				return len(a) > 0
+			}
+			if a[0].when.Equal(b[0].when) {
+				return a[0].seq < b[0].seq
+			}
+			return a[0].when.Before(b[0].when)
+		})
+	}
+	for _, c := range cs {
+		if !c.disposed {
+			c.runDueTimers()
+		}
+		if p.pendingNav != nil {
+			return
+		}
+	}
+}
+
+// nextTimerDelay returns the delay until the next timer of any document.
+func (p *Page) nextTimerDelay() (time.Duration, bool) {
+	var best time.Duration
+	found := false
+	check := func(c *Context) {
+		if d, ok := c.nextTimerDelay(); ok && (!found || d < best) {
+			best, found = d, true
+		}
+	}
+	if p.ctx != nil {
+		check(p.ctx)
+	}
+	for _, c := range p.frameContexts() {
+		check(c)
+	}
+	return best, found
+}
+
+// ---------------------------------------------------------------------------
+// Origins and base URLs
+
+// originOverride is the origin inherited by about:blank and srcdoc documents.
+func (c *Context) originOverride() (string, bool) {
+	if c.fr != nil && c.fr.origin != "" {
+		return c.fr.origin, true
+	}
+	return "", false
+}
+
+// fallbackBaseURL is the base URL of a document without <base>: its URL, or
+// its creator's base for about:blank and srcdoc documents.
+func (c *Context) fallbackBaseURL() *url.URL {
+	if c.fr != nil && c.fr.base != "" {
+		if u, err := url.Parse(c.fr.base); err == nil {
+			return u
+		}
+	}
+	return c.url
+}
+
+func sameOrigin(a, b *Context) bool {
+	if a == b {
+		return true
+	}
+	oa, ob := a.origin(), b.origin()
+	return oa == ob && oa != "null"
+}
+
+func isAboutBlank(u *url.URL) bool {
+	return u != nil && u.Scheme == "about" && (u.Opaque == "blank" || u.Opaque == "")
+}
+
+var aboutBlankURL, _ = url.Parse("about:blank")
+var aboutSrcdocURL, _ = url.Parse("about:srcdoc")
+
+func newLoaderID() string { return strings.ToUpper(newID()[:32]) }
+
+// ---------------------------------------------------------------------------
+// Documents of a frame
+
+// newDocument creates the context for a document shown in f, discarding the
+// previous one. creator (the initiator) gives about:blank and srcdoc
+// documents their origin and base URL.
+func (f *frame) newDocument(u *url.URL, body []byte, mimeType string, creator *Context) *Context {
+	nc := newContext(f.page, u, body, mimeType, newLoaderID())
+	r := nc.fx()
+	r.frame = f
+	if creator != nil && u.Scheme == "about" {
+		r.origin = creator.origin()
+		r.base = creator.baseURL().String()
+	}
+	old := f.ctx
+	f.ctx = nc
+	if old != nil {
+		old.dispose()
+	}
+	nc.install()
+	if old != nil && old.fr != nil && old.fr.initialBlank && old.vm != nil {
+		nc.adoptWindowListeners(old)
+	}
+	return nc
+}
+
+// loadInitialBlank gives f its initial about:blank document synchronously.
+func (f *frame) loadInitialBlank(creator *Context) {
+	f.creating = true
+	nc := f.newDocument(aboutBlankURL, nil, "text/html", creator)
+	nc.fx().initialBlank = true
+	nc.load()
+	f.creating = false
+}
+
+// adoptWindowListeners approximates the reuse of the initial about:blank
+// document's Window by the first document loaded in its place: listeners
+// added to the window (e.g. by the opener right after window.open) move over.
+func (c *Context) adoptWindowListeners(old *Context) {
+	if !sameOrigin(c, old) && old.origin() != "null" {
+		return
+	}
+	for _, l := range old.listeners[old.window] {
+		if l.removed {
+			continue
+		}
+		nl := *l
+		nl.fn = c.importValue(old, l.fn)
+		c.listeners[c.window] = append(c.listeners[c.window], &nl)
+	}
+}
+
+// navigate starts loading req in f. Navigations other than javascript: and
+// fragment ones complete asynchronously; a later navigation cancels an
+// earlier one still in flight.
+func (f *frame) navigate(req *navRequest, initiator *Context) {
+	if f.discarded {
+		return
+	}
+	p := f.page
+	u := req.url
+	cur := f.ctx
+	if u.Scheme == "javascript" {
+		if cur != nil && !cur.disposed {
+			src, _ := url.PathUnescape(strings.TrimPrefix(u.String(), "javascript:"))
+			p.post(func() {
+				if !cur.disposed {
+					cur.runScriptSource(src, "javascript:")
+				}
+			})
+		}
+		return
+	}
+	if req.content == nil && cur != nil && req.method != http.MethodPost && u.Fragment != "" && sameDocumentURL(cur.url, u) {
+		cur.frameFragmentNavigate(u)
+		return
+	}
+	f.navSeq++
+	seq := f.navSeq
+	f.delayOwnerLoad()
+	if req.content != nil || u.Scheme == "about" {
+		body := ""
+		if req.content != nil {
+			body = *req.content
+		}
+		p.post(func() {
+			if f.discarded || seq != f.navSeq {
+				return
+			}
+			f.commit(&fetchedDocument{url: u, status: 200, body: []byte(body), contentType: "text/html"}, initiator)
+		})
+		return
+	}
+	if req.method == "" {
+		req.method = http.MethodGet
+	}
+	loaderID := newLoaderID()
+	p.requestStarted()
+	go func() {
+		res, err := p.fetchDocument(req, loaderID)
+		p.post(func() {
+			p.requestFinished()
+			if f.discarded || seq != f.navSeq {
+				return
+			}
+			if err != nil {
+				p.log.Debug("frame navigation failed", "url", u.String(), "err", err)
+				res = &fetchedDocument{url: u, status: 0, contentType: "text/html"}
+			}
+			f.commit(res, initiator)
+		})
+	}()
+}
+
+func (f *frame) commit(res *fetchedDocument, initiator *Context) {
+	nc := f.newDocument(res.url, res.body, res.contentType, initiator)
+	nc.load()
+}
+
+// requestNavigation navigates f on behalf of initiator: the page's top-level
+// browsing context goes through the page's navigation, others load in place.
+func (f *frame) requestNavigation(req *navRequest, initiator *Context) {
+	if f.discarded {
+		return
+	}
+	if f.parent == nil && !f.popup {
+		f.page.requestNavigation(req)
+		return
+	}
+	f.navigate(req, initiator)
+}
+
+// requestNavigation navigates the browsing context showing c.
+func (c *Context) requestNavigation(req *navRequest) {
+	f := c.bctx()
+	if f == nil {
+		c.page.requestNavigation(req)
+		return
+	}
+	if f.ctx != c || c.disposed {
+		return // documents that are no longer shown can't navigate
+	}
+	f.requestNavigation(req, c)
+}
+
+// navigateTarget navigates the browsing context named by a link or form
+// target ("" and _self: c's own).
+func (c *Context) navigateTarget(target string, req *navRequest) {
+	t := strings.TrimSpace(target)
+	f := c.bctx()
+	switch strings.ToLower(t) {
+	case "", "_self":
+		c.requestNavigation(req)
+		return
+	case "_parent":
+		if f != nil && f.parent != nil {
+			f.parent.requestNavigation(req, c)
+			return
+		}
+		c.requestNavigation(req)
+		return
+	case "_top":
+		if f != nil {
+			f.top().requestNavigation(req, c)
+			return
+		}
+		c.requestNavigation(req)
+		return
+	case "_blank":
+		c.openPopup(req, "")
+		return
+	}
+	if nf := c.findFrame(t); nf != nil {
+		nf.requestNavigation(req, c)
+		return
+	}
+	c.openPopup(req, t)
+}
+
+// findFrame finds a browsing context of the page by name.
+func (c *Context) findFrame(name string) *frame {
+	if name == "" {
+		return nil
+	}
+	var found *frame
+	var walk func(f *frame)
+	walk = func(f *frame) {
+		if found != nil || f == nil || f.discarded {
+			return
+		}
+		if f.name == name {
+			found = f
+			return
+		}
+		if f.ctx != nil {
+			for _, ch := range f.ctx.childFrames() {
+				walk(ch)
+			}
+		}
+	}
+	pf := c.page.pf()
+	group := 0
+	if f := c.bctx(); f != nil {
+		group = f.top().group
+	}
+	for _, t := range append([]*frame{pf.top}, pf.popups...) {
+		if t != nil && t.group == group {
+			walk(t)
+		}
+	}
+	return found
+}
+
+// openPopup creates an auxiliary browsing context (window.open, target
+// _blank or an unknown name) and navigates it to req.
+func (c *Context) openPopup(req *navRequest, name string) *frame {
+	return c.openAuxiliary(req, name, false)
+}
+
+// openAuxiliary creates a popup; with noopener it has no opener and starts
+// its own browsing context group (its name isn't visible to ours).
+func (c *Context) openAuxiliary(req *navRequest, name string, noopener bool) *frame {
+	p := c.page
+	pf := p.pf()
+	f := &frame{page: p, popup: true, name: name}
+	if noopener {
+		pf.groups++
+		f.group = pf.groups
+	} else {
+		f.opener = c.bctx()
+		if f.opener != nil {
+			f.group = f.opener.top().group
+		}
+	}
+	pf.popups = append(pf.popups, f)
+	f.loadInitialBlank(c)
+	if req != nil && req.url != nil {
+		if !isAboutBlank(req.url) {
+			f.navigate(req, c)
+		}
+		p.emit(WindowOpenEvent{URL: req.url.String()})
+	}
+	return f
+}
+
+// frameFragmentNavigate is a same-document navigation inside a frame.
+func (c *Context) frameFragmentNavigate(u *url.URL) {
+	old := c.url.String()
+	nu := *u
+	c.url = &nu
+	c.historyState = goja.Null()
+	if id := nu.Fragment; id != "" {
+		if t := findFirst(c.doc, func(n *html.Node) bool { return attr(n, "id") == id || (isTag(n, "a") && attr(n, "name") == id) }); t != nil {
+			c.target = t
+		}
+	}
+	newURL := nu.String()
+	c.addTimer(c.vm.ToValue(func(goja.FunctionCall) goja.Value {
+		ev := c.newEventObject("HashChangeEvent", "hashchange", false, false)
+		c.setEventField(ev, "oldURL", old)
+		c.setEventField(ev, "newURL", newURL)
+		c.dispatch(c.window, ev)
+		return goja.Undefined()
+	}), 0, false, nil)
+}
+
+// isChildBrowsingContext reports whether c is shown in an iframe or popup
+// (its history and navigations don't touch the page's session history).
+func (c *Context) isChildBrowsingContext() bool {
+	f := c.bctx()
+	return f != nil && (f.parent != nil || f.popup)
+}
+
+// ---------------------------------------------------------------------------
+// Load event
+
+// finishLoad runs the rest of the load steps (complete) once no child frame
+// delays the load event anymore, then reports the load to the container.
+func (c *Context) finishLoad(complete func()) {
+	run := func() {
+		complete()
+		c.afterLoadEvent()
+	}
+	if c.fr != nil && c.fr.delayCount > 0 {
+		c.fr.loadWaiter = run
+		return
+	}
+	run()
+}
+
+// afterLoadEvent fires the container's load event once a frame's document
+// has loaded ("iframe load event steps").
+func (c *Context) afterLoadEvent() {
+	f := c.bctx()
+	if f == nil || f.ctx != c || f.discarded || f.creating {
+		return
+	}
+	if f.element != nil {
+		f.fireElementLoad()
+	}
+	f.stopDelay()
+}
+
+func (f *frame) fireElementLoad() {
+	o := f.owner
+	if f.discarded || o == nil || o.disposed || f.element == nil {
+		return
+	}
+	o.dispatchSimple(o.wrap(f.element), "load", false, false)
+}
+
+func (f *frame) delayOwnerLoad() {
+	o := f.owner
+	if f.delaying != nil || o == nil || o.disposed || o.readyState == "complete" {
+		return
+	}
+	f.delaying = o
+	o.fx().delayCount++
+}
+
+func (f *frame) stopDelay() {
+	o := f.delaying
+	if o == nil {
+		return
+	}
+	f.delaying = nil
+	r := o.fx()
+	if r.delayCount > 0 {
+		r.delayCount--
+	}
+	if r.delayCount == 0 && r.loadWaiter != nil {
+		w := r.loadWaiter
+		r.loadWaiter = nil
+		o.page.post(func() {
+			if !o.disposed {
+				w()
+			}
+		})
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Frame elements
+
+func isFrameElement(n *html.Node) bool {
+	return n != nil && n.Type == html.ElementNode && n.Namespace == "" && (n.Data == "iframe" || n.Data == "frame")
+}
+
+// childFrames lists the frames of c's document in tree order.
+func (c *Context) childFrames() []*frame {
+	r := c.fr
+	if r == nil || len(r.children) == 0 {
+		return nil
+	}
+	if r.listVersion == c.mutationVersion && r.list != nil {
+		return r.list
+	}
+	var out []*frame
+	c.walkShadowIncluding(c.doc, func(n *html.Node) {
+		if f := r.children[n]; f != nil && !f.discarded {
+			out = append(out, f)
+		}
+	})
+	r.list = out
+	r.listVersion = c.mutationVersion
+	return out
+}
+
+func (c *Context) frameOf(n *html.Node) *frame {
+	if c.fr == nil || n == nil {
+		return nil
+	}
+	if f := c.fr.children[n]; f != nil && !f.discarded {
+		return f
+	}
+	return nil
+}
+
+// framesConnected creates browsing contexts for the frame elements of a
+// subtree that became connected.
+func (c *Context) framesConnected(n *html.Node) {
+	if c.disposed || c.vm == nil || c.bctx() == nil {
+		return
+	}
+	var els []*html.Node
+	c.walkShadowIncluding(n, func(e *html.Node) {
+		if isFrameElement(e) {
+			els = append(els, e)
+		}
+	})
+	for _, e := range els {
+		if c.frameOf(e) == nil && c.isConnected(e) {
+			c.createChildFrame(e)
+		}
+	}
+}
+
+func (c *Context) createChildFrame(el *html.Node) {
+	r := c.fx()
+	f := &frame{page: c.page, parent: c.bctx(), owner: c, element: el, name: attr(el, "name")}
+	r.children[el] = f
+	r.listVersion = -1
+	f.loadInitialBlank(c)
+	if f.discarded {
+		return
+	}
+	f.processAttributes(true)
+}
+
+// processAttributes navigates a frame to its srcdoc or src.
+func (f *frame) processAttributes(initial bool) {
+	el, c := f.element, f.owner
+	if f.discarded || c == nil || c.disposed {
+		return
+	}
+	if sd, ok := getAttr(el, "srcdoc"); ok && el.Data == "iframe" {
+		f.navigate(&navRequest{url: aboutSrcdocURL, content: &sd, histIndex: -1}, c)
+		return
+	}
+	var u *url.URL
+	if src := strings.TrimSpace(attr(el, "src")); src != "" {
+		if r, err := c.resolve(src); err == nil && usableURL(r) {
+			u = r
+		}
+	}
+	if u == nil || isAboutBlank(u) {
+		if initial {
+			f.fireElementLoad()
+			return
+		}
+		u = aboutBlankURL
+	}
+	f.navigate(&navRequest{url: u, method: http.MethodGet, referrer: c.url.String(), histIndex: -1}, c)
+}
+
+func usableURL(u *url.URL) bool {
+	switch u.Scheme {
+	case "http", "https", "ws", "wss":
+		return u.Host != ""
+	case "":
+		return false
+	}
+	return true
+}
+
+// frameAttrChanged re-navigates a frame whose src or srcdoc changed.
+func (c *Context) frameAttrChanged(n *html.Node, name string) {
+	if c.fr == nil || (name != "src" && name != "srcdoc") || !isFrameElement(n) {
+		return
+	}
+	f := c.frameOf(n)
+	if f == nil {
+		return
+	}
+	if name == "src" && n.Data == "iframe" && hasAttr(n, "srcdoc") {
+		return
+	}
+	f.processAttributes(false)
+}
+
+// framesDisconnected discards the browsing contexts of the frame elements
+// of a subtree removed from the document.
+func (c *Context) framesDisconnected(n *html.Node) {
+	if c.fr == nil || len(c.fr.children) == 0 {
+		return
+	}
+	var fs []*frame
+	c.walkShadowIncluding(n, func(e *html.Node) {
+		if f := c.fr.children[e]; f != nil {
+			fs = append(fs, f)
+		}
+	})
+	for _, f := range fs {
+		f.discard()
+	}
+}
+
+// discard destroys a browsing context and its descendants.
+func (f *frame) discard() {
+	if f.discarded {
+		return
+	}
+	f.discarded = true
+	f.navSeq++
+	if o := f.owner; o != nil && o.fr != nil && f.element != nil && o.fr.children[f.element] == f {
+		delete(o.fr.children, f.element)
+		o.fr.listVersion = -1
+	}
+	if f.popup {
+		pf := f.page.pf()
+		for i, x := range pf.popups {
+			if x == f {
+				pf.popups = append(pf.popups[:i:i], pf.popups[i+1:]...)
+				break
+			}
+		}
+	}
+	f.stopDelay()
+	if f.ctx != nil {
+		f.ctx.dispose()
+	}
+}
+
+// discardChildFrames is called when c's document is unloaded.
+func (c *Context) discardChildFrames() {
+	if c.fr == nil {
+		return
+	}
+	for _, f := range c.fr.children {
+		f.discard()
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Window
+
+// windowFor returns how browsing context f's window is seen from c: c's own
+// global object, or a WindowProxy.
+func (c *Context) windowFor(f *frame) goja.Value {
+	if f == nil || f.ctx == nil {
+		return goja.Null()
+	}
+	if f.ctx == c {
+		return c.window
+	}
+	r := c.fx()
+	if p := r.winProxies[f]; p != nil {
+		return p
+	}
+	p := c.vm.NewDynamicObject(&windowProxy{c: c, f: f})
+	_ = p.SetPrototype(nil)
+	r.winProxies[f] = p
+	r.winFrames[p] = f
+	return p
+}
+
+var crossOriginWindowProps = map[string]bool{"window": true, "self": true, "location": true, "close": true,
+	"closed": true, "focus": true, "blur": true, "frames": true, "length": true, "top": true, "opener": true,
+	"parent": true, "postMessage": true}
+
+// windowProxy forwards to the current Window of a browsing context.
+type windowProxy struct {
+	c *Context
+	f *frame
+}
+
+func (w *windowProxy) target() *Context {
+	s := w.f.ctx
+	if s == nil || s.vm == nil || s.window == nil {
+		return nil
+	}
+	return s
+}
+
+func (w *windowProxy) crossOriginNamed(s *Context, key string) goja.Value {
+	if s.namedFrame == nil {
+		return nil
+	}
+	return s.namedFrame(key)
+}
+
+func (w *windowProxy) Get(key string) goja.Value {
+	s := w.target()
+	if s == nil {
+		return nil
+	}
+	if s == w.c {
+		return s.window.Get(key)
+	}
+	if !sameOrigin(w.c, s) && key == "location" {
+		return w.c.crossOriginLocation(w.f)
+	}
+	if !sameOrigin(w.c, s) && !crossOriginWindowProps[key] {
+		if v := w.crossOriginNamed(s, key); v != nil {
+			return w.c.importValue(s, v)
+		}
+		if key == "then" {
+			return nil
+		}
+		w.c.throwDOM("SecurityError", fmt.Sprintf("Failed to read a named property '%s' from 'Window': Blocked a frame with origin \"%s\" from accessing a cross-origin frame.", key, w.c.origin()))
+	}
+	var v goja.Value
+	w.c.callIn(s, func() {
+		defer w.c.pushRealm(w.c)()
+		v = s.window.Get(key)
+	})
+	if v == nil {
+		return nil
+	}
+	return w.c.importValue(s, v)
+}
+
+func (w *windowProxy) Set(key string, val goja.Value) bool {
+	s := w.target()
+	if s == nil {
+		return false
+	}
+	if !sameOrigin(w.c, s) && key != "location" {
+		w.c.throwDOM("SecurityError", fmt.Sprintf("Failed to set a named property '%s' on 'Window': Blocked a frame with origin \"%s\" from accessing a cross-origin frame.", key, w.c.origin()))
+	}
+	v := s.importValue(w.c, val)
+	w.c.callIn(s, func() {
+		defer w.c.pushRealm(w.c)()
+		if err := s.window.Set(key, v); err != nil {
+			panic(err)
+		}
+	})
+	return true
+}
+
+func (w *windowProxy) Has(key string) bool {
+	s := w.target()
+	if s == nil {
+		return false
+	}
+	if !sameOrigin(w.c, s) {
+		if crossOriginWindowProps[key] || w.crossOriginNamed(s, key) != nil {
+			return true
+		}
+		if key == "then" {
+			return false
+		}
+		w.c.throwDOM("SecurityError", fmt.Sprintf("Failed to read a named property '%s' from 'Window': Blocked a frame with origin \"%s\" from accessing a cross-origin frame.", key, w.c.origin()))
+	}
+	return s.hasProperty(s.window, key)
+}
+
+func (w *windowProxy) Delete(key string) bool {
+	s := w.target()
+	if s == nil || !sameOrigin(w.c, s) {
+		return false
+	}
+	ok := true
+	w.c.callIn(s, func() { ok = s.window.Delete(key) == nil })
+	return ok
+}
+
+func (w *windowProxy) Keys() []string {
+	s := w.target()
+	if s == nil {
+		return nil
+	}
+	if !sameOrigin(w.c, s) {
+		var keys []string
+		for i := range s.childFrames() {
+			keys = append(keys, strconv.Itoa(i))
+		}
+		for k := range crossOriginWindowProps {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys[len(s.childFrames()):])
+		return keys
+	}
+	var keys []string
+	w.c.callIn(s, func() { keys = s.window.Keys() })
+	return keys
+}
+
+// installFrameWindow defines the window members that depend on the frame
+// tree, the HTMLIFrameElement/HTMLFrameElement content accessors and window
+// named access to child frames. It runs at the end of installWindow.
+func (c *Context) installFrameWindow() {
+	vm := c.vm
+	w := c.window
+	get := func(name string, fn func() goja.Value) {
+		_ = w.DefineAccessorProperty(name, vm.ToValue(func(goja.FunctionCall) goja.Value { return fn() }), nil, goja.FLAG_TRUE, goja.FLAG_TRUE)
+	}
+	replaceable := func(name string, fn func() goja.Value) {
+		var override goja.Value
+		_ = w.DefineAccessorProperty(name,
+			vm.ToValue(func(goja.FunctionCall) goja.Value {
+				if override != nil {
+					return override
+				}
+				return fn()
+			}),
+			vm.ToValue(func(call goja.FunctionCall) goja.Value { override = call.Argument(0); return goja.Undefined() }),
+			goja.FLAG_TRUE, goja.FLAG_TRUE)
+	}
+	get("top", func() goja.Value {
+		if f := c.bctx(); f != nil {
+			return c.windowFor(f.top())
+		}
+		return w
+	})
+	replaceable("parent", func() goja.Value { // [Replaceable]
+		if f := c.bctx(); f != nil && f.parent != nil {
+			return c.windowFor(f.parent)
+		}
+		return w
+	})
+	get("frameElement", func() goja.Value {
+		f := c.bctx()
+		if f == nil || f.element == nil || f.owner == nil || f.discarded || f.owner.disposed || !sameOrigin(c, f.owner) {
+			return goja.Null()
+		}
+		return c.importValue(f.owner, f.owner.wrap(f.element))
+	})
+	replaceable("opener", func() goja.Value {
+		if f := c.bctx(); f != nil && f.opener != nil && !f.opener.discarded {
+			return c.windowFor(f.opener)
+		}
+		return goja.Null()
+	})
+	get("closed", func() goja.Value {
+		f := c.bctx()
+		return vm.ToValue(f != nil && f.discarded)
+	})
+	replaceable("length", func() goja.Value { return vm.ToValue(len(c.childFrames())) })
+	_ = w.DefineAccessorProperty("name",
+		vm.ToValue(func(goja.FunctionCall) goja.Value {
+			if f := c.bctx(); f != nil {
+				return vm.ToValue(f.name)
+			}
+			return vm.ToValue("")
+		}),
+		vm.ToValue(func(call goja.FunctionCall) goja.Value {
+			if f := c.bctx(); f != nil {
+				f.name = argString(call, 0)
+			}
+			return goja.Undefined()
+		}),
+		goja.FLAG_TRUE, goja.FLAG_TRUE)
+
+	replaceable("event", func() goja.Value {
+		if c.fr != nil && c.fr.currentEvent != nil {
+			return c.fr.currentEvent
+		}
+		return goja.Undefined()
+	})
+	_ = w.Set("postMessage", func(call goja.FunctionCall) goja.Value {
+		c.postMessage(call)
+		return goja.Undefined()
+	})
+	_ = w.Set("open", func(call goja.FunctionCall) goja.Value {
+		return c.windowOpen(call)
+	})
+	_ = w.Set("close", func(call goja.FunctionCall) goja.Value {
+		if f := c.bctx(); f != nil && f.popup && f.ctx == c {
+			f.discard()
+		}
+		return goja.Undefined()
+	})
+
+	c.namedFrame = func(key string) goja.Value {
+		kids := c.childFrames()
+		if len(kids) == 0 {
+			return nil
+		}
+		if i, err := strconv.Atoi(key); err == nil && strconv.Itoa(i) == key {
+			if i >= 0 && i < len(kids) {
+				return c.windowFor(kids[i])
+			}
+			return nil
+		}
+		if key == "" {
+			return nil
+		}
+		for _, f := range kids {
+			if f.name == key {
+				return c.windowFor(f)
+			}
+		}
+		return nil
+	}
+
+	contentWindow := func(this goja.Value) goja.Value {
+		if f := c.frameOf(c.nodeArg(this)); f != nil {
+			return c.windowFor(f)
+		}
+		return goja.Null()
+	}
+	contentDocument := func(this goja.Value) goja.Value {
+		f := c.frameOf(c.nodeArg(this))
+		if f == nil || f.ctx == nil || !sameOrigin(c, f.ctx) {
+			return goja.Null()
+		}
+		return c.importValue(f.ctx, f.ctx.wrap(f.ctx.doc))
+	}
+	for _, name := range []string{"HTMLIFrameElement", "HTMLFrameElement"} {
+		if cl := c.classes[name]; cl != nil {
+			cl.getter("contentWindow", contentWindow)
+			cl.getter("contentDocument", contentDocument)
+		}
+	}
+}
+
+// postMessage queues a MessageEvent on c's window, from the calling realm.
+func (c *Context) postMessage(call goja.FunctionCall) {
+	src := c.incumbent()
+	targetOrigin := "/"
+	if o, ok := call.Argument(1).(*goja.Object); ok && !isNullish(o) {
+		if t := o.Get("targetOrigin"); t != nil && !goja.IsUndefined(t) {
+			targetOrigin = t.String()
+		}
+	} else if a := call.Argument(1); !goja.IsUndefined(a) {
+		targetOrigin = a.String()
+	}
+	switch targetOrigin {
+	case "*":
+	case "/":
+		if !sameOrigin(src, c) && src.origin() != c.origin() {
+			return
+		}
+	default:
+		u, err := url.Parse(targetOrigin)
+		if err != nil || !u.IsAbs() || urlOrigin(u) == "null" {
+			c.throwDOM("SyntaxError", "Failed to execute 'postMessage' on 'Window': Invalid target origin '"+targetOrigin+"' in a call to 'postMessage'.")
+		}
+		if urlOrigin(u) != c.origin() {
+			return
+		}
+	}
+	vm := c.vm
+	data := call.Argument(0)
+	var ports goja.Value = vm.NewArray()
+	// With a transfer list, serialize in the caller's realm, where the
+	// transferred objects (MessagePorts...) live; the result is imported.
+	transfer := call.Argument(2)
+	if o, ok := call.Argument(1).(*goja.Object); ok {
+		transfer = o.Get("transfer")
+	}
+	var prepIn *Context
+	if t, ok := transfer.(*goja.Object); ok && t.Get("length") != nil && t.Get("length").ToInteger() > 0 &&
+		src != c && !src.disposed && src.native != nil {
+		prepIn = src
+	}
+	if prepIn != nil {
+		prep, _ := goja.AssertFunction(prepIn.native.Get("prepareWindowMessage"))
+		args := prepIn.importArgs(c, call.Arguments)
+		var r goja.Value
+		c.callIn(prepIn, func() {
+			if prep == nil {
+				return
+			}
+			v, err := prep(goja.Undefined(), args...)
+			if err != nil {
+				panic(err)
+			}
+			r = v
+		})
+		if o, ok := c.importValue(prepIn, r).(*goja.Object); ok {
+			data, ports = o.Get("data"), o.Get("ports")
+		}
+	} else if prep, ok := goja.AssertFunction(c.native.Get("prepareWindowMessage")); ok {
+		// polyfill.js: structured serialization with the transfer list.
+		r, err := prep(goja.Undefined(), call.Arguments...)
+		if err != nil {
+			panic(err)
+		}
+		o := r.ToObject(vm)
+		data, ports = o.Get("data"), o.Get("ports")
+	} else if c.helpers.structuredClone != nil {
+		v, err := c.helpers.structuredClone(goja.Undefined(), data)
+		if err != nil {
+			panic(err)
+		}
+		data = v
+	}
+	origin := src.origin()
+	var source goja.Value = goja.Null()
+	if f := src.bctx(); f != nil && !src.disposed { // a dead incumbent realm has no window
+		source = c.windowFor(f)
+	}
+	c.addTimer(vm.ToValue(func(goja.FunctionCall) goja.Value {
+		ev := c.newEventObject("MessageEvent", "message", false, false)
+		c.setEventField(ev, "data", data)
+		c.setEventField(ev, "origin", origin)
+		c.setEventField(ev, "source", source)
+		c.setEventField(ev, "ports", ports)
+		c.dispatch(c.window, ev)
+		return goja.Undefined()
+	}), 0, false, nil)
+}
+
+// windowOpen implements window.open(url, target, features).
+func (c *Context) windowOpen(call goja.FunctionCall) goja.Value {
+	raw := ""
+	if a := call.Argument(0); !isNullish(a) {
+		raw = a.String()
+	}
+	entry := c.incumbent()
+	u := aboutBlankURL
+	if strings.TrimSpace(raw) != "" {
+		r, err := entry.resolve(raw)
+		if err != nil {
+			c.throwDOM("SyntaxError", "Failed to execute 'open' on 'Window': Unable to open a window with invalid URL '"+raw+"'.")
+		}
+		u = r
+	}
+	target := "_blank"
+	if a := call.Argument(1); !isNullish(a) && a.String() != "" {
+		target = a.String()
+	}
+	noopener, noreferrer := false, false
+	if a := call.Argument(2); !isNullish(a) {
+		for _, tok := range strings.FieldsFunc(strings.ToLower(a.String()), func(r rune) bool { return r == ',' || r == ' ' }) {
+			k, v, _ := strings.Cut(tok, "=")
+			on := v != "no" && v != "0" && v != "false"
+			if k == "noopener" && on {
+				noopener = true
+			}
+			if k == "noreferrer" && on {
+				noopener, noreferrer = true, true
+			}
+		}
+	}
+	req := &navRequest{url: u, method: http.MethodGet, referrer: entry.url.String(), histIndex: -1}
+	if noreferrer {
+		req.referrer = ""
+	}
+	f := c.bctx()
+	var nf *frame
+	switch strings.ToLower(target) {
+	case "_self":
+		nf = f
+	case "_parent":
+		nf = f
+		if f != nil && f.parent != nil {
+			nf = f.parent
+		}
+	case "_top":
+		if f != nil {
+			nf = f.top()
+		}
+	case "_blank":
+	default:
+		nf = c.findFrame(target)
+	}
+	if nf == nil {
+		name := target
+		if strings.EqualFold(target, "_blank") {
+			name = ""
+		}
+		nf = c.openAuxiliary(req, name, noopener)
+		if noopener {
+			return goja.Null()
+		}
+		return c.windowFor(nf)
+	}
+	if !isAboutBlank(u) || strings.TrimSpace(raw) != "" {
+		nf.requestNavigation(req, c)
+	}
+	return c.windowFor(nf)
+}
+
+// hyperlinkTarget is the browsing context name a link or form targets: its
+// target attribute, else the document's <base target>.
+func (c *Context) hyperlinkTarget(n *html.Node, attrName string) string {
+	if t, ok := getAttr(n, attrName); ok {
+		return t
+	}
+	if b := findFirst(c.doc, func(x *html.Node) bool { return isTag(x, "base") && hasAttr(x, "target") }); b != nil {
+		return attr(b, "target")
+	}
+	return ""
+}
+
+// dispatchForeignEvent dispatches an event object of another realm (seen
+// here as a proxy) at a target of c: the dispatch runs in c with its own
+// event state; cancelation is reported back to the event's realm.
+func (c *Context) dispatchForeignEvent(target, ev *goja.Object) (goja.Value, bool) {
+	src, t := c.foreignTarget(ev)
+	if t == nil {
+		return nil, false
+	}
+	aes := src.events[t]
+	if aes == nil {
+		return nil, false
+	}
+	if aes.dispatching || !aes.initialized {
+		c.throwDOM("InvalidStateError", "The event is already being dispatched or not initialized.")
+	}
+	es := &eventState{typ: aes.typ, bubbles: aes.bubbles, cancelable: aes.cancelable, composed: aes.composed,
+		initialized: true, timeStamp: aes.timeStamp, class: aes.class, fields: map[string]goja.Value{}}
+	for k, v := range aes.fields {
+		es.fields[k] = c.importValue(src, v)
+	}
+	c.events[ev] = es
+	aes.trusted = false
+	aes.dispatching = true
+	aes.target = src.importValue(c, target)
+	func() {
+		defer func() {
+			aes.dispatching = false
+			aes.currentTarget = nil
+			aes.phase = 0
+			delete(c.events, ev)
+		}()
+		c.dispatch(target, ev)
+	}()
+	if es.defaultPrevented {
+		aes.defaultPrevented = true
+	}
+	return c.vm.ToValue(!aes.defaultPrevented), true
+}
+
+// enterListener sets window.event of the listener's realm (DOM "inner
+// invoke") for the duration of the call; the returned func restores it.
+func (c *Context) enterListener(fn goja.Value, ev *goja.Object) func() {
+	realm := c
+	var cur goja.Value = ev
+	if src, t := c.foreignTarget(fn); t != nil {
+		realm, cur = src, src.importValue(c, ev)
+	}
+	r := realm.fx()
+	prev := r.currentEvent
+	r.currentEvent = cur
+	return func() { r.currentEvent = prev }
+}
+
+// focusChain prepares c to focus its element n (HTML "focus update steps"
+// across navigables): elements of documents without a browsing context are
+// not focusable; ancestor documents' focused areas move to the frame
+// containers holding c (blurring what they had), and if c's focused area is
+// itself a frame container, the focus inside that frame is dropped first.
+// The iframe elements themselves get no focus events.
+func (c *Context) focusChain(n *html.Node) bool {
+	if c.doc == nil || frameDocRoot(c, n) != c.doc || c.disposed {
+		return false
+	}
+	f := c.bctx()
+	if f == nil {
+		return true
+	}
+	var chain []*frame
+	for g := f; g.parent != nil && g.owner != nil && g.element != nil; g = g.parent {
+		chain = append(chain, g)
+	}
+	for i := len(chain) - 1; i >= 0; i-- {
+		g := chain[i]
+		if p := g.owner; p.focused != g.element {
+			p.dropFocus()
+			p.focused = g.element
+		}
+	}
+	if old := c.focused; old != nil && c.frameOf(old) != nil {
+		c.dropFocus()
+	}
+	return true
+}
+
+// dropFocus unfocuses c's focused area; a focused frame container drops the
+// focus inside its frame instead of getting blur events.
+func (c *Context) dropFocus() {
+	old := c.focused
+	if old == nil {
+		return
+	}
+	if f := c.frameOf(old); f != nil {
+		if f.ctx != nil && !f.ctx.disposed {
+			f.ctx.dropFocus()
+		}
+		c.focused = nil
+		return
+	}
+	c.blur()
+}
+
+// documentHasFocus implements Document.hasFocus(): a top-level document has
+// focus; a frame's while its container is its parent's focused area.
+func (c *Context) documentHasFocus(d *html.Node) bool {
+	if d != c.doc || c.disposed {
+		return false
+	}
+	f := c.bctx()
+	for f != nil && f.parent != nil {
+		if f.owner == nil || f.owner.focused != f.element {
+			return false
+		}
+		f = f.parent
+	}
+	return true
+}
+
+func frameDocRoot(c *Context, n *html.Node) *html.Node {
+	r := rootOf(n)
+	for c.shadowHosts[r] != nil {
+		r = rootOf(c.shadowHosts[r])
+	}
+	return r
+}
+
+// reflectingWindow maps the window-reflecting event handlers of body and
+// frameset elements (onblur, onload, onmessage...) to the Window of the
+// element's node document: ok reports a reflected handler, w is nil when
+// that document has no window (DOMParser documents...).
+func (c *Context) reflectingWindow(t *goja.Object, typ string) (w *goja.Object, ok bool) {
+	n := c.nodes[t]
+	if n == nil || n.Type != html.ElementNode || n.Namespace != "" || !isTag(n, "body", "frameset") {
+		return nil, false
+	}
+	if !bodyForwarded[typ] && !isWindowHandler(typ) {
+		return nil, false
+	}
+	if c.ownerDocument(n) != c.doc || c.disposed {
+		return nil, true
+	}
+	return c.window, true
+}
+
+// frameViewport is the viewport of a child frame: its container's size
+// (inline style, then width/height attributes, default 300x150), or 0x0
+// when the container is not rendered.
+func (c *Context) frameViewport() (float64, float64, bool) {
+	f := c.bctx()
+	if f == nil || f.parent == nil || f.owner == nil || f.element == nil {
+		return 0, 0, false
+	}
+	o, el := f.owner, f.element
+	if o.disposed || !o.isRendered(el) {
+		return 0, 0, true
+	}
+	w, h := 300.0, 150.0
+	dim := func(s string, def float64) float64 {
+		s = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(strings.ToLower(s)), "px"))
+		v, err := strconv.ParseFloat(s, 64)
+		if err != nil || v < 0 || v != v {
+			return def
+		}
+		return math.Min(v, 1<<24)
+	}
+	if isTag(el, "iframe") {
+		w, h = dim(attr(el, "width"), w), dim(attr(el, "height"), h)
+	}
+	for _, sp := range parseStyle(attr(el, "style")) {
+		switch sp.name {
+		case "width":
+			w = dim(sp.value, w)
+		case "height":
+			h = dim(sp.value, h)
+		}
+	}
+	return math.Floor(w), math.Floor(h), true
+}
+
+// crossOriginLocation is the view of a cross-origin frame's Location: only
+// replace() and the href setter are usable, everything else throws a
+// SecurityError. One object per (frame, realm), with a null prototype.
+func (c *Context) crossOriginLocation(f *frame) goja.Value {
+	r := c.fx()
+	if l := r.xoLocations[f]; l != nil {
+		return l
+	}
+	vm := c.vm
+	l := vm.NewObject()
+	_ = l.SetPrototype(nil)
+	deny := func(what string) {
+		c.throwDOM("SecurityError", fmt.Sprintf("Failed to %s 'Location': Blocked a frame with origin \"%s\" from accessing a cross-origin frame.", what, c.origin()))
+	}
+	navigate := func(raw string, replace bool) {
+		entry := c.incumbent()
+		if entry.disposed {
+			return
+		}
+		u, err := entry.resolve(raw)
+		if err != nil {
+			c.throwDOM("SyntaxError", "'"+raw+"' is not a valid URL.")
+		}
+		f.requestNavigation(&navRequest{url: u, method: http.MethodGet, referrer: entry.url.String(), replace: replace, histIndex: -1}, entry)
+	}
+	for _, name := range []string{"hash", "host", "hostname", "origin", "pathname", "port", "protocol", "search",
+		"username", "password", "ancestorOrigins", "assign", "reload", "toString", "valueOf"} {
+		name := name
+		_ = l.DefineAccessorProperty(name,
+			vm.ToValue(func(goja.FunctionCall) goja.Value { deny("read a named property '" + name + "' from"); return nil }),
+			vm.ToValue(func(goja.FunctionCall) goja.Value { deny("set a named property '" + name + "' on"); return nil }),
+			goja.FLAG_FALSE, goja.FLAG_TRUE)
+	}
+	_ = l.DefineAccessorProperty("href",
+		vm.ToValue(func(goja.FunctionCall) goja.Value { deny("read a named property 'href' from"); return nil }),
+		vm.ToValue(func(call goja.FunctionCall) goja.Value {
+			navigate(call.Argument(0).String(), false)
+			return goja.Undefined()
+		}),
+		goja.FLAG_FALSE, goja.FLAG_TRUE)
+	_ = l.DefineDataProperty("replace", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+		navigate(call.Argument(0).String(), true)
+		return goja.Undefined()
+	}), goja.FLAG_FALSE, goja.FLAG_TRUE, goja.FLAG_FALSE)
+	if r.xoLocations == nil {
+		r.xoLocations = map[*frame]*goja.Object{}
+	}
+	r.xoLocations[f] = l
+	return l
+}
+
+// installFrameHelpers adds the native helpers polyfill.js uses to reach the
+// other realms of the page: N.bcPost delivers a BroadcastChannel message to
+// the same-origin documents of the page (frames and popups), through their
+// N.bcDeliver.
+func (c *Context) installFrameHelpers() {
+	if c.native == nil {
+		return
+	}
+	_ = c.native.Set("bcPost", func(call goja.FunctionCall) goja.Value {
+		name, value, origin := call.Argument(0), call.Argument(1), call.Argument(2)
+		for _, d := range append([]*Context{c.page.ctx}, c.page.frameContexts()...) {
+			if d == nil || d == c || d.disposed || d.vm == nil || d.native == nil || d.origin() != c.origin() {
+				continue
+			}
+			deliver, ok := goja.AssertFunction(d.native.Get("bcDeliver"))
+			if !ok {
+				continue
+			}
+			v := d.importValue(c, value)
+			c.callIn(d, func() {
+				if _, err := deliver(goja.Undefined(), name, v, origin); err != nil {
+					panic(err)
+				}
+			})
+		}
+		return goja.Undefined()
+	})
+}

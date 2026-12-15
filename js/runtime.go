@@ -1,0 +1,931 @@
+package js
+
+import (
+	"fmt"
+	"math"
+	"math/rand"
+	"runtime/debug"
+	"strings"
+	"sync/atomic"
+	"time"
+	"unsafe"
+)
+
+// error kinds (native error constructors)
+const (
+	errError = iota
+	errEval
+	errRange
+	errReference
+	errSyntax
+	errType
+	errURI
+	errAggregate
+	errInternal
+	errSuppressed
+	numErrorKinds
+)
+
+var errorNames = [numErrorKinds]string{"Error", "EvalError", "RangeError", "ReferenceError", "SyntaxError",
+	"TypeError", "URIError", "AggregateError", "InternalError", "SuppressedError"}
+
+// Exception is a JavaScript exception propagating through Go code (thrown
+// with panic inside the engine, returned as an error by the public API).
+type Exception struct {
+	r     *Runtime
+	val   Value
+	goErr error // Go error returned by a host function, if any
+}
+
+// Value returns the thrown JavaScript value.
+func (e *Exception) Value() Value { return e.val }
+
+// Error formats the exception like "TypeError: msg" followed by the stack.
+func (e *Exception) Error() (s string) {
+	defer func() {
+		if recover() != nil {
+			s = "exception"
+		}
+	}()
+	if e.r == nil {
+		return "exception"
+	}
+	v := e.val
+	msg := ""
+	stack := ""
+	if v.k == KindObject {
+		o := v.obj()
+		if o.class == classError {
+			if i := o.shape.find(atomStack); i >= 0 && o.slots[i].k == KindString {
+				stack = o.slots[i].str().String()
+			}
+		}
+		msg = e.r.safeToString(v)
+	} else {
+		msg = e.r.safeToString(v)
+	}
+	if stack != "" {
+		return msg + "\n" + strings.TrimRight(stack, "\n")
+	}
+	return msg
+}
+
+// String is an alias of Error.
+func (e *Exception) String() string { return e.Error() }
+
+// InterruptedError is returned when execution was aborted by Interrupt.
+type InterruptedError struct {
+	v     any
+	stack string
+}
+
+// Value returns the value passed to Interrupt.
+func (e *InterruptedError) Value() any { return e.v }
+
+func (e *InterruptedError) Error() string {
+	if e.stack != "" {
+		return fmt.Sprint(e.v) + "\n" + e.stack
+	}
+	return fmt.Sprint(e.v)
+}
+
+// String is an alias of Error.
+func (e *InterruptedError) String() string { return e.Error() }
+
+// globalLexBinding is a script-level let/const/class binding.
+type globalLexBinding struct {
+	v       Value
+	isConst bool
+}
+
+// Runtime is a JavaScript agent: it owns the atom table, the job
+// (microtask) queue, the call stack and the interrupt state, and hosts one or
+// more realms (see Realm). A Runtime must not be used concurrently from
+// several goroutines (except Interrupt).
+type Runtime struct {
+	// *realm is the current realm (the realm of the running function, or
+	// the realm entered by the embedder). Its fields (intrinsics, global
+	// object) are promoted so that r.objectProto etc. refer to the current
+	// realm.
+	*realm
+	main *realm
+
+	atoms     *atomTable
+	rootShape *Shape
+
+	strUndefined, strNull, strTrue, strFalse               *String
+	strObject, strBoolean, strNumber, strString, strSymbol *String
+	strBigint, strFunction                                 *String
+	smallIntStrings                                        [smallIntCache]*String
+	charStrings                                            [256]*String
+	symbolRegistry                                         map[string]*Symbol
+
+	// execution state
+	frames      []*frame
+	maxDepth    int
+	nativeDepth int
+	jobs        []func()
+	inJobs      bool
+	interrupted atomic.Bool
+	interruptV  atomic.Value
+	rand        *rand.Rand
+	startTime   time.Time
+	apiDepth    int // nesting of embedder calls into JavaScript
+	protoEpoch  uint32
+
+	// host hooks
+	moduleLoader     ModuleLoader
+	rejectionTracker func(p *Object, op int)
+	importMeta       func(m *moduleRecord, meta *Object)
+	errorReporter    func(err error)
+	noAutoJobs       bool
+
+	// misc state
+	inPrepareStack bool
+	callDepthGo    int
+	finRegs        []*Object
+	jsonDepth      int
+	joinStack      []*Object
+	keptAlive      []*Object
+	pendingFin     *pendingFinalizers
+	callPool       [][]Call
+	nativeFrames   [][]frame
+	scriptCache    map[*Script]*funcCode
+}
+
+// realm holds the per-realm state (ECMA-262 §9.3 Realm Records): the
+// intrinsics, the global object and the module map.
+type realm struct {
+	rt        *Runtime
+	global    *Object
+	globalLex map[Atom]*globalLexBinding
+	globalVar map[Atom]bool
+	modules   map[string]*moduleRecord
+	classes   map[*Class]*classRealm
+	hostData  any
+
+	// intrinsics
+	objectProto, functionProto, arrayProto, stringProto, numberProto *Object
+	booleanProto, symbolProto, bigintProto, errorProto               *Object
+	errorCtors                                                       [numErrorKinds]*Object
+	errorProtos                                                      [numErrorKinds]*Object
+	iteratorProto, arrayIteratorProto, stringIteratorProto           *Object
+	mapIteratorProto, setIteratorProto, regexpStringIteratorProto    *Object
+	iteratorHelperProto, wrapForValidIteratorProto                   *Object
+	generatorProto, asyncGeneratorProto                              *Object
+	generatorFunctionProto, asyncFunctionProto                       *Object
+	asyncGeneratorFunctionProto                                      *Object
+	asyncIteratorProto, asyncFromSyncIteratorProto                   *Object
+	promiseProto, promiseCtor                                        *Object
+	regexpProto, regexpCtor, dateProto                               *Object
+	mapProto, setProto, weakMapProto, weakSetProto                   *Object
+	weakRefProto, finRegProto                                        *Object
+	arrayBufferProto, sharedArrayBufferProto, dataViewProto          *Object
+	typedArrayProto, typedArrayCtor                                  *Object
+	typedArrayProtos                                                 [numTypedArrayKinds]*Object
+	typedArrayCtors                                                  [numTypedArrayKinds]*Object
+	objectCtor, functionCtor, arrayCtor, symbolCtor                  *Object
+	arrayBufferCtor, sharedArrayBufferCtor                           *Object
+	disposableStackProto, asyncDisposableStackProto                  *Object
+	callSiteProto, domExceptionProto, domExceptionCtor               *Object
+	evalFn                                                           *Object
+	throwTypeErrorFn                                                 *Object
+	arrayProtoValues, arrayIterNext                                  *Object
+	promiseResolveFn, promiseThenFn                                  *Object
+	setAdd                                                           *Object
+	regexpExecFn                                                     *Object
+	iterResultShape                                                  *Shape
+}
+
+const smallIntCache = 1024
+
+// New creates a new Runtime with all standard builtins installed.
+func New() *Runtime {
+	r := &Runtime{
+		atoms:          newAtomTable(),
+		symbolRegistry: map[string]*Symbol{},
+		maxDepth:       2000,
+		rand:           rand.New(rand.NewSource(time.Now().UnixNano())),
+		startTime:      time.Now(),
+		pendingFin:     &pendingFinalizers{},
+	}
+	r.rootShape = &Shape{}
+	for i := range r.smallIntStrings {
+		r.smallIntStrings[i] = asciiString(uitoa(uint64(i)))
+	}
+	r.strUndefined = asciiString("undefined")
+	r.strNull = asciiString("null")
+	r.strTrue = asciiString("true")
+	r.strFalse = asciiString("false")
+	r.strObject = asciiString("object")
+	r.strBoolean = asciiString("boolean")
+	r.strNumber = asciiString("number")
+	r.strString = asciiString("string")
+	r.strSymbol = asciiString("symbol")
+	r.strBigint = asciiString("bigint")
+	r.strFunction = asciiString("function")
+	r.main = r.newRealm()
+	r.realm = r.main
+	return r
+}
+
+// newRealm creates a realm with fresh intrinsics (§9.3.1 CreateRealm,
+// §9.3.3 SetDefaultGlobalBindings).
+func (r *Runtime) newRealm() *realm {
+	re := &realm{
+		rt:        r,
+		globalLex: map[Atom]*globalLexBinding{},
+		globalVar: map[Atom]bool{},
+		modules:   map[string]*moduleRecord{},
+	}
+	prev := r.realm
+	r.realm = re
+	defer func() { r.realm = prev }()
+	r.initBuiltins()
+	return re
+}
+
+// SetMaxCallStackSize limits the depth of nested JavaScript calls.
+func (r *Runtime) SetMaxCallStackSize(n int) {
+	if n < 10 {
+		n = 10
+	}
+	r.maxDepth = n
+}
+
+// charString returns a cached one-unit string.
+func (r *Runtime) charString(c uint16) *String {
+	if c < 256 {
+		s := r.charStrings[c]
+		if s == nil {
+			if c < 128 {
+				s = asciiString(string(rune(c)))
+			} else {
+				s = newStringU16([]uint16{c})
+			}
+			r.charStrings[c] = s
+		}
+		return s
+	}
+	return newStringU16([]uint16{c})
+}
+
+// safeToString converts a value to a Go string without throwing.
+func (r *Runtime) safeToString(v Value) (s string) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			if _, ok := rec.(*Exception); ok {
+				s = "[exception]"
+				return
+			}
+			panic(rec)
+		}
+	}()
+	if v.k == KindSymbol {
+		return r.symbolDescriptiveString(v.sym())
+	}
+	if v.k == KindObject && v.obj().class == classError {
+		o := v.obj()
+		name := r.get(o, atomName, v)
+		msg := r.get(o, atomMessage, v)
+		ns := "Error"
+		if !name.IsUndefined() {
+			ns = r.toString(name).String()
+		}
+		ms := ""
+		if !msg.IsUndefined() {
+			ms = r.toString(msg).String()
+		}
+		if ns == "" {
+			return ms
+		}
+		if ms == "" {
+			return ns
+		}
+		return ns + ": " + ms
+	}
+	return r.toString(v).String()
+}
+
+// ---------------------------------------------------------------------------
+// errors
+
+func (r *Runtime) throwValue(v Value) {
+	panic(&Exception{r: r, val: v})
+}
+
+func (r *Runtime) exception(v Value) *Exception { return &Exception{r: r, val: v} }
+
+func sprintf(format string, args []any) string {
+	if len(args) == 0 {
+		return format
+	}
+	return fmt.Sprintf(format, args...)
+}
+
+// newError creates an error object of the given kind with stack trace.
+func (r *Runtime) newError(kind int, msg string) *Object {
+	o := r.newObjectProto(r.errorProtos[kind], classError)
+	if msg != "" || kind == errError {
+		r.addProp(o, atomMessage, StringValue(msg), propHidden)
+	}
+	r.captureStack(o, nil)
+	return o
+}
+
+func (r *Runtime) newErrorException(kind int, format string, args []any) *Exception {
+	return r.exception(objVal(r.newError(kind, sprintf(format, args))))
+}
+
+func (r *Runtime) newTypeError(format string, args ...any) *Exception {
+	return r.newErrorException(errType, format, args)
+}
+
+func (r *Runtime) newRangeError(format string, args ...any) *Exception {
+	return r.newErrorException(errRange, format, args)
+}
+
+func (r *Runtime) newReferenceError(format string, args ...any) *Exception {
+	return r.newErrorException(errReference, format, args)
+}
+
+func (r *Runtime) newSyntaxError(format string, args ...any) *Exception {
+	return r.newErrorException(errSyntax, format, args)
+}
+
+func (r *Runtime) throwTypeError(format string, args ...any) {
+	panic(r.newErrorException(errType, format, args))
+}
+
+func (r *Runtime) throwRangeError(format string, args ...any) {
+	panic(r.newErrorException(errRange, format, args))
+}
+
+// ---------------------------------------------------------------------------
+// stack traces
+
+type callSiteInfo struct {
+	fn     *Object
+	code   *funcCode
+	pc     int
+	native bool
+}
+
+func (cs *callSiteInfo) funcName(r *Runtime) string {
+	if cs.code != nil {
+		if cs.code.isProgram {
+			if cs.code.isModule {
+				return "<anonymous>"
+			}
+			return "<eval>"
+		}
+		if cs.fn != nil {
+			if n := r.functionNameOf(cs.fn); n != "" {
+				return n
+			}
+		}
+		return cs.code.name
+	}
+	if cs.fn != nil {
+		return r.functionNameOf(cs.fn)
+	}
+	return ""
+}
+
+func (cs *callSiteInfo) fileName() string {
+	if cs.code != nil && cs.code.source != nil {
+		return cs.code.source.file
+	}
+	return ""
+}
+
+func (cs *callSiteInfo) lineCol() (int, int) {
+	if cs.code == nil {
+		return -1, -1
+	}
+	return cs.code.position(cs.pc)
+}
+
+// functionNameOf returns the "name" of a function without side effects.
+func (r *Runtime) functionNameOf(f *Object) string {
+	if i := f.shape.find(atomName); i >= 0 {
+		if v := f.slots[i]; v.k == KindString {
+			return v.str().String()
+		}
+	}
+	switch fi := f.internal.(type) {
+	case *closure:
+		return fi.code.name
+	case *nativeFunc:
+		return fi.name
+	}
+	return ""
+}
+
+func (r *Runtime) collectStack(skipUntil *Object, limit int) []callSiteInfo {
+	var sites []callSiteInfo
+	start := len(r.frames) - 1
+	if skipUntil != nil {
+		for i := start; i >= 0; i-- {
+			if r.frames[i].fnObj == skipUntil {
+				start = i - 1
+				break
+			}
+		}
+	}
+	for i := start; i >= 0 && len(sites) < limit; i-- {
+		fr := r.frames[i]
+		cs := callSiteInfo{fn: fr.fnObj, code: fr.code, pc: fr.pc}
+		if fr.code == nil {
+			cs.native = true
+		}
+		sites = append(sites, cs)
+	}
+	return sites
+}
+
+func (r *Runtime) stackTraceLimit() int {
+	if r.errorCtors[errError] == nil {
+		return 10
+	}
+	i := r.errorCtors[errError].shape.find(atomStackTraceLimit)
+	if i < 0 {
+		return 0
+	}
+	v := r.errorCtors[errError].slots[i]
+	if v.k != KindNumber || math.IsNaN(v.n) || v.n < 0 {
+		return 0
+	}
+	if v.n > 64 {
+		return 64
+	}
+	return int(v.n)
+}
+
+// formatStack formats call sites QuickJS style.
+func (r *Runtime) formatStack(sites []callSiteInfo) string {
+	var b strings.Builder
+	for i := range sites {
+		cs := &sites[i]
+		name := cs.funcName(r)
+		if name == "" {
+			name = "<anonymous>"
+		}
+		b.WriteString("    at ")
+		b.WriteString(name)
+		if cs.native {
+			b.WriteString(" (native)")
+		} else {
+			l, c := cs.lineCol()
+			fmt.Fprintf(&b, " (%s:%d:%d)", cs.fileName(), l, c)
+		}
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+// captureStack stores the current stack trace in o.stack.
+func (r *Runtime) captureStack(o *Object, skipUntil *Object) {
+	if r.inPrepareStack {
+		return
+	}
+	limit := r.stackTraceLimit()
+	sites := r.collectStack(skipUntil, limit)
+	var stack Value
+	var prepare Value
+	if ec := r.errorCtors[errError]; ec != nil {
+		if i := ec.shape.find(atomPrepareStackTrace); i >= 0 {
+			prepare = ec.slots[i]
+		}
+	}
+	if prepare.isCallable() {
+		arr := make([]Value, len(sites))
+		for i := range sites {
+			arr[i] = objVal(r.newCallSite(sites[i]))
+		}
+		r.inPrepareStack = true
+		func() {
+			defer func() {
+				r.inPrepareStack = false
+				if rec := recover(); rec != nil {
+					if _, ok := rec.(*Exception); ok {
+						stack = Undefined
+						return
+					}
+					panic(rec)
+				}
+			}()
+			stack = r.call(prepare, objVal(r.errorCtors[errError]), objVal(o), objVal(r.newArrayFrom(arr)))
+		}()
+	} else {
+		stack = StringValue(r.formatStack(sites))
+	}
+	r.setOwn(o, atomStack, stack, propHidden)
+}
+
+// ---------------------------------------------------------------------------
+// frames & calls
+
+type tryEntry struct {
+	pc int
+	sp int
+}
+
+// frame is the activation record of a bytecode function (or a native
+// function, for stack traces).
+type frame struct {
+	fnObj     *Object
+	clo       *closure
+	code      *funcCode
+	pc        int
+	regs      []Value
+	cells     []*Cell
+	stack     []Value
+	sp        int
+	this      Value
+	newTarget Value
+	args      []Value
+	tries     []tryEntry
+	// generator / async state
+	gen          *genState
+	resumeMode   int
+	ysMode       int
+	suspendOp    Op
+	pendingExc   *Exception
+	module       *moduleRecord
+	pushOnResume bool
+}
+
+const (
+	resumeNext = iota
+	resumeThrow
+	resumeReturn
+)
+
+func (r *Runtime) pushFrame(fr *frame) {
+	if len(r.frames) >= r.maxDepth {
+		panic(r.newRangeError("Maximum call stack size exceeded"))
+	}
+	r.frames = append(r.frames, fr)
+}
+
+func (r *Runtime) popFrame() {
+	n := len(r.frames) - 1
+	r.frames[n] = nil
+	r.frames = r.frames[:n]
+}
+
+// checkInterrupt aborts execution when Interrupt has been called.
+func (r *Runtime) checkInterrupt() {
+	if r.interrupted.Load() {
+		r.interrupted.Store(false)
+		v := r.interruptV.Load()
+		var iv any
+		if b, ok := v.(interruptBox); ok {
+			iv = b.v
+		}
+		panic(&InterruptedError{v: iv, stack: r.formatStack(r.collectStack(nil, 10))})
+	}
+}
+
+type interruptBox struct{ v any }
+
+// Interrupt aborts the currently running JavaScript code (safe to call from
+// another goroutine). The running code fails with an *InterruptedError.
+func (r *Runtime) Interrupt(v any) {
+	r.interruptV.Store(interruptBox{v})
+	r.interrupted.Store(true)
+}
+
+// ClearInterrupt resets a pending interrupt.
+func (r *Runtime) ClearInterrupt() {
+	r.interrupted.Store(false)
+}
+
+// call implements Call(F, V, args) (§7.3.14).
+func (r *Runtime) call(f Value, this Value, args ...Value) Value {
+	if f.k != KindObject || f.obj().flags&objCallable == 0 {
+		panic(r.newTypeError("%s is not a function", r.valueDesc(f)))
+	}
+	return r.callObj(f.obj(), this, args)
+}
+
+// valueDesc describes a value for error messages.
+func (r *Runtime) valueDesc(v Value) string {
+	switch v.k {
+	case KindUndefined:
+		return "undefined"
+	case KindNull:
+		return "null"
+	case KindString:
+		s := v.str().String()
+		if len(s) > 32 {
+			s = s[:32] + "..."
+		}
+		return "\"" + s + "\""
+	case KindSymbol:
+		return r.symbolDescriptiveString(v.sym())
+	case KindObject:
+		if v.obj().flags&objCallable != 0 {
+			return "function"
+		}
+		return "object"
+	}
+	return r.safeToString(v)
+}
+
+func (r *Runtime) callObj(f *Object, this Value, args []Value) Value {
+	switch fi := f.internal.(type) {
+	case *closure:
+		if f.flags&objClassCtor != 0 {
+			panic(r.newTypeError("class constructors must be invoked with 'new'"))
+		}
+		return r.callClosure(f, fi, this, args, nil)
+	case *nativeFunc:
+		return r.callNative(f, fi, this, args)
+	case *boundFunc:
+		if len(fi.args) == 0 {
+			return r.callObj(fi.target, fi.this, args)
+		}
+		a := make([]Value, 0, len(fi.args)+len(args))
+		a = append(a, fi.args...)
+		a = append(a, args...)
+		return r.callObj(fi.target, fi.this, a)
+	case *proxyData:
+		return r.proxyCall(f, fi, this, args)
+	}
+	panic(r.newTypeError("not a function"))
+}
+
+func (r *Runtime) callNative(f *Object, nf *nativeFunc, this Value, args []Value) Value {
+	if nf.realm != r.realm && nf.realm != nil {
+		return r.callNativeInRealm(f, nf, this, args)
+	}
+	if nf.host != nil {
+		return r.callHost(f, nf, nf.host, this, args, nil)
+	}
+	if nf.fn == nil {
+		panic(r.newTypeError("%s constructor requires 'new'", nf.name))
+	}
+	r.pushNativeFrame(f)
+	v := nf.fn(r, this, args)
+	r.popFrame()
+	return v
+}
+
+func (r *Runtime) callNativeInRealm(f *Object, nf *nativeFunc, this Value, args []Value) Value {
+	prev := r.realm
+	r.realm = nf.realm
+	defer func() { r.realm = prev }()
+	return r.callNative(f, nf, this, args)
+}
+
+// pushNativeFrame pushes a frame for a builtin / host function call. Native
+// frames are recycled (they never outlive the call).
+func (r *Runtime) pushNativeFrame(f *Object) {
+	n := len(r.frames)
+	if n >= r.maxDepth {
+		panic(r.newRangeError("Maximum call stack size exceeded"))
+	}
+	blk := n >> 6
+	for blk >= len(r.nativeFrames) {
+		r.nativeFrames = append(r.nativeFrames, make([]frame, 64))
+	}
+	fr := &r.nativeFrames[blk][n&63]
+	fr.fnObj = f
+	r.frames = append(r.frames, fr)
+}
+
+// construct implements Construct(F, args, newTarget) (§7.3.15).
+func (r *Runtime) construct(f *Object, args []Value, newTarget *Object) Value {
+	if newTarget == nil {
+		newTarget = f
+	}
+	switch fi := f.internal.(type) {
+	case *closure:
+		return r.constructClosure(f, fi, args, newTarget)
+	case *nativeFunc:
+		if fi.realm != r.realm && fi.realm != nil {
+			prev := r.realm
+			r.realm = fi.realm
+			defer func() { r.realm = prev }()
+		}
+		if fi.hctor != nil {
+			return r.callHost(f, fi, fi.hctor, Undefined, args, newTarget)
+		}
+		if fi.ctor == nil {
+			panic(r.newTypeError("%s is not a constructor", r.functionNameOrDesc(f)))
+		}
+		r.pushNativeFrame(f)
+		v := fi.ctor(r, args, newTarget)
+		r.popFrame()
+		return v
+	case *boundFunc:
+		a := make([]Value, 0, len(fi.args)+len(args))
+		a = append(a, fi.args...)
+		a = append(a, args...)
+		if newTarget == f {
+			newTarget = fi.target
+		}
+		return r.construct(fi.target, a, newTarget)
+	case *proxyData:
+		return r.proxyConstruct(f, fi, args, newTarget)
+	}
+	panic(r.newTypeError("not a constructor"))
+}
+
+func (r *Runtime) functionNameOrDesc(f *Object) string {
+	if n := r.functionNameOf(f); n != "" {
+		return n
+	}
+	return "function"
+}
+
+// constructValue checks that f is a constructor and constructs.
+func (r *Runtime) constructValue(f Value, args []Value, newTarget *Object) Value {
+	if f.k != KindObject || f.obj().flags&objConstructor == 0 {
+		panic(r.newTypeError("%s is not a constructor", r.valueDesc(f)))
+	}
+	return r.construct(f.obj(), args, newTarget)
+}
+
+// ordinaryCreateFromConstructor implements §10.1.13: the prototype is taken
+// from newTarget.prototype, falling back to the intrinsic default.
+func (r *Runtime) ordinaryCreateFromConstructor(newTarget *Object, def *Object, class classID) *Object {
+	return r.newObjectProto(r.getPrototypeFromConstructor(newTarget, def), class)
+}
+
+// getPrototypeFromConstructor implements §10.1.14.
+func (r *Runtime) getPrototypeFromConstructor(newTarget *Object, def *Object) *Object {
+	if newTarget == nil {
+		return def
+	}
+	p := r.get(newTarget, atomPrototype, objVal(newTarget))
+	if p.k == KindObject {
+		return p.obj()
+	}
+	return def
+}
+
+func (r *Runtime) constructClosure(f *Object, c *closure, args []Value, newTarget *Object) Value {
+	code := c.code
+	if code.isDerived {
+		res := r.callClosure(f, c, uninit, args, newTarget)
+		return res
+	}
+	this := r.ordinaryCreateFromConstructor(newTarget, r.objectProto, classObject)
+	res := r.callClosure(f, c, objVal(this), args, newTarget)
+	if res.k == KindObject {
+		return res
+	}
+	return objVal(this)
+}
+
+// newFrame allocates a frame for a closure call.
+func (r *Runtime) newFrame(f *Object, c *closure, this Value, args []Value, newTarget *Object) *frame {
+	code := c.code
+	n := code.nlocals + code.maxStack
+	buf := make([]Value, n)
+	fr := &frame{fnObj: f, clo: c, code: code, regs: buf[:code.nlocals:code.nlocals], stack: buf[code.nlocals:], this: this, args: args}
+	if code.ncells > 0 {
+		fr.cells = make([]*Cell, code.ncells)
+	}
+	np := code.nparams
+	if np > len(args) {
+		np = len(args)
+	}
+	copy(fr.regs, args[:np])
+	if newTarget != nil {
+		fr.newTarget = objVal(newTarget)
+	}
+	return fr
+}
+
+// callClosure implements [[Call]] / [[Construct]] for bytecode functions.
+func (r *Runtime) callClosure(f *Object, c *closure, this Value, args []Value, newTarget *Object) Value {
+	if c.realm != r.realm && c.realm != nil {
+		prev := r.realm
+		r.realm = c.realm
+		defer func() { r.realm = prev }()
+	}
+	code := c.code
+	if !code.strict && !code.isArrow && this.k != kindUninit {
+		// OrdinaryCallBindThis (§10.2.1.2) for sloppy functions
+		if this.k == KindUndefined || this.k == KindNull {
+			this = objVal(r.global)
+		} else if this.k != KindObject {
+			this = objVal(r.toObject(this))
+		}
+	}
+	fr := r.newFrame(f, c, this, args, newTarget)
+	if code.isGen || code.isAsync {
+		return r.startCoroutine(fr)
+	}
+	v, _ := r.exec(fr)
+	return v
+}
+
+// ---------------------------------------------------------------------------
+// jobs (microtasks)
+
+// enqueueJob adds a job to the microtask queue (HostEnqueuePromiseJob).
+func (r *Runtime) enqueueJob(job func()) {
+	r.jobs = append(r.jobs, job)
+}
+
+// RunJobs runs pending microtasks until the queue is empty. Exceptions
+// thrown by jobs are returned (the remaining jobs keep running).
+func (r *Runtime) RunJobs() (err error) {
+	if r.inJobs {
+		return nil
+	}
+	r.inJobs = true
+	defer func() { r.inJobs = false }()
+	r.runFinalizers()
+	for len(r.jobs) > 0 {
+		job := r.jobs[0]
+		r.jobs[0] = nil
+		r.jobs = r.jobs[1:]
+		if e := r.try(job); e != nil {
+			if _, ok := e.(*InterruptedError); ok {
+				return e
+			}
+			if err == nil {
+				err = e
+			}
+		}
+	}
+	r.jobs = nil
+	r.keptAlive = nil
+	return err
+}
+
+// HasPendingJobs reports whether microtasks are queued.
+func (r *Runtime) HasPendingJobs() bool { return len(r.jobs) > 0 }
+
+// try runs fn, converting JavaScript exceptions and interrupts into errors.
+func (r *Runtime) try(fn func()) (err error) {
+	nframes := len(r.frames)
+	defer func() {
+		if rec := recover(); rec != nil {
+			r.frames = r.frames[:nframes]
+			switch e := rec.(type) {
+			case *Exception:
+				err = e
+			case *InterruptedError:
+				err = e
+			default:
+				panic(wrapPanic(rec))
+			}
+		}
+	}()
+	fn()
+	return nil
+}
+
+// tryCall runs fn and returns the thrown exception (nil when none).
+// Interrupts are propagated.
+func (r *Runtime) tryCall(fn func()) (exc *Exception) {
+	nframes := len(r.frames)
+	defer func() {
+		if rec := recover(); rec != nil {
+			if e, ok := rec.(*Exception); ok {
+				r.frames = r.frames[:nframes]
+				exc = e
+				return
+			}
+			panic(wrapPanic(rec))
+		}
+	}()
+	fn()
+	return nil
+}
+
+// ---------------------------------------------------------------------------
+// misc helpers
+
+func arg(args []Value, i int) Value {
+	if i < len(args) {
+		return args[i]
+	}
+	return Undefined
+}
+
+func ptrVal[T any](p *T) Value { return internalVal(unsafe.Pointer(p)) }
+
+// GoPanic carries a Go panic raised inside the engine or a host function,
+// together with the stack trace of the original panic.
+type GoPanic struct {
+	Value any
+	Stack []byte
+}
+
+func (p *GoPanic) Error() string { return fmt.Sprintf("panic: %v\n%s", p.Value, p.Stack) }
+
+func wrapPanic(rec any) any {
+	switch rec.(type) {
+	case *Exception, *InterruptedError, *GoPanic:
+		return rec
+	}
+	return &GoPanic{Value: rec, Stack: debug.Stack()}
+}

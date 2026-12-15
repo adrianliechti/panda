@@ -1,0 +1,523 @@
+package js
+
+import (
+	"sort"
+	"strings"
+
+	"panda/js/parser"
+)
+
+// ModuleLoader resolves an import specifier relative to the referring
+// module and returns the resolved module name and its source text.
+type ModuleLoader func(specifier, referrer string) (name, source string, err error)
+
+// SetModuleLoader installs the host hook used to load imported modules.
+func (r *Runtime) SetModuleLoader(l ModuleLoader) { r.moduleLoader = l }
+
+const (
+	modUnlinked = iota
+	modLinking
+	modLinked
+	modEvaluating
+	modEvaluated
+	modErrored
+)
+
+type moduleRecord struct {
+	name      string
+	code      *funcCode
+	info      *moduleInfo
+	cells     []*Cell
+	status    int
+	err       *Exception
+	requested map[string]*moduleRecord
+	namespace *Object
+	meta      *Object
+	// synthetic (host) module exports
+	synthetic map[string]*Cell
+	// evaluation promise for async (TLA) modules
+	evalCap *promiseCapability
+}
+
+// RegisterModule defines a synthetic module whose exports are the given
+// values (e.g. host-provided modules).
+func (r *Runtime) RegisterModule(name string, exports map[string]Value) {
+	m := &moduleRecord{name: name, synthetic: map[string]*Cell{}, status: modEvaluated}
+	for k, v := range exports {
+		m.synthetic[k] = &Cell{v: v}
+	}
+	r.modules[name] = m
+}
+
+func (r *Runtime) parseModule(name, src string) (*moduleRecord, error) {
+	prog, err := parser.Parse(src, parser.Options{File: name, Module: true})
+	if err != nil {
+		return nil, r.syntaxErrorFrom(err)
+	}
+	c := newCompiler(r, prog, &sourceInfo{file: name, src: src})
+	fc, err := c.compileProgram(progModule, nil)
+	if err != nil {
+		return nil, r.syntaxErrorFrom(err)
+	}
+	mi := c.module
+	m := &moduleRecord{name: name, code: fc, info: mi, requested: map[string]*moduleRecord{}}
+	m.cells = make([]*Cell, mi.nslots)
+	for i := range m.cells {
+		if mi.slotTDZ[i] {
+			m.cells[i] = &Cell{v: uninit}
+		} else {
+			m.cells[i] = &Cell{}
+		}
+	}
+	return m, nil
+}
+
+// loadModule returns the (possibly cached) module for specifier.
+func (r *Runtime) loadModule(specifier, referrer string) *moduleRecord {
+	if m, ok := r.modules[specifier]; ok {
+		return m
+	}
+	if r.moduleLoader == nil {
+		panic(r.newTypeError("cannot load module '%s': no module loader", specifier))
+	}
+	name, src, err := r.moduleLoader(specifier, referrer)
+	if err != nil {
+		if e, ok := err.(*Exception); ok {
+			panic(e)
+		}
+		panic(r.newTypeError("cannot load module '%s': %s", specifier, err.Error()))
+	}
+	if m, ok := r.modules[name]; ok {
+		r.modules[specifier] = m
+		return m
+	}
+	m, err := r.parseModule(name, src)
+	if err != nil {
+		panic(err.(*Exception))
+	}
+	r.modules[name] = m
+	return m
+}
+
+// link loads dependencies and binds imports (§16.2.1.5.3 Link).
+func (r *Runtime) linkModule(m *moduleRecord) {
+	if m.synthetic != nil || m.status != modUnlinked {
+		return
+	}
+	m.status = modLinking
+	for _, req := range m.info.requests {
+		dep := r.loadModule(req, m.name)
+		m.requested[req] = dep
+	}
+	for _, dep := range m.requested {
+		r.linkModule(dep)
+	}
+	// resolve imports
+	for _, im := range m.info.imports {
+		dep := m.requested[im.source]
+		if im.name == "*" {
+			m.cells[im.slot] = &Cell{v: objVal(r.moduleNamespace(dep))}
+			continue
+		}
+		cell := r.resolveExport(dep, im.name, nil)
+		if cell == nil {
+			panic(r.newSyntaxError("module '%s' does not provide an export named '%s'", dep.name, im.name))
+		}
+		m.cells[im.slot] = cell
+	}
+	m.status = modLinked
+}
+
+type resolveKey struct {
+	m    *moduleRecord
+	name string
+}
+
+// resolveExport implements §16.2.1.6.3 ResolveExport, returning the cell
+// holding the binding (nil if not found / ambiguous).
+func (r *Runtime) resolveExport(m *moduleRecord, name string, set map[resolveKey]bool) *Cell {
+	if m.synthetic != nil {
+		return m.synthetic[name]
+	}
+	if set == nil {
+		set = map[resolveKey]bool{}
+	}
+	k := resolveKey{m, name}
+	if set[k] {
+		return nil
+	}
+	set[k] = true
+	for _, e := range m.info.exports {
+		if e.name != name {
+			continue
+		}
+		if e.slot >= 0 {
+			return m.cells[e.slot]
+		}
+		dep := m.requested[e.source]
+		if dep == nil {
+			dep = r.loadModule(e.source, m.name)
+			m.requested[e.source] = dep
+			r.linkModule(dep)
+		}
+		if e.importName == "*" {
+			return &Cell{v: objVal(r.moduleNamespace(dep))}
+		}
+		return r.resolveExport(dep, e.importName, set)
+	}
+	if name == "default" {
+		return nil
+	}
+	var found *Cell
+	for _, src := range m.info.starExports {
+		dep := m.requested[src]
+		c := r.resolveExport(dep, name, set)
+		if c != nil {
+			if found != nil && found != c {
+				return nil // ambiguous
+			}
+			found = c
+		}
+	}
+	return found
+}
+
+// exportedNames implements GetExportedNames.
+func (r *Runtime) exportedNames(m *moduleRecord, seen map[*moduleRecord]bool) []string {
+	if m.synthetic != nil {
+		var names []string
+		for k := range m.synthetic {
+			names = append(names, k)
+		}
+		return names
+	}
+	if seen[m] {
+		return nil
+	}
+	seen[m] = true
+	var names []string
+	for _, e := range m.info.exports {
+		names = append(names, e.name)
+	}
+	for _, src := range m.info.starExports {
+		for _, n := range r.exportedNames(m.requested[src], seen) {
+			if n == "default" {
+				continue
+			}
+			dup := false
+			for _, x := range names {
+				if x == n {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				names = append(names, n)
+			}
+		}
+	}
+	return names
+}
+
+// evaluateModule runs a linked module and its dependencies. It returns a
+// promise when evaluation is asynchronous (top-level await), else nil.
+func (r *Runtime) evaluateModule(m *moduleRecord) *promiseCapability {
+	if m.synthetic != nil {
+		return nil
+	}
+	switch m.status {
+	case modEvaluated, modEvaluating:
+		return m.evalCap
+	case modErrored:
+		panic(m.err)
+	}
+	m.status = modEvaluating
+	var pending []*promiseCapability
+	for _, req := range m.info.requests {
+		dep := m.requested[req]
+		if exc := r.tryCall(func() {
+			if p := r.evaluateModule(dep); p != nil {
+				pending = append(pending, p)
+			}
+		}); exc != nil {
+			m.status = modErrored
+			m.err = exc
+			panic(exc)
+		}
+	}
+	run := func() Value {
+		fnObj := r.newClosure(m.code, m.cells)
+		c := fnObj.internal.(*closure)
+		fr := r.newFrame(fnObj, c, Undefined, nil, nil)
+		fr.module = m
+		if m.code.isAsync {
+			return r.startCoroutine(fr)
+		}
+		v, _ := r.exec(fr)
+		return v
+	}
+	if len(pending) == 0 && !m.code.isAsync {
+		if exc := r.tryCall(func() { run() }); exc != nil {
+			m.status = modErrored
+			m.err = exc
+			panic(exc)
+		}
+		m.status = modEvaluated
+		return nil
+	}
+	// asynchronous evaluation: wait for dependencies, then run
+	m.evalCap = r.newNativeCapability()
+	cap := m.evalCap
+	var step func(i int)
+	fail := func(v Value) {
+		m.status = modErrored
+		m.err = r.exception(v)
+		cap.doReject(r, v)
+	}
+	step = func(i int) {
+		if i < len(pending) {
+			r.performPromiseThenNative(pending[i].native, func(Value) Value {
+				step(i + 1)
+				return Undefined
+			}, func(v Value) Value {
+				fail(v)
+				return Undefined
+			})
+			return
+		}
+		var res Value
+		if exc := r.tryCall(func() { res = run() }); exc != nil {
+			fail(exc.val)
+			return
+		}
+		if res.k == KindObject && promiseOf(res.obj()) != nil {
+			r.performPromiseThenNative(res.obj(), func(Value) Value {
+				m.status = modEvaluated
+				cap.doResolve(r, Undefined)
+				return Undefined
+			}, func(v Value) Value {
+				fail(v)
+				return Undefined
+			})
+			return
+		}
+		m.status = modEvaluated
+		cap.doResolve(r, Undefined)
+	}
+	step(0)
+	return cap
+}
+
+// RunModule loads, links and evaluates a module from source. The returned
+// value is the module namespace object. Jobs are not drained.
+func (r *Runtime) RunModule(name, src string) (ns Value, err error) {
+	err = r.try(func() {
+		m, perr := r.parseModule(name, src)
+		if perr != nil {
+			panic(perr.(*Exception))
+		}
+		r.modules[name] = m
+		r.linkModule(m)
+		if cap := r.evaluateModule(m); cap != nil {
+			pd := promiseOf(cap.native)
+			r.RunJobs()
+			if pd.state == promiseRejected {
+				panic(r.exception(pd.result))
+			}
+		}
+		ns = objVal(r.moduleNamespace(m))
+	})
+	return ns, err
+}
+
+// dynamicImport implements import() (§13.3.10.1).
+func (r *Runtime) dynamicImport(fr *frame, specifier, options Value) Value {
+	cap := r.newNativeCapability()
+	referrer := ""
+	if fr.code.source != nil {
+		referrer = fr.code.source.file
+	}
+	exc := r.tryCall(func() {
+		spec := r.toString(specifier).String()
+		r.enqueueJob(func() {
+			var m *moduleRecord
+			if exc := r.tryCall(func() {
+				m = r.loadModule(spec, referrer)
+				r.linkModule(m)
+			}); exc != nil {
+				cap.doReject(r, exc.val)
+				return
+			}
+			var p *promiseCapability
+			if exc := r.tryCall(func() { p = r.evaluateModule(m) }); exc != nil {
+				cap.doReject(r, exc.val)
+				return
+			}
+			if p == nil {
+				cap.doResolve(r, objVal(r.moduleNamespace(m)))
+				return
+			}
+			r.performPromiseThenNative(p.native, func(Value) Value {
+				cap.doResolve(r, objVal(r.moduleNamespace(m)))
+				return Undefined
+			}, func(v Value) Value {
+				cap.doReject(r, v)
+				return Undefined
+			})
+		})
+	})
+	if exc != nil {
+		cap.doReject(r, exc.val)
+	}
+	return cap.promise
+}
+
+func (r *Runtime) importMetaFor(fr *frame) Value {
+	var m *moduleRecord
+	for i := len(r.frames) - 1; i >= 0; i-- {
+		if r.frames[i].module != nil {
+			m = r.frames[i].module
+			break
+		}
+		if r.frames[i].code != nil && r.frames[i].code.isModule {
+			break
+		}
+	}
+	if m == nil {
+		for _, mm := range r.modules {
+			if mm.code != nil && fr.code.source != nil && mm.code.source == fr.code.source {
+				m = mm
+				break
+			}
+		}
+	}
+	if m == nil {
+		return objVal(r.newObjectProto(nil, classObject))
+	}
+	if m.meta == nil {
+		m.meta = r.newObjectProto(nil, classObject)
+		r.createDataProperty(m.meta, r.atoms.internGo("url"), StringValue(m.name))
+		if r.importMeta != nil {
+			r.importMeta(m, m.meta)
+		}
+	}
+	return objVal(m.meta)
+}
+
+// ---------------------------------------------------------------------------
+// module namespace exotic objects (§10.4.6)
+
+type nsData struct {
+	m     *moduleRecord
+	names []string
+	atoms []Atom
+	cells map[Atom]*Cell
+}
+
+type nsExotic struct{ baseExotic }
+
+func (r *Runtime) moduleNamespace(m *moduleRecord) *Object {
+	if m.namespace != nil {
+		return m.namespace
+	}
+	names := r.exportedNames(m, map[*moduleRecord]bool{})
+	sort.Slice(names, func(i, j int) bool { return utf16Less(names[i], names[j]) })
+	nd := &nsData{m: m, cells: map[Atom]*Cell{}}
+	for _, n := range names {
+		c := r.resolveExport(m, n, nil)
+		if c == nil {
+			continue
+		}
+		a := r.atoms.internGo(n)
+		nd.names = append(nd.names, n)
+		nd.atoms = append(nd.atoms, a)
+		nd.cells[a] = c
+	}
+	o := &Object{shape: r.rootShape, class: classModuleNS, internal: nd, exotic: nsExotic{}}
+	r.addProp(o, symToStringTag, StringValue("Module"), 0)
+	m.namespace = o
+	return o
+}
+
+func utf16Less(a, b string) bool {
+	return NewString(a).Compare(NewString(b)) < 0
+}
+
+func (nsExotic) getOwnProperty(r *Runtime, o *Object, key Atom) (PropertyDescriptor, bool) {
+	nd := o.internal.(*nsData)
+	if c, ok := nd.cells[key]; ok {
+		if c.v.k == kindUninit {
+			panic(r.newReferenceError("%s is not initialized", r.atoms.goString(key)))
+		}
+		return dataDesc(c.v, propWritable|propEnumerable), true
+	}
+	return r.ordinaryGetOwnProperty(o, key)
+}
+
+func (e nsExotic) defineOwnProperty(r *Runtime, o *Object, key Atom, d *PropertyDescriptor) bool {
+	nd := o.internal.(*nsData)
+	if _, ok := nd.cells[key]; !ok {
+		if r.atoms.isSymbol(key) {
+			return r.ordinaryDefineOwnProperty(o, key, d)
+		}
+		return false
+	}
+	cur, _ := e.getOwnProperty(r, o, key)
+	if d.HasConfigurable && d.Configurable || d.HasEnumerable && !d.Enumerable || d.isAccessor() || d.HasWritable && !d.Writable {
+		return false
+	}
+	if d.HasValue {
+		return sameValue(d.Value, cur.Value)
+	}
+	return true
+}
+
+func (nsExotic) hasProperty(r *Runtime, o *Object, key Atom) bool {
+	nd := o.internal.(*nsData)
+	if _, ok := nd.cells[key]; ok {
+		return true
+	}
+	return o.shape.find(key) >= 0
+}
+
+func (nsExotic) get(r *Runtime, o *Object, key Atom, receiver Value) Value {
+	nd := o.internal.(*nsData)
+	if c, ok := nd.cells[key]; ok {
+		if c.v.k == kindUninit {
+			panic(r.newReferenceError("%s is not initialized", r.atoms.goString(key)))
+		}
+		return c.v
+	}
+	if i := o.shape.find(key); i >= 0 {
+		return o.slots[i]
+	}
+	return Undefined
+}
+
+func (nsExotic) set(r *Runtime, o *Object, key Atom, v, receiver Value) bool { return false }
+
+func (nsExotic) deleteProperty(r *Runtime, o *Object, key Atom) bool {
+	nd := o.internal.(*nsData)
+	if _, ok := nd.cells[key]; ok {
+		return false
+	}
+	if i := o.shape.find(key); i >= 0 {
+		return false
+	}
+	return true
+}
+
+func (nsExotic) ownKeys(r *Runtime, o *Object) []Atom {
+	nd := o.internal.(*nsData)
+	keys := append([]Atom(nil), nd.atoms...)
+	return append(keys, symToStringTag)
+}
+
+func (nsExotic) getPrototypeOf(r *Runtime, o *Object) *Object { return nil }
+func (nsExotic) setPrototypeOf(r *Runtime, o *Object, p *Object) bool {
+	return p == nil
+}
+func (nsExotic) isExtensible(r *Runtime, o *Object) bool      { return false }
+func (nsExotic) preventExtensions(r *Runtime, o *Object) bool { return true }
+
+var _ = strings.TrimSpace

@@ -1,0 +1,217 @@
+// Package js is a pure-Go JavaScript engine (ES2023+) modelled on
+// QuickJS-ng: a lexer and recursive-descent parser (package js/parser)
+// produce an AST, a compiler turns it into stack-machine bytecode, and an
+// interpreter executes it. Regular expressions use the engine's own
+// backtracking matcher (package js/regexp). ECMA-262 is the normative
+// reference; functions that implement abstract operations are named after
+// them and cite the section.
+//
+// The embedding API is designed for a browser host: many native classes
+// (DOM interfaces) with thousands of methods and accessors, wrappers that map
+// back to Go objects, several realms per agent (iframes), an HTML-style
+// event loop and ES modules.
+//
+// # Runtime and realms
+//
+// A Runtime is an agent (ECMA-262 §9.7): it owns the atom table, the job
+// (microtask) queue, the call stack and the interrupt state. It is not safe
+// for concurrent use, except Interrupt. Every Runtime has a main Realm, and
+// NewRealm adds more. Each realm has its own global object and intrinsics
+// (Object.prototype, Array, ...). Objects can be passed freely between
+// realms of the same runtime, with no membrane. A function always runs in the
+// realm that created it, so a window's methods see that window's globals
+// even when another frame calls them.
+//
+//	rt := js.New()
+//	top := rt.Realm()       // main realm
+//	frame := rt.NewRealm()  // an iframe
+//	_, err := top.RunScript("a.js", "var x = 1")
+//
+// Runtime.RunScript, Eval, RunModule and Global are shortcuts for the
+// main realm.
+//
+// # Values
+//
+// Value is a small tagged struct (24 bytes), passed by value. Its zero value
+// is undefined. Numbers, booleans, undefined and null never allocate:
+//
+//	js.Undefined, js.Null, js.True, js.False
+//	js.Number(1.5), js.Int(42), js.Bool(true), js.Str("text")
+//	js.ObjectValue(o)  // nil -> null
+//
+// Read values with v.Kind(), v.IsString() and similar, v.Object(),
+// v.Float(), v.BoolValue(), and v.AsString(), which gives the Go string when
+// v is a string. Full ECMAScript conversions that may run user code are
+// Runtime methods: ToString, ToNumber, ToObject and so on.
+//
+// Strings: ASCII strings are stored as Go strings, so converting an ASCII
+// string between Go and JavaScript never copies. Other strings are UTF-16
+// and convert to UTF-8 once; the result is cached on the string.
+//
+// # Atoms
+//
+// Property keys are interned atoms. Look them up once at setup time and
+// reuse them, so hot paths never hash strings:
+//
+//	aType := rt.Atom("type")
+//	v, err := obj.GetAtom(aType)
+//
+// Atoms belong to a Runtime and are shared by all of its realms. The
+// SymbolIterator, SymbolToStringTag and similar constants are atoms for the
+// well-known symbols and are valid in every runtime.
+//
+// # Native functions
+//
+// A native function has the type
+//
+//	type Func func(c *js.Call) (js.Value, error)
+//
+// Call gives access to This, Arg(i), Len, NewTarget and the current Realm.
+// It also has typed argument helpers that follow WebIDL/ECMAScript
+// conversions:
+//
+//	c.String(i), c.Float(i), c.Int32(i), c.Uint32(i), c.Int(i), c.Bool(i)
+//	c.Object(i), c.Func(i), c.Has(i), c.OptString(i, def)
+//
+// A conversion may run user code (valueOf, toString). If that code throws,
+// the exception propagates out of the native function on its own; the
+// engine uses Go panics internally for this, so do not recover() them.
+// A *Call is only valid during the call; do not retain it or Args().
+//
+// To throw, return an error:
+//
+//	return js.Undefined, js.TypeError("Illegal invocation")
+//	return js.Undefined, js.DOMException("NotFoundError", "no such child")
+//	return js.Undefined, js.Throw(someValue)
+//
+// Errors are thrown as follows:
+//
+//   - An *Exception returned from another API call is rethrown unchanged.
+//   - js.TypeError, RangeError, SyntaxError, ReferenceError and Errorf
+//     create the error in the current realm.
+//   - An error that implements Throwable throws the value it returns.
+//   - Any other Go error becomes an Error object whose message is
+//     err.Error(). The original error is kept: if JavaScript does not catch
+//     it, the *Exception that reaches the embedder unwraps to it
+//     (errors.Is/As).
+//
+// # Host classes
+//
+// Host classes are declared once per process as a ClassSpec and compiled
+// into a *Class by NewClass. A realm turns them into constructors and
+// prototypes lazily, on first use. Instances carry a host slot (any) that
+// natives read straight from the object, with a brand check and no map
+// lookup:
+//
+//	var nodeClass, elementClass *js.Class
+//
+//	func init() {
+//		nodeClass = js.NewClass(js.ClassSpec{
+//			Name: "Node",
+//			Methods: []js.Method{
+//				{Name: "appendChild", Length: 1, Fn: nodeAppendChild},
+//			},
+//			Accessors: []js.Accessor{
+//				{Name: "textContent", Get: nodeGetTextContent, Set: nodeSetTextContent},
+//			},
+//			Constants: []js.Constant{{Name: "ELEMENT_NODE", Value: js.Int(1)}},
+//		})
+//		elementClass = js.NewClass(js.ClassSpec{Name: "Element", Parent: nodeClass})
+//	}
+//
+//	func nodeGetTextContent(c *js.Call) (js.Value, error) {
+//		n, err := js.This[*html.Node](c, nodeClass) // brand check + type assertion
+//		if err != nil {
+//			return js.Undefined, err // TypeError: Illegal invocation
+//		}
+//		return js.Str(textOf(n)), nil
+//	}
+//
+//	func nodeSetTextContent(c *js.Call) (js.Value, error) {
+//		n, err := js.This[*html.Node](c, nodeClass)
+//		if err != nil {
+//			return js.Undefined, err
+//		}
+//		setText(n, c.String(0))
+//		return js.Undefined, nil
+//	}
+//
+//	// per realm (window):
+//	realm.Install(nodeClass, elementClass)     // define globalThis.Node, .Element
+//	obj := realm.NewInstance(elementClass, n)  // wrapper for a Go node
+//	obj.SetHost(n)                             // or change the slot later
+//	n2, ok := js.HostOf[*html.Node](obj, nodeClass)
+//
+// ClassSpec covers WebIDL needs:
+//
+//   - A Construct function. With none, `new X()` throws "Illegal
+//     constructor". JavaScript subclasses (custom elements) work: use
+//     c.NewTarget() and c.NewInstance(host), which takes the prototype
+//     from new.target.
+//   - Static methods, accessors and constants.
+//   - Symbol-keyed members (Method.Symbol).
+//   - Optional Exotic hooks for legacy platform objects: indexed getters
+//     and setters, named properties and [LegacyOverrideBuiltIns], plus
+//     Forward for WindowProxy-style objects that forward every internal
+//     method to a target object.
+//
+// Instances are ordinary objects with shapes, so inline caches work for
+// them, and accessor and method lookups through the prototype chain are
+// cached too. Brand checks also work across realms: an element created in
+// one frame passes the Node check in another.
+//
+// Realm.SetGlobalClass(cls, host) makes the realm's global object an
+// instance of a host class (Window).
+//
+// # Calling JavaScript
+//
+//	fn := c.Func(0)                          // or obj.Get / GetAtom
+//	res, err := fn.Call(js.Undefined, js.Str("x"))
+//	obj2, err := ctor.Construct(args...)
+//
+// When the outermost call from Go into JavaScript returns, the runtime
+// performs a microtask checkpoint and runs the queued jobs. This matches
+// the HTML "clean up after running script" step. SetAutoRunJobs(false)
+// turns this off; then call RunJobs yourself. Exceptions thrown by jobs
+// during an automatic checkpoint go to the SetErrorReporter callback.
+//
+// # Promises and jobs
+//
+//	p, resolve, reject := realm.NewPromise()
+//	state, result := p.PromiseState() // Pending/Fulfilled/Rejected
+//	rt.EnqueueJob(func() error { ... }) // microtask from Go
+//	rt.SetPromiseRejectionTracker(func(p *js.Object, op js.RejectionOp) { ... })
+//
+// # Interrupts and limits
+//
+// Interrupt(v) may be called from any goroutine. The running script stops
+// at the next backward jump or call, and the API call returns an
+// *InterruptedError. ClearInterrupt resets the flag, and SetDeadline arms a
+// timer that interrupts with ErrTimeout. SetMaxCallStackSize limits
+// recursion; going past it throws a RangeError.
+//
+// # Scripts and modules
+//
+// Compile parses a classic script once. The *Script can run in any number
+// of runtimes and realms, and is compiled to bytecode once per runtime:
+//
+//	s, err := js.Compile("polyfill.js", src)
+//	v, err := realm.Run(s)
+//
+// ES modules need a loader. Top-level await, dynamic import() and
+// import.meta are supported:
+//
+//	rt.SetModuleLoader(func(spec, referrer string) (name, src string, err error) { ... })
+//	rt.SetImportMeta(func(name string, meta *js.Object) { meta.Set("url", js.Str(name)) })
+//	ns, err := realm.RunModule("https://x/app.mjs", src) // namespace object
+//
+// Each realm has its own module map.
+//
+// # Weak references
+//
+// WeakRef and FinalizationRegistry use Go's weak package and
+// runtime.AddCleanup. A target is collected once the Go GC finds it
+// unreachable. Finalization callbacks run as jobs at the next checkpoint.
+// WeakMap and WeakSet store their entries on the key object (an inverted
+// ephemeron table), so an entry dies with its key.
+package js

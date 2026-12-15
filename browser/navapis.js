@@ -1,0 +1,310 @@
+(function (N) {
+  'use strict';
+  // Navigator extensions (Permissions, StorageManager, User-Agent Client
+  // Hints, plugins/mimeTypes, Geolocation), Notification, and the console
+  // namespace's class string.
+  const G = globalThis;
+  const define = (obj, name, value) =>
+    Object.defineProperty(obj, name, { value, writable: true, configurable: true, enumerable: false });
+  const defineGlobal = (name, value) => define(G, name, value);
+  const tag = (cls, name) =>
+    Object.defineProperty(cls.prototype, Symbol.toStringTag, { value: name, configurable: true });
+  const illegal = () => { throw new TypeError('Illegal constructor'); };
+  const isObject = (v) => v !== null && (typeof v === 'object' || typeof v === 'function');
+  const native = (fn) => (N.nativeFn ? N.nativeFn(fn) : fn);
+  const KEY = Symbol('key');
+  const setTimeout_ = G.setTimeout;
+
+  if (G.console && typeof G.console === 'object') {
+    Object.defineProperty(G.console, Symbol.toStringTag, { value: 'console', configurable: true });
+  }
+
+  // ---------------------------------------------------------------- Notification
+  {
+    const NS = new WeakMap();
+    const dirs = ['auto', 'ltr', 'rtl'];
+    class Notification extends EventTarget {
+      constructor(title, options = undefined) {
+        if (arguments.length < 1) throw new TypeError("Failed to construct 'Notification': 1 argument required, but only 0 present.");
+        super();
+        if (options !== undefined && options !== null && !isObject(options)) throw new TypeError("Failed to construct 'Notification': The provided value is not of type 'NotificationOptions'.");
+        const o = options || {};
+        const dir = o.dir === undefined ? 'auto' : String(o.dir);
+        if (!dirs.includes(dir)) throw new TypeError(`Failed to construct 'Notification': The provided value '${dir}' is not a valid enum value of type NotificationDirection.`);
+        if (o.actions !== undefined && [...o.actions].length) throw new TypeError("Failed to construct 'Notification': Actions are only supported for persistent notifications shown using ServiceWorkerRegistration.showNotification().");
+        const silent = o.silent === undefined || o.silent === null ? null : !!o.silent;
+        const vibrate = o.vibrate === undefined ? [] : (isObject(o.vibrate) ? Array.from(o.vibrate, (v) => Number(v) >>> 0) : [Number(o.vibrate) >>> 0]);
+        if (silent === true && vibrate.length) throw new TypeError("Failed to construct 'Notification': Silent notifications must not specify vibration patterns.");
+        const str = (k) => (o[k] === undefined ? '' : String(o[k]));
+        NS.set(this, {
+          title: String(title), dir, lang: str('lang'), body: str('body'), tag: str('tag'), image: str('image'),
+          icon: str('icon'), badge: str('badge'), vibrate: Object.freeze(vibrate),
+          timestamp: o.timestamp === undefined ? Date.now() : Number(o.timestamp),
+          renotify: !!o.renotify, silent: silent === null ? false : silent, requireInteraction: !!o.requireInteraction,
+          data: o.data === undefined ? null : structuredClone(o.data), actions: Object.freeze([]),
+        });
+        // Permission is never granted: the notification can't be shown.
+        setTimeout_(() => this.dispatchEvent(new Event('error')), 0);
+      }
+      close() { NS.get(this) || illegal(); }
+      static get permission() { return 'default'; }
+      static get maxActions() { return 2; }
+      static requestPermission(cb) {
+        if (typeof cb === 'function') setTimeout_(() => cb('default'), 0);
+        return Promise.resolve('default');
+      }
+    }
+    for (const k of ['title', 'dir', 'lang', 'body', 'tag', 'image', 'icon', 'badge', 'vibrate', 'timestamp',
+      'renotify', 'silent', 'requireInteraction', 'data', 'actions']) {
+      Object.defineProperty(Notification.prototype, k, {
+        get() { const r = NS.get(this); if (!r) throw new TypeError('Illegal invocation'); return r[k]; },
+        enumerable: true, configurable: true,
+      });
+    }
+    if (N.defineEventHandler) for (const e of ['click', 'show', 'error', 'close']) N.defineEventHandler(Notification.prototype, e);
+    tag(Notification, 'Notification');
+    defineGlobal('Notification', Notification);
+  }
+
+  if (typeof G.Navigator !== 'function' || !G.navigator) return;
+  const NP = G.Navigator.prototype;
+  const accessor = (name, get) => Object.defineProperty(NP, name, { get: native(get), set: undefined, enumerable: true, configurable: true });
+  const ua = String(G.navigator.userAgent || '');
+  const chrome = /Chrome\/(\d+)/.exec(ua);
+
+  // ---------------------------------------------------------------- basic attributes
+  // For real browser user agents (Mozilla/...), vendor and hardwareConcurrency
+  // come from the device profile (browser/automation_profile.go).
+  if (!ua.startsWith('Mozilla/')) {
+    accessor('hardwareConcurrency', function () { return 4; });
+    accessor('vendor', function () { return chrome ? 'Google Inc.' : ''; });
+  }
+  if (!ua.startsWith('Mozilla/')) {
+    const platformName = /Mac/.test(G.navigator.platform) ? 'Macintosh' : /Win/.test(G.navigator.platform) ? 'Windows' : 'X11';
+    accessor('appVersion', function () { return `5.0 (${platformName})`; });
+  }
+  accessor('globalPrivacyControl', function () { return false; });
+
+  // ---------------------------------------------------------------- plugins and MIME types
+  {
+    class Plugin { constructor() { illegal(); } }
+    class MimeType { constructor() { illegal(); } }
+    class PluginArray {
+      constructor(k) { if (k !== KEY) illegal(); }
+      get length() { return 0; }
+      item() { return null; }
+      namedItem() { return null; }
+      refresh() {}
+      *[Symbol.iterator]() {}
+    }
+    class MimeTypeArray {
+      constructor(k) { if (k !== KEY) illegal(); }
+      get length() { return 0; }
+      item() { return null; }
+      namedItem() { return null; }
+      *[Symbol.iterator]() {}
+    }
+    for (const [cls, name] of [[Plugin, 'Plugin'], [MimeType, 'MimeType'], [PluginArray, 'PluginArray'], [MimeTypeArray, 'MimeTypeArray']]) {
+      tag(cls, name);
+      defineGlobal(name, cls);
+    }
+    const plugins = new PluginArray(KEY), mimeTypes = new MimeTypeArray(KEY);
+    accessor('plugins', function () { return plugins; });
+    accessor('mimeTypes', function () { return mimeTypes; });
+    accessor('pdfViewerEnabled', function () { return false; });
+  }
+  if ('getBattery' in NP) delete NP.getBattery;
+
+  // ---------------------------------------------------------------- sendBeacon
+  {
+    const LIMIT = 64 * 1024; // keepalive body quota per document
+    let inflight = 0;
+    const fail = (msg) => new TypeError("Failed to execute 'sendBeacon' on 'Navigator': " + msg);
+    const sendBeacon = function sendBeacon(url, data) {
+      if (arguments.length < 1) throw fail('1 argument required, but only 0 present.');
+      let u;
+      try { u = new URL(String(url), document.baseURI); } catch (e) { throw fail(`The URL '${url}' is invalid.`); }
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') throw fail('Beacons are only supported over HTTP(S).');
+      let bytes = new Uint8Array(0), type = null;
+      if (data !== undefined && data !== null) {
+        if (typeof ReadableStream === 'function' && data instanceof ReadableStream) throw fail('A ReadableStream cannot be sent as a beacon.');
+        const r = N.extractBody ? N.extractBody(data) : { bytes: new TextEncoder().encode(String(data)), type: 'text/plain;charset=UTF-8' };
+        if (r.stream) throw fail('A ReadableStream cannot be sent as a beacon.');
+        bytes = r.bytes || bytes;
+        type = r.type;
+      }
+      const n = bytes.byteLength;
+      if (inflight + n > LIMIT) return false;
+      if (typeof N.fetch !== 'function') return true;
+      inflight += n;
+      const done = () => { inflight -= n; };
+      try {
+        Promise.resolve(N.fetch('POST', u.href, type ? [['content-type', type]] : [], bytes, 'follow', 'Ping', 'include')).then(done, done);
+      } catch (e) { done(); }
+      return true;
+    };
+    define(NP, 'sendBeacon', native(sendBeacon));
+  }
+
+  // ---------------------------------------------------------------- Permissions
+  {
+    const names = ['accelerometer', 'ambient-light-sensor', 'background-fetch', 'background-sync', 'bluetooth',
+      'camera', 'captured-surface-control', 'clipboard-read', 'clipboard-write', 'display-capture', 'fullscreen',
+      'geolocation', 'gyroscope', 'idle-detection', 'keyboard-lock', 'local-fonts', 'magnetometer', 'microphone',
+      'midi', 'nfc', 'notifications', 'payment-handler', 'periodic-background-sync', 'persistent-storage',
+      'pointer-lock', 'push', 'screen-wake-lock', 'speaker-selection', 'storage-access', 'system-wake-lock',
+      'top-level-storage-access', 'web-app-installation', 'window-management'];
+    const PS = new WeakMap();
+    class PermissionStatus extends EventTarget {
+      constructor(k) { if (k !== KEY) illegal(); super(); }
+      get name() { return (PS.get(this) || illegal()).name; }
+      get state() { return (PS.get(this) || illegal()).state(); }
+    }
+    if (N.defineEventHandler) N.defineEventHandler(PermissionStatus.prototype, 'change');
+    tag(PermissionStatus, 'PermissionStatus');
+    // N.permissionState(name) may be provided by other parts of the platform
+    // (e.g. a CDP grant); without it, everything is "prompt".
+    const stateOf = (name) => {
+      const s = typeof N.permissionState === 'function' ? N.permissionState(name) : undefined;
+      return s === 'granted' || s === 'denied' ? s : 'prompt';
+    };
+    N.stateOfPermission = stateOf;
+    class Permissions {
+      constructor(k) { if (k !== KEY) illegal(); }
+      query(descriptor) {
+        try {
+          if (!isObject(descriptor)) throw new TypeError("Failed to execute 'query' on 'Permissions': parameter 1 is not of type 'object'.");
+          if (descriptor.name === undefined) throw new TypeError("Failed to execute 'query' on 'Permissions': Failed to read the 'name' property from 'PermissionDescriptor': Required member is undefined.");
+          const name = String(descriptor.name);
+          if (!names.includes(name)) throw new TypeError(`Failed to execute 'query' on 'Permissions': The provided value '${name}' is not a valid enum value of type PermissionName.`);
+          const status = new PermissionStatus(KEY);
+          PS.set(status, { name, state: () => stateOf(name) });
+          return Promise.resolve(status);
+        } catch (e) { return Promise.reject(e); }
+      }
+    }
+    tag(Permissions, 'Permissions');
+    defineGlobal('Permissions', Permissions);
+    defineGlobal('PermissionStatus', PermissionStatus);
+    const permissions = new Permissions(KEY);
+    accessor('permissions', function () { return permissions; });
+  }
+
+  // ---------------------------------------------------------------- StorageManager
+  {
+    class StorageManager {
+      constructor(k) { if (k !== KEY) illegal(); }
+      estimate() { return Promise.resolve({ quota: 1024 * 1024 * 1024, usage: 0, usageDetails: {} }); }
+      persist() { return Promise.resolve(false); }
+      persisted() { return Promise.resolve(false); }
+      getDirectory() { return Promise.reject(new DOMException('The operation is not supported.', 'SecurityError')); }
+    }
+    tag(StorageManager, 'StorageManager');
+    defineGlobal('StorageManager', StorageManager);
+    const storage = new StorageManager(KEY);
+    accessor('storage', function () { return storage; });
+  }
+
+  // ---------------------------------------------------------------- User-Agent Client Hints
+  // Real browser user agents (Mozilla/...) get navigator.userAgentData from the
+  // Go device profile (browser/automation_profile.go): Chromium only, secure
+  // contexts only, brands matching the Sec-CH-UA header.
+  if (!ua.startsWith('Mozilla/')) {
+    const plat = String(G.navigator.platform || '');
+    const platform = /Mac/.test(plat) ? 'macOS' : /Win/.test(plat) ? 'Windows' : /Linux/.test(plat) ? 'Linux' : /FreeBSD/.test(plat) ? 'FreeBSD' : 'Unknown';
+    const lp = /^Lightpanda\/([\w.]+)/.exec(ua);
+    let brands, fullVersions;
+    if (chrome) {
+      const v = chrome[1];
+      const full = (/Chrome\/([\d.]+)/.exec(ua) || [])[1] || v + '.0.0.0';
+      brands = [{ brand: 'Chromium', version: v }, { brand: 'Not_A Brand', version: '24' }, { brand: 'Google Chrome', version: v }];
+      fullVersions = [{ brand: 'Chromium', version: full }, { brand: 'Not_A Brand', version: '24.0.0.0' }, { brand: 'Google Chrome', version: full }];
+    } else if (lp) {
+      brands = [{ brand: 'Lightpanda', version: '1.1.0-panda' }];
+      fullVersions = brands;
+    } else {
+      brands = [];
+      fullVersions = [];
+    }
+    const copy = (list) => list.map((b) => ({ brand: b.brand, version: b.version }));
+    const UD = new WeakMap();
+    class NavigatorUAData {
+      constructor(k) { if (k !== KEY) illegal(); UD.set(this, Object.freeze(copy(brands))); }
+      get brands() { return UD.get(this) || illegal(); }
+      get mobile() { UD.get(this) || illegal(); return false; }
+      get platform() { UD.get(this) || illegal(); return platform; }
+      getHighEntropyValues(hints) {
+        try {
+          UD.get(this) || illegal();
+          const list = Array.from(hints, String);
+          const out = { brands: copy(brands), mobile: false, platform };
+          const values = {
+            architecture: /arm|aarch64/i.test(plat) ? 'arm' : 'x86', bitness: '64', formFactors: ['Desktop'],
+            fullVersionList: copy(fullVersions), model: '', platformVersion: platform === 'macOS' ? '14.0.0' : platform === 'Windows' ? '15.0.0' : '6.0.0',
+            uaFullVersion: fullVersions.length ? fullVersions[fullVersions.length - 1].version : '', wow64: false,
+          };
+          for (const h of list) if (h in values) out[h] = values[h];
+          return Promise.resolve(out);
+        } catch (e) { return Promise.reject(e); }
+      }
+      toJSON() { return { brands: copy(brands), mobile: false, platform }; }
+    }
+    tag(NavigatorUAData, 'NavigatorUAData');
+    defineGlobal('NavigatorUAData', NavigatorUAData);
+    const uaData = new NavigatorUAData(KEY);
+    accessor('userAgentData', function () { return uaData; });
+  }
+
+  // ---------------------------------------------------------------- Geolocation
+  {
+    const GE = new WeakMap();
+    const ge = (o) => GE.get(o) || (() => { throw new TypeError('Illegal invocation'); })();
+    class GeolocationPositionError {
+      constructor(k, code, message) { if (k !== KEY) illegal(); GE.set(this, { code, message }); }
+      get code() { return ge(this).code; }
+      get message() { return ge(this).message; }
+    }
+    for (const [k, v] of [['PERMISSION_DENIED', 1], ['POSITION_UNAVAILABLE', 2], ['TIMEOUT', 3]]) {
+      Object.defineProperty(GeolocationPositionError, k, { value: v, enumerable: true });
+      Object.defineProperty(GeolocationPositionError.prototype, k, { value: v, enumerable: true });
+    }
+    tag(GeolocationPositionError, 'GeolocationPositionError');
+    class GeolocationCoordinates { constructor() { illegal(); } }
+    class GeolocationPosition { constructor() { illegal(); } }
+    tag(GeolocationCoordinates, 'GeolocationCoordinates');
+    tag(GeolocationPosition, 'GeolocationPosition');
+    const watches = new Map();
+    let watchSeq = 0;
+    // Without a grant (which only an automation client can give) every
+    // request fails with PERMISSION_DENIED, from a task.
+    const deny = (id, error) => {
+      setTimeout_(() => {
+        if (id !== 0 && !watches.has(id)) return;
+        watches.delete(id);
+        if (typeof error === 'function') error(new GeolocationPositionError(KEY, 1, 'User denied Geolocation'));
+      }, 0);
+    };
+    const check = (fn, what) => {
+      if (typeof fn !== 'function') throw new TypeError(`Failed to execute '${what}' on 'Geolocation': parameter 1 is not of type 'Function'.`);
+    };
+    class Geolocation {
+      constructor(k) { if (k !== KEY) illegal(); }
+      getCurrentPosition(success, error = null, options = undefined) {
+        check(success, 'getCurrentPosition');
+        deny(0, error);
+      }
+      watchPosition(success, error = null, options = undefined) {
+        check(success, 'watchPosition');
+        const id = ++watchSeq;
+        watches.set(id, true);
+        deny(id, error);
+        return id;
+      }
+      clearWatch(id) { watches.delete(Number(id) | 0); }
+    }
+    tag(Geolocation, 'Geolocation');
+    for (const [n, c] of Object.entries({ Geolocation, GeolocationPositionError, GeolocationCoordinates, GeolocationPosition })) defineGlobal(n, c);
+    const geolocation = new Geolocation(KEY);
+    accessor('geolocation', function () { return geolocation; });
+  }
+})

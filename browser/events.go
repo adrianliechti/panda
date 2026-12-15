@@ -1,0 +1,135 @@
+package browser
+
+import (
+	"net/http"
+	"time"
+
+	"github.com/dop251/goja"
+)
+
+// Event is emitted by a Page to its subscribers (see Page.Subscribe).
+type Event interface{ pageEvent() }
+
+// NavigationStartedEvent: a cross-document navigation began.
+type NavigationStartedEvent struct {
+	URL      string
+	LoaderID string
+}
+
+// NavigationFailedEvent: fetching a document failed.
+type NavigationFailedEvent struct {
+	URL      string
+	LoaderID string
+	Err      error
+}
+
+// NavigatedEvent: a new document was committed, or the URL changed within the
+// document (SameDocument).
+type NavigatedEvent struct {
+	URL          string
+	LoaderID     string
+	Context      *Context
+	SameDocument bool
+	Status       int
+	MimeType     string
+}
+
+// LifecycleEvent: init, DOMContentLoaded, load, networkAlmostIdle, networkIdle.
+type LifecycleEvent struct {
+	Name     string
+	LoaderID string
+}
+
+// ContextCreatedEvent: a JavaScript realm for a new document is ready.
+type ContextCreatedEvent struct{ Context *Context }
+
+// ContextDestroyedEvent: a document was discarded.
+type ContextDestroyedEvent struct{ Context *Context }
+
+// ConsoleEvent: console.* was called. Args are only valid on the event loop.
+type ConsoleEvent struct {
+	Context *Context
+	Level   string
+	Args    []goja.Value
+	Text    string
+	Time    time.Time
+}
+
+// ExceptionEvent: an uncaught exception or unhandled rejection.
+type ExceptionEvent struct {
+	Context *Context
+	Message string
+	Stack   string
+	URL     string
+	Value   goja.Value
+}
+
+// RequestEvent: a network request is about to be sent.
+type RequestEvent struct {
+	ID       string
+	LoaderID string
+	URL      string
+	Method   string
+	Headers  http.Header
+	PostData string
+	Type     string // Document, Script, XHR, Fetch, Other
+	Time     time.Time
+}
+
+// ResponseEvent: response headers were received.
+type ResponseEvent struct {
+	ID         string
+	LoaderID   string
+	URL        string
+	Status     int
+	StatusText string
+	Headers    http.Header
+	MimeType   string
+	Type       string
+	Time       time.Time
+}
+
+// RequestFinishedEvent: a request completed (Err == nil) or failed.
+type RequestFinishedEvent struct {
+	ID   string
+	Size int
+	Body []byte
+	Err  error
+	Time time.Time
+}
+
+// DialogEvent: alert, confirm, prompt or beforeunload was shown. It was
+// answered automatically with Accepted/PromptText.
+type DialogEvent struct {
+	Type, Message, DefaultPrompt string
+	URL                          string
+}
+
+// BindingCalledEvent: page script called a function added with AddBinding.
+type BindingCalledEvent struct {
+	Context *Context
+	Name    string
+	Payload string
+}
+
+// PageClosedEvent: the page was closed.
+type PageClosedEvent struct{}
+
+// WindowOpenEvent: page script called window.open or followed target=_blank.
+type WindowOpenEvent struct{ URL string }
+
+func (NavigationStartedEvent) pageEvent() {}
+func (NavigationFailedEvent) pageEvent()  {}
+func (NavigatedEvent) pageEvent()         {}
+func (LifecycleEvent) pageEvent()         {}
+func (ContextCreatedEvent) pageEvent()    {}
+func (ContextDestroyedEvent) pageEvent()  {}
+func (ConsoleEvent) pageEvent()           {}
+func (ExceptionEvent) pageEvent()         {}
+func (RequestEvent) pageEvent()           {}
+func (ResponseEvent) pageEvent()          {}
+func (RequestFinishedEvent) pageEvent()   {}
+func (DialogEvent) pageEvent()            {}
+func (BindingCalledEvent) pageEvent()     {}
+func (PageClosedEvent) pageEvent()        {}
+func (WindowOpenEvent) pageEvent()        {}

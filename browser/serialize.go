@@ -1,0 +1,275 @@
+package browser
+
+import (
+	"strings"
+
+	"golang.org/x/net/html"
+	"golang.org/x/net/html/atom"
+)
+
+// HTML fragment serialization as specified for innerHTML/outerHTML.
+
+var rawTextParents = map[string]bool{
+	"style": true, "script": true, "xmp": true, "iframe": true, "noembed": true,
+	"noframes": true, "plaintext": true, "noscript": true,
+}
+
+func (c *Context) serializeChildren(sb *strings.Builder, n *html.Node) {
+	if isTag(n, "template") {
+		if frag := c.templateContent[n]; frag != nil {
+			n = frag
+		}
+	}
+	for ch := n.FirstChild; ch != nil; ch = ch.NextSibling {
+		c.serialize(sb, ch, n)
+	}
+}
+
+func (c *Context) serialize(sb *strings.Builder, n, parent *html.Node) {
+	switch n.Type {
+	case html.ElementNode:
+		sb.WriteByte('<')
+		sb.WriteString(n.Data)
+		for _, a := range n.Attr {
+			sb.WriteByte(' ')
+			if a.Namespace != "" {
+				switch a.Namespace {
+				case "xlink", "xml", "xmlns":
+					sb.WriteString(a.Namespace)
+					sb.WriteByte(':')
+				}
+			}
+			sb.WriteString(a.Key)
+			sb.WriteString(`="`)
+			escapeAttr(sb, a.Val)
+			sb.WriteByte('"')
+		}
+		sb.WriteByte('>')
+		if n.Namespace == "" && voidElements[n.Data] {
+			return
+		}
+		if n.Namespace == "" && (n.Data == "pre" || n.Data == "textarea" || n.Data == "listing") {
+			if f := n.FirstChild; f != nil && f.Type == html.TextNode && strings.HasPrefix(f.Data, "\n") {
+				sb.WriteByte('\n')
+			}
+		}
+		c.serializeShadow(sb, n)
+		c.serializeChildren(sb, n)
+		sb.WriteString("</")
+		sb.WriteString(n.Data)
+		sb.WriteByte('>')
+	case html.TextNode:
+		if parent != nil && parent.Type == html.ElementNode && parent.Namespace == "" && rawTextParents[parent.Data] {
+			sb.WriteString(n.Data)
+			return
+		}
+		escapeText(sb, n.Data)
+	case html.CommentNode:
+		sb.WriteString("<!--")
+		sb.WriteString(n.Data)
+		sb.WriteString("-->")
+	case html.DoctypeNode:
+		sb.WriteString("<!DOCTYPE ")
+		sb.WriteString(n.Data)
+		pub, sys := "", ""
+		for _, a := range n.Attr {
+			switch a.Key {
+			case "public":
+				pub = a.Val
+			case "system":
+				sys = a.Val
+			}
+		}
+		if pub != "" {
+			sb.WriteString(` PUBLIC "` + pub + `"`)
+			if sys != "" {
+				sb.WriteString(` "` + sys + `"`)
+			}
+		} else if sys != "" {
+			sb.WriteString(` SYSTEM "` + sys + `"`)
+		}
+		sb.WriteByte('>')
+	case html.DocumentNode:
+		for ch := n.FirstChild; ch != nil; ch = ch.NextSibling {
+			c.serialize(sb, ch, n)
+		}
+	case html.RawNode:
+		sb.WriteString(n.Data)
+	}
+}
+
+func escapeText(sb *strings.Builder, s string) {
+	for _, r := range s {
+		switch r {
+		case '&':
+			sb.WriteString("&amp;")
+		case '<':
+			sb.WriteString("&lt;")
+		case '>':
+			sb.WriteString("&gt;")
+		case ' ':
+			sb.WriteString("&nbsp;")
+		default:
+			sb.WriteRune(r)
+		}
+	}
+}
+
+func escapeAttr(sb *strings.Builder, s string) {
+	for _, r := range s {
+		switch r {
+		case '&':
+			sb.WriteString("&amp;")
+		case '"':
+			sb.WriteString("&quot;")
+		case ' ':
+			sb.WriteString("&nbsp;")
+		default:
+			sb.WriteRune(r)
+		}
+	}
+}
+
+// InnerHTML serializes n's children.
+func (c *Context) InnerHTML(n *html.Node) string {
+	var sb strings.Builder
+	c.serializeChildren(&sb, n)
+	return sb.String()
+}
+
+// OuterHTML serializes n.
+func (c *Context) OuterHTML(n *html.Node) string {
+	var sb strings.Builder
+	c.serialize(&sb, n, n.Parent)
+	return sb.String()
+}
+
+// DocumentHTML serializes the whole document, including the doctype.
+func (c *Context) DocumentHTML() string {
+	var sb strings.Builder
+	for ch := c.doc.FirstChild; ch != nil; ch = ch.NextSibling {
+		c.serialize(&sb, ch, c.doc)
+		if ch.Type == html.DoctypeNode {
+			sb.WriteByte('\n')
+		}
+	}
+	return sb.String()
+}
+
+// extractTemplates moves <template> children into content fragments, as the
+// HTML parser does in browsers. x/net/html keeps them as regular children.
+func (c *Context) extractTemplates(root *html.Node) {
+	var templates []*html.Node
+	if isTag(root, "template") {
+		templates = append(templates, root)
+	}
+	walkDescendants(root, func(n *html.Node) bool {
+		if isTag(n, "template") {
+			templates = append(templates, n)
+		}
+		return true
+	})
+	// Innermost first so nested templates end up in their own content.
+	for i := len(templates) - 1; i >= 0; i-- {
+		t := templates[i]
+		if c.templateContent[t] != nil {
+			continue
+		}
+		frag := c.newTemplateContent(t)
+		for ch := t.FirstChild; ch != nil; {
+			next := ch.NextSibling
+			t.RemoveChild(ch)
+			frag.AppendChild(ch)
+			ch = next
+		}
+		c.templateContent[t] = frag
+	}
+}
+
+func (c *Context) newFragment() *html.Node {
+	f := &html.Node{Type: html.DocumentNode}
+	c.fragments[f] = true
+	return f
+}
+
+// parseFragment parses markup in the context of element ctxNode. Scripts in
+// the result are marked as already started so they never execute.
+func (c *Context) parseFragment(markup string, ctxNode *html.Node) []*html.Node {
+	origCtx := ctxNode
+	if origCtx == nil {
+		origCtx = c.doc
+	}
+	if isTag(origCtx, "template") {
+		if f := c.templateContent[origCtx]; f != nil {
+			origCtx = f
+		}
+	}
+	if ctxNode == nil || ctxNode.Type != html.ElementNode {
+		ctxNode = newElement("body", "")
+	}
+	if isTag(ctxNode, "template") {
+		ctxNode = newElement("body", "")
+	}
+	ctxForParse := &html.Node{Type: html.ElementNode, Data: ctxNode.Data, DataAtom: atom.Lookup([]byte(ctxNode.Data)), Namespace: ctxNode.Namespace}
+	if ctxForParse.Namespace != "" && ctxForParse.Namespace != "svg" && ctxForParse.Namespace != "math" {
+		// XML and null-namespace contexts parse like a generic HTML element.
+		ctxForParse = &html.Node{Type: html.ElementNode, Data: "div", DataAtom: atom.Div}
+	}
+	nodes, err := html.ParseFragmentWithOptions(strings.NewReader(markup), ctxForParse, html.ParseOptionEnableScripting(true))
+	if err != nil {
+		return nil
+	}
+	for _, n := range nodes {
+		if n.Parent != nil {
+			n.Parent.RemoveChild(n)
+		}
+		c.extractTemplates(n)
+		c.markScriptsStarted(n)
+	}
+	if c.dsdParse {
+		// Declarative shadow roots (setHTMLUnsafe); top-level templates
+		// attach to the context element.
+		holder := c.newFragment()
+		c.nodeDocs[holder] = c.ownerDocument(origCtx)
+		defer delete(c.nodeDocs, holder)
+		defer delete(c.fragments, holder)
+		for _, n := range nodes {
+			holder.AppendChild(n)
+		}
+		var host *html.Node
+		if origCtx.Type == html.ElementNode && !isTag(origCtx, "template") {
+			host = origCtx
+		}
+		c.attachDeclarativeShadows(holder, host)
+		nodes = childNodes(holder)
+		for _, n := range nodes {
+			holder.RemoveChild(n)
+		}
+	}
+	var created []*html.Node
+	for _, n := range nodes {
+		c.walkShadowIncluding(n, func(d *html.Node) {
+			if d.Type == html.ElementNode {
+				created = append(created, d)
+			}
+		})
+	}
+	if len(c.customElements) > 0 && !c.inertNode(origCtx) {
+		c.elementsCreatedAsync(created)
+	}
+	return nodes
+}
+
+func (c *Context) markScriptsStarted(n *html.Node) {
+	if isScriptElement(n) {
+		c.startedScripts[n] = true
+		c.nonAsync[n] = true
+	}
+	walkDescendants(n, func(d *html.Node) bool {
+		if isScriptElement(d) {
+			c.startedScripts[d] = true
+			c.nonAsync[d] = true
+		}
+		return true
+	})
+}

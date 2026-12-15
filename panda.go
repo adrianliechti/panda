@@ -1,0 +1,26 @@
+// Package panda is a headless browser for AI agents, written in pure Go
+// (no cgo). The packages are:
+//
+//	panda/browser   the browser: pages, DOM, JavaScript, networking
+//	panda/cdp       Chrome DevTools Protocol server (Puppeteer, Playwright, chromedp)
+//	panda/agent     AI-facing API: page state with [id]s, actions with outcomes
+//	panda/mcp       Model Context Protocol tools on top of agent
+//	panda/markdown  page content as Markdown
+//	panda/ax        accessibility tree
+//
+// and the commands cmd/cdp and cmd/mcp.
+package panda
+
+// User agents. The browser's whole device profile (navigator, screen,
+// client hints, request headers) is derived from the user agent in use, see
+// browser.Profile. Like real browsers, both carry the frozen macOS version
+// 10_15_7; Chrome's minor versions are frozen too ("159.0.0.0"), the real
+// ones are only available through client hints.
+const (
+	// UserAgent is the default: Chrome, which matches what panda implements
+	// (CDP, Chromium error messages, navigator.userAgentData, client hints).
+	UserAgent = ChromeUserAgent
+
+	ChromeUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
+	SafariUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.3 Safari/605.1.15"
+)

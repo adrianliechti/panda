@@ -1,0 +1,1927 @@
+package js
+
+import (
+	"math"
+
+	"panda/js/parser"
+)
+
+// sourceInfo is shared by all functions compiled from one source text.
+type sourceInfo struct {
+	file    string
+	src     string
+	lines   []int
+	// lineOffset/colOffset adjust positions (e.g. for Function constructor)
+	lineOffset int
+}
+
+func (si *sourceInfo) position(off int) (int, int) {
+	l, c := parserPosition(si.src, &si.lines, off)
+	return l + si.lineOffset, c
+}
+
+// capture describes how a closure obtains one captured cell from the frame
+// that creates it.
+type capture struct {
+	fromCell bool // parent's own cell (else parent's closure slot)
+	idx      int
+}
+
+// evalVar describes one binding visible at a direct eval call site.
+type evalVar struct {
+	name       string
+	kind       varKind
+	tdz        bool
+	isConst    bool
+	inVarScope bool
+	withObj    bool // with-object scope marker
+	varObj     bool // eval variable object marker
+	cap        capture
+	scopeDepth int // index of the lexical scope this var belongs to
+}
+
+// evalScope is the compile-time snapshot of the scope chain at a direct eval
+// call site.
+type evalScope struct {
+	vars           []evalVar
+	strict         bool
+	allowNewTarget bool
+	allowSuperProp bool
+	allowSuperCall bool
+	inClassField   bool
+	inParams       bool // eval in the parameter list of a non-arrow function
+	hasVarObj      bool
+	funcScopeDepth int // depth of the caller's variable scope (-1 = global)
+}
+
+type globalDecl struct {
+	vars    []Atom // var names
+	funcs   []Atom // function names (values assigned by code)
+	lexical []Atom
+	consts  []bool
+	isEval  bool
+}
+
+// funcCode is a compiled function template (QuickJS "function bytecode").
+type funcCode struct {
+	name       string
+	code       []instr
+	pos        []int32
+	consts     []Value
+	funcs      []*funcCode
+	length     int // the "length" property
+	nparams    int // parameter registers
+	nlocals    int
+	ncells     int
+	maxStack   int
+	captures   []capture
+	kind       parser.FuncKind
+	strict     bool
+	isArrow    bool
+	isAsync    bool
+	isGen      bool
+	isProgram  bool
+	isModule   bool
+	usesThis   bool
+	mappedArgs bool
+	source     *sourceInfo
+	start, end int
+	funcPos    int
+	evalScopes []*evalScope
+	globalDecls []*globalDecl
+	ncache     int
+	// hasSimpleParams / class info
+	isClassCtor bool
+	isDerived   bool
+	hasFields   bool
+	// homeObjectNeeded reports whether the function uses super
+	needsHome bool
+	// sourceText override (e.g. for default class constructors)
+	srcText string
+	// caches holds the inline property caches (one per OpGetField site)
+	caches []propCache
+	// paramCells maps parameter index -> cell index for mapped arguments
+	paramCells []int
+	nameStr    *String
+}
+
+func (fc *funcCode) sourceText() string {
+	if fc.srcText != "" {
+		return fc.srcText
+	}
+	if fc.source == nil || fc.end <= fc.start || fc.end > len(fc.source.src) {
+		return ""
+	}
+	return fc.source.src[fc.start:fc.end]
+}
+
+// position returns the line and column for a pc.
+func (fc *funcCode) position(pc int) (int, int) {
+	if fc.source == nil {
+		return 0, 0
+	}
+	if pc >= len(fc.pos) {
+		pc = len(fc.pos) - 1
+	}
+	if pc < 0 {
+		return fc.source.position(fc.funcPos)
+	}
+	return fc.source.position(int(fc.pos[pc]))
+}
+
+type label struct {
+	pos   int
+	refs  []int
+	depth int
+}
+
+type ctrlKind uint8
+
+const (
+	ctrlLoop ctrlKind = iota
+	ctrlSwitch
+	ctrlLabel
+	ctrlTry
+	ctrlFinally
+	ctrlIter
+	ctrlDispose
+)
+
+type ctrlEntry struct {
+	kind       ctrlKind
+	labels     []string
+	breakL     *label
+	continueL  *label
+	iterLoc    int
+	async      bool
+	finallyL   *label
+	retLoc     int
+	disposeLoc int
+	loop       *ctrlEntry // for ctrlIter: the owning loop
+	parent     *ctrlEntry
+}
+
+// funcState holds per-function compilation state.
+type funcState struct {
+	c       *compiler
+	parent  *funcState
+	f       *parser.Func
+	scope   *scope
+	strict  bool
+	isArrow bool
+	hasEval bool
+	kind    parser.FuncKind
+	isAsync bool
+	isGen   bool
+	program bool
+	isEval  bool
+	module  bool
+
+	code       *funcCode
+	insts      []instr
+	pos        []int32
+	consts     []Value
+	constStr   map[string]int
+	constNum   map[uint64]int
+	nregs      int
+	ncells     int
+	depth      int
+	maxDepth   int
+	captures   []capture
+	captureIdx map[*variable]int
+	ctrl       *ctrlEntry
+	curPos     int
+	ncache     int
+	chainL     *label
+	// completionReg receives expression statement values in programs (-1)
+	completionReg int
+	// eval-outer dummy parent
+	dummy bool
+	// evalVarDefs lists var/function names declared by a sloppy direct eval
+	evalVarDefs []string
+	inParams    bool // emitting non-simple parameter initializers
+}
+
+func (fs *funcState) isDerivedCtor() bool {
+	for f := fs; f != nil; f = f.parent {
+		if !f.isArrow {
+			return f.kind == parser.FuncDerivedConstructor
+		}
+	}
+	return false
+}
+
+func (fs *funcState) needsArgumentsForParams() bool { return false }
+
+type compileError struct{ err *parser.SyntaxError }
+
+type compiler struct {
+	r          *Runtime
+	src        *sourceInfo
+	prog       *parser.Program
+	scopes     map[any]*scope
+	funcStates map[*parser.Func]*funcState
+	classInit  map[*parser.ClassDef][2]*parser.Func
+	defCtors   map[*parser.ClassDef]*parser.Func
+	lines      []int
+	evalOuter  *evalScope
+	module     *moduleInfo
+}
+
+func newCompiler(r *Runtime, prog *parser.Program, src *sourceInfo) *compiler {
+	return &compiler{
+		r: r, prog: prog, src: src,
+		scopes:     map[any]*scope{},
+		funcStates: map[*parser.Func]*funcState{},
+		classInit:  map[*parser.ClassDef][2]*parser.Func{},
+		defCtors:   map[*parser.ClassDef]*parser.Func{},
+	}
+}
+
+func (c *compiler) syntaxErrorAt(off int, msg string) {
+	line, col := c.src.position(off)
+	panic(compileError{&parser.SyntaxError{Msg: msg, Offset: off, Line: line, Column: col, File: c.src.file}})
+}
+
+func (c *compiler) newFuncState(f *parser.Func, parent *funcState) *funcState {
+	fs := &funcState{c: c, parent: parent, f: f, captureIdx: map[*variable]int{}, constStr: map[string]int{}, constNum: map[uint64]int{}, completionReg: -1}
+	if f != nil {
+		fs.strict = f.Strict
+		fs.isArrow = f.Kind == parser.FuncArrow
+		fs.kind = f.Kind
+		fs.isAsync = f.IsAsync
+		fs.isGen = f.IsGenerator
+		if f.Kind == parser.FuncClassFieldInit || f.Kind == parser.FuncStaticBlock || f.Kind == parser.FuncClassConstructor || f.Kind == parser.FuncDerivedConstructor {
+			fs.strict = true
+		}
+	}
+	return fs
+}
+
+// defaultConstructor synthesizes the implicit class constructor.
+func (c *compiler) defaultConstructor(cd *parser.ClassDef) *parser.Func {
+	if f, ok := c.defCtors[cd]; ok {
+		return f
+	}
+	kind := parser.FuncClassConstructor
+	if cd.Super != nil {
+		kind = parser.FuncDerivedConstructor
+	}
+	f := &parser.Func{Kind: kind, Strict: true, SimpleParams: true, Start: cd.Start, End: cd.End, Class: cd}
+	c.defCtors[cd] = f
+	return f
+}
+
+// classInitFuncs returns synthetic functions for instance and static
+// initialization of a class (nil when not needed).
+func (c *compiler) classInitFuncs(cd *parser.ClassDef) (*parser.Func, *parser.Func) {
+	if fs, ok := c.classInit[cd]; ok {
+		return fs[0], fs[1]
+	}
+	var inst, stat *parser.Func
+	for _, m := range cd.Members {
+		switch m.Kind {
+		case parser.ClassField, parser.ClassAccessor:
+			if m.Static {
+				if stat == nil {
+					stat = &parser.Func{Kind: parser.FuncClassFieldInit, Strict: true, SimpleParams: true, Class: cd, Start: cd.Start, End: cd.Start}
+				}
+			} else if inst == nil {
+				inst = &parser.Func{Kind: parser.FuncClassFieldInit, Strict: true, SimpleParams: true, Class: cd, Start: cd.Start, End: cd.Start}
+			}
+		case parser.ClassStaticBlock:
+			if stat == nil {
+				stat = &parser.Func{Kind: parser.FuncClassFieldInit, Strict: true, SimpleParams: true, Class: cd, Start: cd.Start, End: cd.Start}
+			}
+		case parser.ClassMethod, parser.ClassGetter, parser.ClassSetter:
+			if m.Private && !m.Static && inst == nil {
+				inst = &parser.Func{Kind: parser.FuncClassFieldInit, Strict: true, SimpleParams: true, Class: cd, Start: cd.Start, End: cd.Start}
+			}
+		}
+	}
+	c.classInit[cd] = [2]*parser.Func{inst, stat}
+	return inst, stat
+}
+
+// ---------------------------------------------------------------------------
+// emission helpers
+
+func (fs *funcState) emit(op Op, a, b int32) int {
+	return fs.emit3(op, a, b, 0)
+}
+
+func (fs *funcState) emit3(op Op, a, b, c int32) int {
+	fs.insts = append(fs.insts, instr{op, a, b, c})
+	fs.pos = append(fs.pos, int32(fs.curPos))
+	if eff, ok := opStack[op]; ok {
+		fs.adjust(eff[1] - eff[0])
+	} else {
+		switch op {
+		case OpArray:
+			fs.adjust(1 - int(a))
+		case OpCall:
+			fs.adjust(-int(a) - 1)
+		case OpEval:
+			fs.adjust(-int(a) - 1)
+		case OpNew:
+			fs.adjust(-int(a))
+		case OpSuperCall:
+			fs.adjust(-int(a) - 1)
+		case OpCopyDataProps:
+			fs.adjust(-int(a) - 1)
+		case OpDispose:
+			if b == 1 {
+				fs.adjust(-1)
+			}
+		case OpDisposeAsync:
+			if b == 0 {
+				fs.adjust(1)
+			}
+		case OpDefPrivate:
+			if a == 1 {
+				fs.adjust(-1)
+			} else {
+				fs.adjust(-2)
+			}
+		case OpClass:
+			if b&1 != 0 {
+				fs.adjust(1)
+			} else {
+				fs.adjust(2)
+			}
+		}
+	}
+	return len(fs.insts) - 1
+}
+
+func (fs *funcState) op(op Op) int { return fs.emit(op, 0, 0) }
+
+func (fs *funcState) adjust(d int) {
+	fs.depth += d
+	if fs.depth > fs.maxDepth {
+		fs.maxDepth = fs.depth
+	}
+	if fs.depth < 0 {
+		fs.depth = 0
+	}
+}
+
+func (fs *funcState) newLabel() *label { return &label{pos: -1, depth: -1} }
+
+// jump emits a jump-like instruction to l. depthAtTarget is the operand
+// depth when the jump is taken.
+func (fs *funcState) jump(op Op, l *label, b int32) {
+	i := fs.emit(op, 0, b)
+	var target int
+	switch op {
+	case OpJmp:
+		target = fs.depth
+	case OpJmpFalse, OpJmpTrue:
+		target = fs.depth
+	case OpJmpFalseKeep, OpJmpTrueKeep, OpJmpNotNullishKeep:
+		target = fs.depth
+		fs.adjust(-1)
+	case OpJmpNullish:
+		target = fs.depth - 1 - int(b)
+	case OpWithGet, OpWithGetRef, OpWithPut, OpWithDelete:
+		// handled by caller
+		target = -1
+	default:
+		target = -1
+	}
+	if target >= 0 && l.depth < 0 {
+		l.depth = target
+	}
+	if l.pos >= 0 {
+		fs.insts[i].a = int32(l.pos)
+	} else {
+		l.refs = append(l.refs, i)
+	}
+}
+
+// jumpRef records a reference to l from instruction i operand A (or B/C).
+func (fs *funcState) labelRef(i int, l *label, field int) {
+	if l.pos >= 0 {
+		fs.setOperand(i, field, l.pos)
+		return
+	}
+	l.refs = append(l.refs, i|field<<28)
+}
+
+func (fs *funcState) setOperand(i, field, v int) {
+	switch field {
+	case 0:
+		fs.insts[i].a = int32(v)
+	case 1:
+		fs.insts[i].b = int32(v)
+	case 2:
+		fs.insts[i].c = int32(v)
+	}
+}
+
+func (fs *funcState) bind(l *label) {
+	if l.pos >= 0 {
+		panic("compiler: label bound twice")
+	}
+	l.pos = len(fs.insts)
+	for _, ref := range l.refs {
+		field := ref >> 28
+		i := ref & (1<<28 - 1)
+		fs.setOperand(i, field, l.pos)
+	}
+	l.refs = nil
+	if l.depth >= 0 {
+		fs.depth = l.depth
+	}
+}
+
+// bindAt binds l and forces the operand depth.
+func (fs *funcState) bindDepth(l *label, depth int) {
+	fs.bind(l)
+	fs.depth = depth
+}
+
+func (fs *funcState) constIdx(v Value) int32 {
+	switch v.k {
+	case KindString:
+		key := v.str().WTF8()
+		if i, ok := fs.constStr[key]; ok {
+			return int32(i)
+		}
+		fs.consts = append(fs.consts, v)
+		fs.constStr[key] = len(fs.consts) - 1
+		return int32(len(fs.consts) - 1)
+	case KindNumber:
+		bits := math.Float64bits(v.n)
+		if i, ok := fs.constNum[bits]; ok {
+			return int32(i)
+		}
+		fs.consts = append(fs.consts, v)
+		fs.constNum[bits] = len(fs.consts) - 1
+		return int32(len(fs.consts) - 1)
+	}
+	fs.consts = append(fs.consts, v)
+	return int32(len(fs.consts) - 1)
+}
+
+func (fs *funcState) emitString(s string) {
+	fs.emit(OpConst, fs.constIdx(StringValue(s)), 0)
+}
+
+func (fs *funcState) emitNumber(f float64) {
+	if i := int32(f); float64(i) == f && !(f == 0 && math.Signbit(f)) {
+		fs.emit(OpInt, i, 0)
+		return
+	}
+	fs.emit(OpConst, fs.constIdx(Number(f)), 0)
+}
+
+func (fs *funcState) atom(name string) int32 {
+	return int32(fs.c.r.atoms.internGo(name))
+}
+
+func (fs *funcState) newReg() int {
+	fs.nregs++
+	return fs.nregs - 1
+}
+
+func (fs *funcState) newCache() int32 {
+	fs.ncache++
+	return int32(fs.ncache - 1)
+}
+
+func (fs *funcState) setPos(n parser.Node) {
+	if n != nil {
+		fs.curPos = n.Pos()
+	}
+}
+
+// ---------------------------------------------------------------------------
+// variable storage
+
+func (fs *funcState) allocVar(v *variable) {
+	if v.allocated {
+		return
+	}
+	v.allocated = true
+	if v.cloIdx >= 0 {
+		return
+	}
+	if v.captured {
+		v.isCell = true
+		v.idx = fs.ncells
+		fs.ncells++
+	} else {
+		v.idx = fs.newReg()
+	}
+}
+
+// captureIndex returns the closure slot index through which fs accesses v.
+func (fs *funcState) captureIndex(v *variable) int {
+	if i, ok := fs.captureIdx[v]; ok {
+		return i
+	}
+	var cp capture
+	if v.sc.fn == fs.parent {
+		if v.cloIdx >= 0 {
+			cp = capture{fromCell: false, idx: v.cloIdx}
+		} else {
+			if !v.isCell {
+				// should not happen: captured variables are cells
+				v.isCell = true
+			}
+			cp = capture{fromCell: true, idx: v.idx}
+		}
+	} else {
+		cp = capture{fromCell: false, idx: fs.parent.captureIndex(v)}
+	}
+	fs.captures = append(fs.captures, cp)
+	fs.captureIdx[v] = len(fs.captures) - 1
+	return len(fs.captures) - 1
+}
+
+// varAccess returns the op family and index to access v from fs.
+// kind: 0 = register, 1 = own cell, 2 = closure
+func (fs *funcState) varAccess(v *variable) (int, int32) {
+	if v.sc.fn == fs {
+		if v.cloIdx >= 0 {
+			return 2, int32(v.cloIdx)
+		}
+		if !v.allocated {
+			fs.allocVar(v)
+		}
+		if v.isCell {
+			return 1, int32(v.idx)
+		}
+		return 0, int32(v.idx)
+	}
+	return 2, int32(fs.captureIndex(v))
+}
+
+var getOps = [3][2]Op{{OpGetLoc, OpGetLocChk}, {OpGetCell, OpGetCellChk}, {OpGetClo, OpGetCloChk}}
+var putOps = [3][2]Op{{OpPutLoc, OpPutLocChk}, {OpPutCell, OpPutCellChk}, {OpPutClo, OpPutCloChk}}
+
+// emitGetVar loads a variable (with TDZ check when needed).
+func (fs *funcState) emitGetVar(v *variable) {
+	k, idx := fs.varAccess(v)
+	if v.tdz {
+		fs.emit(getOps[k][1], idx, fs.atom(v.name))
+	} else {
+		fs.emit(getOps[k][0], idx, 0)
+	}
+}
+
+// emitGetVarRaw loads a variable without TDZ check.
+func (fs *funcState) emitGetVarRaw(v *variable) {
+	k, idx := fs.varAccess(v)
+	fs.emit(getOps[k][0], idx, 0)
+}
+
+// emitInitVar stores into a variable without checks (declaration).
+func (fs *funcState) emitInitVar(v *variable) {
+	k, idx := fs.varAccess(v)
+	fs.emit(putOps[k][0], idx, 0)
+}
+
+// emitPutVar assigns to a variable (value on stack is consumed).
+func (fs *funcState) emitPutVar(v *variable) {
+	if v.kind == vkFuncName {
+		if fs.strict {
+			fs.op(OpPop)
+			fs.emit(OpThrowConst, fs.atom(v.name), 0)
+		} else {
+			fs.op(OpPop)
+		}
+		return
+	}
+	if v.isConst {
+		if v.tdz {
+			fs.emitGetVar(v)
+			fs.op(OpPop)
+		}
+		fs.op(OpPop)
+		fs.emit(OpThrowConst, fs.atom(v.name), 0)
+		return
+	}
+	k, idx := fs.varAccess(v)
+	if v.tdz {
+		fs.emit(putOps[k][1], idx, fs.atom(v.name))
+	} else {
+		fs.emit(putOps[k][0], idx, 0)
+	}
+}
+
+// resolution of an identifier: dynamic scopes (with objects / eval var
+// objects) to probe, then a static variable or global.
+type resolution struct {
+	dyn []*variable
+	v   *variable
+}
+
+func (fs *funcState) resolve(name string, sc *scope) resolution {
+	var res resolution
+	for s := sc; s != nil; s = s.parent {
+		if s.withVar != nil {
+			res.dyn = append(res.dyn, s.withVar)
+		}
+		if v, ok := s.vars[name]; ok {
+			res.v = v
+			return res
+		}
+		if s.varObj != nil {
+			res.dyn = append(res.dyn, s.varObj)
+		}
+	}
+	return res
+}
+
+// emitGetName loads the value of identifier name.
+func (fs *funcState) emitGetName(name string, sc *scope, typeofMode bool) {
+	res := fs.resolve(name, sc)
+	var end *label
+	if len(res.dyn) > 0 {
+		end = fs.newLabel()
+		for _, d := range res.dyn {
+			fs.emitGetVarRaw(d)
+			i := fs.emit(OpWithGet, fs.atom(name), 0)
+			fs.labelRef(i, end, 1)
+		}
+	}
+	if res.v != nil {
+		fs.emitGetVar(res.v)
+	} else if typeofMode {
+		fs.emit(OpGetGlobalTypeof, fs.atom(name), 0)
+	} else {
+		fs.emit(OpGetGlobal, fs.atom(name), 0)
+	}
+	if end != nil {
+		fs.bind(end)
+	}
+}
+
+// emitGetNameRef pushes (this, value) for a call to identifier name.
+func (fs *funcState) emitGetNameRef(name string, sc *scope) {
+	res := fs.resolve(name, sc)
+	var end *label
+	if len(res.dyn) > 0 {
+		end = fs.newLabel()
+		for _, d := range res.dyn {
+			fs.emitGetVarRaw(d)
+			i := fs.emit(OpWithGetRef, fs.atom(name), 0)
+			fs.labelRef(i, end, 1)
+		}
+	}
+	fs.op(OpUndef)
+	if res.v != nil {
+		fs.emitGetVar(res.v)
+	} else {
+		fs.emit(OpGetGlobal, fs.atom(name), 0)
+	}
+	if end != nil {
+		fs.bind(end)
+	}
+}
+
+// emitPutName assigns the value on the stack to identifier name (consumes).
+func (fs *funcState) emitPutName(name string, sc *scope) {
+	res := fs.resolve(name, sc)
+	var end *label
+	if len(res.dyn) > 0 {
+		end = fs.newLabel()
+		for _, d := range res.dyn {
+			fs.emitGetVarRaw(d)
+			i := fs.emit(OpWithPut, fs.atom(name), 0)
+			fs.labelRef(i, end, 1)
+		}
+	}
+	if res.v != nil {
+		fs.emitPutVar(res.v)
+	} else {
+		strict := int32(0)
+		if fs.strict {
+			strict = 1
+		}
+		fs.emit(OpPutGlobal, fs.atom(name), strict)
+	}
+	if end != nil {
+		fs.bind(end)
+	}
+}
+
+// emitInitName initializes a declared binding (let/const/var declarations).
+func (fs *funcState) emitInitName(name string, sc *scope) {
+	res := fs.resolve(name, sc)
+	if res.v == nil && len(res.dyn) == 0 && fs.program && !fs.isEval && !fs.module {
+		// script top-level lexical declaration
+		fs.emit(OpPutGlobal, fs.atom(name), 2)
+		return
+	}
+	if res.v == nil || (res.v.sc.kind == scEvalOuter) && len(res.dyn) > 0 {
+		fs.emitPutName(name, sc)
+		return
+	}
+	if len(res.dyn) > 0 && res.v.kind == vkVar {
+		// var declared in a with body: assignment semantics
+		fs.emitPutName(name, sc)
+		return
+	}
+	fs.emitInitVar(res.v)
+}
+
+// ---------------------------------------------------------------------------
+// compilation entry points
+
+// program kinds
+const (
+	progScript = iota
+	progEval   // direct or indirect eval
+	progModule
+)
+
+// compileProgram compiles a script, eval code or module body.
+func (c *compiler) compileProgram(kind int, ev *evalContext) (fc *funcCode, err error) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			if ce, ok := rec.(compileError); ok {
+				fc = nil
+				err = ce.err
+				return
+			}
+			panic(rec)
+		}
+	}()
+	prog := c.prog
+	fs := c.newFuncState(nil, nil)
+	fs.program = true
+	fs.strict = prog.Strict
+	fs.module = kind == progModule
+	fs.isEval = kind == progEval
+	fs.isAsync = prog.HasTopLevelAwait && fs.module
+	sc := newScope(scFunc, nil, fs)
+	fs.scope = sc
+	rs := &resolver{c: c}
+	if ev != nil {
+		c.setupEvalScopes(fs, ev)
+	}
+	top := fs.scope
+	if fs.resolve("this", top).v == nil {
+		top.declare("this", vkHidden)
+	}
+	gd := &globalDecl{isEval: fs.isEval}
+	declareStrictLocal := func() {
+		collectVarNames(prog.Body, func(id *parser.Identifier) { top.declare(id.Name, vkVar) }, nil)
+		for _, st := range prog.Body {
+			for {
+				if ls, ok := st.(*parser.LabeledStmt); ok {
+					st = ls.Body
+					continue
+				}
+				break
+			}
+			if fd, ok := st.(*parser.FuncDecl); ok {
+				top.declare(fd.F.Name.Name, vkFunc)
+				top.funcDecls = append(top.funcDecls, fd)
+			}
+		}
+		rs.declareLexical(prog.Body, top, true)
+	}
+	switch {
+	case fs.module:
+		c.declareModuleScope(fs, rs)
+	case fs.isEval && fs.strict:
+		// strict eval: everything is local to the eval
+		declareStrictLocal()
+	case fs.isEval && ev != nil && ev.scope != nil && ev.scope.funcScopeDepth >= 0:
+		// sloppy direct eval inside a function: vars go to the caller's
+		// variable environment
+		if ev.scope.inParams {
+			// ECMA-262 §19.2.1.3 EvalDeclarationInstantiation (parameter
+			// expressions may not declare "arguments")
+			collectVarNames(prog.Body, func(id *parser.Identifier) {
+				if id.Name == "arguments" {
+					c.syntaxErrorAt(id.Pos(), "invalid redefinition of 'arguments'")
+				}
+			}, nil)
+		}
+		c.declareEvalVars(fs, ev, rs)
+	default:
+		// global code: var/function declarations become global properties
+		collectVarNames(prog.Body, func(id *parser.Identifier) {
+			gd.vars = append(gd.vars, Atom(fs.atom(id.Name)))
+		}, func(fd *parser.FuncDecl) {
+			if !fs.strict && !fd.F.IsAsync && !fd.F.IsGenerator {
+				gd.vars = append(gd.vars, Atom(fs.atom(fd.F.Name.Name)))
+			}
+		})
+		for _, st := range prog.Body {
+			for {
+				if ls, ok := st.(*parser.LabeledStmt); ok {
+					st = ls.Body
+					continue
+				}
+				break
+			}
+			if fd, ok := st.(*parser.FuncDecl); ok {
+				gd.funcs = append(gd.funcs, Atom(fs.atom(fd.F.Name.Name)))
+				top.funcDecls = append(top.funcDecls, fd)
+			}
+		}
+		if !fs.isEval {
+			// script lexical declarations are global lexical bindings
+			for _, st := range prog.Body {
+				switch n := st.(type) {
+				case *parser.VarDecl:
+					if n.Kind != parser.DeclVar {
+						for _, d := range n.List {
+							parser.WalkPatternNames(d.Target, func(id *parser.Identifier) {
+								gd.lexical = append(gd.lexical, Atom(fs.atom(id.Name)))
+								gd.consts = append(gd.consts, n.Kind != parser.DeclLet)
+							})
+						}
+					}
+				case *parser.ClassDecl:
+					if n.C.Name != nil {
+						gd.lexical = append(gd.lexical, Atom(fs.atom(n.C.Name.Name)))
+						gd.consts = append(gd.consts, false)
+					}
+				}
+			}
+		} else {
+			rs.declareLexical(prog.Body, top, true)
+		}
+	}
+	rs.walkStmts(prog.Body, top)
+	c.finishAnalysis(rs)
+	// code generation
+	fs.curPos = 0
+	fc = fs.newCode()
+	fc.isProgram = true
+	fc.isModule = fs.module
+	fc.isAsync = fs.isAsync
+	if len(gd.vars)+len(gd.funcs)+len(gd.lexical) > 0 {
+		fc.globalDecls = append(fc.globalDecls, gd)
+		fs.emit(OpGlobalDecl, 0, 0)
+	}
+	fs.emitEvalVarDefs()
+	fs.programPrologue(top)
+	resultReg := -1
+	if !fs.module {
+		resultReg = fs.newReg()
+		fs.completionReg = resultReg
+	}
+	ds := fs.beginDispose(top)
+	fs.emitStatements(prog.Body, top)
+	fs.endDispose(ds)
+	if resultReg >= 0 {
+		fs.emit(OpGetLoc, int32(resultReg), 0)
+		fs.op(OpReturn)
+	} else {
+		fs.op(OpReturnUndef)
+	}
+	fs.finish(fc)
+	return fc, nil
+}
+
+func (c *compiler) finishAnalysis(rs *resolver) {
+	// create eval var objects for sloppy functions with direct eval
+	rs.resolve()
+}
+
+// newCode creates the funcCode for fs.
+func (fs *funcState) newCode() *funcCode {
+	fc := &funcCode{source: fs.c.src, strict: fs.strict, isArrow: fs.isArrow, isAsync: fs.isAsync, isGen: fs.isGen, kind: fs.kind}
+	fs.code = fc
+	if fs.f != nil {
+		fc.start, fc.end = fs.f.Start, fs.f.End
+		fc.funcPos = fs.f.Pos()
+		if fs.f.Name != nil {
+			fc.name = fs.f.Name.Name
+		}
+		fc.isClassCtor = fs.kind == parser.FuncClassConstructor || fs.kind == parser.FuncDerivedConstructor
+		fc.isDerived = fs.kind == parser.FuncDerivedConstructor
+	}
+	return fc
+}
+
+func (fs *funcState) finish(fc *funcCode) {
+	fc.code = fs.insts
+	fc.pos = fs.pos
+	fc.consts = fs.consts
+	fc.nlocals = fs.nregs
+	fc.ncells = fs.ncells
+	fc.maxStack = fs.maxDepth + 4
+	fc.captures = fs.captures
+	fc.ncache = fs.ncache
+	fc.caches = make([]propCache, fs.ncache)
+}
+
+// programPrologue initializes top-level bindings of a program.
+func (fs *funcState) programPrologue(top *scope) {
+	fs.enterScopeVars(top, true)
+	if v := top.vars["this"]; v != nil && v.used {
+		fs.allocVar(v)
+		fs.op(OpThisRaw)
+		fs.emitInitVar(v)
+	}
+	if top.varObj != nil && top.varObj.used {
+		fs.allocVar(top.varObj)
+		fs.emit(OpObject, 1, 0)
+		fs.emitInitVar(top.varObj)
+	}
+	fs.hoistFunctions(top)
+}
+
+// enterScopeVars allocates storage for the variables of sc and initializes
+// cells / TDZ markers.
+func (fs *funcState) enterScopeVars(sc *scope, isFuncScope bool) {
+	for _, v := range sc.order {
+		if v.cloIdx >= 0 || v.kind == vkHidden && !v.used && v.name != "<varobj>" {
+			continue
+		}
+		if v.kind == vkArguments && !v.used {
+			continue
+		}
+		if v.kind == vkParam && isFuncScope {
+			continue // params are allocated by the function prologue
+		}
+		if isFuncScope && v.allocated {
+			continue // pseudo variables initialized by the prologue
+		}
+		fs.allocVar(v)
+		if v.isCell {
+			b := int32(1) // undefined
+			if v.tdz {
+				b = 0
+			}
+			fs.emit(OpNewCell, int32(v.idx), b)
+		} else if v.tdz {
+			fs.op(OpUninit)
+			fs.emit(OpPutLoc, int32(v.idx), 0)
+		} else if !isFuncScope && (v.kind == vkVar || v.kind == vkFunc) {
+			fs.op(OpUndef)
+			fs.emit(OpPutLoc, int32(v.idx), 0)
+		}
+	}
+}
+
+// hoistFunctions instantiates the function declarations of sc.
+func (fs *funcState) hoistFunctions(sc *scope) {
+	for _, fd := range sc.funcDecls {
+		fs.emitFunction(fd.F, "")
+		if fs.program && sc == fs.scope && !fs.isEvalLocal(fd.F.Name.Name) {
+			fs.emitPutName(fd.F.Name.Name, sc)
+		} else {
+			fs.emitInitName(fd.F.Name.Name, sc)
+		}
+	}
+}
+
+func (fs *funcState) isEvalLocal(name string) bool {
+	v := fs.scope.vars[name]
+	return v != nil && v.sc == fs.scope && v.cloIdx < 0
+}
+
+// compileFunction generates code for a nested function.
+func (fs *funcState) compileFunction(f *parser.Func, nameHint string) *funcCode {
+	cf := fs.c.funcStates[f]
+	if cf == nil {
+		panic("function not analyzed")
+	}
+	fc := cf.newCode()
+	if fc.name == "" {
+		fc.name = nameHint
+	}
+	cf.curPos = f.Pos()
+	cf.functionBody(f)
+	cf.finish(fc)
+	return fc
+}
+
+// emitFunction emits OpClosure for f.
+func (fs *funcState) emitFunction(f *parser.Func, nameHint string) *funcCode {
+	saved := fs.curPos
+	fc := fs.compileFunction(f, nameHint)
+	fs.curPos = saved
+	fs.code.funcs = append(fs.code.funcs, fc)
+	fs.emit(OpClosure, int32(len(fs.code.funcs)-1), 0)
+	return fc
+}
+
+// functionBody generates the prologue and body of a function.
+func (fs *funcState) functionBody(f *parser.Func) {
+	sc := fs.scope
+	fc := fs.code
+	// parameters occupy the first registers
+	nparams := len(f.Params)
+	if nparams > 0 {
+		if _, ok := f.Params[nparams-1].(*parser.RestElement); ok {
+			nparams--
+		}
+	}
+	fc.nparams = nparams
+	fs.nregs = nparams
+	length := 0
+	for _, p := range f.Params {
+		if _, ok := p.(*parser.Identifier); !ok {
+			break
+		}
+		length++
+	}
+	if !f.SimpleParams {
+		length = 0
+		for _, p := range f.Params {
+			switch p.(type) {
+			case *parser.AssignPattern, *parser.RestElement:
+			default:
+				length++
+				continue
+			}
+			break
+		}
+	}
+	fc.length = length
+	// sloppy functions with simple params and an arguments object use a
+	// mapped arguments object: parameters must be cells
+	argsVar := sc.vars["arguments"]
+	usesArgs := argsVar != nil && argsVar.kind == vkArguments && argsVar.used
+	mapped := usesArgs && !fs.strict && f.SimpleParams
+	if mapped {
+		for _, p := range f.Params {
+			if id, ok := p.(*parser.Identifier); ok {
+				sc.vars[id.Name].captured = true
+			}
+		}
+		fc.mappedArgs = true
+	}
+	// simple parameters live in their argument registers
+	for i, p := range f.Params {
+		if id, ok := p.(*parser.Identifier); ok {
+			v := sc.vars[id.Name]
+			if v.kind != vkParam {
+				continue
+			}
+			if v.captured {
+				if !v.allocated {
+					v.allocated = true
+					v.isCell = true
+					v.idx = fs.ncells
+					fs.ncells++
+				}
+			} else {
+				v.allocated = true
+				v.idx = i
+			}
+		}
+	}
+	if mapped {
+		fc.paramCells = make([]int, len(f.Params))
+		seen := map[string]bool{}
+		for i := len(f.Params) - 1; i >= 0; i-- {
+			fc.paramCells[i] = -1
+			id, ok := f.Params[i].(*parser.Identifier)
+			if !ok || seen[id.Name] {
+				continue
+			}
+			seen[id.Name] = true
+			if v := sc.vars[id.Name]; v != nil && v.isCell {
+				fc.paramCells[i] = v.idx
+			}
+		}
+	}
+	// pseudo variables
+	if !fs.isArrow {
+		if v := sc.vars["this"]; v != nil && v.used {
+			fs.allocVar(v)
+			if fs.kind == parser.FuncDerivedConstructor {
+				v.tdz = true
+				if v.isCell {
+					fs.emit(OpNewCell, int32(v.idx), 0)
+				} else {
+					fs.op(OpUninit)
+					fs.emitInitVar(v)
+				}
+			} else {
+				if v.isCell {
+					fs.emit(OpNewCell, int32(v.idx), 1)
+				}
+				fs.op(OpThisRaw)
+				fs.emitInitVar(v)
+			}
+			fc.usesThis = true
+		}
+		if v := sc.vars["new.target"]; v != nil && v.used {
+			fs.allocVar(v)
+			if v.isCell {
+				fs.emit(OpNewCell, int32(v.idx), 1)
+			}
+			fs.op(OpNewTargetRaw)
+			fs.emitInitVar(v)
+		}
+		if v := sc.vars["<home>"]; v != nil && v.used {
+			fs.allocVar(v)
+			if v.isCell {
+				fs.emit(OpNewCell, int32(v.idx), 1)
+			}
+			fs.op(OpHomeRaw)
+			fs.emitInitVar(v)
+			fc.needsHome = true
+		}
+		if v := sc.vars["<func>"]; v != nil && v.used {
+			fs.allocVar(v)
+			if v.isCell {
+				fs.emit(OpNewCell, int32(v.idx), 1)
+			}
+			fs.op(OpCalleeRaw)
+			fs.emitInitVar(v)
+		}
+	}
+	// copy captured simple params into cells
+	for i, p := range f.Params {
+		if id, ok := p.(*parser.Identifier); ok {
+			v := sc.vars[id.Name]
+			if v.kind == vkParam && v.isCell && v.cloIdx < 0 {
+				// the last duplicate wins
+				last := true
+				for j := i + 1; j < len(f.Params); j++ {
+					if id2, ok := f.Params[j].(*parser.Identifier); ok && id2.Name == id.Name {
+						last = false
+					}
+				}
+				if !last {
+					continue
+				}
+				fs.emit(OpNewCell, int32(v.idx), 1)
+				fs.emit(OpGetLoc, int32(i), 0)
+				fs.emit(OpPutCell, int32(v.idx), 0)
+			}
+		}
+	}
+	// arguments object
+	if usesArgs {
+		fs.allocVar(argsVar)
+		if argsVar.isCell {
+			fs.emit(OpNewCell, int32(argsVar.idx), 1)
+		}
+		m := int32(0)
+		if mapped {
+			m = 1
+		}
+		fs.emit(OpArguments, m, 0)
+		fs.emitInitVar(argsVar)
+	}
+	// function name binding
+	if f.Name != nil {
+		if v := sc.vars[f.Name.Name]; v != nil && v.kind == vkFuncName && v.used {
+			fs.allocVar(v)
+			if v.isCell {
+				fs.emit(OpNewCell, int32(v.idx), 1)
+			}
+			fs.op(OpCalleeRaw)
+			fs.emitInitVar(v)
+		}
+	}
+	// eval var object
+	if sc.varObj != nil && sc.varObj.used {
+		fs.allocVar(sc.varObj)
+		if sc.varObj.isCell {
+			fs.emit(OpNewCell, int32(sc.varObj.idx), 1)
+		}
+		fs.emit(OpObject, 1, 0)
+		fs.emitInitVar(sc.varObj)
+	}
+	// other variables of the function scope
+	fs.enterScopeVars(sc, true)
+	// non-simple parameters: defaults and destructuring
+	if !f.SimpleParams {
+		// parameter bindings start uninitialized (TDZ) until their
+		// initializer has run
+		fs.inParams = !fs.isArrow
+		defer func() { fs.inParams = false }()
+		for _, p := range f.Params {
+			parser.WalkPatternNames(p, func(id *parser.Identifier) {
+				if v := sc.vars[id.Name]; v != nil && v.sc == sc && v.kind == vkParam {
+					fs.allocVar(v)
+					if v.isCell {
+						fs.emit(OpNewCell, int32(v.idx), 0)
+					}
+				}
+			})
+		}
+		for i, p := range f.Params {
+			switch pn := p.(type) {
+			case *parser.Identifier:
+				v := sc.vars[pn.Name]
+				fs.emit(OpGetLoc, int32(i), 0)
+				fs.emitInitVar(v)
+			case *parser.RestElement:
+				fs.emit(OpRestArgs, int32(i), 0)
+				fs.emitBindingInit(pn.Target, sc, true)
+			default:
+				fs.emit(OpGetLoc, int32(i), 0)
+				fs.emitBindingInit(p, sc, true)
+			}
+		}
+	} else if len(f.Params) > 0 {
+		if rest, ok := f.Params[len(f.Params)-1].(*parser.RestElement); ok {
+			fs.emit(OpRestArgs, int32(len(f.Params)-1), 0)
+			fs.emitBindingInit(rest.Target, sc, true)
+		}
+	}
+	// class constructors: initialize fields
+	if fs.kind == parser.FuncClassConstructor {
+		fs.emitGetVar(sc.vars["<func>"])
+		fs.emitGetVar(sc.vars["this"])
+		fs.op(OpInitFields)
+	}
+	fs.hoistFunctions(sc)
+	if fs.isGen {
+		fs.op(OpInitialYield)
+	}
+	if f.ExprBody != nil {
+		fs.setPos(f.ExprBody)
+		fs.emitExpr(f.ExprBody, sc)
+		fs.emitReturn(f.ExprBody)
+		return
+	}
+	switch fs.kind {
+	case parser.FuncClassFieldInit:
+		fs.emitFieldInit(f, sc)
+		fs.op(OpReturnUndef)
+		return
+	case parser.FuncDerivedConstructor:
+		if fs.f.Class != nil && fs.f.Class.Constructor == nil {
+			// default derived constructor: super(...args)
+			fs.emitGetVar(sc.vars["<func>"])
+			fs.emitGetVar(sc.vars["new.target"])
+			fs.emit(OpRestArgs, 0, 0)
+			fs.emit(OpApply, 2, 0)
+			fs.emitSuperBind(sc)
+			fs.op(OpPop)
+		}
+	}
+	ds := fs.beginDispose(sc)
+	fs.emitStatements(f.Body, sc)
+	fs.endDispose(ds)
+	fs.curPos = f.End - 1
+	if fs.kind == parser.FuncDerivedConstructor {
+		fs.op(OpUndef)
+		fs.emitGetVarRaw(sc.vars["this"])
+		fs.op(OpDerivedReturn)
+	} else {
+		fs.op(OpReturnUndef)
+	}
+}
+
+// emitReturn emits a return of the value on the stack, running enclosing
+// finally blocks and closing iterators.
+func (fs *funcState) emitReturn(n parser.Node) {
+	if fs.isAsync && fs.isGen {
+		fs.op(OpAwait)
+	}
+	needCleanup := false
+	for e := fs.ctrl; e != nil; e = e.parent {
+		if e.kind == ctrlTry || e.kind == ctrlFinally || e.kind == ctrlIter || e.kind == ctrlDispose {
+			needCleanup = true
+		}
+	}
+	if needCleanup {
+		tmp := fs.newReg()
+		fs.emit(OpPutLoc, int32(tmp), 0)
+		fs.emitUnwind(nil)
+		fs.emit(OpGetLoc, int32(tmp), 0)
+	}
+	if fs.isDerivedCtorBody() {
+		fs.emitGetVarRaw(fs.scope.vars["this"])
+		fs.op(OpDerivedReturn)
+		return
+	}
+	fs.op(OpReturn)
+}
+
+func (fs *funcState) isDerivedCtorBody() bool {
+	return fs.kind == parser.FuncDerivedConstructor
+}
+
+// emitUnwind emits cleanup code for control entries from the top down to
+// (but excluding) target; nil target means everything (return).
+func (fs *funcState) emitUnwind(target *ctrlEntry) {
+	fs.emitUnwindMode(target, false)
+}
+
+func (fs *funcState) emitUnwindMode(target *ctrlEntry, isContinue bool) {
+	for e := fs.ctrl; e != nil && e != target; e = e.parent {
+		if isContinue && e.kind == ctrlIter && e.loop == target {
+			continue
+		}
+		switch e.kind {
+		case ctrlTry:
+			fs.op(OpEndTry)
+		case ctrlFinally:
+			fs.emit(OpGosub, 0, int32(e.retLoc))
+			fs.labelRef(len(fs.insts)-1, e.finallyL, 0)
+		case ctrlIter:
+			if e.async {
+				skip := fs.newLabel()
+				i := fs.emit(OpAsyncIterClose, int32(e.iterLoc), 0)
+				fs.labelRef(i, skip, 1)
+				fs.op(OpAwait)
+				fs.op(OpCheckObject)
+				fs.op(OpPop)
+				fs.bindDepth(skip, fs.depth)
+			} else {
+				fs.emit(OpIterClose, int32(e.iterLoc), 0)
+			}
+		case ctrlDispose:
+			fs.emitDisposeCall(e)
+		}
+	}
+}
+
+func (fs *funcState) pushCtrl(e *ctrlEntry) *ctrlEntry {
+	e.parent = fs.ctrl
+	fs.ctrl = e
+	return e
+}
+
+func (fs *funcState) popCtrl() { fs.ctrl = fs.ctrl.parent }
+
+// ---------------------------------------------------------------------------
+// statements
+
+func (fs *funcState) emitStatements(stmts []parser.Stmt, sc *scope) {
+	for _, s := range stmts {
+		fs.emitStmt(s, sc)
+	}
+}
+
+// enterBlock sets up a block scope (if the node created one).
+func (fs *funcState) enterBlock(node any, sc *scope) *scope {
+	inner := fs.c.scopeOf(node)
+	if inner == nil || inner == sc {
+		return sc
+	}
+	fs.enterScopeVars(inner, false)
+	fs.hoistFunctions(inner)
+	if _, isForOf := node.(*parser.ForOfStmt); !isForOf {
+		// for-of heads with using declarations get a per-iteration region
+		inner.dispose = fs.beginDispose(inner)
+	}
+	return inner
+}
+
+// leaveBlock closes the disposal region of a scope entered by enterBlock.
+func (fs *funcState) leaveBlock(inner, outer *scope) {
+	if inner != outer {
+		fs.exitBlockDispose(inner)
+	}
+}
+
+func (fs *funcState) emitStmt(s parser.Stmt, sc *scope) {
+	fs.setPos(s)
+	switch n := s.(type) {
+	case *parser.ExprStmt:
+		fs.emitExpr(n.X, sc)
+		if fs.completionReg >= 0 && fs.program {
+			fs.emit(OpPutLoc, int32(fs.completionReg), 0)
+		} else {
+			fs.op(OpPop)
+		}
+	case *parser.VarDecl:
+		fs.emitVarDecl(n, sc)
+	case *parser.FuncDecl:
+		// hoisted; Annex B: copy block function value to the var binding
+		if fs.isAnnexBBlockFunc(n, sc) {
+			fs.emitGetName(n.F.Name.Name, sc, false)
+			fs.emitPutName(n.F.Name.Name, fs.annexBVarScope(n, sc))
+		}
+	case *parser.ClassDecl:
+		fs.emitClass(n.C, sc, "")
+		fs.emitInitName(n.C.Name.Name, sc)
+	case *parser.BlockStmt:
+		inner := fs.enterBlock(n, sc)
+		fs.emitStatements(n.Body, inner)
+		fs.leaveBlock(inner, sc)
+	case *parser.EmptyStmt, *parser.DebuggerStmt:
+	case *parser.IfStmt:
+		fs.emitIf(n, sc)
+	case *parser.ForStmt:
+		fs.emitFor(n, sc, nil)
+	case *parser.ForInStmt:
+		fs.emitForIn(n, sc, nil)
+	case *parser.ForOfStmt:
+		fs.emitForOf(n, sc, nil)
+	case *parser.WhileStmt:
+		fs.emitWhile(n, sc, nil)
+	case *parser.DoWhileStmt:
+		fs.emitDoWhile(n, sc, nil)
+	case *parser.BreakStmt:
+		fs.emitBreak(n.Label, false, n)
+	case *parser.ContinueStmt:
+		fs.emitBreak(n.Label, true, n)
+	case *parser.ReturnStmt:
+		if n.X != nil {
+			fs.emitExpr(n.X, sc)
+		} else {
+			fs.op(OpUndef)
+		}
+		fs.emitReturn(n)
+	case *parser.ThrowStmt:
+		fs.emitExpr(n.X, sc)
+		fs.setPos(n)
+		fs.op(OpThrow)
+	case *parser.TryStmt:
+		fs.emitTry(n, sc)
+	case *parser.SwitchStmt:
+		fs.emitSwitch(n, sc, nil)
+	case *parser.LabeledStmt:
+		fs.emitLabeled(n, sc)
+	case *parser.WithStmt:
+		fs.emitExpr(n.Obj, sc)
+		fs.op(OpToObject)
+		wsc := fs.c.scopeOf(n)
+		wv := wsc.withVar
+		fs.allocVar(wv)
+		if wv.isCell {
+			fs.emit(OpNewCell, int32(wv.idx), 1)
+		}
+		fs.emitInitVar(wv)
+		fs.emitStmt(n.Body, wsc)
+	case *parser.ImportDecl, *parser.ExportAll:
+	case *parser.ExportNamed:
+	case *parser.ExportDecl:
+		fs.emitStmt(n.Decl, sc)
+	case *parser.ExportDefault:
+		fs.emitExportDefault(n, sc)
+	default:
+		fs.c.syntaxErrorAt(s.Pos(), "unsupported statement")
+	}
+}
+
+func (fs *funcState) isAnnexBBlockFunc(n *parser.FuncDecl, sc *scope) bool {
+	if fs.strict || n.F.IsAsync || n.F.IsGenerator {
+		return false
+	}
+	if sc.kind == scFunc && sc == fs.scope {
+		return false
+	}
+	vs := fs.annexBVarScope(n, sc)
+	if vs == nil {
+		return false
+	}
+	return vs.annexB[n.F.Name.Name] || (fs.program && vs == fs.scope)
+}
+
+func (fs *funcState) annexBVarScope(n *parser.FuncDecl, sc *scope) *scope {
+	// skip the block scope declaring the function; check for conflicting
+	// lexical declarations in between
+	name := n.F.Name.Name
+	first := true
+	for s := sc; s != nil; s = s.parent {
+		if s.fn != fs {
+			return nil
+		}
+		if s == fs.scope {
+			return s
+		}
+		if !first {
+			if v, ok := s.vars[name]; ok && v.kind != vkVar && v.kind != vkCatch {
+				return nil
+			}
+		}
+		if v, ok := s.vars[name]; ok && v.kind == vkFunc && first {
+			first = false
+		}
+	}
+	return nil
+}
+
+func (fs *funcState) emitVarDecl(n *parser.VarDecl, sc *scope) {
+	for _, d := range n.List {
+		fs.setPos(d)
+		if d.Init == nil {
+			if n.Kind == parser.DeclVar {
+				continue
+			}
+			// let x; → undefined
+			fs.op(OpUndef)
+			fs.emitBindingInit(d.Target, sc, true)
+			continue
+		}
+		name := ""
+		if id, ok := d.Target.(*parser.Identifier); ok {
+			name = id.Name
+		}
+		fs.emitExprNamed(d.Init, sc, name)
+		if n.Kind == parser.DeclUsing || n.Kind == parser.DeclAwaitUsing {
+			fs.emitUsing(n.Kind == parser.DeclAwaitUsing, sc)
+		}
+		fs.emitBindingInit(d.Target, sc, n.Kind != parser.DeclVar)
+	}
+}
+
+func (fs *funcState) emitIf(n *parser.IfStmt, sc *scope) {
+	fs.emitExpr(n.Test, sc)
+	elseL := fs.newLabel()
+	fs.jump(OpJmpFalse, elseL, 0)
+	fs.emitStmt(n.Cons, sc)
+	if n.Alt != nil {
+		end := fs.newLabel()
+		fs.jump(OpJmp, end, 0)
+		fs.bind(elseL)
+		fs.emitStmt(n.Alt, sc)
+		fs.bind(end)
+	} else {
+		fs.bind(elseL)
+	}
+}
+
+func (fs *funcState) loopEntry(labels []string) *ctrlEntry {
+	return fs.pushCtrl(&ctrlEntry{kind: ctrlLoop, labels: labels, breakL: fs.newLabel(), continueL: fs.newLabel()})
+}
+
+func (fs *funcState) emitWhile(n *parser.WhileStmt, sc *scope, labels []string) {
+	e := fs.loopEntry(labels)
+	top := fs.newLabel()
+	fs.bind(top)
+	fs.bind(e.continueL)
+	fs.emitExpr(n.Test, sc)
+	fs.jump(OpJmpFalse, e.breakL, 0)
+	fs.emitStmt(n.Body, sc)
+	fs.jump(OpJmp, top, 0)
+	fs.popCtrl()
+	fs.bind(e.breakL)
+}
+
+func (fs *funcState) emitDoWhile(n *parser.DoWhileStmt, sc *scope, labels []string) {
+	e := fs.loopEntry(labels)
+	top := fs.newLabel()
+	fs.bind(top)
+	fs.emitStmt(n.Body, sc)
+	fs.bind(e.continueL)
+	fs.emitExpr(n.Test, sc)
+	fs.jump(OpJmpTrue, top, 0)
+	fs.popCtrl()
+	fs.bind(e.breakL)
+}
+
+// perIterationCopy emits fresh copies of captured loop-head bindings.
+func (fs *funcState) perIterationCopy(sc *scope) {
+	for _, v := range sc.order {
+		if v.isCell && v.allocated && v.sc.fn == fs {
+			fs.emit(OpCopyCell, int32(v.idx), 0)
+		}
+	}
+}
+
+func (fs *funcState) emitFor(n *parser.ForStmt, sc *scope, labels []string) {
+	inner := sc
+	if d, ok := n.Init.(*parser.VarDecl); ok && d.Kind != parser.DeclVar {
+		inner = fs.enterBlock(n, sc)
+	}
+	switch init := n.Init.(type) {
+	case *parser.VarDecl:
+		fs.emitVarDecl(init, inner)
+	case parser.Expr:
+		fs.emitExpr(init, inner)
+		fs.op(OpPop)
+	}
+	if inner != sc {
+		fs.perIterationCopy(inner)
+	}
+	e := fs.loopEntry(labels)
+	top := fs.newLabel()
+	fs.bind(top)
+	if n.Test != nil {
+		fs.emitExpr(n.Test, inner)
+		fs.jump(OpJmpFalse, e.breakL, 0)
+	}
+	fs.emitStmt(n.Body, inner)
+	fs.bind(e.continueL)
+	if inner != sc {
+		fs.perIterationCopy(inner)
+	}
+	if n.Update != nil {
+		fs.emitExpr(n.Update, inner)
+		fs.op(OpPop)
+	}
+	fs.jump(OpJmp, top, 0)
+	fs.popCtrl()
+	fs.bind(e.breakL)
+	fs.leaveBlock(inner, sc)
+}
+
+// emitForTarget binds the value on the stack to a for-in/of left side.
+func (fs *funcState) emitForTarget(left parser.Node, sc *scope) {
+	switch l := left.(type) {
+	case *parser.VarDecl:
+		d := l.List[0]
+		if l.Kind == parser.DeclUsing || l.Kind == parser.DeclAwaitUsing {
+			fs.emitUsing(l.Kind == parser.DeclAwaitUsing, sc)
+		}
+		fs.emitBindingInit(d.Target, sc, l.Kind != parser.DeclVar)
+	case parser.Expr:
+		fs.emitAssignTarget(l, sc)
+	}
+}
+
+// freshLoopCells creates new cells for the bindings of a for-in/of scope.
+func (fs *funcState) freshLoopCells(inner *scope) {
+	for _, v := range inner.order {
+		if v.allocated && v.isCell && v.sc.fn == fs {
+			fs.emit(OpNewCell, int32(v.idx), 0)
+		} else if v.allocated && v.tdz {
+			fs.op(OpUninit)
+			fs.emit(OpPutLoc, int32(v.idx), 0)
+		}
+	}
+}
+
+func (fs *funcState) emitForIn(n *parser.ForInStmt, sc *scope, labels []string) {
+	inner := sc
+	if d, ok := n.Left.(*parser.VarDecl); ok {
+		if d.Kind != parser.DeclVar {
+			inner = fs.enterBlock(n, sc)
+		} else if d.List[0].Init != nil {
+			// Annex B: for (var x = init in obj)
+			fs.emitExpr(d.List[0].Init, sc)
+			fs.emitBindingInit(d.List[0].Target, sc, false)
+		}
+	}
+	fs.emitExpr(n.Right, inner)
+	fs.op(OpForInStart)
+	iter := fs.newReg()
+	fs.emit(OpPutLoc, int32(iter), 0)
+	e := fs.loopEntry(labels)
+	fs.bind(e.continueL)
+	if inner != sc {
+		fs.freshLoopCells(inner)
+	}
+	i := fs.emit(OpForInNext, int32(iter), 0)
+	fs.labelRef(i, e.breakL, 1)
+	fs.adjust(1)
+	fs.emitForTarget(n.Left, inner)
+	fs.emitStmt(n.Body, inner)
+	fs.jump(OpJmp, e.continueL, 0)
+	fs.popCtrl()
+	fs.bind(e.breakL)
+	fs.leaveBlock(inner, sc)
+}
+
+func (fs *funcState) emitForOf(n *parser.ForOfStmt, sc *scope, labels []string) {
+	inner := sc
+	if d, ok := n.Left.(*parser.VarDecl); ok && d.Kind != parser.DeclVar {
+		inner = fs.enterBlock(n, sc)
+	}
+	fs.emitExpr(n.Right, inner)
+	async := int32(0)
+	if n.Await {
+		async = 1
+	}
+	fs.emit(OpGetIter, async, 0)
+	iter := fs.newReg()
+	fs.emit(OpPutLoc, int32(iter), 0)
+	e := fs.loopEntry(labels)
+	fs.bind(e.continueL)
+	if inner != sc {
+		fs.freshLoopCells(inner)
+	}
+	if n.Await {
+		fs.emit(OpIterNextR, int32(iter), 0)
+		fs.op(OpAwait)
+		i := fs.emit(OpIterResult, int32(iter), 0)
+		fs.labelRef(i, e.breakL, 1)
+		fs.adjust(0)
+	} else {
+		i := fs.emit(OpIterNext, int32(iter), 0)
+		fs.labelRef(i, e.breakL, 1)
+		fs.adjust(1)
+	}
+	// the body runs inside an implicit try that closes the iterator on
+	// abrupt completion
+	catchL := fs.newLabel()
+	ti := fs.emit(OpTry, 0, 0)
+	fs.labelRef(ti, catchL, 0)
+	fs.pushCtrl(&ctrlEntry{kind: ctrlIter, iterLoc: iter, async: n.Await, loop: e})
+	fs.pushCtrl(&ctrlEntry{kind: ctrlTry})
+	var ds *disposeScope
+	if d, ok := n.Left.(*parser.VarDecl); ok && (d.Kind == parser.DeclUsing || d.Kind == parser.DeclAwaitUsing) {
+		ds = fs.beginDisposeAlways(d.Kind == parser.DeclAwaitUsing)
+	}
+	fs.emitForTarget(n.Left, inner)
+	fs.emitStmt(n.Body, inner)
+	fs.endDispose(ds)
+	fs.popCtrl()
+	fs.popCtrl()
+	fs.op(OpEndTry)
+	fs.jump(OpJmp, e.continueL, 0)
+	// exception path
+	fs.bindDepth(catchL, 1)
+	if n.Await {
+		exc := fs.newReg()
+		fs.emit(OpPutLoc, int32(exc), 0)
+		// async close: call return, await, ignore errors
+		skip := fs.newLabel()
+		catch2 := fs.newLabel()
+		t2 := fs.emit(OpTry, 0, 0)
+		fs.labelRef(t2, catch2, 0)
+		ai := fs.emit(OpAsyncIterClose, int32(iter), 0)
+		fs.labelRef(ai, skip, 1)
+		fs.op(OpAwait)
+		fs.op(OpPop)
+		fs.bindDepth(skip, 0)
+		fs.op(OpEndTry)
+		end2 := fs.newLabel()
+		fs.jump(OpJmp, end2, 0)
+		fs.bindDepth(catch2, 1)
+		fs.op(OpPop)
+		fs.bindDepth(end2, 0)
+		fs.emit(OpGetLoc, int32(exc), 0)
+		fs.op(OpThrow)
+	} else {
+		fs.emit(OpIterCloseQ, int32(iter), 0)
+		fs.op(OpThrow)
+	}
+	fs.popCtrl()
+	fs.bindDepth(e.breakL, 0)
+}
+
+func (fs *funcState) emitBreak(lbl string, isContinue bool, n parser.Node) {
+	var target *ctrlEntry
+	for e := fs.ctrl; e != nil; e = e.parent {
+		if lbl == "" {
+			if e.kind == ctrlLoop || (!isContinue && e.kind == ctrlSwitch) {
+				target = e
+				break
+			}
+			continue
+		}
+		for _, l := range e.labels {
+			if l == lbl {
+				target = e
+			}
+		}
+		if target != nil {
+			break
+		}
+	}
+	if target == nil {
+		fs.c.syntaxErrorAt(n.Pos(), "invalid break/continue target")
+	}
+	fs.emitUnwindMode(target, isContinue)
+	if isContinue {
+		if target.continueL == nil {
+			fs.c.syntaxErrorAt(n.Pos(), "invalid continue target")
+		}
+		fs.jump(OpJmp, target.continueL, 0)
+	} else {
+		fs.jump(OpJmp, target.breakL, 0)
+	}
+}
+
+func (fs *funcState) emitLabeled(n *parser.LabeledStmt, sc *scope) {
+	labels := []string{n.Label}
+	body := n.Body
+	for {
+		if ls, ok := body.(*parser.LabeledStmt); ok {
+			labels = append(labels, ls.Label)
+			body = ls.Body
+			continue
+		}
+		break
+	}
+	switch b := body.(type) {
+	case *parser.ForStmt:
+		fs.emitFor(b, sc, labels)
+	case *parser.ForInStmt:
+		fs.emitForIn(b, sc, labels)
+	case *parser.ForOfStmt:
+		fs.emitForOf(b, sc, labels)
+	case *parser.WhileStmt:
+		fs.emitWhile(b, sc, labels)
+	case *parser.DoWhileStmt:
+		fs.emitDoWhile(b, sc, labels)
+	case *parser.SwitchStmt:
+		fs.emitSwitch(b, sc, labels)
+	default:
+		e := fs.pushCtrl(&ctrlEntry{kind: ctrlLabel, labels: labels, breakL: fs.newLabel()})
+		fs.emitStmt(body, sc)
+		fs.popCtrl()
+		fs.bind(e.breakL)
+	}
+}
+
+func (fs *funcState) emitSwitch(n *parser.SwitchStmt, sc *scope, labels []string) {
+	fs.emitExpr(n.Disc, sc)
+	disc := fs.newReg()
+	fs.emit(OpPutLoc, int32(disc), 0)
+	inner := fs.enterBlock(n, sc)
+	e := fs.pushCtrl(&ctrlEntry{kind: ctrlSwitch, labels: labels, breakL: fs.newLabel()})
+	caseLabels := make([]*label, len(n.Cases))
+	defaultIdx := -1
+	for i, cs := range n.Cases {
+		caseLabels[i] = fs.newLabel()
+		if cs.Test == nil {
+			defaultIdx = i
+			continue
+		}
+		fs.emit(OpGetLoc, int32(disc), 0)
+		fs.emitExpr(cs.Test, inner)
+		fs.op(OpStrictEq)
+		fs.jump(OpJmpTrue, caseLabels[i], 0)
+	}
+	if defaultIdx >= 0 {
+		fs.jump(OpJmp, caseLabels[defaultIdx], 0)
+	} else {
+		fs.jump(OpJmp, e.breakL, 0)
+	}
+	for i, cs := range n.Cases {
+		fs.bind(caseLabels[i])
+		fs.emitStatements(cs.Body, inner)
+	}
+	fs.popCtrl()
+	fs.bind(e.breakL)
+	fs.leaveBlock(inner, sc)
+}
+
+func (fs *funcState) emitTry(n *parser.TryStmt, sc *scope) {
+	var fin *ctrlEntry
+	if n.Finalizer != nil {
+		fin = &ctrlEntry{kind: ctrlFinally, finallyL: fs.newLabel(), retLoc: fs.newReg()}
+		fs.pushCtrl(fin)
+	}
+	end := fs.newLabel()
+	// try block
+	catchL := fs.newLabel()
+	ti := fs.emit(OpTry, 0, 0)
+	fs.labelRef(ti, catchL, 0)
+	fs.pushCtrl(&ctrlEntry{kind: ctrlTry})
+	inner := fs.enterBlock(n.Block, sc)
+	fs.emitStatements(n.Block.Body, inner)
+	fs.leaveBlock(inner, sc)
+	fs.popCtrl()
+	fs.op(OpEndTry)
+	afterCatch := fs.newLabel()
+	fs.jump(OpJmp, afterCatch, 0)
+	var finCatch *label
+	if n.Handler != nil {
+		fs.bindDepth(catchL, 1)
+		if fin != nil {
+			finCatch = fs.newLabel()
+			t2 := fs.emit(OpTry, 0, 0)
+			fs.adjust(0)
+			fs.labelRef(t2, finCatch, 0)
+			fs.pushCtrl(&ctrlEntry{kind: ctrlTry})
+		}
+		csc := fs.c.scopeOf(n)
+		if n.Param != nil && csc != nil {
+			fs.enterScopeVars(csc, false)
+			fs.emitBindingInit(n.Param, csc, true)
+		} else {
+			csc = sc
+			fs.op(OpPop)
+		}
+		hsc := fs.enterBlock(n.Handler, csc)
+		fs.emitStatements(n.Handler.Body, hsc)
+		fs.leaveBlock(hsc, csc)
+		if fin != nil {
+			fs.popCtrl()
+			fs.op(OpEndTry)
+		}
+		fs.bindDepth(afterCatch, 0)
+	} else {
+		// try/finally without catch: exception path
+		finCatch = catchL
+	}
+	if fin != nil {
+		fs.popCtrl()
+		if n.Handler == nil {
+			// normal completion arrives at afterCatch
+			fs.bindDepth(afterCatch, 0)
+		}
+		fs.emit(OpGosub, 0, int32(fin.retLoc))
+		fs.labelRef(len(fs.insts)-1, fin.finallyL, 0)
+		fs.jump(OpJmp, end, 0)
+		// exception path: run finally then rethrow
+		fs.bindDepth(finCatch, 1)
+		exc := fs.newReg()
+		fs.emit(OpPutLoc, int32(exc), 0)
+		fs.emit(OpGosub, 0, int32(fin.retLoc))
+		fs.labelRef(len(fs.insts)-1, fin.finallyL, 0)
+		fs.emit(OpGetLoc, int32(exc), 0)
+		fs.op(OpThrow)
+		// finally body as a subroutine
+		fs.bindDepth(fin.finallyL, 0)
+		fsc := fs.enterBlock(n.Finalizer, sc)
+		fs.emitStatements(n.Finalizer.Body, fsc)
+		fs.leaveBlock(fsc, sc)
+		fs.emit(OpRet, 0, int32(fin.retLoc))
+		fs.bindDepth(end, 0)
+	} else {
+		fs.bindDepth(end, 0)
+	}
+}
+
+// parserPosition computes line/column from a byte offset.
+func parserPosition(src string, lines *[]int, off int) (int, int) {
+	return parser.ComputePosition(src, lines, off)
+}

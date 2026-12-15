@@ -1,0 +1,533 @@
+package browser
+
+import (
+	"bytes"
+	"compress/flate"
+	"compress/gzip"
+	"compress/zlib"
+	"context"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/dop251/goja"
+)
+
+// The network primitive behind fetch(), XMLHttpRequest and EventSource:
+//
+//	N.request(spec[, callback]) -> result (sync) or request id (async)
+//	N.requestAbort(id)
+//	N.requestStream(spec, onResponse, onChunk, onEnd) -> request id
+//
+// spec: {method, url, headers: [[name, value]...], body, type, redirect,
+// credentials, timeout}. A result is {status, statusText, url, urlList,
+// redirected, headers: [[lowercase name, value]...], body: ArrayBuffer,
+// bodyError} or {error: "network" | "timeout" | "abort", message}.
+
+type netRequests struct {
+	seq      int
+	inflight map[int]context.CancelFunc
+}
+
+// redirectChain lists the URLs a response went through, first to last.
+func redirectChain(resp *http.Response) []string {
+	var out []string
+	for r := resp.Request; r != nil; {
+		out = append(out, r.URL.String())
+		if r.Response == nil {
+			break
+		}
+		r = r.Response.Request
+	}
+	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+		out[i], out[j] = out[j], out[i]
+	}
+	return out
+}
+
+// secCHUA derives a Sec-CH-UA brand list from a User-Agent string.
+func secCHUA(ua string) string {
+	major := func(v string) string {
+		if i := strings.IndexAny(v, ". "); i > 0 {
+			return v[:i]
+		}
+		return v
+	}
+	if i := strings.Index(ua, "Chrome/"); i >= 0 && strings.HasPrefix(ua, "Mozilla/") {
+		v := major(ua[i+len("Chrome/"):])
+		return `"Chromium";v="` + v + `", "Not_A Brand";v="24"`
+	}
+	tok := strings.Fields(ua)
+	if len(tok) == 0 {
+		return ""
+	}
+	name, ver, ok := strings.Cut(tok[0], "/")
+	if !ok || name == "Mozilla" {
+		return ""
+	}
+	return `"` + name + `";v="` + major(ver) + `"`
+}
+
+// decodeBody undoes a Content-Encoding the transport left in place.
+func decodeBody(res *resourceResponse) ([]byte, bool) {
+	enc := strings.ToLower(strings.TrimSpace(res.headers.Get("Content-Encoding")))
+	var r io.Reader
+	var err error
+	switch enc {
+	case "", "identity":
+		return res.body, false
+	case "gzip", "x-gzip":
+		r, err = gzip.NewReader(bytes.NewReader(res.body))
+	case "deflate":
+		r, err = zlib.NewReader(bytes.NewReader(res.body))
+		if err != nil {
+			r, err = flate.NewReader(bytes.NewReader(res.body)), nil
+		}
+	default:
+		return res.body, false
+	}
+	if err != nil {
+		return nil, true
+	}
+	b, err := io.ReadAll(io.LimitReader(r, maxBodySize))
+	if err != nil {
+		return nil, true
+	}
+	return b, false
+}
+
+func (c *Context) requestResult(res *resourceResponse, err error) goja.Value {
+	vm := c.vm
+	o := vm.NewObject()
+	if err != nil {
+		kind := "network"
+		switch {
+		case errors.Is(err, context.DeadlineExceeded):
+			kind = "timeout"
+		case errors.Is(err, context.Canceled):
+			kind = "abort"
+		}
+		_ = o.Set("error", kind)
+		_ = o.Set("message", err.Error())
+		return o
+	}
+	body, bodyErr := decodeBody(res)
+	_ = o.Set("status", res.status)
+	_ = o.Set("statusText", res.statusText)
+	_ = o.Set("url", res.url.String())
+	_ = o.Set("redirected", res.redirected)
+	list := res.urlList
+	if len(list) == 0 {
+		list = []string{res.url.String()}
+	}
+	items := make([]any, len(list))
+	for i, u := range list {
+		items[i] = u
+	}
+	_ = o.Set("urlList", vm.NewArray(items...))
+	_ = o.Set("headers", c.headerPairs(res.headers))
+	_ = o.Set("body", vm.NewArrayBuffer(body))
+	_ = o.Set("bodyError", bodyErr)
+	return o
+}
+
+func (c *Context) headerPairs(h http.Header) goja.Value {
+	keys := make([]string, 0, len(h))
+	for k := range h {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var pairs []any
+	for _, k := range keys {
+		for _, v := range h[k] {
+			pairs = append(pairs, c.vm.NewArray(strings.ToLower(k), v))
+		}
+	}
+	return c.vm.NewArray(pairs...)
+}
+
+// buildRequest turns a JS request spec into a resourceRequest.
+func (c *Context) buildRequest(spec *goja.Object) (resourceRequest, time.Duration) {
+	vm := c.vm
+	str := func(k, def string) string {
+		v := spec.Get(k)
+		if isNullish(v) {
+			return def
+		}
+		return v.String()
+	}
+	u, err := url.Parse(str("url", ""))
+	if err != nil || !u.IsAbs() {
+		c.throwType("Failed to fetch: invalid URL")
+	}
+	headers := http.Header{}
+	if arr, ok := spec.Get("headers").(*goja.Object); ok {
+		var pairs [][]string
+		_ = vm.ExportTo(arr, &pairs)
+		for _, p := range pairs {
+			if len(p) == 2 {
+				headers.Add(p[0], p[1])
+			}
+		}
+	}
+	// The browser's own User-Agent and client hints win over authored ones.
+	headers.Del("User-Agent")
+	if headers.Get("Accept") == "" {
+		headers.Set("Accept", "*/*")
+	}
+	if u.Scheme == "http" || u.Scheme == "https" {
+		if ch := secCHUA(c.page.userAgentString()); ch != "" {
+			headers.Set("Sec-Ch-Ua", ch)
+		}
+	}
+	var body []byte
+	if b := spec.Get("body"); !isNullish(b) {
+		body = bytesOf(b)
+	}
+	cross := urlOrigin(u) != c.origin()
+	creds := str("credentials", "same-origin")
+	var source *url.URL // the referrer source: the document URL
+	if c.url.Scheme == "http" || c.url.Scheme == "https" {
+		ref := *c.url
+		ref.Fragment, ref.User = "", nil
+		source = &ref
+	}
+	referrer := strictOriginReferrer(source, u)
+	explicitRef := false
+	if r := spec.Get("referrer"); !isNullish(r) {
+		referrer, explicitRef = r.String(), true
+	}
+	initiator := c.url
+	metadata := metadataTarget(u)
+	if metadata {
+		headers.Set("Sec-Fetch-Site", fetchSite(initiator, u, ""))
+		headers.Set("Sec-Fetch-Mode", str("mode", "cors"))
+		headers.Set("Sec-Fetch-Dest", "empty")
+	}
+	// Each redirect hop recomputes the Referer (strict-origin-when-cross-
+	// origin against the new URL) and widens Sec-Fetch-Site.
+	onRedirect := func(req *http.Request, via []*http.Request) {
+		if !explicitRef {
+			if ref := strictOriginReferrer(source, req.URL); ref != "" {
+				req.Header.Set("Referer", ref)
+			} else {
+				req.Header.Del("Referer")
+			}
+		}
+		if metadataTarget(req.URL) {
+			site := ""
+			for _, v := range via {
+				site = fetchSite(initiator, v.URL, site)
+			}
+			req.Header.Set("Sec-Fetch-Site", fetchSite(initiator, req.URL, site))
+		} else {
+			req.Header.Del("Sec-Fetch-Site")
+			req.Header.Del("Sec-Fetch-Mode")
+			req.Header.Del("Sec-Fetch-Dest")
+		}
+	}
+	timeout := c.page.b.opts.NavigationTimeout
+	if t := spec.Get("timeout"); !isNullish(t) && t.ToInteger() > 0 {
+		timeout = time.Duration(t.ToInteger()) * time.Millisecond
+	}
+	return resourceRequest{
+		url: u, method: str("method", "GET"), headers: headers, body: body,
+		typ: str("type", "Fetch"), loaderID: c.loaderID, referrer: referrer,
+		noCookie: creds == "omit" || creds == "same-origin" && cross,
+		redirect: str("redirect", "follow"), onRedirect: onRedirect,
+	}, timeout
+}
+
+// strictOriginReferrer applies the strict-origin-when-cross-origin policy:
+// the full URL same-origin, the origin cross-origin, nothing on downgrade.
+func strictOriginReferrer(source, target *url.URL) string {
+	if source == nil {
+		return ""
+	}
+	if source.Scheme == "https" && target.Scheme != "https" {
+		return ""
+	}
+	if urlOrigin(source) == urlOrigin(target) {
+		return source.String()
+	}
+	return urlOrigin(source) + "/"
+}
+
+// metadataTarget reports whether fetch metadata headers go to u.
+func metadataTarget(u *url.URL) bool {
+	if u.Scheme == "https" || u.Scheme == "wss" {
+		return true
+	}
+	if u.Scheme != "http" && u.Scheme != "ws" {
+		return false
+	}
+	h := u.Hostname()
+	if h == "localhost" || strings.HasSuffix(h, ".localhost") || h == "::1" {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
+}
+
+// fetchSite computes Sec-Fetch-Site for target given the chain so far
+// (prev, "" at the start): same-origin, same-site, cross-site or none.
+func fetchSite(initiator, target *url.URL, prev string) string {
+	site := "cross-site"
+	switch {
+	case initiator == nil || initiator.Scheme == "about" && initiator.Opaque == "blank":
+		site = "cross-site"
+	case urlOrigin(initiator) == urlOrigin(target):
+		site = "same-origin"
+	case initiator.Scheme == target.Scheme && registrable(initiator.Hostname()) == registrable(target.Hostname()):
+		site = "same-site"
+	}
+	rank := map[string]int{"": 0, "same-origin": 1, "same-site": 2, "cross-site": 3}
+	if rank[prev] > rank[site] {
+		return prev
+	}
+	return site
+}
+
+// registrable approximates the registrable domain (no public suffix list):
+// IP addresses and single-label hosts stand alone, else the last two labels.
+func registrable(host string) string {
+	if net.ParseIP(host) != nil {
+		return host
+	}
+	parts := strings.Split(host, ".")
+	if len(parts) <= 2 {
+		return host
+	}
+	return strings.Join(parts[len(parts)-2:], ".")
+}
+
+func (c *Context) installNetRequest(n *goja.Object) {
+	vm := c.vm
+	reqs := &netRequests{inflight: map[int]context.CancelFunc{}}
+	c.onDispose = append(c.onDispose, func() {
+		for id, cancel := range reqs.inflight {
+			delete(reqs.inflight, id)
+			cancel()
+		}
+	})
+	start := func(timeout time.Duration) (int, context.Context) {
+		reqs.seq++
+		id := reqs.seq
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		reqs.inflight[id] = cancel
+		return id, ctx
+	}
+	// finish reports whether id was still live (not aborted).
+	finish := func(id int) bool {
+		cancel, ok := reqs.inflight[id]
+		if ok {
+			delete(reqs.inflight, id)
+			cancel()
+		}
+		return ok && !c.disposed
+	}
+	call := func(fn goja.Callable, args ...goja.Value) {
+		if _, err := fn(goja.Undefined(), args...); err != nil {
+			c.reportException(err)
+		}
+	}
+	_ = n.Set("request", func(fc goja.FunctionCall) goja.Value {
+		spec := fc.Argument(0).ToObject(vm)
+		req, timeout := c.buildRequest(spec)
+		p := c.page
+		cb, async := goja.AssertFunction(fc.Argument(1))
+		do := func(ctx context.Context) (*resourceResponse, error) {
+			if badPort(req.url) {
+				return nil, errors.New("port blocked: " + req.url.Port())
+			}
+			return p.doRequest(ctx, req)
+		}
+		if !async {
+			ctx, cancel := context.WithTimeout(context.Background(), timeout)
+			res, err := do(ctx)
+			cancel()
+			return c.requestResult(res, err)
+		}
+		id, ctx := start(timeout)
+		p.requestStarted()
+		go func() {
+			res, err := do(ctx)
+			p.post(func() {
+				p.requestFinished()
+				if finish(id) {
+					call(cb, c.requestResult(res, err))
+				}
+			})
+		}()
+		return vm.ToValue(id)
+	})
+	_ = n.Set("requestAbort", func(fc goja.FunctionCall) goja.Value {
+		id := int(fc.Argument(0).ToInteger())
+		if cancel, ok := reqs.inflight[id]; ok {
+			delete(reqs.inflight, id)
+			cancel()
+		}
+		return goja.Undefined()
+	})
+	// requestStream delivers the response head, then body chunks as they
+	// arrive (EventSource). onEnd(errorKind or null) ends it.
+	_ = n.Set("requestStream", func(fc goja.FunctionCall) goja.Value {
+		spec := fc.Argument(0).ToObject(vm)
+		req, _ := c.buildRequest(spec)
+		onResponse, _ := goja.AssertFunction(fc.Argument(1))
+		onChunk, _ := goja.AssertFunction(fc.Argument(2))
+		onEnd, _ := goja.AssertFunction(fc.Argument(3))
+		if onResponse == nil || onChunk == nil || onEnd == nil {
+			c.throwType("requestStream: callbacks required")
+		}
+		reqs.seq++
+		id := reqs.seq
+		ctx, cancel := context.WithCancel(context.Background())
+		reqs.inflight[id] = cancel
+		p := c.page
+		live := func() bool { _, ok := reqs.inflight[id]; return ok && !c.disposed }
+		go func() {
+			end := func(kind string) {
+				p.post(func() {
+					if finish(id) {
+						v := goja.Null()
+						if kind != "" {
+							v = vm.ToValue(kind)
+						}
+						call(onEnd, v)
+					}
+				})
+			}
+			resp, err := p.streamRequest(ctx, req)
+			if err != nil {
+				end("network")
+				return
+			}
+			defer resp.Body.Close()
+			head := make(chan struct{})
+			p.post(func() {
+				defer close(head)
+				if !live() {
+					return
+				}
+				o := vm.NewObject()
+				_ = o.Set("status", resp.StatusCode)
+				_ = o.Set("url", resp.Request.URL.String())
+				_ = o.Set("headers", c.headerPairs(resp.Header))
+				call(onResponse, o)
+			})
+			select {
+			case <-head:
+			case <-ctx.Done():
+				return
+			}
+			buf := make([]byte, 32<<10)
+			for {
+				n, err := resp.Body.Read(buf)
+				if n > 0 {
+					chunk := append([]byte(nil), buf[:n]...)
+					p.post(func() {
+						if live() {
+							call(onChunk, vm.ToValue(vm.NewArrayBuffer(chunk)))
+						}
+					})
+				}
+				if err == io.EOF {
+					end("")
+					return
+				}
+				if err != nil {
+					end("network")
+					return
+				}
+			}
+		}()
+		return vm.ToValue(id)
+	})
+}
+
+// streamRequest performs a request whose body the caller reads as it
+// arrives. It reports the request through page events like doRequest.
+func (p *Page) streamRequest(ctx context.Context, r resourceRequest) (*http.Response, error) {
+	id := "s" + strconv.FormatInt(requestSeq.Add(1), 10)
+	headers := r.headers.Clone()
+	if headers == nil {
+		headers = http.Header{}
+	}
+	_, _, extra := p.config()
+	for k, vs := range extra {
+		headers[k] = vs
+	}
+	p.identify(r.url, headers)
+	if r.referrer != "" && headers.Get("Referer") == "" {
+		headers.Set("Referer", r.referrer)
+	}
+	p.emit(RequestEvent{ID: id, LoaderID: r.loaderID, URL: r.url.String(), Method: r.method, Headers: headers, Type: r.typ, Time: time.Now()})
+	if r.url.Scheme != "http" && r.url.Scheme != "https" {
+		err := errors.New("unsupported URL scheme " + r.url.Scheme)
+		p.emit(RequestFinishedEvent{ID: id, Err: err, Time: time.Now()})
+		return nil, err
+	}
+	var body io.Reader
+	if r.body != nil {
+		body = bytes.NewReader(r.body)
+	}
+	hreq, err := http.NewRequestWithContext(ctx, r.method, r.url.String(), body)
+	if err != nil {
+		return nil, err
+	}
+	hreq.Header = headers
+	client := *p.b.client
+	client.Timeout = 0 // a stream lives until ctx is cancelled
+	if r.noCookie {
+		client.Jar = nil
+	}
+	resp, err := client.Do(hreq)
+	if err != nil {
+		p.emit(RequestFinishedEvent{ID: id, Err: err, Time: time.Now()})
+		return nil, err
+	}
+	p.emit(ResponseEvent{ID: id, LoaderID: r.loaderID, URL: resp.Request.URL.String(), Status: resp.StatusCode, StatusText: http.StatusText(resp.StatusCode), Headers: resp.Header, MimeType: mimeOf(resp.Header.Get("Content-Type")), Type: r.typ, Time: time.Now()})
+	resp.Body = &finishOnClose{ReadCloser: resp.Body, done: func() {
+		p.emit(RequestFinishedEvent{ID: id, Time: time.Now()})
+	}}
+	return resp, nil
+}
+
+type finishOnClose struct {
+	io.ReadCloser
+	done func()
+	once bool
+}
+
+func (f *finishOnClose) Close() error {
+	if !f.once {
+		f.once = true
+		f.done()
+	}
+	return f.ReadCloser.Close()
+}
+
+// badPorts is the Fetch Standard's port blocking list.
+var badPorts = map[string]bool{}
+
+func init() {
+	for _, p := range []int{1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79,
+		87, 95, 101, 102, 103, 104, 109, 110, 111, 113, 115, 117, 119, 123, 135, 137, 139, 143, 161, 179,
+		389, 427, 465, 512, 513, 514, 515, 526, 530, 531, 532, 540, 548, 554, 556, 563, 587, 601, 636,
+		989, 990, 993, 995, 1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666,
+		6667, 6668, 6669, 6679, 6697, 10080} {
+		badPorts[strconv.Itoa(p)] = true
+	}
+}
+
+// badPort reports whether a request to u is refused by port blocking.
+func badPort(u *url.URL) bool {
+	return (u.Scheme == "http" || u.Scheme == "https" || u.Scheme == "ws" || u.Scheme == "wss") && badPorts[u.Port()]
+}

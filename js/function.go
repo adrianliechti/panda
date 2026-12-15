@@ -1,0 +1,405 @@
+package js
+
+import (
+	"strings"
+
+	"panda/js/parser"
+)
+
+// closure is the internal data of a bytecode function object.
+type closure struct {
+	realm     *realm
+	code      *funcCode
+	cells     []*Cell
+	home      *Object // [[HomeObject]]
+	fieldInit *Object // class constructors: instance field initializer
+}
+
+// nativeFn is the signature of builtin / host functions.
+type nativeFn func(r *Runtime, this Value, args []Value) Value
+
+// nativeCtor implements [[Construct]] for builtin constructors.
+type nativeCtor func(r *Runtime, args []Value, newTarget *Object) Value
+
+// nativeFunc is the internal data of a native function object.
+type nativeFunc struct {
+	fn    nativeFn
+	ctor  nativeCtor
+	name  string
+	data  any
+	realm *realm
+	// host functions (embedding API)
+	host  Func   // [[Call]]
+	hctor Func   // [[Construct]]
+	hcls  *Class // class constructed by hctor
+}
+
+// boundFunc is the internal data of a bound function exotic object (§10.4.1).
+type boundFunc struct {
+	target *Object
+	this   Value
+	args   []Value
+}
+
+func isConstructorCode(fc *funcCode) bool {
+	return fc.kind == parser.FuncNormal && !fc.isArrow && !fc.isAsync && !fc.isGen
+}
+
+// newClosure creates a function object for compiled code (§10.2.3
+// OrdinaryFunctionCreate + MakeConstructor where applicable).
+func (r *Runtime) newClosure(fc *funcCode, cells []*Cell) *Object {
+	proto := r.functionProto
+	switch {
+	case fc.isGen && fc.isAsync:
+		proto = r.asyncGeneratorFunctionProto
+	case fc.isGen:
+		proto = r.generatorFunctionProto
+	case fc.isAsync:
+		proto = r.asyncFunctionProto
+	}
+	o := &Object{shape: r.rootShape, proto: proto, class: classFunction, flags: objExtensible | objCallable,
+		internal: &closure{code: fc, cells: cells, realm: r.realm}}
+	r.addProp(o, atomLength, Number(float64(fc.length)), propConfigurable)
+	r.addProp(o, atomName, strVal(r.codeName(fc)), propConfigurable)
+	if isConstructorCode(fc) {
+		o.flags |= objConstructor
+		p := r.newObjectProto(r.objectProto, classObject)
+		r.addProp(p, atomConstructor, objVal(o), propHidden)
+		r.addProp(o, atomPrototype, objVal(p), propWritable)
+	} else if fc.isGen {
+		gp := r.generatorProto
+		if fc.isAsync {
+			gp = r.asyncGeneratorProto
+		}
+		r.addProp(o, atomPrototype, objVal(r.newObjectProto(gp, classObject)), propWritable)
+	}
+	return o
+}
+
+func (r *Runtime) codeName(fc *funcCode) *String {
+	if fc.nameStr == nil {
+		fc.nameStr = NewString(fc.name)
+	}
+	return fc.nameStr
+}
+
+// newNativeFunc creates a builtin function object.
+func (r *Runtime) newNativeFunc(name string, length int, fn nativeFn) *Object {
+	o := &Object{shape: r.rootShape, proto: r.functionProto, class: classFunction, flags: objExtensible | objCallable,
+		internal: &nativeFunc{fn: fn, name: name, realm: r.realm}}
+	r.addProp(o, atomLength, Number(float64(length)), propConfigurable)
+	r.addProp(o, atomName, StringValue(name), propConfigurable)
+	return o
+}
+
+// newNativeCtor creates a builtin constructor with a prototype object.
+func (r *Runtime) newNativeCtor(name string, length int, fn nativeFn, ctor nativeCtor, proto *Object) *Object {
+	o := r.newNativeFunc(name, length, fn)
+	o.flags |= objConstructor
+	o.internal.(*nativeFunc).ctor = ctor
+	if proto != nil {
+		r.addProp(o, atomPrototype, objVal(proto), 0)
+		r.setOwn(proto, atomConstructor, objVal(o), propHidden)
+	}
+	return o
+}
+
+// defineFunc adds a builtin method to obj.
+func (r *Runtime) defineFunc(obj *Object, name string, length int, fn nativeFn) *Object {
+	f := r.newNativeFunc(name, length, fn)
+	r.setOwn(obj, r.atoms.internGo(name), objVal(f), propHidden)
+	return f
+}
+
+// defineFuncSym adds a builtin method keyed by a symbol.
+func (r *Runtime) defineFuncSym(obj *Object, sym Atom, name string, length int, fn nativeFn) *Object {
+	f := r.newNativeFunc(name, length, fn)
+	r.setOwn(obj, sym, objVal(f), propHidden)
+	return f
+}
+
+// defineGetter adds a builtin accessor property.
+func (r *Runtime) defineGetter(obj *Object, key Atom, name string, get nativeFn, set nativeFn) {
+	var g, s *Object
+	if get != nil {
+		g = r.newNativeFunc("get "+name, 0, get)
+	}
+	if set != nil {
+		s = r.newNativeFunc("set "+name, 1, set)
+	}
+	r.setOwnAccessor(obj, key, g, s, propConfigurable)
+}
+
+// defineValue adds a non-enumerable data property.
+func (r *Runtime) defineValue(obj *Object, name string, v Value) {
+	r.setOwn(obj, r.atoms.internGo(name), v, propHidden)
+}
+
+// setFunctionName implements §10.2.9 SetFunctionName.
+func (r *Runtime) setFunctionName(fn *Object, key Atom, prefix string) {
+	var name *String
+	if s := r.atoms.symbol(key); s != nil {
+		if s.desc == nil {
+			name = emptyString
+		} else {
+			name = concatStrings(concatStrings(asciiString("["), s.desc), asciiString("]"))
+		}
+	} else {
+		name = r.atoms.toString(key)
+	}
+	if prefix != "" {
+		name = concatStrings(asciiString(prefix+" "), name)
+	}
+	r.setOwn(fn, atomName, strVal(name), propConfigurable)
+}
+
+// setFunctionNameIfAnon names an anonymous function/class value (computed
+// keys in literals and fields).
+func (r *Runtime) setFunctionNameIfAnon(fn *Object, key Atom) {
+	if fn.flags&objCallable == 0 {
+		return
+	}
+	i := fn.shape.find(atomName)
+	if i >= 0 {
+		v := fn.slots[i]
+		if v.k != KindString || v.str().Len() != 0 {
+			return
+		}
+		if fn.shape.entries[i].flags&propAccessor != 0 {
+			return
+		}
+	}
+	r.setFunctionName(fn, key, "")
+}
+
+// ---------------------------------------------------------------------------
+// Function.prototype
+
+func (r *Runtime) initFunction() {
+	fp := r.functionProto
+	r.addProp(fp, atomLength, Number(0), propConfigurable)
+	r.addProp(fp, atomName, StringValue(""), propConfigurable)
+	r.defineFunc(fp, "call", 1, func(r *Runtime, this Value, args []Value) Value {
+		if !this.isCallable() {
+			panic(r.newTypeError("not a function"))
+		}
+		var rest []Value
+		if len(args) > 1 {
+			rest = args[1:]
+		}
+		return r.callObj(this.obj(), arg(args, 0), rest)
+	})
+	r.defineFunc(fp, "apply", 2, func(r *Runtime, this Value, args []Value) Value {
+		if !this.isCallable() {
+			panic(r.newTypeError("not a function"))
+		}
+		a := arg(args, 1)
+		if a.IsNullish() {
+			return r.callObj(this.obj(), arg(args, 0), nil)
+		}
+		return r.callObj(this.obj(), arg(args, 0), r.createListFromArrayLike(a))
+	})
+	r.defineFunc(fp, "bind", 1, func(r *Runtime, this Value, args []Value) Value {
+		if !this.isCallable() {
+			panic(r.newTypeError("bind: not a function"))
+		}
+		target := this.obj()
+		var bargs []Value
+		if len(args) > 1 {
+			bargs = append([]Value(nil), args[1:]...)
+		}
+		return objVal(r.boundFunctionCreate(target, arg(args, 0), bargs))
+	})
+	r.defineFunc(fp, "toString", 0, func(r *Runtime, this Value, args []Value) Value {
+		if !this.isCallable() {
+			panic(r.newTypeError("Function.prototype.toString: not a function"))
+		}
+		return StringValue(r.functionToString(this.obj()))
+	})
+	f := r.newNativeFunc("[Symbol.hasInstance]", 1, func(r *Runtime, this Value, args []Value) Value {
+		return Bool(r.ordinaryHasInstance(this, arg(args, 0)))
+	})
+	r.setOwn(fp, symHasInstance, objVal(f), 0)
+	// %ThrowTypeError%
+	tte := r.newNativeFunc("", 0, func(r *Runtime, this Value, args []Value) Value {
+		panic(r.newTypeError("'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them"))
+	})
+	r.preventExtensions(tte)
+	tte.shape = r.rootShape
+	tte.slots = nil
+	r.addProp(tte, atomLength, Number(0), 0)
+	r.addProp(tte, atomName, StringValue(""), 0)
+	r.throwTypeErrorFn = tte
+	r.setOwnAccessor(fp, atomCaller, tte, tte, propConfigurable)
+	r.setOwnAccessor(fp, atomArguments, tte, tte, propConfigurable)
+	// QuickJS extensions: source positions
+	r.defineGetter(fp, r.atoms.internGo("lineNumber"), "lineNumber", func(r *Runtime, this Value, args []Value) Value {
+		if this.k == KindObject {
+			if c, ok := this.obj().internal.(*closure); ok {
+				l, _ := c.code.source.position(c.code.funcPos)
+				return Int(int64(l))
+			}
+		}
+		return Undefined
+	}, nil)
+	r.defineGetter(fp, r.atoms.internGo("columnNumber"), "columnNumber", func(r *Runtime, this Value, args []Value) Value {
+		if this.k == KindObject {
+			if c, ok := this.obj().internal.(*closure); ok {
+				_, col := c.code.source.position(c.code.funcPos)
+				return Int(int64(col))
+			}
+		}
+		return Undefined
+	}, nil)
+	r.defineGetter(fp, r.atoms.internGo("fileName"), "fileName", func(r *Runtime, this Value, args []Value) Value {
+		if this.k == KindObject {
+			if c, ok := this.obj().internal.(*closure); ok {
+				return StringValue(c.code.source.file)
+			}
+		}
+		return Undefined
+	}, nil)
+
+	r.functionCtor = r.newNativeCtor("Function", 1, func(r *Runtime, this Value, args []Value) Value {
+		return r.createDynamicFunction(args, "normal", nil)
+	}, func(r *Runtime, args []Value, nt *Object) Value {
+		return r.createDynamicFunction(args, "normal", nt)
+	}, fp)
+	r.setOwn(r.global, atomFunction, objVal(r.functionCtor), propHidden)
+}
+
+// boundFunctionCreate implements §10.4.1.3 BoundFunctionCreate plus the
+// name/length setup of Function.prototype.bind.
+func (r *Runtime) boundFunctionCreate(target *Object, this Value, args []Value) *Object {
+	o := &Object{shape: r.rootShape, proto: r.getPrototypeOf(target), class: classBoundFunction,
+		flags: objExtensible | objCallable | (target.flags & objConstructor),
+		internal: &boundFunc{target: target, this: this, args: args}}
+	l := 0.0
+	if r.hasOwnProperty(target, atomLength) {
+		tl := r.get(target, atomLength, objVal(target))
+		if tl.k == KindNumber {
+			if tl.n == posInf {
+				l = posInf
+			} else if tl.n != negInf {
+				l = r.toIntegerOrInfinity(tl) - float64(len(args))
+				if l < 0 {
+					l = 0
+				}
+			}
+		}
+	}
+	r.addProp(o, atomLength, Number(l), propConfigurable)
+	name := r.get(target, atomName, objVal(target))
+	ns := emptyString
+	if name.k == KindString {
+		ns = name.str()
+	}
+	r.addProp(o, atomName, strVal(concatStrings(asciiString("bound "), ns)), propConfigurable)
+	return o
+}
+
+func (r *Runtime) functionToString(f *Object) string {
+	switch fi := f.internal.(type) {
+	case *closure:
+		if s := fi.code.sourceText(); s != "" {
+			return s
+		}
+		return "function " + fi.code.name + "() {\n    [native code]\n}"
+	case *nativeFunc:
+		return "function " + fi.name + "() {\n    [native code]\n}"
+	}
+	return "function () {\n    [native code]\n}"
+}
+
+// createListFromArrayLike implements §7.3.19.
+func (r *Runtime) createListFromArrayLike(v Value) []Value {
+	if v.k != KindObject {
+		panic(r.newTypeError("CreateListFromArrayLike called on non-object"))
+	}
+	o := v.obj()
+	if o.exotic == nil && o.flags&objFastArray != 0 && (o.class == classArray || o.class == classArguments) {
+		if o.class == classArray || int(r.toLength(r.get(o, atomLength, v))) == len(o.arr) {
+			out := make([]Value, len(o.arr))
+			for i, x := range o.arr {
+				if x.k == kindEmpty {
+					x = r.get(o, indexAtom(uint32(i)), v)
+				}
+				out[i] = x
+			}
+			return out
+		}
+	}
+	n := r.toLength(r.get(o, atomLength, v))
+	if n > 1<<24 {
+		panic(r.newRangeError("too many arguments"))
+	}
+	out := make([]Value, n)
+	for i := int64(0); i < n; i++ {
+		out[i] = r.get(o, r.indexKey(uint32(i)), v)
+	}
+	return out
+}
+
+// createDynamicFunction implements §20.2.1.1.1 CreateDynamicFunction.
+func (r *Runtime) createDynamicFunction(args []Value, kind string, newTarget *Object) Value {
+	var params []string
+	body := ""
+	if len(args) > 0 {
+		for _, a := range args[:len(args)-1] {
+			params = append(params, r.toString(a).WTF8())
+		}
+		body = r.toString(args[len(args)-1]).WTF8()
+	}
+	p := strings.Join(params, ",")
+	_, src, err := parser.ParseFunctionParts(p, body, kind, "<input>")
+	if err != nil {
+		panic(r.syntaxErrorFrom(err))
+	}
+	prog, err := parser.Parse(src, parser.Options{File: "<input>"})
+	if err != nil {
+		panic(r.syntaxErrorFrom(err))
+	}
+	fc, err := r.compile(prog, &sourceInfo{file: "<input>", src: src}, progEval, nil)
+	if err != nil {
+		panic(r.syntaxErrorFrom(err))
+	}
+	// the program's completion value is the function
+	fn := r.runProgramCode(fc, objVal(r.global))
+	if newTarget != nil && fn.k == KindObject {
+		var def *Object
+		switch kind {
+		case "generator":
+			def = r.generatorFunctionProto
+		case "async":
+			def = r.asyncFunctionProto
+		case "asyncGenerator":
+			def = r.asyncGeneratorFunctionProto
+		default:
+			def = r.functionProto
+		}
+		fn.obj().proto = r.getPrototypeFromConstructor(newTarget, def)
+	}
+	return fn
+}
+
+// syntaxErrorFrom converts a parser error to a SyntaxError exception.
+func (r *Runtime) syntaxErrorFrom(err error) *Exception {
+	if se, ok := err.(*parser.SyntaxError); ok {
+		o := r.newError(errSyntax, se.Msg)
+		if se.File != "" {
+			r.setOwn(o, atomFileName, StringValue(se.File), propHidden)
+			r.setOwn(o, atomLineNumber, Int(int64(se.Line)), propHidden)
+			r.setOwn(o, atomColumnNumber, Int(int64(se.Column)), propHidden)
+			st := "    at " + se.File + ":" + itoa(se.Line) + ":" + itoa(se.Column) + "\n"
+			if i := o.shape.find(atomStack); i >= 0 && o.slots[i].k == KindString {
+				st += o.slots[i].str().String()
+			}
+			r.setOwn(o, atomStack, StringValue(st), propHidden)
+		}
+		return r.exception(objVal(o))
+	}
+	if e, ok := err.(*Exception); ok {
+		return e
+	}
+	return r.newSyntaxError("%s", err.Error())
+}

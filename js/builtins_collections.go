@@ -1,0 +1,1016 @@
+package js
+
+import (
+	"math"
+	"runtime"
+	"sync"
+	"unsafe"
+	"weak"
+)
+
+// Map, Set (§24.1, §24.2), WeakMap, WeakSet (§24.3, §24.4), WeakRef and
+// FinalizationRegistry (§26.1, §26.2).
+
+type mapKey struct {
+	k Kind
+	n float64
+	p unsafe.Pointer
+	s string
+}
+
+type mapEntry struct {
+	key, value Value
+	prev, next *mapEntry
+	deleted    bool
+}
+
+// orderedMap is an insertion-ordered hash map keyed by SameValueZero.
+// Deleted entries keep their prev pointer so live iterators can resume.
+type orderedMap struct {
+	index      map[mapKey]*mapEntry
+	head, tail *mapEntry
+	size       int
+}
+
+func newOrderedMap() *orderedMap { return &orderedMap{index: map[mapKey]*mapEntry{}} }
+
+func keyOfValue(v Value) mapKey {
+	switch v.k {
+	case KindNumber:
+		if v.n != v.n {
+			return mapKey{k: KindNumber, s: "NaN"}
+		}
+		if v.n == 0 {
+			return mapKey{k: KindNumber}
+		}
+		return mapKey{k: KindNumber, n: v.n}
+	case KindString:
+		return mapKey{k: KindString, s: v.str().WTF8()}
+	case KindBigInt:
+		return mapKey{k: KindBigInt, s: v.big().String()}
+	case KindBool:
+		return mapKey{k: KindBool, n: v.n}
+	}
+	return mapKey{k: v.k, p: v.p}
+}
+
+func (m *orderedMap) get(k Value) (*mapEntry, bool) {
+	e, ok := m.index[keyOfValue(k)]
+	return e, ok
+}
+
+func (m *orderedMap) set(k, v Value) {
+	mk := keyOfValue(k)
+	if e, ok := m.index[mk]; ok {
+		e.value = v
+		return
+	}
+	if k.k == KindNumber && k.n == 0 {
+		k = Number(0) // normalize -0
+	}
+	e := &mapEntry{key: k, value: v, prev: m.tail}
+	if m.tail != nil {
+		m.tail.next = e
+	} else {
+		m.head = e
+	}
+	m.tail = e
+	m.index[mk] = e
+	m.size++
+}
+
+func (m *orderedMap) remove(k Value) bool {
+	mk := keyOfValue(k)
+	e, ok := m.index[mk]
+	if !ok {
+		return false
+	}
+	delete(m.index, mk)
+	m.unlink(e)
+	return true
+}
+
+func (m *orderedMap) unlink(e *mapEntry) {
+	e.deleted = true
+	if e.prev != nil {
+		e.prev.next = e.next
+	} else {
+		m.head = e.next
+	}
+	if e.next != nil {
+		e.next.prev = e.prev
+	} else {
+		m.tail = e.prev
+	}
+	e.value = Undefined
+	m.size--
+}
+
+func (m *orderedMap) clear() {
+	for e := m.head; e != nil; e = e.next {
+		e.deleted = true
+		e.prev = nil
+		e.value = Undefined
+	}
+	m.head, m.tail = nil, nil
+	m.index = map[mapKey]*mapEntry{}
+	m.size = 0
+}
+
+// mapCursor iterates an orderedMap tolerating concurrent modification.
+type mapCursor struct {
+	m       *orderedMap
+	cur     *mapEntry
+	started bool
+	done    bool
+}
+
+func (c *mapCursor) next() *mapEntry {
+	if c.done {
+		return nil
+	}
+	var e *mapEntry
+	if !c.started {
+		c.started = true
+		e = c.m.head
+	} else {
+		p := c.cur
+		for p != nil && p.deleted {
+			p = p.prev
+		}
+		if p == nil {
+			e = c.m.head
+		} else {
+			e = p.next
+		}
+	}
+	if e == nil {
+		c.done = true
+		c.cur = nil
+		return nil
+	}
+	c.cur = e
+	return e
+}
+
+type mapIterState struct {
+	c    mapCursor
+	kind int
+}
+
+func (r *Runtime) thisMap(v Value, class classID, method string) *orderedMap {
+	if v.k == KindObject && v.obj().class == class {
+		if m, ok := v.obj().internal.(*orderedMap); ok {
+			return m
+		}
+	}
+	name := "Map"
+	if class == classSet {
+		name = "Set"
+	}
+	panic(r.newTypeError("%s.prototype.%s called on incompatible receiver", name, method))
+}
+
+func (r *Runtime) initMapSet() {
+	// Map
+	mp := r.newObjectProto(r.objectProto, classObject)
+	r.mapProto = mp
+	mctor := r.newNativeCtor("Map", 0, nil, func(r *Runtime, args []Value, nt *Object) Value {
+		o := r.ordinaryCreateFromConstructor(nt, r.mapProto, classMap)
+		m := newOrderedMap()
+		o.internal = m
+		it := arg(args, 0)
+		if it.IsNullish() {
+			return objVal(o)
+		}
+		adder := r.get(o, atomSet, objVal(o))
+		if !adder.isCallable() {
+			panic(r.newTypeError("Map.prototype.set is not a function"))
+		}
+		r.addEntriesFromIterable(o, it, adder)
+		return objVal(o)
+	}, mp)
+	r.setOwn(r.global, r.atoms.internGo("Map"), objVal(mctor), propHidden)
+	r.defineSpecies(mctor)
+	r.defineFunc(mctor, "groupBy", 2, func(r *Runtime, this Value, args []Value) Value {
+		keys, groups := r.groupBy(arg(args, 0), arg(args, 1), false)
+		o := r.newObjectProto(r.mapProto, classMap)
+		m := newOrderedMap()
+		o.internal = m
+		for i, k := range keys {
+			m.set(k, objVal(r.newArrayFrom(groups[i])))
+		}
+		return objVal(o)
+	})
+	r.defineFunc(mp, "get", 1, func(r *Runtime, this Value, args []Value) Value {
+		m := r.thisMap(this, classMap, "get")
+		if e, ok := m.get(arg(args, 0)); ok {
+			return e.value
+		}
+		return Undefined
+	})
+	r.defineFunc(mp, "set", 2, func(r *Runtime, this Value, args []Value) Value {
+		m := r.thisMap(this, classMap, "set")
+		m.set(arg(args, 0), arg(args, 1))
+		return this
+	})
+	r.defineFunc(mp, "has", 1, func(r *Runtime, this Value, args []Value) Value {
+		m := r.thisMap(this, classMap, "has")
+		_, ok := m.get(arg(args, 0))
+		return Bool(ok)
+	})
+	r.defineFunc(mp, "delete", 1, func(r *Runtime, this Value, args []Value) Value {
+		m := r.thisMap(this, classMap, "delete")
+		return Bool(m.remove(arg(args, 0)))
+	})
+	r.defineFunc(mp, "clear", 0, func(r *Runtime, this Value, args []Value) Value {
+		r.thisMap(this, classMap, "clear").clear()
+		return Undefined
+	})
+	r.defineFunc(mp, "getOrInsert", 2, func(r *Runtime, this Value, args []Value) Value {
+		m := r.thisMap(this, classMap, "getOrInsert")
+		if e, ok := m.get(arg(args, 0)); ok {
+			return e.value
+		}
+		m.set(arg(args, 0), arg(args, 1))
+		return arg(args, 1)
+	})
+	r.defineFunc(mp, "getOrInsertComputed", 2, func(r *Runtime, this Value, args []Value) Value {
+		m := r.thisMap(this, classMap, "getOrInsertComputed")
+		f := arg(args, 1)
+		if !f.isCallable() {
+			panic(r.newTypeError("callback is not a function"))
+		}
+		k := arg(args, 0)
+		if e, ok := m.get(k); ok {
+			return e.value
+		}
+		v := r.call(f, Undefined, k)
+		m.set(k, v)
+		return v
+	})
+	r.defineFunc(mp, "forEach", 1, func(r *Runtime, this Value, args []Value) Value {
+		m := r.thisMap(this, classMap, "forEach")
+		f := r.callbackArg(args, "Map.prototype.forEach")
+		c := mapCursor{m: m}
+		for e := c.next(); e != nil; e = c.next() {
+			r.call(f, arg(args, 1), e.value, e.key, this)
+		}
+		return Undefined
+	})
+	r.defineGetter(mp, r.atoms.internGo("size"), "size", func(r *Runtime, this Value, args []Value) Value {
+		return Int(int64(r.thisMap(this, classMap, "size").size))
+	}, nil)
+	mip := r.newObjectProto(r.iteratorProto, classObject)
+	r.mapIteratorProto = mip
+	r.setOwn(mip, symToStringTag, StringValue("Map Iterator"), propConfigurable)
+	r.defineFunc(mip, "next", 0, func(r *Runtime, this Value, args []Value) Value {
+		var st *mapIterState
+		if this.k == KindObject && this.obj().proto != nil {
+			st, _ = this.obj().internal.(*mapIterState)
+		}
+		if st == nil || this.obj().class != classIterator {
+			panic(r.newTypeError("not a Map Iterator"))
+		}
+		return r.mapIterNext(st)
+	})
+	newMapIter := func(this Value, kind int, class classID, proto *Object, method string) Value {
+		m := r.thisMap(this, class, method)
+		o := r.newObjectProto(proto, classIterator)
+		o.internal = &mapIterState{c: mapCursor{m: m}, kind: kind}
+		return objVal(o)
+	}
+	r.defineFunc(mp, "keys", 0, func(r *Runtime, this Value, args []Value) Value {
+		return newMapIter(this, iterKindKeys, classMap, mip, "keys")
+	})
+	r.defineFunc(mp, "values", 0, func(r *Runtime, this Value, args []Value) Value {
+		return newMapIter(this, iterKindValues, classMap, mip, "values")
+	})
+	entries := r.defineFunc(mp, "entries", 0, func(r *Runtime, this Value, args []Value) Value {
+		return newMapIter(this, iterKindEntries, classMap, mip, "entries")
+	})
+	r.setOwn(mp, symIterator, objVal(entries), propHidden)
+	r.setOwn(mp, symToStringTag, StringValue("Map"), propConfigurable)
+
+	// Set
+	sp := r.newObjectProto(r.objectProto, classObject)
+	r.setProto = sp
+	sctor := r.newNativeCtor("Set", 0, nil, func(r *Runtime, args []Value, nt *Object) Value {
+		o := r.ordinaryCreateFromConstructor(nt, r.setProto, classSet)
+		m := newOrderedMap()
+		o.internal = m
+		it := arg(args, 0)
+		if it.IsNullish() {
+			return objVal(o)
+		}
+		adder := r.get(o, atomAdd, objVal(o))
+		if !adder.isCallable() {
+			panic(r.newTypeError("Set.prototype.add is not a function"))
+		}
+		if it.k == KindObject && r.isPlainArrayIteration(it.obj()) && adder.k == KindObject && adder.obj() == r.setAdd {
+			for _, v := range it.obj().arr {
+				if v.k == kindEmpty {
+					v = Undefined
+				}
+				m.set(v, v)
+			}
+			return objVal(o)
+		}
+		iter := r.getIterator(it, false)
+		r.forEachIter(iter, func(v Value) {
+			if exc := r.tryCall(func() { r.call(adder, objVal(o), v) }); exc != nil {
+				r.iteratorCloseQuiet(iter)
+				panic(exc)
+			}
+		})
+		return objVal(o)
+	}, sp)
+	r.setOwn(r.global, r.atoms.internGo("Set"), objVal(sctor), propHidden)
+	r.defineSpecies(sctor)
+	r.setAdd = r.defineFunc(sp, "add", 1, func(r *Runtime, this Value, args []Value) Value {
+		m := r.thisMap(this, classSet, "add")
+		v := arg(args, 0)
+		m.set(v, v)
+		return this
+	})
+	r.defineFunc(sp, "has", 1, func(r *Runtime, this Value, args []Value) Value {
+		m := r.thisMap(this, classSet, "has")
+		_, ok := m.get(arg(args, 0))
+		return Bool(ok)
+	})
+	r.defineFunc(sp, "delete", 1, func(r *Runtime, this Value, args []Value) Value {
+		m := r.thisMap(this, classSet, "delete")
+		return Bool(m.remove(arg(args, 0)))
+	})
+	r.defineFunc(sp, "clear", 0, func(r *Runtime, this Value, args []Value) Value {
+		r.thisMap(this, classSet, "clear").clear()
+		return Undefined
+	})
+	r.defineFunc(sp, "forEach", 1, func(r *Runtime, this Value, args []Value) Value {
+		m := r.thisMap(this, classSet, "forEach")
+		f := r.callbackArg(args, "Set.prototype.forEach")
+		c := mapCursor{m: m}
+		for e := c.next(); e != nil; e = c.next() {
+			r.call(f, arg(args, 1), e.key, e.key, this)
+		}
+		return Undefined
+	})
+	r.defineGetter(sp, r.atoms.internGo("size"), "size", func(r *Runtime, this Value, args []Value) Value {
+		return Int(int64(r.thisMap(this, classSet, "size").size))
+	}, nil)
+	sip := r.newObjectProto(r.iteratorProto, classObject)
+	r.setIteratorProto = sip
+	r.setOwn(sip, symToStringTag, StringValue("Set Iterator"), propConfigurable)
+	r.defineFunc(sip, "next", 0, func(r *Runtime, this Value, args []Value) Value {
+		var st *mapIterState
+		if this.k == KindObject {
+			st, _ = this.obj().internal.(*mapIterState)
+		}
+		if st == nil || this.obj().proto == nil {
+			panic(r.newTypeError("not a Set Iterator"))
+		}
+		return r.mapIterNext(st)
+	})
+	values := r.defineFunc(sp, "values", 0, func(r *Runtime, this Value, args []Value) Value {
+		return newMapIter(this, iterKindKeys, classSet, sip, "values")
+	})
+	r.setOwn(sp, r.atoms.internGo("keys"), objVal(values), propHidden)
+	r.setOwn(sp, symIterator, objVal(values), propHidden)
+	r.defineFunc(sp, "entries", 0, func(r *Runtime, this Value, args []Value) Value {
+		return newMapIter(this, iterKindEntries, classSet, sip, "entries")
+	})
+	r.setOwn(sp, symToStringTag, StringValue("Set"), propConfigurable)
+	r.initSetMethods(sp)
+}
+
+func (r *Runtime) mapIterNext(st *mapIterState) Value {
+	e := st.c.next()
+	if e == nil {
+		return objVal(r.createIterResult(Undefined, true))
+	}
+	switch st.kind {
+	case iterKindKeys:
+		return objVal(r.createIterResult(e.key, false))
+	case iterKindValues:
+		return objVal(r.createIterResult(e.value, false))
+	}
+	v := e.value
+	if st.c.m != nil && v.k == KindUndefined && e.key.k != KindUndefined {
+		// Set entries: [v, v]
+	}
+	return objVal(r.createIterResult(objVal(r.newArrayFrom([]Value{e.key, v})), false))
+}
+
+// addEntriesFromIterable implements §24.1.1.2 AddEntriesFromIterable.
+func (r *Runtime) addEntriesFromIterable(target *Object, iterable, adder Value) {
+	iter := r.getIterator(iterable, false)
+	r.forEachIter(iter, func(item Value) {
+		exc := r.tryCall(func() {
+			if item.k != KindObject {
+				panic(r.newTypeError("iterator value %s is not an entry object", r.safeToString(item)))
+			}
+			k := r.getIdx(item.obj(), 0)
+			v := r.getIdx(item.obj(), 1)
+			r.call(adder, objVal(target), k, v)
+		})
+		if exc != nil {
+			r.iteratorCloseQuiet(iter)
+			panic(exc)
+		}
+	})
+}
+
+// ---------------------------------------------------------------------------
+// Set methods (§24.2.4 ES2025)
+
+type setRecord struct {
+	obj  *Object
+	size float64
+	has  Value
+	keys Value
+}
+
+// getSetRecord implements §24.2.1.2 GetSetRecord.
+func (r *Runtime) getSetRecord(v Value) *setRecord {
+	if v.k != KindObject {
+		panic(r.newTypeError("set-like argument must be an object"))
+	}
+	o := v.obj()
+	rawSize := r.get(o, r.atoms.internGo("size"), v)
+	num := r.toNumber(rawSize)
+	if math.IsNaN(num) {
+		panic(r.newTypeError("invalid .size property: NaN"))
+	}
+	intSize := r.toIntegerOrInfinity(Number(num))
+	if intSize < 0 {
+		panic(r.newRangeError("invalid .size property: must be non-negative"))
+	}
+	has := r.get(o, r.atoms.internGo("has"), v)
+	if !has.isCallable() {
+		panic(r.newTypeError("set-like .has is not a function"))
+	}
+	keys := r.get(o, r.atoms.internGo("keys"), v)
+	if !keys.isCallable() {
+		panic(r.newTypeError("set-like .keys is not a function"))
+	}
+	return &setRecord{obj: o, size: intSize, has: has, keys: keys}
+}
+
+func (r *Runtime) setRecordKeys(rec *setRecord) *iterRecord {
+	it := r.call(rec.keys, objVal(rec.obj))
+	if it.k != KindObject {
+		panic(r.newTypeError("keys() result is not an object"))
+	}
+	return &iterRecord{iter: it.obj(), next: r.get(it.obj(), atomNext, it)}
+}
+
+func (r *Runtime) initSetMethods(sp *Object) {
+	newSet := func(m *orderedMap) Value {
+		o := r.newObjectProto(r.setProto, classSet)
+		o.internal = m
+		return objVal(o)
+	}
+	copyMap := func(m *orderedMap) *orderedMap {
+		n := newOrderedMap()
+		for e := m.head; e != nil; e = e.next {
+			n.set(e.key, e.key)
+		}
+		return n
+	}
+	canon := func(v Value) Value {
+		if v.k == KindNumber && v.n == 0 {
+			return Number(0)
+		}
+		return v
+	}
+	r.defineFunc(sp, "union", 1, func(r *Runtime, this Value, args []Value) Value {
+		m := r.thisMap(this, classSet, "union")
+		rec := r.getSetRecord(arg(args, 0))
+		it := r.setRecordKeys(rec)
+		res := copyMap(m)
+		for {
+			v, ok := r.iterStep(it)
+			if !ok {
+				break
+			}
+			v = canon(v)
+			res.set(v, v)
+		}
+		return newSet(res)
+	})
+	r.defineFunc(sp, "intersection", 1, func(r *Runtime, this Value, args []Value) Value {
+		m := r.thisMap(this, classSet, "intersection")
+		rec := r.getSetRecord(arg(args, 0))
+		res := newOrderedMap()
+		if float64(m.size) <= rec.size {
+			c := mapCursor{m: m}
+			for e := c.next(); e != nil; e = c.next() {
+				k := e.key
+				if toBoolean(r.call(rec.has, objVal(rec.obj), k)) {
+					res.set(k, k)
+				}
+			}
+		} else {
+			it := r.setRecordKeys(rec)
+			for {
+				v, ok := r.iterStep(it)
+				if !ok {
+					break
+				}
+				v = canon(v)
+				if _, ok := m.get(v); ok {
+					res.set(v, v)
+				}
+			}
+		}
+		return newSet(res)
+	})
+	r.defineFunc(sp, "difference", 1, func(r *Runtime, this Value, args []Value) Value {
+		m := r.thisMap(this, classSet, "difference")
+		rec := r.getSetRecord(arg(args, 0))
+		res := copyMap(m)
+		if float64(m.size) <= rec.size {
+			c := mapCursor{m: m}
+			for e := c.next(); e != nil; e = c.next() {
+				k := e.key
+				if toBoolean(r.call(rec.has, objVal(rec.obj), k)) {
+					res.remove(k)
+				}
+			}
+		} else {
+			it := r.setRecordKeys(rec)
+			for {
+				v, ok := r.iterStep(it)
+				if !ok {
+					break
+				}
+				res.remove(canon(v))
+			}
+		}
+		return newSet(res)
+	})
+	r.defineFunc(sp, "symmetricDifference", 1, func(r *Runtime, this Value, args []Value) Value {
+		m := r.thisMap(this, classSet, "symmetricDifference")
+		rec := r.getSetRecord(arg(args, 0))
+		it := r.setRecordKeys(rec)
+		res := copyMap(m)
+		for {
+			v, ok := r.iterStep(it)
+			if !ok {
+				break
+			}
+			v = canon(v)
+			if _, in := m.get(v); in {
+				res.remove(v)
+			} else {
+				res.set(v, v)
+			}
+		}
+		return newSet(res)
+	})
+	r.defineFunc(sp, "isSubsetOf", 1, func(r *Runtime, this Value, args []Value) Value {
+		m := r.thisMap(this, classSet, "isSubsetOf")
+		rec := r.getSetRecord(arg(args, 0))
+		if float64(m.size) > rec.size {
+			return False
+		}
+		c := mapCursor{m: m}
+		for e := c.next(); e != nil; e = c.next() {
+			if !toBoolean(r.call(rec.has, objVal(rec.obj), e.key)) {
+				return False
+			}
+		}
+		return True
+	})
+	r.defineFunc(sp, "isSupersetOf", 1, func(r *Runtime, this Value, args []Value) Value {
+		m := r.thisMap(this, classSet, "isSupersetOf")
+		rec := r.getSetRecord(arg(args, 0))
+		if float64(m.size) < rec.size {
+			return False
+		}
+		it := r.setRecordKeys(rec)
+		for {
+			v, ok := r.iterStep(it)
+			if !ok {
+				return True
+			}
+			if _, in := m.get(v); !in {
+				r.iteratorClose(it)
+				return False
+			}
+		}
+	})
+	r.defineFunc(sp, "isDisjointFrom", 1, func(r *Runtime, this Value, args []Value) Value {
+		m := r.thisMap(this, classSet, "isDisjointFrom")
+		rec := r.getSetRecord(arg(args, 0))
+		if float64(m.size) <= rec.size {
+			c := mapCursor{m: m}
+			for e := c.next(); e != nil; e = c.next() {
+				if toBoolean(r.call(rec.has, objVal(rec.obj), e.key)) {
+					return False
+				}
+			}
+			return True
+		}
+		it := r.setRecordKeys(rec)
+		for {
+			v, ok := r.iterStep(it)
+			if !ok {
+				return True
+			}
+			if _, in := m.get(v); in {
+				r.iteratorClose(it)
+				return False
+			}
+		}
+	})
+}
+
+// ---------------------------------------------------------------------------
+// WeakMap / WeakSet
+//
+// Entries for object keys are stored on the key object itself (an
+// "inverted" ephemeron table), so a value is reachable only while its key
+// is. Non-registered symbol keys are held strongly by the collection.
+
+type weakColl struct {
+	syms map[*Symbol]Value
+}
+
+type weakSlots map[*weakColl]Value
+
+func canBeHeldWeakly(r *Runtime, v Value) bool {
+	switch v.k {
+	case KindObject:
+		return true
+	case KindSymbol:
+		return !r.isRegisteredSymbol(v.sym())
+	}
+	return false
+}
+
+func (r *Runtime) isRegisteredSymbol(s *Symbol) bool {
+	if r.symbolRegistry == nil {
+		return false
+	}
+	for _, x := range r.symbolRegistry {
+		if x == s {
+			return true
+		}
+	}
+	return false
+}
+
+func (w *weakColl) get(k Value) (Value, bool) {
+	if k.k == KindObject {
+		if k.obj().weak == nil {
+			return Undefined, false
+		}
+		v, ok := k.obj().weak[w]
+		return v, ok
+	}
+	if k.k == KindSymbol && w.syms != nil {
+		v, ok := w.syms[k.sym()]
+		return v, ok
+	}
+	return Undefined, false
+}
+
+func (w *weakColl) set(k, v Value) {
+	if k.k == KindObject {
+		o := k.obj()
+		if o.weak == nil {
+			o.weak = weakSlots{}
+		}
+		o.weak[w] = v
+		return
+	}
+	if w.syms == nil {
+		w.syms = map[*Symbol]Value{}
+	}
+	w.syms[k.sym()] = v
+}
+
+func (w *weakColl) remove(k Value) bool {
+	if k.k == KindObject {
+		o := k.obj()
+		if o.weak == nil {
+			return false
+		}
+		if _, ok := o.weak[w]; !ok {
+			return false
+		}
+		delete(o.weak, w)
+		return true
+	}
+	if k.k == KindSymbol && w.syms != nil {
+		if _, ok := w.syms[k.sym()]; ok {
+			delete(w.syms, k.sym())
+			return true
+		}
+	}
+	return false
+}
+
+func (r *Runtime) thisWeak(v Value, class classID, method string) *weakColl {
+	if v.k == KindObject && v.obj().class == class {
+		if w, ok := v.obj().internal.(*weakColl); ok {
+			return w
+		}
+	}
+	name := "WeakMap"
+	if class == classWeakSet {
+		name = "WeakSet"
+	}
+	panic(r.newTypeError("%s.prototype.%s called on incompatible receiver", name, method))
+}
+
+func (r *Runtime) initWeak() {
+	wmp := r.newObjectProto(r.objectProto, classObject)
+	r.weakMapProto = wmp
+	wmc := r.newNativeCtor("WeakMap", 0, nil, func(r *Runtime, args []Value, nt *Object) Value {
+		o := r.ordinaryCreateFromConstructor(nt, r.weakMapProto, classWeakMap)
+		o.internal = &weakColl{}
+		it := arg(args, 0)
+		if !it.IsNullish() {
+			adder := r.get(o, atomSet, objVal(o))
+			if !adder.isCallable() {
+				panic(r.newTypeError("WeakMap.prototype.set is not a function"))
+			}
+			r.addEntriesFromIterable(o, it, adder)
+		}
+		return objVal(o)
+	}, wmp)
+	r.setOwn(r.global, r.atoms.internGo("WeakMap"), objVal(wmc), propHidden)
+	r.setOwn(wmp, symToStringTag, StringValue("WeakMap"), propConfigurable)
+	r.defineFunc(wmp, "get", 1, func(r *Runtime, this Value, args []Value) Value {
+		v, _ := r.thisWeak(this, classWeakMap, "get").get(arg(args, 0))
+		return v
+	})
+	r.defineFunc(wmp, "has", 1, func(r *Runtime, this Value, args []Value) Value {
+		_, ok := r.thisWeak(this, classWeakMap, "has").get(arg(args, 0))
+		return Bool(ok)
+	})
+	r.defineFunc(wmp, "delete", 1, func(r *Runtime, this Value, args []Value) Value {
+		return Bool(r.thisWeak(this, classWeakMap, "delete").remove(arg(args, 0)))
+	})
+	r.defineFunc(wmp, "set", 2, func(r *Runtime, this Value, args []Value) Value {
+		w := r.thisWeak(this, classWeakMap, "set")
+		k := arg(args, 0)
+		if !canBeHeldWeakly(r, k) {
+			panic(r.newTypeError("invalid value used as WeakMap key"))
+		}
+		w.set(k, arg(args, 1))
+		return this
+	})
+	r.defineFunc(wmp, "getOrInsert", 2, func(r *Runtime, this Value, args []Value) Value {
+		w := r.thisWeak(this, classWeakMap, "getOrInsert")
+		k := arg(args, 0)
+		if !canBeHeldWeakly(r, k) {
+			panic(r.newTypeError("invalid value used as WeakMap key"))
+		}
+		if v, ok := w.get(k); ok {
+			return v
+		}
+		w.set(k, arg(args, 1))
+		return arg(args, 1)
+	})
+	r.defineFunc(wmp, "getOrInsertComputed", 2, func(r *Runtime, this Value, args []Value) Value {
+		w := r.thisWeak(this, classWeakMap, "getOrInsertComputed")
+		k := arg(args, 0)
+		if !canBeHeldWeakly(r, k) {
+			panic(r.newTypeError("invalid value used as WeakMap key"))
+		}
+		f := arg(args, 1)
+		if !f.isCallable() {
+			panic(r.newTypeError("callback is not a function"))
+		}
+		if v, ok := w.get(k); ok {
+			return v
+		}
+		v := r.call(f, Undefined, k)
+		w.set(k, v)
+		return v
+	})
+
+	wsp := r.newObjectProto(r.objectProto, classObject)
+	r.weakSetProto = wsp
+	wsc := r.newNativeCtor("WeakSet", 0, nil, func(r *Runtime, args []Value, nt *Object) Value {
+		o := r.ordinaryCreateFromConstructor(nt, r.weakSetProto, classWeakSet)
+		o.internal = &weakColl{}
+		it := arg(args, 0)
+		if !it.IsNullish() {
+			adder := r.get(o, atomAdd, objVal(o))
+			if !adder.isCallable() {
+				panic(r.newTypeError("WeakSet.prototype.add is not a function"))
+			}
+			iter := r.getIterator(it, false)
+			r.forEachIter(iter, func(v Value) {
+				if exc := r.tryCall(func() { r.call(adder, objVal(o), v) }); exc != nil {
+					r.iteratorCloseQuiet(iter)
+					panic(exc)
+				}
+			})
+		}
+		return objVal(o)
+	}, wsp)
+	r.setOwn(r.global, r.atoms.internGo("WeakSet"), objVal(wsc), propHidden)
+	r.setOwn(wsp, symToStringTag, StringValue("WeakSet"), propConfigurable)
+	r.defineFunc(wsp, "add", 1, func(r *Runtime, this Value, args []Value) Value {
+		w := r.thisWeak(this, classWeakSet, "add")
+		k := arg(args, 0)
+		if !canBeHeldWeakly(r, k) {
+			panic(r.newTypeError("invalid value used as WeakSet key"))
+		}
+		w.set(k, True)
+		return this
+	})
+	r.defineFunc(wsp, "has", 1, func(r *Runtime, this Value, args []Value) Value {
+		_, ok := r.thisWeak(this, classWeakSet, "has").get(arg(args, 0))
+		return Bool(ok)
+	})
+	r.defineFunc(wsp, "delete", 1, func(r *Runtime, this Value, args []Value) Value {
+		return Bool(r.thisWeak(this, classWeakSet, "delete").remove(arg(args, 0)))
+	})
+
+	// WeakRef
+	wrp := r.newObjectProto(r.objectProto, classObject)
+	r.weakRefProto = wrp
+	wrc := r.newNativeCtor("WeakRef", 1, nil, func(r *Runtime, args []Value, nt *Object) Value {
+		t := arg(args, 0)
+		if !canBeHeldWeakly(r, t) {
+			panic(r.newTypeError("invalid target for WeakRef"))
+		}
+		o := r.ordinaryCreateFromConstructor(nt, r.weakRefProto, classWeakRef)
+		o.internal = newWeakTarget(t)
+		r.keepDuringJob(t)
+		return objVal(o)
+	}, wrp)
+	r.setOwn(r.global, r.atoms.internGo("WeakRef"), objVal(wrc), propHidden)
+	r.setOwn(wrp, symToStringTag, StringValue("WeakRef"), propConfigurable)
+	r.defineFunc(wrp, "deref", 0, func(r *Runtime, this Value, args []Value) Value {
+		if this.k != KindObject || this.obj().class != classWeakRef {
+			panic(r.newTypeError("WeakRef.prototype.deref called on incompatible receiver"))
+		}
+		v := this.obj().internal.(*weakTarget).get()
+		if v.k != KindUndefined {
+			r.keepDuringJob(v)
+		}
+		return v
+	})
+
+	// FinalizationRegistry
+	frp := r.newObjectProto(r.objectProto, classObject)
+	r.finRegProto = frp
+	frc := r.newNativeCtor("FinalizationRegistry", 1, nil, func(r *Runtime, args []Value, nt *Object) Value {
+		cb := arg(args, 0)
+		if !cb.isCallable() {
+			panic(r.newTypeError("FinalizationRegistry: cleanup must be callable"))
+		}
+		o := r.ordinaryCreateFromConstructor(nt, r.finRegProto, classFinalizationRegistry)
+		o.internal = &finRegistry{r: r, cleanup: cb}
+		return objVal(o)
+	}, frp)
+	r.setOwn(r.global, r.atoms.internGo("FinalizationRegistry"), objVal(frc), propHidden)
+	r.setOwn(frp, symToStringTag, StringValue("FinalizationRegistry"), propConfigurable)
+	thisFR := func(v Value) *finRegistry {
+		if v.k == KindObject && v.obj().class == classFinalizationRegistry {
+			return v.obj().internal.(*finRegistry)
+		}
+		panic(r.newTypeError("not a FinalizationRegistry"))
+	}
+	r.defineFunc(frp, "register", 2, func(r *Runtime, this Value, args []Value) Value {
+		fr := thisFR(this)
+		t, held, token := arg(args, 0), arg(args, 1), arg(args, 2)
+		if !canBeHeldWeakly(r, t) {
+			panic(r.newTypeError("FinalizationRegistry.prototype.register: invalid target"))
+		}
+		if sameValue(t, held) {
+			panic(r.newTypeError("FinalizationRegistry.prototype.register: target and holdings must not be the same"))
+		}
+		if !canBeHeldWeakly(r, token) && token.k != KindUndefined {
+			panic(r.newTypeError("FinalizationRegistry.prototype.register: invalid unregister token"))
+		}
+		fr.register(t, held, token)
+		return Undefined
+	})
+	r.defineFunc(frp, "unregister", 1, func(r *Runtime, this Value, args []Value) Value {
+		fr := thisFR(this)
+		token := arg(args, 0)
+		if !canBeHeldWeakly(r, token) {
+			panic(r.newTypeError("FinalizationRegistry.prototype.unregister: invalid unregister token"))
+		}
+		return Bool(fr.unregister(token))
+	})
+}
+
+// weakTarget holds a weak reference to an object (symbols are held
+// strongly since they cannot be observed being collected).
+type weakTarget struct {
+	p   weak.Pointer[Object]
+	sym Value
+}
+
+func newWeakTarget(v Value) *weakTarget {
+	if v.k == KindObject {
+		return &weakTarget{p: weak.Make(v.obj())}
+	}
+	return &weakTarget{sym: v}
+}
+
+func (w *weakTarget) get() Value {
+	if w.sym.k != KindUndefined {
+		return w.sym
+	}
+	if o := w.p.Value(); o != nil {
+		return objVal(o)
+	}
+	return Undefined
+}
+
+func (r *Runtime) keepDuringJob(v Value) {
+	if v.k == KindObject {
+		r.keptAlive = append(r.keptAlive, v.obj())
+	}
+}
+
+type finCell struct {
+	held   Value
+	token  *weakTarget
+	active bool
+}
+
+type finRegistry struct {
+	r       *Runtime
+	cleanup Value
+	cells   []*finCell
+}
+
+// pendingFinalizers is filled by Go cleanup functions (which run on a
+// separate goroutine) and drained by the runtime between jobs.
+type pendingFinalizers struct {
+	mu    sync.Mutex
+	cells []pendingFin
+}
+
+type pendingFin struct {
+	reg  *finRegistry
+	cell *finCell
+}
+
+func (fr *finRegistry) register(t, held, token Value) {
+	c := &finCell{held: held, active: true}
+	if token.k != KindUndefined {
+		c.token = newWeakTarget(token)
+	}
+	fr.cells = append(fr.cells, c)
+	if t.k == KindObject {
+		pf := fr.r.pendingFin
+		runtime.AddCleanup(t.obj(), func(c *finCell) {
+			pf.mu.Lock()
+			pf.cells = append(pf.cells, pendingFin{fr, c})
+			pf.mu.Unlock()
+		}, c)
+	}
+}
+
+func (fr *finRegistry) unregister(token Value) bool {
+	found := false
+	kept := fr.cells[:0]
+	for _, c := range fr.cells {
+		if c.token != nil && sameValue(c.token.get(), token) {
+			c.active = false
+			found = true
+			continue
+		}
+		kept = append(kept, c)
+	}
+	fr.cells = kept
+	return found
+}
+
+// runFinalizers enqueues cleanup jobs for collected targets.
+func (r *Runtime) runFinalizers() {
+	pf := r.pendingFin
+	pf.mu.Lock()
+	cells := pf.cells
+	pf.cells = nil
+	pf.mu.Unlock()
+	for _, p := range cells {
+		if !p.cell.active {
+			continue
+		}
+		p.cell.active = false
+		reg, cell := p.reg, p.cell
+		kept := reg.cells[:0]
+		for _, c := range reg.cells {
+			if c != cell {
+				kept = append(kept, c)
+			}
+		}
+		reg.cells = kept
+		r.enqueueJob(func() {
+			r.call(reg.cleanup, Undefined, cell.held)
+		})
+	}
+}

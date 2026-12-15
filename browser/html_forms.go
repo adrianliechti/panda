@@ -1,0 +1,292 @@
+package browser
+
+// Form collections: HTMLFormControlsCollection and RadioNodeList, the
+// form element's named and indexed properties, and HTMLOptionsCollection's
+// setters.
+
+import (
+	"strconv"
+
+	"github.com/dop251/goja"
+	"golang.org/x/net/html"
+)
+
+// formNamedItems returns the listed elements of a form's collection whose
+// id or name is key.
+func formNamedItems(items []*html.Node, key string) []*html.Node {
+	var out []*html.Node
+	for _, n := range items {
+		if n.Type == html.ElementNode && (attr(n, "id") == key || attr(n, "name") == key) {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// formControlsDyn backs an HTMLFormControlsCollection: names with several
+// matches give a RadioNodeList.
+type formControlsDyn struct {
+	*listObject
+	form *html.Node
+}
+
+func (d *formControlsDyn) Get(key string) goja.Value {
+	if key == "length" {
+		return d.listObject.Get(key)
+	}
+	if _, err := strconv.Atoi(key); err == nil {
+		return d.listObject.Get(key)
+	}
+	return d.named(key)
+}
+
+func (d *formControlsDyn) named(key string) goja.Value {
+	if key == "" {
+		return nil
+	}
+	m := formNamedItems(d.items(), key)
+	switch len(m) {
+	case 0:
+		return nil
+	case 1:
+		return d.c.wrap(m[0])
+	}
+	return d.c.radioNodeList(d.listObject, key)
+}
+
+func (d *formControlsDyn) Has(key string) bool { return d.Get(key) != nil }
+
+// radioNodeList is a live list of the items of l named key.
+func (c *Context) radioNodeList(l *listObject, key string) goja.Value {
+	return c.newList("RadioNodeList", true, false, func() []*html.Node { return formNamedItems(l.items(), key) })
+}
+
+func (c *Context) newFormControls(form *html.Node, compute func() []*html.Node) goja.Value {
+	l := &listObject{c: c, compute: compute, live: true, named: true, version: -1}
+	d := &formControlsDyn{listObject: l, form: form}
+	o := c.vm.NewDynamicObject(d)
+	_ = o.SetPrototype(c.classes["HTMLFormControlsCollection"].proto)
+	c.lists[o] = l
+	c.hstate().formControls[o] = d
+	return o
+}
+
+// formNamed is inserted in a form wrapper's prototype chain: it exposes
+// the form's controls by index and by name ([LegacyOverrideBuiltIns]).
+type formNamed struct {
+	c    *Context
+	form *html.Node
+	list *listObject
+}
+
+func (f *formNamed) items() []*html.Node {
+	if f.list == nil {
+		form := f.form
+		f.list = &listObject{c: f.c, live: true, version: -1, compute: func() []*html.Node { return f.c.listedElements(form) }}
+	}
+	return f.list.items()
+}
+
+func (f *formNamed) Get(key string) goja.Value {
+	if key == "" {
+		return nil
+	}
+	if i, err := strconv.Atoi(key); err == nil {
+		if items := f.items(); i >= 0 && i < len(items) && strconv.Itoa(i) == key {
+			return f.c.wrap(items[i])
+		}
+		return nil
+	}
+	m := formNamedItems(f.items(), key)
+	switch len(m) {
+	case 0:
+		return nil
+	case 1:
+		return f.c.wrap(m[0])
+	}
+	f.items()
+	return f.c.radioNodeList(f.list, key)
+}
+
+func (f *formNamed) Set(string, goja.Value) bool { return false }
+func (f *formNamed) Has(key string) bool         { return f.Get(key) != nil }
+func (f *formNamed) Delete(string) bool          { return false }
+func (f *formNamed) Keys() []string              { return nil }
+
+// selectIndexed gives a select its indexed properties (its options).
+type selectIndexed struct {
+	c   *Context
+	sel *html.Node
+}
+
+func (s *selectIndexed) Get(key string) goja.Value {
+	if i, err := strconv.Atoi(key); err == nil && strconv.Itoa(i) == key && i >= 0 {
+		if opts := s.c.selectOptions(s.sel); i < len(opts) {
+			return s.c.wrap(opts[i])
+		}
+	}
+	return nil
+}
+
+func (s *selectIndexed) Set(string, goja.Value) bool { return false }
+func (s *selectIndexed) Has(key string) bool         { return s.Get(key) != nil }
+func (s *selectIndexed) Delete(string) bool          { return false }
+func (s *selectIndexed) Keys() []string              { return nil }
+
+// formWrapped sets up a new form wrapper's named and indexed properties,
+// or a select wrapper's indexed ones.
+func (c *Context) formWrapped(o *goja.Object) {
+	n := c.nodes[o]
+	var d *goja.Object
+	if n.Data == "select" {
+		d = c.vm.NewDynamicObject(&selectIndexed{c: c, sel: n})
+	} else {
+		d = c.vm.NewDynamicObject(&formNamed{c: c, form: n})
+	}
+	_ = d.SetPrototype(o.Prototype())
+	_ = o.SetPrototype(d)
+}
+
+// optionsDyn backs a select's HTMLOptionsCollection, adding the indexed
+// setter and the length setter.
+type optionsDyn struct {
+	*listObject
+	sel *html.Node
+}
+
+func (d *optionsDyn) Set(key string, val goja.Value) bool {
+	c := d.c
+	if key == "length" {
+		c.setOptionsLength(d.sel, val)
+		return true
+	}
+	i, err := strconv.Atoi(key)
+	if err != nil || i < 0 || strconv.Itoa(i) != key {
+		return false
+	}
+	opts := c.selectOptions(d.sel)
+	if goja.IsNull(val) || goja.IsUndefined(val) {
+		if i < len(opts) {
+			c.removeNode(opts[i])
+		}
+		return true
+	}
+	el := c.nodeArg(val)
+	if el == nil || !isTag(el, "option") {
+		c.throwType("Failed to set an indexed property on 'HTMLOptionsCollection': parameter 2 is not of type 'HTMLOptionElement'.")
+	}
+	if pad := i - len(opts); pad > 0 {
+		frag := c.newFragment()
+		for k := 0; k < pad; k++ {
+			frag.AppendChild(newElement("option", ""))
+		}
+		c.appendChild(d.sel, frag)
+	}
+	if i >= len(opts) {
+		c.appendChild(d.sel, el)
+	} else if old := opts[i]; old != el {
+		parent := old.Parent
+		c.insertBefore(parent, el, old)
+		c.removeNode(old)
+	}
+	return true
+}
+
+func (c *Context) newOptionsCollection(sel *html.Node) goja.Value {
+	l := &listObject{c: c, compute: func() []*html.Node { return c.selectOptions(sel) }, live: true, named: true, version: -1}
+	o := c.vm.NewDynamicObject(&optionsDyn{listObject: l, sel: sel})
+	_ = o.SetPrototype(c.classes["HTMLOptionsCollection"].proto)
+	c.lists[o] = l
+	return o
+}
+
+// setOptionsLength implements the length setter of select and its options.
+func (c *Context) setOptionsLength(sel *html.Node, v goja.Value) {
+	want := int64(toUint32(v))
+	opts := c.selectOptions(sel)
+	if want > 100000 {
+		return
+	}
+	if int(want) < len(opts) {
+		for _, o := range opts[want:] {
+			c.removeNode(o)
+		}
+		return
+	}
+	for k := len(opts); k < int(want); k++ {
+		c.appendChild(sel, newElement("option", ""))
+	}
+}
+
+// addOption implements select.add() and HTMLOptionsCollection.add().
+func (c *Context) addOption(sel *html.Node, call goja.FunctionCall) {
+	el := c.nodeArg(call.Argument(0))
+	if el == nil || !isTag(el, "option", "optgroup") {
+		c.throwType("Failed to execute 'add' on 'HTMLSelectElement': The provided value is not of type '(HTMLOptGroupElement or HTMLOptionElement)'.")
+	}
+	if containsNode(el, sel) {
+		c.throwDOM("HierarchyRequestError", "The new child element contains the parent.")
+	}
+	before := call.Argument(1)
+	var ref *html.Node
+	if b := c.nodeArg(before); b != nil {
+		if b == sel || !containsNode(sel, b) {
+			c.throwDOM("NotFoundError", "The node before which the new node is to be inserted is not a child of this node.")
+		}
+		if b == el {
+			return
+		}
+		ref = b
+	} else if !isNullish(before) {
+		opts := c.selectOptions(sel)
+		if i := int(toInt32(before)); i >= 0 && i < len(opts) {
+			ref = opts[i]
+		}
+	}
+	parent := sel
+	if ref != nil {
+		parent = ref.Parent
+	}
+	c.insertBefore(parent, el, ref)
+}
+
+// removeOptionAt removes the option at index (a WebIDL long).
+func (c *Context) removeOptionAt(sel *html.Node, index goja.Value) {
+	opts := c.selectOptions(sel)
+	if i := int(toInt32(index)); i >= 0 && i < len(opts) {
+		c.removeNode(opts[i])
+	}
+}
+
+func (c *Context) installFormCollections() {
+	vm := c.vm
+	fcc := c.classes["HTMLFormControlsCollection"]
+	fcc.method("namedItem", func(call goja.FunctionCall) goja.Value {
+		o, _ := call.This.(*goja.Object)
+		d := c.hstate().formControls[o]
+		if d == nil {
+			c.throwType("Illegal invocation")
+		}
+		if v := d.named(argString(call, 0)); v != nil {
+			return v
+		}
+		return goja.Null()
+	})
+	rnl := c.classes["RadioNodeList"]
+	rnl.accessor("value", func(this goja.Value) goja.Value {
+		for _, n := range c.listItems(this) {
+			if isTag(n, "input") && inputType(n) == "radio" && c.isChecked(n) {
+				return vm.ToValue(c.controlValue(n))
+			}
+		}
+		return vm.ToValue("")
+	}, func(this goja.Value, v goja.Value) {
+		s := v.String()
+		for _, n := range c.listItems(this) {
+			if isTag(n, "input") && inputType(n) == "radio" && c.controlValue(n) == s {
+				c.setChecked(n, true)
+				return
+			}
+		}
+	})
+}

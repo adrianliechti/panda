@@ -1,0 +1,1310 @@
+package browser
+
+// The CSS object model's data: style sheets, rules and declaration blocks,
+// built from the syntax tree, mutated through the CSSOM and read by the
+// cascade.
+
+import (
+	"net/url"
+	"strings"
+
+	"github.com/dop251/goja"
+	"golang.org/x/net/html"
+)
+
+type cssRuleKind uint8
+
+const (
+	cssRuleStyle cssRuleKind = iota
+	cssRuleImport
+	cssRuleMedia
+	cssRuleFontFace
+	cssRulePage
+	cssRuleKeyframes
+	cssRuleKeyframe
+	cssRuleNamespace
+	cssRuleSupports
+	cssRuleLayerBlock
+	cssRuleLayerStatement
+	cssRuleContainer
+	cssRuleScope
+	cssRuleNestedDecls
+	cssRuleCounterStyle
+	cssRuleProperty
+	cssRuleFontFeatureValues
+	cssRuleStartingStyle
+	cssRuleFontPaletteValues
+	cssRuleViewTransition
+	cssRulePositionTry
+	cssRuleMargin
+)
+
+// cssMaxNesting bounds nested grouping rules: deeper ones are dropped.
+const cssMaxNesting = 32
+
+// cssSheet is a CSSStyleSheet.
+type cssSheet struct {
+	c           *Context
+	rules       []*cssRule
+	ownerNode   *html.Node
+	ownerRule   *cssRule
+	href        string
+	hasHref     bool
+	base        *url.URL
+	media       *cssMediaList
+	title       string
+	disabled    bool
+	constructed bool
+	ua          bool
+	quirks      bool // owned by a quirks mode document
+	alternate   bool
+	// adopters are the documents/shadow roots whose adoptedStyleSheets hold it
+	obj      *goja.Object
+	rulesObj *goja.Object
+	// the <style> text the sheet was parsed from
+	srcText  string
+	srcMedia string
+	// a link's or @import's sheet is only listed once loaded
+	loaded bool
+	// replace() in progress
+	pending int
+	// the sheet's documents for constructed sheets
+	constructorDoc *html.Node
+}
+
+// cssRule is any CSSRule.
+type cssRule struct {
+	kind   cssRuleKind
+	sheet  *cssSheet
+	parent *cssRule
+
+	// style rules
+	sel      *cssSelectorList // as written (relative to the parent when nested)
+	selText  string
+	decls    *cssDeclBlock
+	children []*cssRule // grouping rules and nested rules
+
+	name                         string // at-rule name (unknown rules), layer name, keyframes name, keyText
+	prelude                      string // raw prelude text (unknown rules, @page selector, @container/@scope text)
+	media                        *cssMediaList
+	condition                    string // @supports / @container condition text
+	layerNames                   []string
+	href                         string
+	importSheet                  *cssSheet
+	importLayer                  string
+	hasLayer                     bool
+	supportsText                 string
+	nsPrefix                     string
+	scopeStart                   *cssSelectorList
+	scopeEnd                     *cssSelectorList
+	scopeStartText, scopeEndText string
+
+	// resolved for the cascade
+	resolved    []*cssComplexSel
+	resolvedFor *cssSelectorList
+
+	obj            *goja.Object
+	rulesObj       *goja.Object
+	styleObj       *goja.Object
+	keyframesNames bool
+}
+
+// cssDecl is one declaration of a block.
+type cssDecl struct {
+	name      string
+	value     string
+	important bool
+	// a longhand set by a shorthand holding var(): the shorthand and its text
+	pendingFrom string
+	pendingText string
+	// value with url()s resolved against the sheet (computed lazily)
+	vals []cssValue
+}
+
+// cssDeclBlock is a CSSStyleDeclaration's declarations.
+type cssDeclBlock struct {
+	decls []cssDecl
+	rule  *cssRule // owner rule, nil for inline styles
+	// a block of descriptors (@font-face...) keeps any declaration
+	descriptors bool
+	// cascade cache of expanded longhands
+	expanded     map[string]int
+	expandedList []cssExpanded
+	expandedVer  int
+	version      int
+	// quirks: parsed for a quirks mode document (the unitless length quirk)
+	quirks bool
+}
+
+type cssExpanded struct {
+	name      string
+	value     string
+	important bool
+	// a shorthand with var(): expanded once substituted
+	shorthand string
+	raw       string
+	base      *url.URL
+}
+
+func (b *cssDeclBlock) touch() {
+	b.version++
+	b.expanded = nil
+}
+
+func (b *cssDeclBlock) find(name string) int {
+	for i := range b.decls {
+		if b.decls[i].name == name {
+			return i
+		}
+	}
+	return -1
+}
+
+// ---------------------------------------------------------------------------
+// Building rules from the syntax tree
+
+type cssBuildCtx struct {
+	c     *Context
+	sheet *cssSheet
+	// state for rules that must come first (@import, @namespace)
+	sawOther bool
+}
+
+// cssParseSheetText parses a stylesheet's text into rules.
+func cssParseSheetText(c *Context, sheet *cssSheet, text string) []*cssRule {
+	p := &cssParser{toks: cssTokenize(text)}
+	raws := p.consumeRuleList(true)
+	bc := &cssBuildCtx{c: c, sheet: sheet}
+	var out []*cssRule
+	for i := range raws {
+		r := bc.buildRule(&raws[i], nil, 0, true)
+		if r == nil {
+			continue
+		}
+		switch r.kind {
+		case cssRuleImport, cssRuleLayerStatement:
+			if r.kind == cssRuleImport && bc.sawOther {
+				continue
+			}
+		case cssRuleNamespace:
+			if bc.sawOther {
+				continue
+			}
+		default:
+			bc.sawOther = true
+		}
+		if r.kind == cssRuleImport || r.kind == cssRuleNamespace {
+			// layer statements may precede imports without ending them
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+// buildRule turns a raw rule into a CSSOM rule; parent is the enclosing rule.
+func (bc *cssBuildCtx) buildRule(raw *cssRawRule, parent *cssRule, depth int, top bool) *cssRule {
+	if depth > cssMaxNesting {
+		return nil
+	}
+	inStyle := parent != nil && (parent.kind == cssRuleStyle || parent.inStyleRule())
+	if !raw.at {
+		return bc.buildStyleRule(raw, parent, depth, inStyle)
+	}
+	prelude := cssTrimWS(raw.prelude)
+	r := &cssRule{parent: parent, sheet: bc.sheet}
+	switch raw.name {
+	case "media":
+		if !raw.hasBody {
+			return nil
+		}
+		r.kind = cssRuleMedia
+		r.media = cssParseMediaList(prelude)
+		bc.buildChildren(r, raw, depth, inStyle)
+	case "supports":
+		if !raw.hasBody {
+			return nil
+		}
+		r.kind = cssRuleSupports
+		r.condition = strings.TrimSpace(cssRawText(prelude))
+		if !cssValidSupportsCondition(prelude) {
+			return nil
+		}
+		bc.buildChildren(r, raw, depth, inStyle)
+	case "container":
+		if !raw.hasBody {
+			return nil
+		}
+		r.kind = cssRuleContainer
+		r.condition = strings.TrimSpace(cssSerializeValues(prelude))
+		bc.buildChildren(r, raw, depth, inStyle)
+	case "layer":
+		names, ok := cssParseLayerNames(prelude)
+		if !ok {
+			return nil
+		}
+		if raw.hasBody {
+			if len(names) > 1 {
+				return nil
+			}
+			r.kind = cssRuleLayerBlock
+			if len(names) == 1 {
+				r.name = names[0]
+			}
+			bc.buildChildren(r, raw, depth, inStyle)
+		} else {
+			if len(names) == 0 || inStyle {
+				return nil
+			}
+			r.kind = cssRuleLayerStatement
+			r.layerNames = names
+		}
+	case "scope":
+		if !raw.hasBody {
+			return nil
+		}
+		r.kind = cssRuleScope
+		if !bc.parseScopePrelude(r, prelude) {
+			return nil
+		}
+		bc.buildChildren(r, raw, depth, true)
+	case "starting-style":
+		if !raw.hasBody {
+			return nil
+		}
+		r.kind = cssRuleStartingStyle
+		bc.buildChildren(r, raw, depth, inStyle)
+	case "font-face":
+		if !raw.hasBody || inStyle || len(prelude) > 0 {
+			return nil
+		}
+		r.kind = cssRuleFontFace
+		r.decls = bc.descriptorBlock(raw.srcBody, r)
+	case "page":
+		if !raw.hasBody || inStyle {
+			return nil
+		}
+		r.kind = cssRulePage
+		r.prelude = cssSerializeValues(prelude)
+		r.decls = bc.descriptorBlock(raw.srcBody, r)
+	case "keyframes", "-webkit-keyframes", "-moz-keyframes", "-o-keyframes":
+		if !raw.hasBody || inStyle || len(prelude) != 1 {
+			return nil
+		}
+		r.kind = cssRuleKeyframes
+		switch {
+		case prelude[0].isToken(tkIdent):
+			name := prelude[0].tok.value
+			switch strings.ToLower(name) {
+			case "none", "initial", "inherit", "unset", "default", "revert", "revert-layer":
+				return nil
+			}
+			r.name = name
+		case prelude[0].isToken(tkString):
+			r.name = prelude[0].tok.value
+		default:
+			return nil
+		}
+		r.prelude = raw.name
+		for _, kr := range (&cssParser{toks: nil}).splitRules(raw.srcBody) {
+			k := bc.buildKeyframe(kr, r)
+			if k != nil {
+				r.children = append(r.children, k)
+			}
+		}
+	case "import":
+		if parent != nil || !top {
+			return nil
+		}
+		r.kind = cssRuleImport
+		if !bc.parseImport(r, prelude) {
+			return nil
+		}
+	case "namespace":
+		if parent != nil || !top || raw.hasBody {
+			return nil
+		}
+		r.kind = cssRuleNamespace
+		rest := prelude
+		if len(rest) > 0 && rest[0].isToken(tkIdent) {
+			r.nsPrefix = rest[0].tok.value
+			rest = cssTrimWS(rest[1:])
+		}
+		if len(rest) != 1 {
+			return nil
+		}
+		switch {
+		case rest[0].isToken(tkString), rest[0].isToken(tkURL):
+			r.href = rest[0].tok.value
+		case rest[0].fn && strings.EqualFold(rest[0].tok.value, "url"):
+			ch := cssTrimWS(rest[0].children)
+			if len(ch) != 1 || !ch[0].isToken(tkString) {
+				return nil
+			}
+			r.href = ch[0].tok.value
+		default:
+			return nil
+		}
+	case "charset":
+		return nil
+	case "counter-style":
+		if !raw.hasBody || len(prelude) != 1 || !prelude[0].isToken(tkIdent) || inStyle {
+			return nil
+		}
+		r.kind = cssRuleCounterStyle
+		r.name = prelude[0].tok.value
+		r.decls = bc.descriptorBlock(raw.srcBody, r)
+	case "property":
+		if !raw.hasBody || len(prelude) != 1 || !prelude[0].isToken(tkIdent) || !strings.HasPrefix(prelude[0].tok.value, "--") || inStyle {
+			return nil
+		}
+		r.kind = cssRuleProperty
+		r.name = prelude[0].tok.value
+		r.decls = bc.descriptorBlock(raw.srcBody, r)
+	case "font-feature-values", "font-palette-values", "view-transition", "position-try":
+		if !raw.hasBody || inStyle {
+			return nil
+		}
+		switch raw.name {
+		case "font-feature-values":
+			r.kind = cssRuleFontFeatureValues
+		case "font-palette-values":
+			r.kind = cssRuleFontPaletteValues
+		case "view-transition":
+			r.kind = cssRuleViewTransition
+		default:
+			r.kind = cssRulePositionTry
+		}
+		r.prelude = cssSerializeValues(prelude)
+		r.decls = bc.descriptorBlock(raw.srcBody, r)
+	default:
+		return nil
+	}
+	return r
+}
+
+func (r *cssRule) inStyleRule() bool {
+	for p := r; p != nil; p = p.parent {
+		if p.kind == cssRuleStyle {
+			return true
+		}
+	}
+	return false
+}
+
+// splitRules splits a block's contents into raw rules (for @keyframes).
+func (p *cssParser) splitRules(vals []cssValue) []cssRawRule {
+	var out []cssRawRule
+	var cur cssRawRule
+	for _, v := range vals {
+		if v.block == '{' {
+			cur.hasBody = true
+			cur.srcBody = v.children
+			out = append(out, cur)
+			cur = cssRawRule{}
+			continue
+		}
+		if v.isToken(tkSemicolon) {
+			cur = cssRawRule{}
+			continue
+		}
+		cur.prelude = append(cur.prelude, v)
+	}
+	return out
+}
+
+func (bc *cssBuildCtx) buildKeyframe(raw cssRawRule, parent *cssRule) *cssRule {
+	keys, ok := cssParseKeyText(cssTrimWS(raw.prelude))
+	if !ok {
+		return nil
+	}
+	r := &cssRule{kind: cssRuleKeyframe, parent: parent, sheet: bc.sheet, name: keys}
+	r.decls = bc.declBlock(raw.srcBody, r, false)
+	return r
+}
+
+func cssParseKeyText(vals []cssValue) (string, bool) {
+	var keys []string
+	for _, part := range cssSplitCommas(vals) {
+		part = cssTrimWS(part)
+		if len(part) != 1 {
+			return "", false
+		}
+		v := part[0]
+		switch {
+		case v.isIdent("from"):
+			keys = append(keys, "0%")
+		case v.isIdent("to"):
+			keys = append(keys, "100%")
+		case v.isToken(tkPercentage) && v.tok.num >= 0 && v.tok.num <= 100:
+			keys = append(keys, cssNumberString(v.tok.num)+"%")
+		default:
+			return "", false
+		}
+	}
+	return strings.Join(keys, ", "), len(keys) > 0
+}
+
+func (bc *cssBuildCtx) parseImport(r *cssRule, prelude []cssValue) bool {
+	if len(prelude) == 0 {
+		return false
+	}
+	v := prelude[0]
+	switch {
+	case v.isToken(tkString), v.isToken(tkURL):
+		r.href = v.tok.value
+	case v.fn && strings.EqualFold(v.tok.value, "url"):
+		ch := cssTrimWS(v.children)
+		if len(ch) != 1 || !ch[0].isToken(tkString) {
+			return false
+		}
+		r.href = ch[0].tok.value
+	default:
+		return false
+	}
+	rest := cssTrimWS(prelude[1:])
+	if len(rest) > 0 && (rest[0].isIdent("layer") || rest[0].fn && strings.EqualFold(rest[0].tok.value, "layer")) {
+		r.hasLayer = true
+		if rest[0].fn {
+			names, ok := cssParseLayerNames(cssTrimWS(rest[0].children))
+			if !ok || len(names) != 1 {
+				return false
+			}
+			r.importLayer = names[0]
+		}
+		rest = cssTrimWS(rest[1:])
+	}
+	if len(rest) > 0 && rest[0].fn && strings.EqualFold(rest[0].tok.value, "supports") {
+		r.supportsText = strings.TrimSpace(cssRawText(cssTrimWS(rest[0].children)))
+		rest = cssTrimWS(rest[1:])
+	}
+	r.media = cssParseMediaList(rest)
+	return true
+}
+
+func (bc *cssBuildCtx) parseScopePrelude(r *cssRule, prelude []cssValue) bool {
+	i := 0
+	parseParen := func() (*cssSelectorList, string, bool) {
+		if i >= len(prelude) || prelude[i].block != '(' {
+			return nil, "", false
+		}
+		sl, ok := cssParseSelectorList(cssTrimWS(prelude[i].children), true)
+		i++
+		for i < len(prelude) && prelude[i].isWS() {
+			i++
+		}
+		if !ok {
+			return nil, "", true
+		}
+		return sl, sl.String(), true
+	}
+	if i < len(prelude) && prelude[i].block == '(' {
+		sl, text, ok := parseParen()
+		if !ok {
+			return false
+		}
+		r.scopeStart, r.scopeStartText = sl, text
+	}
+	if i < len(prelude) && prelude[i].isIdent("to") {
+		i++
+		for i < len(prelude) && prelude[i].isWS() {
+			i++
+		}
+		sl, text, ok := parseParen()
+		if !ok {
+			return false
+		}
+		r.scopeEnd, r.scopeEndText = sl, text
+	}
+	return i == len(prelude)
+}
+
+func cssParseLayerNames(vals []cssValue) ([]string, bool) {
+	if len(vals) == 0 {
+		return nil, true
+	}
+	var names []string
+	for _, part := range cssSplitCommas(vals) {
+		part = cssTrimWS(part)
+		if len(part) == 0 {
+			return nil, false
+		}
+		var sb strings.Builder
+		expectIdent := true
+		for _, v := range part {
+			switch {
+			case expectIdent && v.isToken(tkIdent):
+				switch strings.ToLower(v.tok.value) {
+				case "initial", "inherit", "unset", "default", "revert", "revert-layer":
+					return nil, false
+				}
+				sb.WriteString(cssEscapeIdent(v.tok.value))
+				expectIdent = false
+			case !expectIdent && v.isDelim("."):
+				sb.WriteByte('.')
+				expectIdent = true
+			case !expectIdent && v.isToken(tkDimension) && false:
+			default:
+				return nil, false
+			}
+		}
+		if expectIdent {
+			return nil, false
+		}
+		names = append(names, sb.String())
+	}
+	return names, true
+}
+
+func (bc *cssBuildCtx) buildChildren(r *cssRule, raw *cssRawRule, depth int, inStyle bool) {
+	if inStyle {
+		// a group in a style rule: declarations and nested rules
+		blk := cssParseBlock(raw.srcBody, true)
+		bc.buildNestedContents(r, blk, depth)
+		return
+	}
+	p := &cssParser{toks: nil}
+	_ = p
+	for _, cr := range cssRulesFromValues(raw.srcBody) {
+		cr := cr
+		child := bc.buildRule(&cr, r, depth+1, false)
+		if child != nil {
+			if child.kind == cssRuleImport || child.kind == cssRuleNamespace {
+				continue
+			}
+			r.children = append(r.children, child)
+		}
+	}
+}
+
+// cssRulesFromValues parses a block's contents as a rule list.
+func cssRulesFromValues(vals []cssValue) []cssRawRule {
+	// re-tokenize from the values: rebuild a token stream
+	toks := cssFlatten(vals)
+	p := &cssParser{toks: toks}
+	return p.consumeRuleList(false)
+}
+
+// cssFlatten turns component values back into tokens.
+func cssFlatten(vals []cssValue) []cssTk {
+	var out []cssTk
+	var walk func(vs []cssValue)
+	walk = func(vs []cssValue) {
+		for i := range vs {
+			v := &vs[i]
+			if v.fn {
+				out = append(out, v.tok)
+				walk(v.children)
+				out = append(out, cssTk{typ: tkRParen})
+				continue
+			}
+			switch v.block {
+			case '(':
+				out = append(out, cssTk{typ: tkLParen})
+				walk(v.children)
+				out = append(out, cssTk{typ: tkRParen})
+				continue
+			case '[':
+				out = append(out, cssTk{typ: tkLBracket})
+				walk(v.children)
+				out = append(out, cssTk{typ: tkRBracket})
+				continue
+			case '{':
+				out = append(out, cssTk{typ: tkLBrace})
+				walk(v.children)
+				out = append(out, cssTk{typ: tkRBrace})
+				continue
+			}
+			out = append(out, v.tok)
+		}
+	}
+	walk(vals)
+	return out
+}
+
+func (bc *cssBuildCtx) buildStyleRule(raw *cssRawRule, parent *cssRule, depth int, nested bool) *cssRule {
+	if !raw.hasBody {
+		return nil
+	}
+	prelude := cssTrimWS(raw.prelude)
+	sl, ok := cssParseSelectorList(prelude, nested)
+	if !ok {
+		return nil
+	}
+	r := &cssRule{kind: cssRuleStyle, parent: parent, sheet: bc.sheet, sel: sl, selText: sl.String()}
+	blk := cssParseBlock(raw.srcBody, true)
+	r.decls = &cssDeclBlock{rule: r}
+	for _, d := range blk.decls {
+		cssBlockAppendRaw(r.decls, d, bc.base())
+	}
+	for _, item := range blk.order {
+		if !item.rule {
+			continue
+		}
+		rr := blk.rules[item.idx]
+		child := bc.buildRule(&rr, r, depth+1, false)
+		if child == nil {
+			continue
+		}
+		if !cssAllowedInStyle(child.kind) {
+			continue
+		}
+		r.children = append(r.children, child)
+	}
+	return r
+}
+
+// buildNestedContents fills a group rule nested in a style rule: runs of
+// declarations become CSSNestedDeclarations rules.
+func (bc *cssBuildCtx) buildNestedContents(r *cssRule, blk *cssBlock, depth int) {
+	var cur *cssRule
+	for _, item := range blk.order {
+		if !item.rule {
+			if cur == nil {
+				cur = &cssRule{kind: cssRuleNestedDecls, parent: r, sheet: bc.sheet}
+				cur.decls = &cssDeclBlock{rule: cur}
+				r.children = append(r.children, cur)
+			}
+			cssBlockAppendRaw(cur.decls, blk.decls[item.idx], bc.base())
+			continue
+		}
+		cur = nil
+		rr := blk.rules[item.idx]
+		child := bc.buildRule(&rr, r, depth+1, false)
+		if child == nil || !cssAllowedInStyle(child.kind) {
+			continue
+		}
+		r.children = append(r.children, child)
+	}
+	// an empty nested declarations block isn't kept
+	out := r.children[:0]
+	for _, ch := range r.children {
+		if ch.kind == cssRuleNestedDecls && len(ch.decls.decls) == 0 {
+			continue
+		}
+		out = append(out, ch)
+	}
+	r.children = out
+}
+
+func cssAllowedInStyle(k cssRuleKind) bool {
+	switch k {
+	case cssRuleStyle, cssRuleMedia, cssRuleSupports, cssRuleContainer, cssRuleLayerBlock, cssRuleScope,
+		cssRuleStartingStyle, cssRuleNestedDecls:
+		return true
+	}
+	return false
+}
+
+func (bc *cssBuildCtx) base() *url.URL {
+	if bc.sheet != nil {
+		return bc.sheet.baseURL()
+	}
+	return nil
+}
+
+func (bc *cssBuildCtx) declBlock(vals []cssValue, owner *cssRule, descriptors bool) *cssDeclBlock {
+	b := &cssDeclBlock{rule: owner, descriptors: descriptors}
+	blk := cssParseBlock(vals, false)
+	for _, d := range blk.decls {
+		cssBlockAppendRaw(b, d, bc.base())
+	}
+	return b
+}
+
+func (bc *cssBuildCtx) descriptorBlock(vals []cssValue, owner *cssRule) *cssDeclBlock {
+	b := &cssDeclBlock{rule: owner, descriptors: true}
+	blk := cssParseBlock(vals, false)
+	for _, d := range blk.decls {
+		v := strings.TrimSpace(cssSerializeValues(d.value))
+		if v == "" {
+			continue
+		}
+		if i := b.find(d.name); i >= 0 {
+			b.decls = append(b.decls[:i], b.decls[i+1:]...)
+		}
+		b.decls = append(b.decls, cssDecl{name: d.name, value: v, important: d.important})
+	}
+	return b
+}
+
+func (s *cssSheet) baseURL() *url.URL {
+	if s.base != nil {
+		return s.base
+	}
+	if s.ownerRule != nil && s.ownerRule.sheet != nil {
+		return s.ownerRule.sheet.baseURL()
+	}
+	if s.c != nil {
+		if s.ownerNode != nil {
+			return s.c.baseURLFor(s.ownerNode)
+		}
+		return s.c.baseURL()
+	}
+	return nil
+}
+
+// baseURLFor is the document base URL of a node's document.
+func (c *Context) baseURLFor(n *html.Node) *url.URL {
+	return c.baseURL()
+}
+
+// ---------------------------------------------------------------------------
+// Serialization
+
+func (r *cssRule) cssText() string {
+	switch r.kind {
+	case cssRuleStyle:
+		parts := []string{}
+		if t := r.decls.cssText(); t != "" {
+			parts = append(parts, t)
+		}
+		for _, ch := range r.children {
+			parts = append(parts, ch.cssText())
+		}
+		if len(parts) == 0 {
+			return r.selText + " { }"
+		}
+		return r.selText + " { " + strings.Join(parts, " ") + " }"
+	case cssRuleNestedDecls:
+		return r.decls.cssText()
+	case cssRuleMedia:
+		return cssGroupText("@media "+r.media.text()+" ", r.children)
+	case cssRuleSupports:
+		return cssGroupText("@supports "+r.condition+" ", r.children)
+	case cssRuleContainer:
+		return cssGroupText("@container "+r.condition+" ", r.children)
+	case cssRuleLayerBlock:
+		if r.name == "" {
+			return cssGroupText("@layer ", r.children)
+		}
+		return cssGroupText("@layer "+r.name+" ", r.children)
+	case cssRuleLayerStatement:
+		return "@layer " + strings.Join(r.layerNames, ", ") + ";"
+	case cssRuleScope:
+		head := "@scope "
+		if r.scopeStartText != "" {
+			head += "(" + r.scopeStartText + ") "
+		}
+		if r.scopeEndText != "" {
+			head += "to (" + r.scopeEndText + ") "
+		}
+		return cssGroupText(head, r.children)
+	case cssRuleStartingStyle:
+		return cssGroupText("@starting-style ", r.children)
+	case cssRuleFontFace:
+		return cssDescriptorText("@font-face", r.decls)
+	case cssRulePage:
+		if r.prelude != "" {
+			return cssDescriptorText("@page "+r.prelude, r.decls)
+		}
+		return cssDescriptorText("@page", r.decls)
+	case cssRuleCounterStyle:
+		return cssDescriptorText("@counter-style "+cssEscapeIdent(r.name), r.decls)
+	case cssRuleProperty:
+		return cssDescriptorText("@property "+r.name, r.decls)
+	case cssRuleFontFeatureValues:
+		return cssDescriptorText("@font-feature-values "+r.prelude, r.decls)
+	case cssRuleFontPaletteValues:
+		return cssDescriptorText("@font-palette-values "+r.prelude, r.decls)
+	case cssRuleViewTransition:
+		return cssDescriptorText("@view-transition", r.decls)
+	case cssRulePositionTry:
+		return cssDescriptorText("@position-try "+r.prelude, r.decls)
+	case cssRuleKeyframes:
+		var sb strings.Builder
+		sb.WriteString("@" + r.prelude + " " + cssKeyframesName(r.name) + " {\n")
+		for _, ch := range r.children {
+			sb.WriteString("  " + ch.cssText() + "\n")
+		}
+		sb.WriteString("}")
+		return sb.String()
+	case cssRuleKeyframe:
+		t := r.decls.cssText()
+		if t == "" {
+			return r.name + " { }"
+		}
+		return r.name + " { " + t + " }"
+	case cssRuleImport:
+		s := "@import url(" + cssQuoteString(r.href) + ")"
+		if r.hasLayer {
+			if r.importLayer != "" {
+				s += " layer(" + r.importLayer + ")"
+			} else {
+				s += " layer"
+			}
+		}
+		if r.supportsText != "" {
+			s += " supports(" + r.supportsText + ")"
+		}
+		if m := r.media.text(); m != "" {
+			s += " " + m
+		}
+		return s + ";"
+	case cssRuleNamespace:
+		if r.nsPrefix != "" {
+			return "@namespace " + cssEscapeIdent(r.nsPrefix) + " url(" + cssQuoteString(r.href) + ");"
+		}
+		return "@namespace url(" + cssQuoteString(r.href) + ");"
+	}
+	return ""
+}
+
+func cssKeyframesName(name string) string {
+	switch strings.ToLower(name) {
+	case "none", "initial", "inherit", "unset", "default", "revert", "revert-layer":
+		return cssQuoteString(name)
+	}
+	ok := name != ""
+	for i, r := range name {
+		if !cssIsNameChar(r) || i == 0 && cssIsDigit(r) {
+			ok = false
+		}
+	}
+	if !ok {
+		return cssQuoteString(name)
+	}
+	return name
+}
+
+func cssGroupText(head string, children []*cssRule) string {
+	var sb strings.Builder
+	sb.WriteString(head)
+	sb.WriteString("{\n")
+	for _, ch := range children {
+		sb.WriteString("  ")
+		sb.WriteString(ch.cssText())
+		sb.WriteString("\n")
+	}
+	sb.WriteString("}")
+	return sb.String()
+}
+
+func cssDescriptorText(head string, b *cssDeclBlock) string {
+	t := b.cssText()
+	if t == "" {
+		return head + " { }"
+	}
+	return head + " { " + t + " }"
+}
+
+// ---------------------------------------------------------------------------
+// Parsing a single rule (insertRule)
+
+// cssParseOneRule parses exactly one rule; nested is the parent rule (nil at
+// the sheet level). It returns a DOMException name on failure.
+func cssParseOneRule(c *Context, sheet *cssSheet, text string, parent *cssRule, depth int) (*cssRule, string) {
+	toks := cssTokenize(text)
+	p := &cssParser{toks: toks}
+	p.skipWS()
+	if p.peek().typ == tkEOF {
+		return nil, "SyntaxError"
+	}
+	var raw cssRawRule
+	inStyle := parent != nil && (parent.kind == cssRuleStyle || parent.inStyleRule())
+	if p.peek().typ == tkAtKeyword {
+		raw = p.consumeAtRule(false)
+	} else {
+		var ok bool
+		raw, ok = p.consumeQualifiedRule(false)
+		if !ok {
+			return nil, "SyntaxError"
+		}
+	}
+	// trailing whitespace and semicolons are tolerated
+	for {
+		t := p.peek()
+		if t.typ == tkWhitespace || t.typ == tkSemicolon {
+			p.pos++
+			continue
+		}
+		break
+	}
+	if p.peek().typ != tkEOF {
+		return nil, "SyntaxError"
+	}
+	if raw.at {
+		switch raw.name {
+		case "charset":
+			return nil, "SyntaxError"
+		case "import", "namespace":
+			if parent != nil {
+				return nil, "HierarchyRequestError"
+			}
+		case "font-face", "keyframes", "-webkit-keyframes", "page", "counter-style", "property", "font-feature-values":
+			if inStyle {
+				return nil, "HierarchyRequestError"
+			}
+		}
+	}
+	bc := &cssBuildCtx{c: c, sheet: sheet}
+	r := bc.buildRule(&raw, parent, depth, parent == nil)
+	if r == nil {
+		if raw.at && raw.name == "import" && parent == nil {
+			return nil, "SyntaxError"
+		}
+		return nil, "SyntaxError"
+	}
+	if inStyle && !cssAllowedInStyle(r.kind) {
+		return nil, "HierarchyRequestError"
+	}
+	return r, ""
+}
+
+// ruleDepth is the number of grouping rules around r (r included).
+func (r *cssRule) depth() int {
+	d := 0
+	for p := r; p != nil; p = p.parent {
+		d++
+	}
+	return d
+}
+
+// setSheet sets the parent style sheet of a rule tree.
+func (r *cssRule) setSheet(s *cssSheet) {
+	r.sheet = s
+	for _, ch := range r.children {
+		ch.setSheet(s)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Declaration blocks
+
+// cssBlockAppendRaw adds a parsed declaration to a block (stylesheet or
+// attribute parsing): invalid ones are dropped, a later one replaces an
+// earlier one unless that is !important and it isn't.
+func cssBlockAppendRaw(b *cssDeclBlock, d cssRawDecl, base *url.URL) {
+	cssBlockSet(b, d.name, d.value, d.important, true)
+}
+
+// cssBlockSet sets a property from component values. parsing is true while
+// a whole block is parsed (an earlier !important declaration then wins over a
+// later normal one). It reports whether the value was valid.
+func cssBlockSet(b *cssDeclBlock, name string, vals []cssValue, important bool, parsing bool) bool {
+	if strings.HasPrefix(name, "--") {
+		v := cssCustomValueText(vals)
+		cssBlockPut(b, cssDecl{name: name, value: v, important: important}, parsing)
+		return true
+	}
+	if b.descriptors {
+		v := strings.TrimSpace(cssSerializeValues(cssTrimWS(vals)))
+		if v == "" {
+			return false
+		}
+		cssBlockPut(b, cssDecl{name: name, value: v, important: important}, parsing)
+		return true
+	}
+	name = cssCanonicalProperty(name)
+	if name == "" {
+		return false
+	}
+	vals = cssTrimWS(vals)
+	if len(vals) == 0 {
+		return false
+	}
+	if cssQuirkyProps[name] && (b.quirks || b.rule != nil && b.rule.sheet != nil && b.rule.sheet.quirks) {
+		vals = cssQuirkyLengths(vals)
+	}
+	// CSS-wide keywords and var() are valid for any property
+	if cssHasVar(vals) {
+		text := strings.TrimSpace(cssSerializeValues(vals))
+		if longs := cssBlockExpansion(name); longs != nil {
+			for _, l := range longs {
+				cssBlockPut(b, cssDecl{name: l, value: "", important: important, pendingFrom: name, pendingText: text}, parsing)
+			}
+			return true
+		}
+		cssBlockPut(b, cssDecl{name: name, value: text, important: important}, parsing)
+		return true
+	}
+	if len(vals) == 1 && vals[0].isToken(tkIdent) && cssIsWideKeyword(vals[0].tok.value) {
+		kw := strings.ToLower(vals[0].tok.value)
+		if longs := cssBlockExpansion(name); longs != nil {
+			for _, l := range longs {
+				cssBlockPut(b, cssDecl{name: l, value: kw, important: important}, parsing)
+			}
+			return true
+		}
+		cssBlockPut(b, cssDecl{name: name, value: kw, important: important}, parsing)
+		return true
+	}
+	if longs := cssBlockExpansion(name); longs != nil {
+		parts, ok := cssExpandShorthand(name, vals)
+		if !ok {
+			return false
+		}
+		for i, l := range longs {
+			cssBlockPut(b, cssDecl{name: l, value: parts[i], important: important}, parsing)
+		}
+		return true
+	}
+	v, ok := cssNormalizeValue(name, vals)
+	if !ok {
+		return false
+	}
+	// a shorthand kept whole overrides the longhands set before it
+	if subs := cssShorthandLonghands(name); subs != nil {
+		for _, l := range subs {
+			if i := b.find(l); i >= 0 && (!parsing || !b.decls[i].important || important) {
+				b.decls = append(b.decls[:i], b.decls[i+1:]...)
+			}
+		}
+	}
+	cssBlockPut(b, cssDecl{name: name, value: v, important: important}, parsing)
+	return true
+}
+
+func cssBlockPut(b *cssDeclBlock, d cssDecl, parsing bool) {
+	b.touch()
+	if (d.name == "animation" || d.name == "animation-name" || d.pendingFrom == "animation") &&
+		b.rule != nil && b.rule.sheet != nil && b.rule.sheet.c != nil {
+		b.rule.sheet.c.cssState().animRules = true // css_anim.go
+	}
+	if i := b.find(d.name); i >= 0 {
+		if parsing && b.decls[i].important && !d.important {
+			return
+		}
+		if parsing {
+			// a later declaration moves to the end (it's the one that counts)
+			b.decls = append(b.decls[:i], b.decls[i+1:]...)
+			b.decls = append(b.decls, d)
+			return
+		}
+		b.decls[i] = d
+		return
+	}
+	b.decls = append(b.decls, d)
+}
+
+func cssHasVar(vals []cssValue) bool {
+	for i := range vals {
+		v := &vals[i]
+		if v.fn {
+			n := strings.ToLower(v.tok.value)
+			if n == "var" || n == "env" || n == "attr" {
+				return true
+			}
+		}
+		if (v.fn || v.block != 0) && cssHasVar(v.children) {
+			return true
+		}
+	}
+	return false
+}
+
+func cssIsWideKeyword(s string) bool {
+	switch strings.ToLower(s) {
+	case "initial", "inherit", "unset", "revert", "revert-layer":
+		return true
+	}
+	return false
+}
+
+// cssCustomValueText serializes a custom property's value: as written, with
+// surrounding whitespace trimmed.
+func cssCustomValueText(vals []cssValue) string {
+	return strings.TrimSpace(cssRawText(cssTrimWS(vals)))
+}
+
+// get returns a property's value as the CSSOM serializes it.
+func (b *cssDeclBlock) get(name string) string {
+	if strings.HasPrefix(name, "--") {
+		if i := b.find(name); i >= 0 {
+			return b.decls[i].value
+		}
+		return ""
+	}
+	if i := b.find(name); i >= 0 {
+		if b.decls[i].pendingFrom != "" {
+			return ""
+		}
+		return b.decls[i].value
+	}
+	if longs := cssBlockExpansion(name); longs != nil {
+		v, _, ok := b.shorthandValue(name, longs)
+		if ok {
+			return v
+		}
+	}
+	return ""
+}
+
+func (b *cssDeclBlock) priority(name string) string {
+	if i := b.find(name); i >= 0 {
+		if b.decls[i].important {
+			return "important"
+		}
+		return ""
+	}
+	if longs := cssBlockExpansion(name); longs != nil {
+		_, imp, ok := b.shorthandValue(name, longs)
+		if ok && imp {
+			return "important"
+		}
+	}
+	return ""
+}
+
+// shorthandValue serializes an expanded shorthand from its longhands.
+func (b *cssDeclBlock) shorthandValue(name string, longs []string) (string, bool, bool) {
+	vals := make([]string, len(longs))
+	imp := false
+	pending := ""
+	for i, l := range longs {
+		k := b.find(l)
+		if k < 0 {
+			return "", false, false
+		}
+		d := b.decls[k]
+		if i == 0 {
+			imp = d.important
+			if d.pendingFrom != "" {
+				if d.pendingFrom != name {
+					return "", false, false
+				}
+				pending = d.pendingText
+			}
+		} else if d.important != imp {
+			return "", false, false
+		}
+		if (d.pendingFrom != "") != (pending != "") || d.pendingFrom != "" && (d.pendingFrom != name || d.pendingText != pending) {
+			return "", false, false
+		}
+		vals[i] = d.value
+	}
+	if pending != "" {
+		return pending, imp, true
+	}
+	v, ok := cssCombineShorthand(name, vals)
+	return v, imp, ok
+}
+
+func (b *cssDeclBlock) remove(name string) string {
+	old := b.get(name)
+	if longs := cssBlockExpansion(name); longs != nil {
+		for _, l := range longs {
+			if i := b.find(l); i >= 0 {
+				b.decls = append(b.decls[:i], b.decls[i+1:]...)
+			}
+		}
+		b.touch()
+		return old
+	}
+	if i := b.find(name); i >= 0 {
+		b.decls = append(b.decls[:i], b.decls[i+1:]...)
+		b.touch()
+	}
+	return old
+}
+
+// cssText serializes the block (CSSOM "serialize a CSS declaration block"),
+// using expanded shorthands where all their longhands are present.
+func (b *cssDeclBlock) cssText() string {
+	var parts []string
+	done := map[string]bool{}
+	for _, d := range b.decls {
+		if done[d.name] {
+			continue
+		}
+		if sh := cssExpandedShorthandOf(d.name); sh != "" && !b.descriptors {
+			longs := cssBlockExpansion(sh)
+			if v, imp, ok := b.shorthandValue(sh, longs); ok {
+				s := sh + ": " + v
+				if imp {
+					s += " !important"
+				}
+				parts = append(parts, s+";")
+				for _, l := range longs {
+					done[l] = true
+				}
+				continue
+			}
+			if d.pendingFrom != "" {
+				// a longhand of a var() shorthand no longer whole
+				continue
+			}
+		}
+		s := d.name + ": " + d.value
+		if d.important {
+			s += " !important"
+		}
+		parts = append(parts, s+";")
+		done[d.name] = true
+	}
+	return strings.Join(parts, " ")
+}
+
+// setCSSText replaces all declarations.
+func (b *cssDeclBlock) setCSSText(s string) {
+	b.decls = nil
+	b.touch()
+	for _, d := range cssParseDeclList(s) {
+		cssBlockSet(b, d.name, d.value, d.important, true)
+	}
+}
+
+// names lists the block's properties in order (item(), length).
+func (b *cssDeclBlock) names() []string {
+	out := make([]string, len(b.decls))
+	for i, d := range b.decls {
+		out[i] = d.name
+	}
+	return out
+}
+
+// cssParseInlineStyle parses a style attribute into a block.
+func cssParseInlineStyle(s string, quirks bool) *cssDeclBlock {
+	b := &cssDeclBlock{quirks: quirks}
+	for _, d := range cssParseDeclList(s) {
+		cssBlockSet(b, d.name, d.value, d.important, true)
+	}
+	return b
+}
+
+// cssQuirkyProps are the properties with the unitless length quirk.
+var cssQuirkyProps = map[string]bool{
+	"background-position": true, "border-spacing": true, "border-top-width": true, "border-right-width": true,
+	"border-bottom-width": true, "border-left-width": true, "border-width": true, "border-top": true,
+	"border-right": true, "border-bottom": true, "border-left": true, "border": true, "bottom": true,
+	"clip": true, "font-size": true, "height": true, "left": true, "letter-spacing": true, "margin": true,
+	"margin-top": true, "margin-right": true, "margin-bottom": true, "margin-left": true, "max-height": true,
+	"max-width": true, "min-height": true, "min-width": true, "padding": true, "padding-top": true,
+	"padding-right": true, "padding-bottom": true, "padding-left": true, "right": true, "text-indent": true,
+	"top": true, "vertical-align": true, "width": true, "word-spacing": true,
+	"background-position-x": true, "background-position-y": true,
+}
+
+// cssQuirkyLengths makes the numbers of a value px lengths (not inside
+// functions other than rect()).
+func cssQuirkyLengths(vals []cssValue) []cssValue {
+	out := make([]cssValue, len(vals))
+	copy(out, vals)
+	for i := range out {
+		v := &out[i]
+		switch {
+		case v.isToken(tkNumber) && v.tok.num != 0:
+			v.tok = cssTk{typ: tkDimension, num: v.tok.num, isInt: v.tok.isInt, repr: v.tok.repr, value: "px"}
+		case v.fn && strings.EqualFold(v.tok.value, "rect"):
+			v.children = cssQuirkyLengths(v.children)
+		}
+	}
+	return out
+}
+
+// cssQuirksMode reports whether n's document is in quirks mode (as
+// document.compatMode reports it).
+func (c *Context) cssQuirksMode(n *html.Node) bool {
+	if n == nil {
+		return false
+	}
+	d := c.ownerDocument(n)
+	if d == nil || c.xmlDocs[d] {
+		return false
+	}
+	for ch := d.FirstChild; ch != nil; ch = ch.NextSibling {
+		if ch.Type == html.DoctypeNode {
+			return false
+		}
+	}
+	return true
+}

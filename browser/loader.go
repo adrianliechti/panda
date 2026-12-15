@@ -1,0 +1,280 @@
+package browser
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"io"
+	"mime"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"golang.org/x/net/html/charset"
+)
+
+const maxBodySize = 64 << 20
+
+type fetchedDocument struct {
+	url         *url.URL
+	status      int
+	body        []byte
+	contentType string
+}
+
+type resourceRequest struct {
+	url      *url.URL
+	method   string
+	headers  http.Header
+	body     []byte
+	typ      string // Document, Script, XHR, Fetch, Other
+	loaderID string
+	referrer string
+	noCookie bool
+	redirect string // follow (default), manual, error
+	// onRedirect, if set, adjusts each redirected request (netreq.go:
+	// per-hop Referer and Sec-Fetch-Site).
+	onRedirect func(req *http.Request, via []*http.Request)
+}
+
+type resourceResponse struct {
+	url        *url.URL
+	status     int
+	statusText string
+	headers    http.Header
+	body       []byte
+	redirected bool
+	urlList    []string // the redirect chain, first to last (netreq.go)
+}
+
+var requestSeq atomic.Int64
+
+func (p *Page) fetchDocument(req *navRequest, loaderID string) (*fetchedDocument, error) {
+	method := req.method
+	if method == "" {
+		method = http.MethodGet
+	}
+	h := http.Header{}
+	h.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+	if req.contentType != "" {
+		h.Set("Content-Type", req.contentType)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), p.b.opts.NavigationTimeout)
+	defer cancel()
+	res, err := p.doRequest(ctx, resourceRequest{
+		url: req.url, method: method, headers: h, body: req.body,
+		typ: "Document", loaderID: loaderID, referrer: req.referrer,
+	})
+	if err != nil {
+		return nil, err
+	}
+	ct := res.headers.Get("Content-Type")
+	body := res.body
+	mediaType, _, _ := mime.ParseMediaType(ct)
+	if ct == "" {
+		mediaType = http.DetectContentType(body)
+		mediaType, _, _ = mime.ParseMediaType(mediaType)
+	}
+	switch {
+	case mediaType == "text/html" || mediaType == "application/xhtml+xml" || mediaType == "":
+		if r, err := charset.NewReader(bytes.NewReader(body), ct); err == nil {
+			if b, err := io.ReadAll(r); err == nil {
+				body = b
+			}
+		}
+	case strings.HasPrefix(mediaType, "text/") || strings.Contains(mediaType, "json") || strings.Contains(mediaType, "javascript") || strings.HasSuffix(mediaType, "+xml") || mediaType == "application/xml":
+		// Show textual documents the way browsers do: inside a <pre>.
+		var buf bytes.Buffer
+		buf.WriteString("<html><head></head><body><pre>")
+		buf.WriteString(htmlEscape(string(body)))
+		buf.WriteString("</pre></body></html>")
+		body = buf.Bytes()
+	default:
+		body = []byte("<html><head></head><body></body></html>")
+	}
+	if mediaType == "" {
+		mediaType = "text/html"
+	}
+	return &fetchedDocument{url: res.url, status: res.status, body: body, contentType: mediaType}, nil
+}
+
+// doRequest performs a request on behalf of the page and reports it through
+// page events. It is safe to call from any goroutine.
+func (p *Page) doRequest(ctx context.Context, r resourceRequest) (*resourceResponse, error) {
+	id := fmt.Sprintf("%d", requestSeq.Add(1))
+	if r.method == "" {
+		r.method = http.MethodGet
+	}
+	headers := r.headers.Clone()
+	if headers == nil {
+		headers = http.Header{}
+	}
+	_, _, extra := p.config()
+	for k, vs := range extra {
+		headers[k] = vs
+	}
+	p.identify(r.url, headers)
+	if r.referrer != "" && headers.Get("Referer") == "" {
+		headers.Set("Referer", r.referrer)
+	}
+	p.emit(RequestEvent{ID: id, LoaderID: r.loaderID, URL: r.url.String(), Method: r.method, Headers: headers, PostData: string(r.body), Type: r.typ, Time: time.Now()})
+
+	res, err := p.roundTrip(ctx, r, headers)
+	if err != nil {
+		p.emit(RequestFinishedEvent{ID: id, Err: err, Time: time.Now()})
+		return nil, err
+	}
+	p.emit(ResponseEvent{ID: id, LoaderID: r.loaderID, URL: res.url.String(), Status: res.status, StatusText: res.statusText, Headers: res.headers, MimeType: mimeOf(res.headers.Get("Content-Type")), Type: r.typ, Time: time.Now()})
+	p.emit(RequestFinishedEvent{ID: id, Size: len(res.body), Body: res.body, Time: time.Now()})
+	return res, nil
+}
+
+func (p *Page) roundTrip(ctx context.Context, r resourceRequest, headers http.Header) (*resourceResponse, error) {
+	switch r.url.Scheme {
+	case "data":
+		return fetchDataURL(r.url)
+	case "about":
+		return &resourceResponse{url: r.url, status: 200, statusText: "OK", headers: http.Header{"Content-Type": {"text/html"}}}, nil
+	case "file":
+		b, err := os.ReadFile(r.url.Path)
+		if err != nil {
+			return nil, err
+		}
+		ct := mime.TypeByExtension(fileExt(r.url.Path))
+		if ct == "" {
+			ct = http.DetectContentType(b)
+		}
+		return &resourceResponse{url: r.url, status: 200, statusText: "OK", headers: http.Header{"Content-Type": {ct}}, body: b}, nil
+	case "http", "https":
+	default:
+		return nil, fmt.Errorf("unsupported URL scheme %q", r.url.Scheme)
+	}
+
+	var body io.Reader
+	if r.body != nil {
+		body = bytes.NewReader(r.body)
+	}
+	hreq, err := http.NewRequestWithContext(ctx, r.method, r.url.String(), body)
+	if err != nil {
+		return nil, err
+	}
+	hreq.Header = headers
+	client := p.b.client
+	redirected := false
+	c := *client
+	c.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if r.redirect == "manual" {
+			return http.ErrUseLastResponse
+		}
+		if r.redirect == "error" {
+			return errors.New("redirect not allowed")
+		}
+		if len(via) >= 20 {
+			return errors.New("too many redirects")
+		}
+		redirected = true
+		// Keep the page's headers across redirects (Go drops some by default).
+		for k, vs := range via[0].Header {
+			if k == "Authorization" || k == "Cookie" {
+				continue
+			}
+			if _, ok := req.Header[k]; !ok {
+				req.Header[k] = vs
+			}
+		}
+		if r.onRedirect != nil {
+			r.onRedirect(req, via)
+		}
+		return nil
+	}
+	if r.noCookie {
+		c.Jar = nil
+	}
+	resp, err := c.Do(hreq)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(io.LimitReader(resp.Body, maxBodySize))
+	if err != nil {
+		return nil, err
+	}
+	statusText := http.StatusText(resp.StatusCode)
+	if i := strings.IndexByte(resp.Status, ' '); i > 0 {
+		statusText = resp.Status[i+1:]
+	}
+	return &resourceResponse{
+		url:        resp.Request.URL,
+		status:     resp.StatusCode,
+		statusText: statusText,
+		headers:    resp.Header,
+		body:       b,
+		redirected: redirected,
+		urlList:    redirectChain(resp),
+	}, nil
+}
+
+func fetchDataURL(u *url.URL) (*resourceResponse, error) {
+	raw := u.String()
+	rest := strings.TrimPrefix(raw, "data:")
+	comma := strings.IndexByte(rest, ',')
+	if comma < 0 {
+		return nil, errors.New("invalid data URL")
+	}
+	meta, data := rest[:comma], rest[comma+1:]
+	isB64 := strings.HasSuffix(meta, ";base64")
+	meta = strings.TrimSuffix(meta, ";base64")
+	if meta == "" {
+		meta = "text/plain;charset=US-ASCII"
+	}
+	var body []byte
+	if isB64 {
+		d, _ := url.PathUnescape(data)
+		d = strings.Map(func(r rune) rune {
+			if r == ' ' || r == '\n' || r == '\r' || r == '\t' {
+				return -1
+			}
+			return r
+		}, d)
+		b, err := base64.StdEncoding.DecodeString(d)
+		if err != nil {
+			b, err = base64.RawStdEncoding.DecodeString(strings.TrimRight(d, "="))
+			if err != nil {
+				return nil, err
+			}
+		}
+		body = b
+	} else {
+		d, err := url.PathUnescape(data)
+		if err != nil {
+			d = data
+		}
+		body = []byte(d)
+	}
+	return &resourceResponse{url: u, status: 200, statusText: "OK", headers: http.Header{"Content-Type": {meta}}, body: body}, nil
+}
+
+func mimeOf(ct string) string {
+	mt, _, err := mime.ParseMediaType(ct)
+	if err != nil {
+		return ct
+	}
+	return mt
+}
+
+func fileExt(p string) string {
+	if i := strings.LastIndexByte(p, '.'); i >= 0 && !strings.Contains(p[i:], "/") {
+		return p[i:]
+	}
+	return ""
+}
+
+func htmlEscape(s string) string {
+	r := strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
+	return r.Replace(s)
+}

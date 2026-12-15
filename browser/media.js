@@ -1,0 +1,765 @@
+(function (N) {
+  'use strict';
+  // Media data types that need no decoder: MediaError, VTTRegion (WebVTT)
+  // and VideoColorSpace (WebCodecs).
+  const G = globalThis;
+  const define = (obj, name, value) =>
+    Object.defineProperty(obj, name, { value, writable: true, configurable: true, enumerable: false });
+  const defineGlobal = (name, value) => { if (!(name in G)) define(G, name, value); };
+  const tag = (cls, name) =>
+    Object.defineProperty(cls.prototype, Symbol.toStringTag, { value: name, configurable: true });
+  const isObject = (v) => v !== null && (typeof v === 'object' || typeof v === 'function');
+  const slots = new WeakMap();
+  const slot = (o) => slots.get(o) || (() => { throw new TypeError('Illegal invocation'); })();
+
+  // ---------------------------------------------------------------- MediaError
+  class MediaError {
+    constructor() { throw new TypeError('Illegal constructor'); }
+    get code() { return slot(this).code; }
+    get message() { return slot(this).message; }
+  }
+  for (const [k, v] of [['MEDIA_ERR_ABORTED', 1], ['MEDIA_ERR_NETWORK', 2], ['MEDIA_ERR_DECODE', 3], ['MEDIA_ERR_SRC_NOT_SUPPORTED', 4]]) {
+    Object.defineProperty(MediaError, k, { value: v, enumerable: true });
+    Object.defineProperty(MediaError.prototype, k, { value: v, enumerable: true });
+  }
+  tag(MediaError, 'MediaError');
+  N.newMediaError = (code, message) => { const e = Object.create(MediaError.prototype); slots.set(e, { code, message: String(message || '') }); return e; };
+  defineGlobal('MediaError', MediaError);
+
+  // ---------------------------------------------------------------- VTTRegion
+  const finite = (v, what) => {
+    const n = Number(v);
+    if (!Number.isFinite(n)) throw new TypeError(`Failed to set the '${what}' property on 'VTTRegion': The provided double value is non-finite.`);
+    return n;
+  };
+  const percent = (v, what) => {
+    const n = finite(v, what);
+    if (n < 0 || n > 100) throw new DOMException(`Failed to set the '${what}' property on 'VTTRegion': The value provided (${n}) is not between 0 and 100.`, 'IndexSizeError');
+    return n;
+  };
+  class VTTRegion {
+    constructor() {
+      slots.set(this, { id: '', width: 100, lines: 3, regionAnchorX: 0, regionAnchorY: 100, viewportAnchorX: 0, viewportAnchorY: 100, scroll: '' });
+    }
+    get id() { return slot(this).id; }
+    set id(v) { slot(this).id = String(v); }
+    get lines() { return slot(this).lines; }
+    set lines(v) { const n = Number(v); slot(this).lines = Number.isFinite(n) ? Math.trunc(n) >>> 0 : 0; }
+    get scroll() { return slot(this).scroll; }
+    set scroll(v) { v = String(v); if (v === '' || v === 'up') slot(this).scroll = v; }
+  }
+  for (const k of ['width', 'regionAnchorX', 'regionAnchorY', 'viewportAnchorX', 'viewportAnchorY']) {
+    Object.defineProperty(VTTRegion.prototype, k, {
+      get() { return slot(this)[k]; },
+      set(v) { const s = slot(this); s[k] = percent(v, k); },
+      enumerable: true, configurable: true,
+    });
+  }
+  tag(VTTRegion, 'VTTRegion');
+  defineGlobal('VTTRegion', VTTRegion);
+
+  // ---------------------------------------------------------------- VideoColorSpace
+  const enums = {
+    primaries: ['bt709', 'bt470bg', 'smpte170m', 'bt2020', 'smpte432'],
+    transfer: ['bt709', 'smpte170m', 'iec61966-2-1', 'linear', 'pq', 'hlg'],
+    matrix: ['rgb', 'bt709', 'bt470bg', 'smpte170m', 'bt2020-ncl'],
+  };
+  class VideoColorSpace {
+    constructor(init = undefined) {
+      if (init !== undefined && init !== null && !isObject(init)) throw new TypeError("Failed to construct 'VideoColorSpace': The provided value is not of type 'VideoColorSpaceInit'.");
+      const o = init || {};
+      const s = { fullRange: null, matrix: null, primaries: null, transfer: null };
+      if (o.fullRange !== undefined && o.fullRange !== null) s.fullRange = !!o.fullRange;
+      for (const k of ['matrix', 'primaries', 'transfer']) {
+        if (o[k] === undefined || o[k] === null) continue;
+        const v = String(o[k]);
+        if (!enums[k].includes(v)) throw new TypeError(`Failed to construct 'VideoColorSpace': The provided value '${v}' is not a valid enum value.`);
+        s[k] = v;
+      }
+      slots.set(this, s);
+    }
+    get primaries() { return slot(this).primaries; }
+    get transfer() { return slot(this).transfer; }
+    get matrix() { return slot(this).matrix; }
+    get fullRange() { return slot(this).fullRange; }
+    toJSON() { const s = slot(this); return { fullRange: s.fullRange, matrix: s.matrix, primaries: s.primaries, transfer: s.transfer }; }
+  }
+  tag(VideoColorSpace, 'VideoColorSpace');
+  defineGlobal('VideoColorSpace', VideoColorSpace);
+
+  // ---------------------------------------------------------------- Text tracks (HTML + WebVTT)
+  // TextTrack, TextTrackList, TextTrackCue/VTTCue, TextTrackCueList, the
+  // <track> processing model (fetch + WebVTT parser) and getCueAsHTML.
+  if (typeof G.EventTarget === 'function' && !('VTTCue' in G)) {
+    const KEY = {};
+    const illegal = () => { throw new TypeError('Illegal constructor'); };
+    const setTimeoutRef = G.setTimeout;
+    const fetchRef = G.fetch;
+    const queueTask = (fn) => setTimeoutRef(fn, 0);
+    const fireTrusted = (target, ev) => (typeof N.dispatchTrusted === 'function' ? N.dispatchTrusted(target, ev) : target.dispatchEvent(ev));
+    const handlers = (proto, names) => { if (typeof N.defineEventHandler === 'function') for (const n of names) N.defineEventHandler(proto, n); };
+    const getterOf = (name, fn) => Object.getOwnPropertyDescriptor({ get [name]() { return fn.call(this); } }, name).get;
+    const isIndex = (p) => typeof p === 'string' && /^(?:0|[1-9]\d*)$/.test(p) && +p < 4294967295;
+    const WS = /[\t\n\f\r ]+/;
+    const KINDS = ['subtitles', 'captions', 'descriptions', 'chapters', 'metadata'];
+    const MODES = ['disabled', 'hidden', 'showing'];
+    const ALIGN = ['start', 'center', 'end', 'left', 'right'];
+    const LINE_ALIGN = ['start', 'center', 'end'];
+    const POS_ALIGN = ['line-left', 'center', 'line-right', 'auto'];
+    const DIRECTION = ['', 'rl', 'lr'];
+
+    // ---- cues
+    const CUES = new WeakMap();
+    const cueSlot = (o) => { const s = CUES.get(o); if (!s) throw new TypeError('Illegal invocation'); return s; };
+    const nonFinite = (where) => new TypeError(`Failed to ${where}: The provided double value is non-finite.`);
+    const toDouble = (v, where) => { const n = Number(v); if (!Number.isFinite(n)) throw nonFinite(where); return n; };
+    // endTime is an unrestricted double, but NaN and -Infinity are rejected.
+    const toEndTime = (v, where) => { const n = Number(v); if (Number.isNaN(n) || n === -Infinity) throw nonFinite(where); return n; };
+
+    class TextTrackCue extends EventTarget {
+      constructor(k) { if (k !== KEY) illegal(); super(); }
+      get track() { return cueSlot(this).track; }
+      get id() { return cueSlot(this).id; }
+      set id(v) { cueSlot(this).id = String(v); }
+      get startTime() { return cueSlot(this).startTime; }
+      set startTime(v) { const s = cueSlot(this); s.startTime = toDouble(v, "set the 'startTime' property on 'TextTrackCue'"); }
+      get endTime() { return cueSlot(this).endTime; }
+      set endTime(v) { const s = cueSlot(this); s.endTime = toEndTime(v, "set the 'endTime' property on 'TextTrackCue'"); }
+      get pauseOnExit() { return cueSlot(this).pauseOnExit; }
+      set pauseOnExit(v) { cueSlot(this).pauseOnExit = !!v; }
+    }
+    handlers(TextTrackCue.prototype, ['enter', 'exit']);
+    tag(TextTrackCue, 'TextTrackCue');
+
+    // (double or AutoKeyword)
+    const lineOrPosition = (v, prop) => {
+      if (typeof v === 'number') {
+        if (!Number.isFinite(v)) throw nonFinite(`set the '${prop}' property on 'VTTCue'`);
+        return v;
+      }
+      const sv = String(v);
+      if (sv !== 'auto') throw new TypeError(`Failed to set the '${prop}' property on 'VTTCue': The provided value '${sv}' is not a valid enum value of type AutoKeyword.`);
+      return 'auto';
+    };
+    const percentSetting = (n, prop) => {
+      if (n < 0 || n > 100) throw new DOMException(`Failed to set the '${prop}' property on 'VTTCue': The value provided (${n}) is not between 0 and 100.`, 'IndexSizeError');
+      return n;
+    };
+    const newCueState = (startTime, endTime, text) => ({
+      track: null, id: '', startTime, endTime, pauseOnExit: false, text,
+      region: null, vertical: '', snapToLines: true, line: 'auto', lineAlign: 'start',
+      position: 'auto', positionAlign: 'auto', size: 100, align: 'center',
+    });
+
+    class VTTCue extends TextTrackCue {
+      constructor(startTime, endTime, text) {
+        if (arguments.length < 3) throw new TypeError(`Failed to construct 'VTTCue': 3 arguments required, but only ${arguments.length} present.`);
+        const st = toDouble(startTime, "construct 'VTTCue'");
+        const et = toEndTime(endTime, "construct 'VTTCue'");
+        const tx = String(text);
+        super(KEY);
+        CUES.set(this, newCueState(st, et, tx));
+      }
+      get region() { return cueSlot(this).region; }
+      set region(v) {
+        const s = cueSlot(this);
+        if (v === null || v === undefined) { s.region = null; return; }
+        if (!(v instanceof G.VTTRegion) || !slots.has(v)) throw new TypeError("Failed to set the 'region' property on 'VTTCue': The provided value is not of type 'VTTRegion'.");
+        s.region = v;
+      }
+      get vertical() { return cueSlot(this).vertical; }
+      set vertical(v) { const s = cueSlot(this); v = String(v); if (DIRECTION.includes(v)) s.vertical = v; }
+      get snapToLines() { return cueSlot(this).snapToLines; }
+      set snapToLines(v) { cueSlot(this).snapToLines = !!v; }
+      get line() { return cueSlot(this).line; }
+      set line(v) { const s = cueSlot(this); s.line = lineOrPosition(v, 'line'); }
+      get lineAlign() { return cueSlot(this).lineAlign; }
+      set lineAlign(v) { const s = cueSlot(this); v = String(v); if (LINE_ALIGN.includes(v)) s.lineAlign = v; }
+      get position() { return cueSlot(this).position; }
+      set position(v) {
+        const s = cueSlot(this);
+        const p = lineOrPosition(v, 'position');
+        s.position = p === 'auto' ? p : percentSetting(p, 'position');
+      }
+      get positionAlign() { return cueSlot(this).positionAlign; }
+      set positionAlign(v) { const s = cueSlot(this); v = String(v); if (POS_ALIGN.includes(v)) s.positionAlign = v; }
+      get size() { return cueSlot(this).size; }
+      set size(v) { const s = cueSlot(this); s.size = percentSetting(toDouble(v, "set the 'size' property on 'VTTCue'"), 'size'); }
+      get align() { return cueSlot(this).align; }
+      set align(v) { const s = cueSlot(this); v = String(v); if (ALIGN.includes(v)) s.align = v; }
+      get text() { return cueSlot(this).text; }
+      set text(v) { cueSlot(this).text = String(v); }
+      getCueAsHTML() { return cueTextToDOM(cueSlot(this).text); }
+    }
+    tag(VTTCue, 'VTTCue');
+    const newParsedCue = () => { const c = new VTTCue(0, 0, ''); return c; };
+
+    // ---- cue lists (live, sorted by start time then end time descending)
+    const CUELISTS = new WeakMap();
+    const cueListItems = (o) => { const f = CUELISTS.get(o); if (!f) throw new TypeError('Illegal invocation'); return f(); };
+    class TextTrackCueList {
+      constructor(k) { if (k !== KEY) illegal(); }
+      get length() { return cueListItems(this).length; }
+      getCueById(id) {
+        id = String(id);
+        if (id === '') return null;
+        for (const c of cueListItems(this)) if (CUES.get(c).id === id) return c;
+        return null;
+      }
+    }
+    define(TextTrackCueList.prototype, Symbol.iterator, Array.prototype.values);
+    tag(TextTrackCueList, 'TextTrackCueList');
+    const makeCueList = (items) => {
+      const proxy = new Proxy(new TextTrackCueList(KEY), {
+        get(t, p, r) { return isIndex(p) ? items()[+p] : Reflect.get(t, p, r); },
+        has(t, p) { return isIndex(p) ? +p < items().length : Reflect.has(t, p); },
+        getOwnPropertyDescriptor(t, p) {
+          if (isIndex(p)) { const v = items()[+p]; return v === undefined ? undefined : { value: v, writable: false, enumerable: true, configurable: true }; }
+          return Reflect.getOwnPropertyDescriptor(t, p);
+        },
+        ownKeys(t) { return [...items().map((_, i) => String(i)), ...Reflect.ownKeys(t)]; },
+        set(t, p, v, r) { return isIndex(p) ? false : Reflect.set(t, p, v, r); },
+        defineProperty(t, p, d) { return isIndex(p) ? false : Reflect.defineProperty(t, p, d); },
+        deleteProperty(t, p) { return isIndex(p) ? !(+p < items().length) : Reflect.deleteProperty(t, p); },
+      });
+      CUELISTS.set(proxy, items);
+      return proxy;
+    };
+    const sortedCues = (list) => list
+      .map((c, i) => [c, CUES.get(c), i])
+      .sort((a, b) => (a[1].startTime < b[1].startTime ? -1 : a[1].startTime > b[1].startTime ? 1
+        : a[1].endTime > b[1].endTime ? -1 : a[1].endTime < b[1].endTime ? 1 : a[2] - b[2]))
+      .map((e) => e[0]);
+
+    // ---- text tracks
+    const TRACKS = new WeakMap();
+    const trackSlot = (o) => { const s = TRACKS.get(o); if (!s) throw new TypeError('Illegal invocation'); return s; };
+    const HTML_NS = 'http://www.w3.org/1999/xhtml';
+    const isMedia = (n) => typeof G.HTMLMediaElement === 'function' && n instanceof G.HTMLMediaElement;
+    // The media element whose list of text tracks holds track (or null).
+    const mediaOf = (s) => (s.el ? (isMedia(s.el.parentNode) ? s.el.parentNode : null) : s.media);
+
+    class TextTrack extends EventTarget {
+      constructor(k) { if (k !== KEY) illegal(); super(); }
+      get kind() { const s = trackSlot(this); return s.el ? s.el.kind : s.kind; }
+      get label() { const s = trackSlot(this); return s.el ? s.el.label : s.label; }
+      get language() { const s = trackSlot(this); return s.el ? s.el.srclang : s.language; }
+      get id() { const s = trackSlot(this); return s.el ? s.el.id : ''; }
+      get inBandMetadataTrackDispatchType() { trackSlot(this); return ''; }
+      get mode() { return trackSlot(this).mode; }
+      set mode(v) {
+        const s = trackSlot(this);
+        v = String(v);
+        if (!MODES.includes(v) || s.mode === v) return;
+        setMode(this, s, v);
+      }
+      get cues() { const s = trackSlot(this); return s.mode === 'disabled' ? null : s.cueList; }
+      get activeCues() { const s = trackSlot(this); return s.mode === 'disabled' ? null : s.activeList; }
+      addCue(cue) {
+        const s = trackSlot(this);
+        if (arguments.length < 1) throw new TypeError("Failed to execute 'addCue' on 'TextTrack': 1 argument required, but only 0 present.");
+        const c = CUES.get(cue);
+        if (!c) throw new TypeError("Failed to execute 'addCue' on 'TextTrack': parameter 1 is not of type 'TextTrackCue'.");
+        if (c.track) {
+          const o = trackSlot(c.track).cues;
+          const i = o.indexOf(cue);
+          if (i >= 0) o.splice(i, 1);
+        }
+        c.track = this;
+        s.cues.push(cue);
+      }
+      removeCue(cue) {
+        const s = trackSlot(this);
+        if (arguments.length < 1) throw new TypeError("Failed to execute 'removeCue' on 'TextTrack': 1 argument required, but only 0 present.");
+        const c = CUES.get(cue);
+        if (!c) throw new TypeError("Failed to execute 'removeCue' on 'TextTrack': parameter 1 is not of type 'TextTrackCue'.");
+        const i = s.cues.indexOf(cue);
+        if (i < 0) throw new DOMException("Failed to execute 'removeCue' on 'TextTrack': The specified cue is not listed in the TextTrack's list of cues.", 'NotFoundError');
+        s.cues.splice(i, 1);
+        c.track = null;
+      }
+    }
+    handlers(TextTrack.prototype, ['cuechange']);
+    tag(TextTrack, 'TextTrack');
+    const newTrack = (init) => {
+      const t = new TextTrack(KEY);
+      const s = {
+        kind: init.kind || 'subtitles', label: init.label || '', language: init.language || '',
+        el: init.el || null, media: init.media || null, mode: init.mode, readiness: init.readiness,
+        processing: false, cues: [],
+      };
+      s.cueList = makeCueList(() => sortedCues(s.cues));
+      s.activeList = makeCueList(() => []);
+      TRACKS.set(t, s);
+      return t;
+    };
+    function setMode(track, s, mode) {
+      s.mode = mode;
+      if (s.el && mode !== 'disabled' && s.readiness === 0) startTrackProcessing(track);
+      const media = mediaOf(s);
+      if (media) {
+        const ms = mediaState(media);
+        if (!ms.changeQueued) {
+          ms.changeQueued = true;
+          queueTask(() => { ms.changeQueued = false; fireTrusted(ms.list, new Event('change')); });
+        }
+      }
+    }
+
+    // ---- per-media-element list of text tracks
+    const TLISTS = new WeakMap();
+    class TextTrackList extends EventTarget {
+      constructor(k) { if (k !== KEY) illegal(); super(); }
+      get length() { return syncList(this).length; }
+      getTrackById(id) {
+        id = String(id);
+        for (const t of syncList(this)) if (t.id === id) return t;
+        return null;
+      }
+    }
+    handlers(TextTrackList.prototype, ['change', 'addtrack', 'removetrack']);
+    define(TextTrackList.prototype, Symbol.iterator, Array.prototype.values);
+    tag(TextTrackList, 'TextTrackList');
+
+    const MEDIA = new WeakMap();
+    const ELTRACK = new WeakMap();
+    function mediaState(media) {
+      let st = MEDIA.get(media);
+      if (!st) {
+        st = { list: new TextTrackList(KEY), added: [], changeQueued: false };
+        MEDIA.set(media, st);
+        TLISTS.set(st.list, { media, defined: 0 });
+      }
+      return st;
+    }
+    // <track> children in tree order, then the addTextTrack() tracks.
+    function mediaTracks(media) {
+      const out = [];
+      for (let ch = media.firstElementChild; ch; ch = ch.nextElementSibling) {
+        if (ch.localName === 'track' && ch.namespaceURI === HTML_NS) out.push(trackOf(ch));
+      }
+      const st = MEDIA.get(media);
+      if (st) out.push(...st.added);
+      return out;
+    }
+    // Indexed properties are own accessors, refreshed whenever the list is read.
+    function syncList(list) {
+      const ls = TLISTS.get(list);
+      if (!ls) throw new TypeError('Illegal invocation');
+      const items = mediaTracks(ls.media);
+      for (let i = ls.defined; i < items.length; i++) {
+        const idx = i;
+        Object.defineProperty(list, idx, {
+          get: getterOf(String(idx), () => mediaTracks(ls.media)[idx]),
+          enumerable: true, configurable: true,
+        });
+      }
+      for (let i = items.length; i < ls.defined; i++) delete list[i];
+      ls.defined = items.length;
+      return items;
+    }
+    function trackOf(el) {
+      let t = ELTRACK.get(el);
+      if (!t) { t = newTrack({ el, mode: 'disabled', readiness: 0 }); ELTRACK.set(el, t); }
+      return t;
+    }
+
+    // TrackEvent
+    if (!('TrackEvent' in G)) {
+      class TrackEvent extends Event {
+        #track = null;
+        constructor(type, eventInitDict = undefined) {
+          super(type, eventInitDict);
+          const t = eventInitDict == null ? null : eventInitDict.track;
+          if (t != null) {
+            if (!TRACKS.has(t)) throw new TypeError("Failed to construct 'TrackEvent': The provided value is not of type '(AudioTrack or TextTrack or VideoTrack)'.");
+            this.#track = t;
+          }
+        }
+        get track() { return this.#track; }
+      }
+      tag(TrackEvent, 'TrackEvent');
+      define(G, 'TrackEvent', TrackEvent);
+    }
+
+    const MP = typeof G.HTMLMediaElement === 'function' ? G.HTMLMediaElement.prototype : null;
+    if (MP && !('textTracks' in MP)) {
+      Object.defineProperty(MP, 'textTracks', {
+        get: getterOf('textTracks', function () {
+          if (!isMedia(this)) throw new TypeError('Illegal invocation');
+          const st = mediaState(this);
+          syncList(st.list);
+          return st.list;
+        }),
+        enumerable: true, configurable: true,
+      });
+      define(MP, 'addTextTrack', function addTextTrack(kind, label = '', language = '') {
+        if (!isMedia(this)) throw new TypeError('Illegal invocation');
+        if (arguments.length < 1) throw new TypeError("Failed to execute 'addTextTrack' on 'HTMLMediaElement': 1 argument required, but only 0 present.");
+        kind = String(kind);
+        if (!KINDS.includes(kind)) throw new TypeError(`Failed to execute 'addTextTrack' on 'HTMLMediaElement': The provided value '${kind}' is not a valid enum value of type TextTrackKind.`);
+        const t = newTrack({ kind, label: String(label), language: String(language), media: this, mode: 'hidden', readiness: 2 });
+        const st = mediaState(this);
+        st.added.push(t);
+        syncList(st.list);
+        queueTask(() => fireTrusted(st.list, new (G.TrackEvent)('addtrack', { track: t })));
+        return t;
+      });
+    }
+
+    const TP = typeof G.HTMLTrackElement === 'function' ? G.HTMLTrackElement.prototype : null;
+    if (TP) {
+      const isTrackEl = (n) => n instanceof G.HTMLTrackElement;
+      Object.defineProperty(TP, 'track', {
+        get: getterOf('track', function () { if (!isTrackEl(this)) throw new TypeError('Illegal invocation'); return trackOf(this); }),
+        enumerable: true, configurable: true,
+      });
+      Object.defineProperty(TP, 'readyState', {
+        get: getterOf('readyState', function () {
+          if (!isTrackEl(this)) throw new TypeError('Illegal invocation');
+          const t = ELTRACK.get(this);
+          return t ? TRACKS.get(t).readiness : 0;
+        }),
+        enumerable: true, configurable: true,
+      });
+    }
+
+    // Honor user preferences for automatic text track selection, then start
+    // the processing model of the inserted track (HTML "track" insertion).
+    N.trackInserted = (media, el) => {
+      if (!isMedia(media) || el.parentNode !== media) return;
+      const tracks = mediaTracks(media);
+      const sub = tracks.filter((t) => t.kind === 'subtitles' || t.kind === 'captions');
+      if (!sub.some((t) => TRACKS.get(t).mode === 'showing')) {
+        const def = sub.find((t) => { const s = TRACKS.get(t); return s.el && s.el.hasAttribute('default') && s.mode === 'disabled'; });
+        if (def) setMode(def, TRACKS.get(def), 'showing');
+      }
+      for (const t of tracks) {
+        const s = TRACKS.get(t);
+        if ((t.kind === 'chapters' || t.kind === 'metadata') && s.el && s.el.hasAttribute('default') && s.mode === 'disabled') setMode(t, s, 'hidden');
+      }
+      const t = trackOf(el);
+      const s = TRACKS.get(t);
+      if (s.mode !== 'disabled') startTrackProcessing(t);
+    };
+
+    function startTrackProcessing(track) {
+      const s = TRACKS.get(track);
+      if (s.processing || s.readiness !== 0 || s.mode === 'disabled') return;
+      const el = s.el;
+      if (!el || !isMedia(el.parentNode)) return;
+      s.processing = true;
+      s.readiness = 1;
+      const fail = () => { s.processing = false; s.readiness = 3; fireTrusted(el, new Event('error')); };
+      const src = el.getAttribute('src');
+      if (src === null || src === '' || typeof fetchRef !== 'function') { queueTask(fail); return; }
+      let p;
+      try { p = fetchRef(el.src); } catch { queueTask(fail); return; }
+      p.then((r) => (r.ok ? r.text() : Promise.reject(new TypeError('bad status')))).then((text) => {
+        const cues = parseWebVTT(text);
+        if (!cues) { fail(); return; }
+        for (const cue of cues) { CUES.get(cue).track = track; s.cues.push(cue); }
+        s.processing = false;
+        s.readiness = 2;
+        fireTrusted(el, new Event('load'));
+      }).catch(() => { if (s.processing) fail(); });
+    }
+
+    // ---- WebVTT parser (W3C WebVTT: file parsing)
+    function collectTimestamp(str, p) {
+      const digits = () => { const m = /^\d+/.exec(str.slice(p)); return m ? m[0] : null; };
+      let d = digits();
+      if (d === null) return null;
+      p += d.length;
+      let v1 = parseInt(d, 10);
+      const hours = d.length !== 2 || v1 > 59;
+      if (str[p] !== ':') return null;
+      p++;
+      d = digits();
+      if (d === null || d.length !== 2) return null;
+      let v2 = parseInt(d, 10);
+      p += 2;
+      let v3;
+      if (hours || str[p] === ':') {
+        if (str[p] !== ':') return null;
+        p++;
+        d = digits();
+        if (d === null || d.length !== 2) return null;
+        v3 = parseInt(d, 10);
+        p += 2;
+      } else { v3 = v2; v2 = v1; v1 = 0; }
+      if (str[p] !== '.') return null;
+      p++;
+      d = digits();
+      if (d === null || d.length !== 3) return null;
+      const v4 = parseInt(d, 10);
+      p += 3;
+      if (v2 > 59 || v3 > 59) return null;
+      return { value: v1 * 3600 + v2 * 60 + v3 + v4 / 1000, pos: p };
+    }
+    const parsePercent = (v) => {
+      if (!/^\d+(?:\.\d+)?%$/.test(v)) return null;
+      const n = parseFloat(v);
+      return n >= 0 && n <= 100 ? n : null;
+    };
+    function parseCueSettings(input, s, regions) {
+      for (const setting of input.split(WS)) {
+        const i = setting.indexOf(':');
+        if (i <= 0 || i === setting.length - 1) continue;
+        const name = setting.slice(0, i), value = setting.slice(i + 1);
+        if (name === 'region') {
+          let r = null;
+          for (let k = regions.length - 1; k >= 0; k--) if (slots.get(regions[k]).id === value) { r = regions[k]; break; }
+          s.region = r;
+        } else if (name === 'vertical') {
+          if (value === 'rl' || value === 'lr') s.vertical = value;
+        } else if (name === 'line') {
+          const c = value.indexOf(',');
+          const linepos = c >= 0 ? value.slice(0, c) : value;
+          const linealign = c >= 0 ? value.slice(c + 1) : null;
+          if (!/\d/.test(linepos)) continue;
+          let number, percent = false;
+          if (linepos.endsWith('%')) {
+            number = parsePercent(linepos);
+            if (number === null) continue;
+            percent = true;
+          } else {
+            if (!/^-?\d*(?:\.\d+)?$/.test(linepos) || /^-?\./.test(linepos) || /\.$/.test(linepos)) continue;
+            number = parseFloat(linepos);
+            if (!Number.isFinite(number)) continue;
+          }
+          if (linealign !== null && !LINE_ALIGN.includes(linealign)) continue;
+          if (linealign !== null) s.lineAlign = linealign;
+          s.line = number;
+          s.snapToLines = !percent;
+        } else if (name === 'position') {
+          const c = value.indexOf(',');
+          const colpos = c >= 0 ? value.slice(0, c) : value;
+          const colalign = c >= 0 ? value.slice(c + 1) : null;
+          const n = parsePercent(colpos);
+          if (n === null) continue;
+          if (colalign !== null && !['line-left', 'center', 'line-right'].includes(colalign)) continue;
+          if (colalign !== null) s.positionAlign = colalign;
+          s.position = n;
+        } else if (name === 'size') {
+          const n = parsePercent(value);
+          if (n !== null) s.size = n;
+        } else if (name === 'align') {
+          if (ALIGN.includes(value)) s.align = value;
+        }
+      }
+    }
+    function parseRegionSettings(input, r) {
+      for (const setting of input.split(WS)) {
+        const i = setting.indexOf(':');
+        if (i <= 0 || i === setting.length - 1) continue;
+        const name = setting.slice(0, i), value = setting.slice(i + 1);
+        if (name === 'id') r.id = value;
+        else if (name === 'width') { const n = parsePercent(value); if (n !== null) r.width = n; }
+        else if (name === 'lines') { if (/^\d+$/.test(value)) r.lines = Math.min(parseInt(value, 10), 4294967295); }
+        else if (name === 'regionanchor' || name === 'viewportanchor') {
+          const c = value.indexOf(',');
+          if (c < 0) continue;
+          const x = parsePercent(value.slice(0, c)), y = parsePercent(value.slice(c + 1));
+          if (x === null || y === null) continue;
+          if (name === 'regionanchor') { r.regionAnchorX = x; r.regionAnchorY = y; } else { r.viewportAnchorX = x; r.viewportAnchorY = y; }
+        } else if (name === 'scroll') { if (value === 'up') r.scroll = 'up'; }
+      }
+    }
+    // Returns the parsed cues, or null when the file is not WebVTT.
+    function parseWebVTT(text) {
+      let input = String(text).replace(/\r\n?/g, '\n').replace(/\0/g, '�');
+      if (input.charCodeAt(0) === 0xFEFF) input = input.slice(1);
+      if (!/^WEBVTT(?:$|[ \t\n])/.test(input)) return null;
+      const cues = [], regions = [];
+      let pos = input.indexOf('\n');
+      if (pos < 0) return cues;
+      pos++;
+      let seenCue = false;
+      const collectBlock = (inHeader) => {
+        let lineCount = 0, previous = pos, buffer = '', seenEOF = false, seenArrow = false;
+        let cue = null, region = null;
+        for (;;) {
+          const nl = input.indexOf('\n', pos);
+          let line;
+          if (nl < 0) { line = input.slice(pos); pos = input.length; seenEOF = true; } else { line = input.slice(pos, nl); pos = nl + 1; }
+          lineCount++;
+          if (line.includes('-->')) {
+            if (!inHeader && (lineCount === 1 || (lineCount === 2 && !seenArrow))) {
+              seenArrow = true;
+              previous = pos;
+              cue = newParsedCue();
+              const cs = CUES.get(cue);
+              cs.id = buffer;
+              const t1 = collectTimingLine(line, cs, regions);
+              if (!t1) cue = null; else { buffer = ''; seenCue = true; }
+            } else { pos = previous; break; }
+          } else if (line === '') {
+            break;
+          } else {
+            if (!inHeader && lineCount === 2 && !seenCue) {
+              if (/^STYLE[ \t]*$/.test(buffer)) region = null;
+              else if (/^REGION[ \t]*$/.test(buffer)) region = new G.VTTRegion();
+            }
+            if (buffer !== '') buffer += '\n';
+            buffer += line;
+            previous = pos;
+          }
+          if (seenEOF) break;
+        }
+        if (cue) { CUES.get(cue).text = buffer; return { cue }; }
+        if (region) { parseRegionSettings(buffer, slots.get(region)); return { region }; }
+        return null;
+      };
+      if (input[pos] !== '\n') collectBlock(true); else pos++;
+      while (input[pos] === '\n') pos++;
+      while (pos < input.length) {
+        const block = collectBlock(false);
+        if (block && block.cue) cues.push(block.cue);
+        else if (block && block.region) {
+          const id = slots.get(block.region).id;
+          for (let k = regions.length - 1; k >= 0; k--) if (slots.get(regions[k]).id === id) regions.splice(k, 1);
+          regions.push(block.region);
+        }
+        while (input[pos] === '\n') pos++;
+      }
+      return cues;
+    }
+    function collectTimingLine(line, s, regions) {
+      let p = 0;
+      const skip = () => { while (p < line.length && '\t\n\f\r '.includes(line[p])) p++; };
+      skip();
+      let t = collectTimestamp(line, p);
+      if (!t) return false;
+      s.startTime = t.value;
+      p = t.pos;
+      skip();
+      if (line.slice(p, p + 3) !== '-->') return false;
+      p += 3;
+      skip();
+      t = collectTimestamp(line, p);
+      if (!t) return false;
+      s.endTime = t.value;
+      parseCueSettings(line.slice(t.pos), s, regions);
+      return true;
+    }
+
+    // ---- cue text: tokenizer + DOM construction (WebVTT cue text parsing rules)
+    let refEl = null;
+    const decodeRef = (run) => {
+      if (!refEl) refEl = G.document.createElement('span');
+      refEl.innerHTML = run;
+      const out = refEl.textContent;
+      refEl.textContent = '';
+      return out;
+    };
+    const REF = /^&(?:#[xX][0-9A-Fa-f]+;?|#\d+;?|[A-Za-z0-9]+;?)/;
+    function cueTokens(input) {
+      const tokens = [];
+      const n = input.length;
+      let p = 0;
+      const ref = () => {
+        const m = REF.exec(input.slice(p));
+        if (!m) { p++; return '&'; }
+        p += m[0].length;
+        return decodeRef(m[0]);
+      };
+      while (p < n) {
+        let state = 'data', result = '', buffer = '', tok = null;
+        const classes = [];
+        const start = (annotation) => ({ type: 'start', name: result, classes, annotation });
+        for (;;) {
+          const c = p < n ? input[p] : null;
+          if (state === 'data') {
+            if (c === '&') { result += ref(); continue; }
+            if (c === '<') {
+              if (result === '') { state = 'tag'; p++; continue; }
+              tok = { type: 'text', value: result };
+              break;
+            }
+            if (c === null) { tok = { type: 'text', value: result }; break; }
+            result += c; p++;
+          } else if (state === 'tag') {
+            if (c === '\t' || c === '\n' || c === '\f' || c === ' ') { state = 'annotation'; p++; }
+            else if (c === '.') { state = 'class'; p++; }
+            else if (c === '/') { state = 'end'; p++; }
+            else if (c !== null && c >= '0' && c <= '9') { buffer = c; state = 'timestamp'; p++; }
+            else if (c === '>' || c === null) { if (c) p++; tok = start(''); break; }
+            else { result = c; state = 'start'; p++; }
+          } else if (state === 'start') {
+            if (c === '\t' || c === '\f' || c === ' ') { state = 'annotation'; p++; }
+            else if (c === '\n') { buffer = c; state = 'annotation'; p++; }
+            else if (c === '.') { state = 'class'; p++; }
+            else if (c === '>' || c === null) { if (c) p++; tok = start(''); break; }
+            else { result += c; p++; }
+          } else if (state === 'class') {
+            if (c === '\t' || c === '\f' || c === ' ') { classes.push(buffer); buffer = ''; state = 'annotation'; p++; }
+            else if (c === '\n') { classes.push(buffer); buffer = c; state = 'annotation'; p++; }
+            else if (c === '.') { classes.push(buffer); buffer = ''; p++; }
+            else if (c === '>' || c === null) { if (c) p++; classes.push(buffer); tok = start(''); break; }
+            else { buffer += c; p++; }
+          } else if (state === 'annotation') {
+            if (c === '&') { buffer += ref(); continue; }
+            if (c === '>' || c === null) {
+              if (c) p++;
+              tok = start(buffer.replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, '').replace(/[\t\n\f\r ]+/g, ' '));
+              break;
+            }
+            buffer += c; p++;
+          } else if (state === 'end') {
+            if (c === '>' || c === null) { if (c) p++; tok = { type: 'end', name: result }; break; }
+            result += c; p++;
+          } else { // timestamp
+            if (c === '>' || c === null) { if (c) p++; tok = { type: 'timestamp', value: buffer }; break; }
+            buffer += c; p++;
+          }
+        }
+        tokens.push(tok);
+      }
+      return tokens;
+    }
+    const pad = (v, w) => String(v).padStart(w, '0');
+    const formatTimestamp = (sec) => {
+      const ms = Math.round(sec * 1000);
+      return `${pad(Math.floor(ms / 3600000), 2)}:${pad(Math.floor(ms / 60000) % 60, 2)}:${pad(Math.floor(ms / 1000) % 60, 2)}.${pad(ms % 1000, 3)}`;
+    };
+    function cueTextToDOM(text) {
+      const doc = G.document;
+      const frag = doc.createDocumentFragment();
+      const kinds = new WeakMap();
+      let current = frag;
+      for (const tok of cueTokens(text)) {
+        if (tok.type === 'text') {
+          current.appendChild(doc.createTextNode(tok.value));
+        } else if (tok.type === 'start') {
+          let el = null;
+          switch (tok.name) {
+            case 'c': el = doc.createElement('span'); break;
+            case 'i': case 'b': case 'u': case 'ruby': el = doc.createElement(tok.name); break;
+            case 'rt': if (kinds.get(current) === 'ruby') el = doc.createElement('rt'); break;
+            case 'v': el = doc.createElement('span'); el.setAttribute('title', tok.annotation); break;
+            case 'lang': el = doc.createElement('span'); el.setAttribute('lang', tok.annotation); break;
+          }
+          if (!el) continue;
+          if (tok.classes.length) el.setAttribute('class', tok.classes.join(' '));
+          current.appendChild(el);
+          kinds.set(el, tok.name);
+          current = el;
+        } else if (tok.type === 'end') {
+          if (current !== frag && kinds.get(current) === tok.name) current = current.parentNode;
+          else if (tok.name === 'ruby' && kinds.get(current) === 'rt') current = current.parentNode.parentNode;
+        } else {
+          const t = collectTimestamp(tok.value, 0);
+          if (t && t.pos === tok.value.length) current.appendChild(doc.createProcessingInstruction('timestamp', formatTimestamp(t.value)));
+        }
+      }
+      return frag;
+    }
+
+    defineGlobal('TextTrackCue', TextTrackCue);
+    defineGlobal('VTTCue', VTTCue);
+    defineGlobal('TextTrackCueList', TextTrackCueList);
+    defineGlobal('TextTrack', TextTrack);
+    defineGlobal('TextTrackList', TextTrackList);
+  }
+})

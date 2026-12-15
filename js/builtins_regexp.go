@@ -1,0 +1,714 @@
+package js
+
+import (
+	"strings"
+
+	"panda/js/regexp"
+)
+
+// RegExp objects (§22.2).
+
+type regexpData struct {
+	re     *regexp.Regexp
+	source *String
+	flags  string
+}
+
+func (r *Runtime) compileRegExp(pattern *String, flags string) *regexp.Regexp {
+	re, err := regexp.Compile(pattern.U16(), flags)
+	if err != nil {
+		msg := err.Error()
+		if strings.Contains(msg, "flags") {
+			panic(r.newSyntaxError("invalid regular expression flags"))
+		}
+		if !strings.Contains(msg, "regular expression") {
+			msg += " in regular expression"
+		}
+		panic(r.newSyntaxError("%s", msg))
+	}
+	re.Check = r.checkInterrupt
+	return re
+}
+
+// regexpAlloc / regexpInitialize implement §22.2.3.1-2.
+func (r *Runtime) regexpAlloc(nt *Object) *Object {
+	o := r.ordinaryCreateFromConstructor(nt, r.regexpProto, classRegExp)
+	r.addProp(o, atomLastIndex, Number(0), propWritable)
+	return o
+}
+
+func (r *Runtime) regexpInitialize(o *Object, pattern, flags Value) *Object {
+	p := emptyString
+	if pattern.k != KindUndefined {
+		p = r.toString(pattern)
+	}
+	f := ""
+	if flags.k != KindUndefined {
+		f = r.toString(flags).String()
+	}
+	re := r.compileRegExp(p, f)
+	o.internal = &regexpData{re: re, source: p, flags: f}
+	if !r.set(o, atomLastIndex, Number(0), objVal(o)) {
+		r.throwReadOnly(o, atomLastIndex)
+	}
+	return o
+}
+
+// regexpCreate implements §22.2.3.3 RegExpCreate.
+func (r *Runtime) regexpCreate(p, f Value) *Object {
+	return r.regexpInitialize(r.regexpAlloc(r.regexpCtor), p, f)
+}
+
+func (r *Runtime) newRegExpFromLiteral(pattern, flags *String) *Object {
+	o := r.newObjectProto(r.regexpProto, classRegExp)
+	r.addProp(o, atomLastIndex, Number(0), propWritable)
+	re := r.compileRegExp(pattern, flags.String())
+	o.internal = &regexpData{re: re, source: pattern, flags: flags.String()}
+	return o
+}
+
+func (r *Runtime) thisRegExp(v Value, method string) (*Object, *regexpData) {
+	if v.k == KindObject {
+		if d, ok := v.obj().internal.(*regexpData); ok {
+			return v.obj(), d
+		}
+	}
+	panic(r.newTypeError("RegExp.prototype.%s called on incompatible receiver", method))
+}
+
+func (r *Runtime) initRegExp() {
+	proto := r.newObjectProto(r.objectProto, classObject)
+	r.regexpProto = proto
+	ctor := r.newNativeCtor("RegExp", 2, func(r *Runtime, this Value, args []Value) Value {
+		return r.regexpConstruct(args, nil)
+	}, func(r *Runtime, args []Value, nt *Object) Value {
+		return r.regexpConstruct(args, nt)
+	}, proto)
+	r.regexpCtor = ctor
+	r.setOwn(r.global, r.atoms.internGo("RegExp"), objVal(ctor), propHidden)
+	r.defineSpecies(ctor)
+	r.defineFunc(ctor, "escape", 1, func(r *Runtime, this Value, args []Value) Value {
+		v := arg(args, 0)
+		if v.k != KindString {
+			panic(r.newTypeError("RegExp.escape requires a string"))
+		}
+		return strVal(regexpEscape(v.str()))
+	})
+
+	r.regexpExecFn = r.defineFunc(proto, "exec", 1, func(r *Runtime, this Value, args []Value) Value {
+		o, _ := r.thisRegExp(this, "exec")
+		return r.regexpBuiltinExec(o, r.toString(arg(args, 0)))
+	})
+	r.defineFunc(proto, "test", 1, func(r *Runtime, this Value, args []Value) Value {
+		if this.k != KindObject {
+			panic(r.newTypeError("RegExp.prototype.test called on incompatible receiver"))
+		}
+		res := r.regexpExec(this.obj(), r.toString(arg(args, 0)))
+		return Bool(res.k != KindNull)
+	})
+	r.defineFunc(proto, "toString", 0, func(r *Runtime, this Value, args []Value) Value {
+		if this.k != KindObject {
+			panic(r.newTypeError("RegExp.prototype.toString called on incompatible receiver"))
+		}
+		o := this.obj()
+		src := r.toString(r.get(o, atomSource, this))
+		fl := r.toString(r.get(o, atomFlags, this))
+		var b stringBuilder
+		b.writeUnit('/')
+		b.writeString(src)
+		b.writeUnit('/')
+		b.writeString(fl)
+		return strVal(b.String())
+	})
+	r.defineFunc(proto, "compile", 2, func(r *Runtime, this Value, args []Value) Value {
+		o, _ := r.thisRegExp(this, "compile")
+		p, f := arg(args, 0), arg(args, 1)
+		if p.k == KindObject {
+			if pd, ok := p.obj().internal.(*regexpData); ok {
+				if f.k != KindUndefined {
+					panic(r.newTypeError("flags must be undefined when pattern is a RegExp"))
+				}
+				p = strVal(pd.source)
+				f = StringValue(pd.flags)
+			}
+		}
+		r.regexpInitialize(o, p, f)
+		return this
+	})
+	flagGetter := func(name string, ch byte) {
+		r.defineGetter(proto, r.atoms.internGo(name), name, func(r *Runtime, this Value, args []Value) Value {
+			if this.k != KindObject {
+				panic(r.newTypeError("RegExp.prototype.%s getter called on non-object", name))
+			}
+			d, ok := this.obj().internal.(*regexpData)
+			if !ok {
+				if this.obj() == r.regexpProto {
+					return Undefined
+				}
+				panic(r.newTypeError("RegExp.prototype.%s getter called on incompatible receiver", name))
+			}
+			return Bool(strings.IndexByte(d.flags, ch) >= 0)
+		}, nil)
+	}
+	flagGetter("dotAll", 's')
+	flagGetter("global", 'g')
+	flagGetter("hasIndices", 'd')
+	flagGetter("ignoreCase", 'i')
+	flagGetter("multiline", 'm')
+	flagGetter("sticky", 'y')
+	flagGetter("unicode", 'u')
+	flagGetter("unicodeSets", 'v')
+	r.defineGetter(proto, atomFlags, "flags", func(r *Runtime, this Value, args []Value) Value {
+		if this.k != KindObject {
+			panic(r.newTypeError("RegExp.prototype.flags getter called on non-object"))
+		}
+		o := this.obj()
+		var b []byte
+		for _, f := range []struct {
+			name string
+			ch   byte
+		}{{"hasIndices", 'd'}, {"global", 'g'}, {"ignoreCase", 'i'}, {"multiline", 'm'}, {"dotAll", 's'}, {"unicode", 'u'}, {"unicodeSets", 'v'}, {"sticky", 'y'}} {
+			if toBoolean(r.get(o, r.atoms.internGo(f.name), this)) {
+				b = append(b, f.ch)
+			}
+		}
+		return StringValue(string(b))
+	}, nil)
+	r.defineGetter(proto, atomSource, "source", func(r *Runtime, this Value, args []Value) Value {
+		if this.k != KindObject {
+			panic(r.newTypeError("RegExp.prototype.source getter called on non-object"))
+		}
+		d, ok := this.obj().internal.(*regexpData)
+		if !ok {
+			if this.obj() == r.regexpProto {
+				return StringValue("(?:)")
+			}
+			panic(r.newTypeError("RegExp.prototype.source getter called on incompatible receiver"))
+		}
+		return strVal(escapeRegExpPattern(d.source))
+	}, nil)
+
+	r.defineFuncSym(proto, symMatch, "[Symbol.match]", 1, func(r *Runtime, this Value, args []Value) Value {
+		if this.k != KindObject {
+			panic(r.newTypeError("RegExp.prototype[Symbol.match] called on non-object"))
+		}
+		rx := this.obj()
+		s := r.toString(arg(args, 0))
+		flags := r.toString(r.get(rx, atomFlags, this)).String()
+		if !strings.Contains(flags, "g") {
+			return r.regexpExec(rx, s)
+		}
+		fullUnicode := strings.ContainsAny(flags, "uv")
+		r.setLastIndex(rx, 0)
+		var vals []Value
+		for {
+			res := r.regexpExec(rx, s)
+			if res.k == KindNull {
+				if len(vals) == 0 {
+					return Null
+				}
+				return objVal(r.newArrayFrom(vals))
+			}
+			m := r.toString(r.getIdx(res.obj(), 0))
+			vals = append(vals, strVal(m))
+			if m.Len() == 0 {
+				li := r.toLength(r.get(rx, atomLastIndex, this))
+				r.setLastIndex(rx, advanceStringIndex(s, li, fullUnicode))
+			}
+		}
+	})
+	r.defineFuncSym(proto, symMatchAll, "[Symbol.matchAll]", 1, func(r *Runtime, this Value, args []Value) Value {
+		if this.k != KindObject {
+			panic(r.newTypeError("RegExp.prototype[Symbol.matchAll] called on non-object"))
+		}
+		rx := this.obj()
+		s := r.toString(arg(args, 0))
+		c := r.speciesConstructor(rx, r.regexpCtor)
+		flags := r.toString(r.get(rx, atomFlags, this))
+		matcher := r.construct(c, []Value{this, strVal(flags)}, nil).obj()
+		li := r.toLength(r.get(rx, atomLastIndex, this))
+		r.setLastIndex(matcher, li)
+		fs := flags.String()
+		it := r.newObjectProto(r.regexpStringIteratorProto, classIterator)
+		it.internal = &regexpStringIter{rx: matcher, s: s, global: strings.Contains(fs, "g"), unicode: strings.ContainsAny(fs, "uv")}
+		return objVal(it)
+	})
+	rsip := r.newObjectProto(r.iteratorProto, classObject)
+	r.regexpStringIteratorProto = rsip
+	r.setOwn(rsip, symToStringTag, StringValue("RegExp String Iterator"), propConfigurable)
+	r.defineFunc(rsip, "next", 0, func(r *Runtime, this Value, args []Value) Value {
+		var it *regexpStringIter
+		if this.k == KindObject {
+			it, _ = this.obj().internal.(*regexpStringIter)
+		}
+		if it == nil {
+			panic(r.newTypeError("not a RegExp String Iterator"))
+		}
+		if it.done {
+			return objVal(r.createIterResult(Undefined, true))
+		}
+		res := r.regexpExec(it.rx, it.s)
+		if res.k == KindNull {
+			it.done = true
+			return objVal(r.createIterResult(Undefined, true))
+		}
+		if !it.global {
+			it.done = true
+			return objVal(r.createIterResult(res, false))
+		}
+		m := r.toString(r.getIdx(res.obj(), 0))
+		if m.Len() == 0 {
+			li := r.toLength(r.get(it.rx, atomLastIndex, objVal(it.rx)))
+			r.setLastIndex(it.rx, advanceStringIndex(it.s, li, it.unicode))
+		}
+		return objVal(r.createIterResult(res, false))
+	})
+	r.defineFuncSym(proto, symReplace, "[Symbol.replace]", 2, func(r *Runtime, this Value, args []Value) Value {
+		if this.k != KindObject {
+			panic(r.newTypeError("RegExp.prototype[Symbol.replace] called on non-object"))
+		}
+		return strVal(r.regexpReplace(this.obj(), r.toString(arg(args, 0)), arg(args, 1)))
+	})
+	r.defineFuncSym(proto, symSearch, "[Symbol.search]", 1, func(r *Runtime, this Value, args []Value) Value {
+		if this.k != KindObject {
+			panic(r.newTypeError("RegExp.prototype[Symbol.search] called on non-object"))
+		}
+		rx := this.obj()
+		s := r.toString(arg(args, 0))
+		prev := r.get(rx, atomLastIndex, this)
+		if !sameValue(prev, Number(0)) {
+			r.setLastIndexValue(rx, Number(0))
+		}
+		res := r.regexpExec(rx, s)
+		cur := r.get(rx, atomLastIndex, this)
+		if !sameValue(cur, prev) {
+			r.setLastIndexValue(rx, prev)
+		}
+		if res.k == KindNull {
+			return Int(-1)
+		}
+		return r.get(res.obj(), atomIndex, res)
+	})
+	r.defineFuncSym(proto, symSplit, "[Symbol.split]", 2, func(r *Runtime, this Value, args []Value) Value {
+		if this.k != KindObject {
+			panic(r.newTypeError("RegExp.prototype[Symbol.split] called on non-object"))
+		}
+		return r.regexpSplit(this.obj(), r.toString(arg(args, 0)), arg(args, 1))
+	})
+}
+
+type regexpStringIter struct {
+	rx      *Object
+	s       *String
+	global  bool
+	unicode bool
+	done    bool
+}
+
+func (r *Runtime) regexpConstruct(args []Value, nt *Object) Value {
+	pattern, flags := arg(args, 0), arg(args, 1)
+	patternIsRegExp := isRegExp(r, pattern)
+	if nt == nil {
+		nt = r.regexpCtor
+		if patternIsRegExp && flags.k == KindUndefined {
+			pc := r.get(pattern.obj(), atomConstructor, pattern)
+			if pc.k == KindObject && pc.obj() == nt {
+				return pattern
+			}
+		}
+	}
+	var p, f Value
+	if pattern.k == KindObject {
+		if pd, ok := pattern.obj().internal.(*regexpData); ok {
+			p = strVal(pd.source)
+			if flags.k == KindUndefined {
+				f = StringValue(pd.flags)
+			} else {
+				f = flags
+			}
+			return objVal(r.regexpInitialize(r.regexpAlloc(nt), p, f))
+		}
+	}
+	if patternIsRegExp {
+		p = r.get(pattern.obj(), atomSource, pattern)
+		if flags.k == KindUndefined {
+			f = r.get(pattern.obj(), atomFlags, pattern)
+		} else {
+			f = flags
+		}
+	} else {
+		p, f = pattern, flags
+	}
+	return objVal(r.regexpInitialize(r.regexpAlloc(nt), p, f))
+}
+
+func (r *Runtime) setLastIndex(o *Object, n int64) {
+	r.setLastIndexValue(o, Number(float64(n)))
+}
+
+func (r *Runtime) setLastIndexValue(o *Object, v Value) {
+	if !r.set(o, atomLastIndex, v, objVal(o)) {
+		panic(r.newTypeError("cannot assign to read only property 'lastIndex'"))
+	}
+}
+
+// advanceStringIndex implements §22.2.7.3 AdvanceStringIndex.
+func advanceStringIndex(s *String, i int64, unicode bool) int64 {
+	if !unicode || i+1 >= int64(s.Len()) {
+		return i + 1
+	}
+	_, n := s.codePointAt(int(i))
+	return i + int64(n)
+}
+
+// regexpExec implements §22.2.7.1 RegExpExec.
+func (r *Runtime) regexpExec(rx *Object, s *String) Value {
+	exec := r.get(rx, atomExec, objVal(rx))
+	if exec.isCallable() {
+		if exec.k == KindObject && exec.obj() == r.regexpExecFn {
+			if _, ok := rx.internal.(*regexpData); ok {
+				return r.regexpBuiltinExec(rx, s)
+			}
+		}
+		res := r.call(exec, objVal(rx), strVal(s))
+		if res.k != KindObject && res.k != KindNull {
+			panic(r.newTypeError("exec result must be an object or null"))
+		}
+		return res
+	}
+	if _, ok := rx.internal.(*regexpData); !ok {
+		panic(r.newTypeError("RegExp exec method called on incompatible receiver"))
+	}
+	return r.regexpBuiltinExec(rx, s)
+}
+
+// regexpBuiltinExec implements §22.2.7.2 RegExpBuiltinExec.
+func (r *Runtime) regexpBuiltinExec(rx *Object, s *String) Value {
+	d := rx.internal.(*regexpData)
+	li := r.toLength(r.get(rx, atomLastIndex, objVal(rx)))
+	global := strings.IndexByte(d.flags, 'g') >= 0
+	sticky := strings.IndexByte(d.flags, 'y') >= 0
+	hasIndices := strings.IndexByte(d.flags, 'd') >= 0
+	if !global && !sticky {
+		li = 0
+	}
+	if li > int64(s.Len()) {
+		if global || sticky {
+			r.setLastIndex(rx, 0)
+		}
+		return Null
+	}
+	in := s.U16()
+	caps := d.re.Match(in, int(li), sticky)
+	if caps == nil {
+		if global || sticky {
+			r.setLastIndex(rx, 0)
+		}
+		return Null
+	}
+	if global || sticky {
+		r.setLastIndex(rx, int64(caps[1]))
+	}
+	n := d.re.NumGroups()
+	vals := make([]Value, n+1)
+	for i := 0; i <= n; i++ {
+		if caps[2*i] >= 0 {
+			vals[i] = strVal(s.Substring(caps[2*i], caps[2*i+1]))
+		}
+	}
+	a := r.newArrayFrom(vals)
+	r.createDataProperty(a, atomIndex, Number(float64(caps[0])))
+	r.createDataProperty(a, atomInput, strVal(s))
+	names := d.re.GroupNames()
+	groups := Undefined
+	if d.re.HasNamedGroups() {
+		g := r.newObjectProto(nil, classObject)
+		for i := 1; i <= n; i++ {
+			if names[i] == "" {
+				continue
+			}
+			k := r.atoms.internGo(names[i])
+			if vals[i].k == KindUndefined {
+				if _, has := r.getOwnProperty(g, k); has {
+					continue // duplicate named group that did not participate
+				}
+			}
+			r.createDataProperty(g, k, vals[i])
+		}
+		groups = objVal(g)
+	}
+	r.createDataProperty(a, atomGroups, groups)
+	if hasIndices {
+		ind := make([]Value, n+1)
+		var gi *Object
+		if d.re.HasNamedGroups() {
+			gi = r.newObjectProto(nil, classObject)
+		}
+		for i := 0; i <= n; i++ {
+			if caps[2*i] >= 0 {
+				ind[i] = objVal(r.newArrayFrom([]Value{Number(float64(caps[2*i])), Number(float64(caps[2*i+1]))}))
+			}
+			if gi != nil && i > 0 && names[i] != "" {
+				k := r.atoms.internGo(names[i])
+				if ind[i].k == KindUndefined {
+					if _, has := r.getOwnProperty(gi, k); has {
+						continue
+					}
+				}
+				r.createDataProperty(gi, k, ind[i])
+			}
+		}
+		ia := r.newArrayFrom(ind)
+		if gi != nil {
+			r.createDataProperty(ia, atomGroups, objVal(gi))
+		} else {
+			r.createDataProperty(ia, atomGroups, Undefined)
+		}
+		r.createDataProperty(a, r.atoms.internGo("indices"), objVal(ia))
+	}
+	return objVal(a)
+}
+
+// regexpReplace implements §22.2.6.11 RegExp.prototype[@@replace].
+func (r *Runtime) regexpReplace(rx *Object, s *String, replaceValue Value) *String {
+	n := s.Len()
+	functional := replaceValue.isCallable()
+	var replStr *String
+	if !functional {
+		replStr = r.toString(replaceValue)
+	}
+	flags := r.toString(r.get(rx, atomFlags, objVal(rx))).String()
+	global := strings.Contains(flags, "g")
+	fullUnicode := false
+	if global {
+		fullUnicode = strings.ContainsAny(flags, "uv")
+		r.setLastIndex(rx, 0)
+	}
+	var results []*Object
+	for {
+		res := r.regexpExec(rx, s)
+		if res.k == KindNull {
+			break
+		}
+		results = append(results, res.obj())
+		if !global {
+			break
+		}
+		m := r.toString(r.getIdx(res.obj(), 0))
+		if m.Len() == 0 {
+			li := r.toLength(r.get(rx, atomLastIndex, objVal(rx)))
+			r.setLastIndex(rx, advanceStringIndex(s, li, fullUnicode))
+		}
+	}
+	var b stringBuilder
+	nextPos := 0
+	for _, res := range results {
+		nCaps := r.lengthOf(res) - 1
+		if nCaps < 0 {
+			nCaps = 0
+		}
+		matched := r.toString(r.getIdx(res, 0))
+		pos := int(max(min(r.toIntegerOrInfinity(r.get(res, atomIndex, objVal(res))), float64(n)), 0))
+		caps := make([]Value, nCaps)
+		for i := int64(1); i <= nCaps; i++ {
+			c := r.getIdx(res, i)
+			if c.k != KindUndefined {
+				c = strVal(r.toString(c))
+			}
+			caps[i-1] = c
+		}
+		named := r.get(res, atomGroups, objVal(res))
+		var repl *String
+		if functional {
+			cargs := make([]Value, 0, len(caps)+4)
+			cargs = append(cargs, strVal(matched))
+			cargs = append(cargs, caps...)
+			cargs = append(cargs, Number(float64(pos)), strVal(s))
+			if named.k != KindUndefined {
+				cargs = append(cargs, named)
+			}
+			repl = r.toString(r.call(replaceValue, Undefined, cargs...))
+		} else {
+			if named.k != KindUndefined {
+				named = objVal(r.toObject(named))
+			}
+			repl = r.getSubstitution(matched, s, pos, caps, named, replStr)
+		}
+		if pos >= nextPos {
+			b.writeString(s.Substring(nextPos, pos))
+			b.writeString(repl)
+			nextPos = pos + matched.Len()
+		}
+	}
+	if nextPos >= n {
+		return b.String()
+	}
+	b.writeString(s.Substring(nextPos, n))
+	return b.String()
+}
+
+// regexpSplit implements §22.2.6.14 RegExp.prototype[@@split].
+func (r *Runtime) regexpSplit(rx *Object, s *String, limit Value) Value {
+	c := r.speciesConstructor(rx, r.regexpCtor)
+	flags := r.toString(r.get(rx, atomFlags, objVal(rx))).String()
+	unicodeMatching := strings.ContainsAny(flags, "uv")
+	newFlags := flags
+	if !strings.Contains(flags, "y") {
+		newFlags += "y"
+	}
+	splitter := r.construct(c, []Value{objVal(rx), StringValue(newFlags)}, nil).obj()
+	var vals []Value
+	lim := uint32(0xffffffff)
+	if limit.k != KindUndefined {
+		lim = r.toUint32(limit)
+	}
+	if lim == 0 {
+		return objVal(r.newArrayFrom([]Value{}))
+	}
+	size := s.Len()
+	if size == 0 {
+		z := r.regexpExec(splitter, s)
+		if z.k != KindNull {
+			return objVal(r.newArrayFrom([]Value{}))
+		}
+		return objVal(r.newArrayFrom([]Value{strVal(s)}))
+	}
+	// fast path for builtin exec: use the matcher directly
+	p := 0
+	q := p
+	for q < size {
+		r.setLastIndex(splitter, int64(q))
+		z := r.regexpExec(splitter, s)
+		if z.k == KindNull {
+			q = int(advanceStringIndex(s, int64(q), unicodeMatching))
+			continue
+		}
+		e := int(min(r.toLength(r.get(splitter, atomLastIndex, objVal(splitter))), int64(size)))
+		if e == p {
+			q = int(advanceStringIndex(s, int64(q), unicodeMatching))
+			continue
+		}
+		vals = append(vals, strVal(s.Substring(p, q)))
+		if uint32(len(vals)) == lim {
+			return objVal(r.newArrayFrom(vals))
+		}
+		p = e
+		zo := z.obj()
+		nCaps := r.lengthOf(zo) - 1
+		for i := int64(1); i <= nCaps; i++ {
+			vals = append(vals, r.getIdx(zo, i))
+			if uint32(len(vals)) == lim {
+				return objVal(r.newArrayFrom(vals))
+			}
+		}
+		q = p
+	}
+	vals = append(vals, strVal(s.Substring(p, size)))
+	return objVal(r.newArrayFrom(vals))
+}
+
+// escapeRegExpPattern implements §22.2.6.13.1 EscapeRegExpPattern.
+func escapeRegExpPattern(src *String) *String {
+	if src.Len() == 0 {
+		return asciiString("(?:)")
+	}
+	var b stringBuilder
+	inClass := false
+	n := src.Len()
+	changed := false
+	for i := 0; i < n; i++ {
+		c := src.At(i)
+		switch {
+		case c == '\\':
+			b.writeUnit(c)
+			if i+1 < n {
+				i++
+				b.writeUnit(src.At(i))
+			}
+			continue
+		case c == '[':
+			inClass = true
+		case c == ']':
+			inClass = false
+		case c == '/' && !inClass:
+			b.writeASCII("\\/")
+			changed = true
+			continue
+		case c == '\n':
+			b.writeASCII("\\n")
+			changed = true
+			continue
+		case c == '\r':
+			b.writeASCII("\\r")
+			changed = true
+			continue
+		case c == 0x2028:
+			b.writeASCII("\\u2028")
+			changed = true
+			continue
+		case c == 0x2029:
+			b.writeASCII("\\u2029")
+			changed = true
+			continue
+		}
+		b.writeUnit(c)
+	}
+	if !changed {
+		return src
+	}
+	return b.String()
+}
+
+// regexpEscape implements RegExp.escape (ES2025 §22.2.5.1).
+func regexpEscape(s *String) *String {
+	var b stringBuilder
+	n := s.Len()
+	for i := 0; i < n; i++ {
+		c, w := s.codePointAt(i)
+		if i == 0 && (c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z') {
+			b.writeASCII("\\x")
+			b.writeASCII(strings.ToLower(hex2(int(c))))
+			continue
+		}
+		switch {
+		case strings.ContainsRune("^$\\.*+?()[]{}|/", c):
+			b.writeUnit('\\')
+			b.writeRune(c)
+		case strings.ContainsRune(",-=<>#&!%:;@~'`\"", c):
+			b.writeASCII("\\x")
+			b.writeASCII(hex2(int(c)))
+		case c == '\t':
+			b.writeASCII("\\t")
+		case c == '\n':
+			b.writeASCII("\\n")
+		case c == '\v':
+			b.writeASCII("\\v")
+		case c == '\f':
+			b.writeASCII("\\f")
+		case c == '\r':
+			b.writeASCII("\\r")
+		case c == ' ' || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000 || c == 0xfeff:
+			if c <= 0xff {
+				b.writeASCII("\\x")
+				b.writeASCII(hex2(int(c)))
+			} else {
+				b.writeASCII("\\u")
+				b.writeASCII(hex4(int(c)))
+			}
+		case c >= 0xd800 && c <= 0xdfff:
+			b.writeASCII("\\u")
+			b.writeASCII(hex4(int(c)))
+		default:
+			b.writeRune(c)
+		}
+		i += w - 1
+	}
+	return b.String()
+}
+
+func hex2(v int) string {
+	const h = "0123456789abcdef"
+	return string([]byte{h[v>>4&15], h[v&15]})
+}
+
+func hex4(v int) string { return hex2(v>>8) + hex2(v&0xff) }

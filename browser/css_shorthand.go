@@ -1,0 +1,1220 @@
+package browser
+
+// Expansion of shorthands kept whole in declaration blocks (font, background,
+// border...) into their longhands, for the cascade.
+
+import (
+	"strings"
+)
+
+// logical longhands and the physical ones they map to (horizontal-tb, ltr)
+var cssLogicalToPhysical = map[string]string{
+	"margin-block-start": "margin-top", "margin-block-end": "margin-bottom",
+	"margin-inline-start": "margin-left", "margin-inline-end": "margin-right",
+	"padding-block-start": "padding-top", "padding-block-end": "padding-bottom",
+	"padding-inline-start": "padding-left", "padding-inline-end": "padding-right",
+	"inset-block-start": "top", "inset-block-end": "bottom", "inset-inline-start": "left", "inset-inline-end": "right",
+	"border-block-start-width": "border-top-width", "border-block-end-width": "border-bottom-width",
+	"border-inline-start-width": "border-left-width", "border-inline-end-width": "border-right-width",
+	"border-block-start-style": "border-top-style", "border-block-end-style": "border-bottom-style",
+	"border-inline-start-style": "border-left-style", "border-inline-end-style": "border-right-style",
+	"border-block-start-color": "border-top-color", "border-block-end-color": "border-bottom-color",
+	"border-inline-start-color": "border-left-color", "border-inline-end-color": "border-right-color",
+	"border-start-start-radius": "border-top-left-radius", "border-start-end-radius": "border-top-right-radius",
+	"border-end-start-radius": "border-bottom-left-radius", "border-end-end-radius": "border-bottom-right-radius",
+	"inline-size": "width", "block-size": "height", "min-inline-size": "min-width", "min-block-size": "min-height",
+	"max-inline-size": "max-width", "max-block-size": "max-height",
+	"scroll-margin-block-start": "scroll-margin-top", "scroll-margin-block-end": "scroll-margin-bottom",
+	"scroll-margin-inline-start": "scroll-margin-left", "scroll-margin-inline-end": "scroll-margin-right",
+	"scroll-padding-block-start": "scroll-padding-top", "scroll-padding-block-end": "scroll-padding-bottom",
+	"scroll-padding-inline-start": "scroll-padding-left", "scroll-padding-inline-end": "scroll-padding-right",
+	"overscroll-behavior-inline": "overscroll-behavior-x", "overscroll-behavior-block": "overscroll-behavior-y",
+	"overflow-inline": "overflow-x", "overflow-block": "overflow-y",
+	"contain-intrinsic-inline-size": "contain-intrinsic-width", "contain-intrinsic-block-size": "contain-intrinsic-height",
+	"-webkit-border-horizontal-spacing": "", "-webkit-border-vertical-spacing": "",
+}
+
+var cssPhysicalToLogical = map[string]string{}
+
+func init() {
+	for l, p := range cssLogicalToPhysical {
+		if p != "" {
+			cssPhysicalToLogical[p] = l
+		}
+	}
+}
+
+var cssBorderStyles = map[string]bool{"none": true, "hidden": true, "dotted": true, "dashed": true, "solid": true,
+	"double": true, "groove": true, "ridge": true, "inset": true, "outset": true}
+
+// cssLeafLonghands lists the longhands a whole shorthand sets.
+func cssLeafLonghands(name string) []string {
+	switch name {
+	case "border":
+		return []string{"border-top-width", "border-right-width", "border-bottom-width", "border-left-width",
+			"border-top-style", "border-right-style", "border-bottom-style", "border-left-style",
+			"border-top-color", "border-right-color", "border-bottom-color", "border-left-color",
+			"border-image-source", "border-image-slice", "border-image-width", "border-image-outset", "border-image-repeat"}
+	case "background":
+		return []string{"background-color", "background-image", "background-position-x", "background-position-y",
+			"background-size", "background-repeat", "background-attachment", "background-origin", "background-clip"}
+	case "font":
+		return []string{"font-style", "font-variant-caps", "font-variant-ligatures", "font-variant-numeric",
+			"font-variant-east-asian", "font-variant-alternates", "font-variant-position", "font-variant-emoji",
+			"font-weight", "font-stretch", "font-size", "line-height", "font-family", "font-kerning",
+			"font-optical-sizing", "font-feature-settings", "font-variation-settings", "font-size-adjust", "font-language-override"}
+	case "background-position":
+		return []string{"background-position-x", "background-position-y"}
+	case "border-block":
+		return []string{"border-top-width", "border-bottom-width", "border-top-style", "border-bottom-style", "border-top-color", "border-bottom-color"}
+	case "border-inline":
+		return []string{"border-left-width", "border-right-width", "border-left-style", "border-right-style", "border-left-color", "border-right-color"}
+	case "border-block-start":
+		return cssWholeShorthands["border-top"]
+	case "border-block-end":
+		return cssWholeShorthands["border-bottom"]
+	case "border-inline-start":
+		return cssWholeShorthands["border-left"]
+	case "border-inline-end":
+		return cssWholeShorthands["border-right"]
+	}
+	return cssWholeShorthands[name]
+}
+
+func cssExpandWholeText(name, value string) ([][2]string, bool) {
+	return cssExpandWhole(name, cssTrimWS(cssParseComponents(value)), nil)
+}
+
+// cssExpandWhole expands a whole shorthand into [longhand, value] pairs.
+func cssExpandWhole(name string, vals []cssValue, _ any) ([][2]string, bool) {
+	vals = cssTrimWS(vals)
+	if len(vals) == 0 {
+		return nil, false
+	}
+	if len(vals) == 1 && vals[0].isToken(tkIdent) && cssIsWideKeyword(vals[0].tok.value) {
+		kw := strings.ToLower(vals[0].tok.value)
+		var out [][2]string
+		for _, l := range cssLeafLonghands(name) {
+			out = append(out, [2]string{l, kw})
+		}
+		return out, true
+	}
+	switch name {
+	case "font":
+		return cssExpandFont(vals)
+	case "background":
+		return cssExpandBackground(vals)
+	case "background-position":
+		x, y, ok := cssParseBgPosition(vals)
+		if !ok {
+			return nil, false
+		}
+		return [][2]string{{"background-position-x", x}, {"background-position-y", y}}, true
+	case "border", "border-top", "border-right", "border-bottom", "border-left", "outline", "column-rule",
+		"border-block", "border-inline", "border-block-start", "border-block-end", "border-inline-start", "border-inline-end":
+		return cssExpandBorderLike(name, vals)
+	case "flex":
+		return cssExpandFlex(vals)
+	case "flex-flow":
+		var dir, wrap string
+		for _, p := range cssSplitSpaces(vals) {
+			if len(p) != 1 || !p[0].isToken(tkIdent) {
+				return nil, false
+			}
+			k := strings.ToLower(p[0].tok.value)
+			switch k {
+			case "row", "row-reverse", "column", "column-reverse":
+				if dir != "" {
+					return nil, false
+				}
+				dir = k
+			case "nowrap", "wrap", "wrap-reverse":
+				if wrap != "" {
+					return nil, false
+				}
+				wrap = k
+			default:
+				return nil, false
+			}
+		}
+		if dir == "" {
+			dir = "row"
+		}
+		if wrap == "" {
+			wrap = "nowrap"
+		}
+		return [][2]string{{"flex-direction", dir}, {"flex-wrap", wrap}}, true
+	case "gap":
+		parts := cssSplitSpaces(vals)
+		if len(parts) > 2 {
+			return nil, false
+		}
+		var out []string
+		for _, p := range parts {
+			v, ok := cssNormalizeValue("row-gap", p)
+			if !ok {
+				return nil, false
+			}
+			out = append(out, v)
+		}
+		if len(out) == 1 {
+			out = append(out, out[0])
+		}
+		return [][2]string{{"row-gap", out[0]}, {"column-gap", out[1]}}, true
+	case "place-content", "place-items", "place-self":
+		longs := cssWholeShorthands[name]
+		parts := cssSplitSpaces(vals)
+		var a, b string
+		var ok bool
+		switch len(parts) {
+		case 1:
+			if a, ok = cssNormalizeValue(longs[0], parts[0]); !ok {
+				return nil, false
+			}
+			b = a
+			if b == "baseline" || b == "last baseline" {
+				b = "start"
+				if name != "place-content" {
+					b = a
+				}
+			}
+		case 2:
+			if a, ok = cssNormalizeValue(longs[0], parts[0]); !ok {
+				// "first baseline" / "last baseline" as one
+				if v, ok2 := cssNormalizeValue(longs[0], vals); ok2 {
+					return [][2]string{{longs[0], v}, {longs[1], v}}, true
+				}
+				return nil, false
+			}
+			if b, ok = cssNormalizeValue(longs[1], parts[1]); !ok {
+				return nil, false
+			}
+		default:
+			return nil, false
+		}
+		return [][2]string{{longs[0], a}, {longs[1], b}}, true
+	case "list-style":
+		return cssExpandListStyle(vals)
+	case "columns":
+		var w, n string
+		for _, p := range cssSplitSpaces(vals) {
+			if len(p) != 1 {
+				return nil, false
+			}
+			switch {
+			case p[0].isIdent("auto"):
+				if w == "" {
+					w = "auto"
+				} else {
+					n = "auto"
+				}
+			case p[0].isToken(tkNumber):
+				n = cssNumberString(p[0].tok.num)
+			default:
+				v, ok := cssLengthValue(&p[0], false, true, false)
+				if !ok {
+					return nil, false
+				}
+				w = v
+			}
+		}
+		if w == "" {
+			w = "auto"
+		}
+		if n == "" {
+			n = "auto"
+		}
+		return [][2]string{{"column-width", w}, {"column-count", n}}, true
+	case "text-decoration":
+		return cssExpandTextDecoration(vals)
+	case "border-radius":
+		return cssExpandRadius(vals)
+	case "transition", "animation":
+		return cssExpandAnimation(name, vals)
+	case "white-space":
+		if len(vals) != 1 || !vals[0].isToken(tkIdent) {
+			return nil, false
+		}
+		switch strings.ToLower(vals[0].tok.value) {
+		case "normal":
+			return [][2]string{{"white-space-collapse", "collapse"}, {"text-wrap-mode", "wrap"}}, true
+		case "pre":
+			return [][2]string{{"white-space-collapse", "preserve"}, {"text-wrap-mode", "nowrap"}}, true
+		case "nowrap":
+			return [][2]string{{"white-space-collapse", "collapse"}, {"text-wrap-mode", "nowrap"}}, true
+		case "pre-wrap":
+			return [][2]string{{"white-space-collapse", "preserve"}, {"text-wrap-mode", "wrap"}}, true
+		case "pre-line":
+			return [][2]string{{"white-space-collapse", "preserve-breaks"}, {"text-wrap-mode", "wrap"}}, true
+		case "break-spaces":
+			return [][2]string{{"white-space-collapse", "break-spaces"}, {"text-wrap-mode", "wrap"}}, true
+		}
+		return nil, false
+	case "text-wrap":
+		var mode, style string
+		for _, p := range cssSplitSpaces(vals) {
+			if len(p) != 1 || !p[0].isToken(tkIdent) {
+				return nil, false
+			}
+			k := strings.ToLower(p[0].tok.value)
+			switch k {
+			case "wrap", "nowrap":
+				mode = k
+			case "auto", "balance", "pretty", "stable":
+				style = k
+			default:
+				return nil, false
+			}
+		}
+		if mode == "" {
+			mode = "wrap"
+		}
+		if style == "" {
+			style = "auto"
+		}
+		return [][2]string{{"text-wrap-mode", mode}, {"text-wrap-style", style}}, true
+	case "font-variant":
+		if len(vals) == 1 && (vals[0].isIdent("normal") || vals[0].isIdent("none")) {
+			lig := "normal"
+			if vals[0].isIdent("none") {
+				lig = "none"
+			}
+			out := [][2]string{}
+			for _, l := range cssWholeShorthands["font-variant"] {
+				v := "normal"
+				if l == "font-variant-ligatures" {
+					v = lig
+				}
+				out = append(out, [2]string{l, v})
+			}
+			return out, true
+		}
+		out := [][2]string{}
+		caps := "normal"
+		for _, p := range cssSplitSpaces(vals) {
+			if len(p) == 1 && p[0].isToken(tkIdent) {
+				k := strings.ToLower(p[0].tok.value)
+				if cssProps["font-variant-caps"].keywords[k] {
+					caps = k
+					continue
+				}
+			}
+		}
+		for _, l := range cssWholeShorthands["font-variant"] {
+			v := "normal"
+			if l == "font-variant-caps" {
+				v = caps
+			}
+			out = append(out, [2]string{l, v})
+		}
+		return out, true
+	case "grid-area", "grid-row", "grid-column", "container", "text-emphasis":
+		longs := cssWholeShorthands[name]
+		parts := cssSplitOn(vals, "/")
+		out := [][2]string{}
+		for i, l := range longs {
+			v := "auto"
+			if name == "container" {
+				v = "none"
+				if i == 1 {
+					v = "normal"
+				}
+			}
+			if name == "text-emphasis" {
+				v = "none"
+				if i == 1 {
+					v = "currentcolor"
+				}
+			}
+			if i < len(parts) {
+				v = cssSerializeValues(cssTrimWS(parts[i]))
+			} else if (name == "grid-row" || name == "grid-column") && len(parts) == 1 {
+				first := cssSerializeValues(cssTrimWS(parts[0]))
+				if !strings.HasPrefix(first, "span") && !cssIsNumeric(first) {
+					v = first
+				}
+			}
+			out = append(out, [2]string{l, v})
+		}
+		return out, true
+	}
+	return nil, false
+}
+
+func cssIsNumeric(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if !(r >= '0' && r <= '9' || r == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+// cssSplitOn splits component values at a top-level delimiter.
+func cssSplitOn(vals []cssValue, delim string) [][]cssValue {
+	var out [][]cssValue
+	start := 0
+	for i := range vals {
+		if vals[i].isDelim(delim) {
+			out = append(out, vals[start:i])
+			start = i + 1
+		}
+	}
+	return append(out, vals[start:])
+}
+
+func cssExpandFont(vals []cssValue) ([][2]string, bool) {
+	// system fonts
+	if len(vals) == 1 && vals[0].isToken(tkIdent) {
+		switch strings.ToLower(vals[0].tok.value) {
+		case "caption", "icon", "menu", "message-box", "small-caption", "status-bar", "-webkit-small-control",
+			"-webkit-control", "-webkit-mini-control":
+			return [][2]string{{"font-style", "normal"}, {"font-weight", "400"}, {"font-size", "13.3333px"},
+				{"line-height", "normal"}, {"font-family", "system-ui"}, {"font-variant-caps", "normal"},
+				{"font-stretch", "100%"}}, true
+		}
+	}
+	style, variant, weight, stretch := "", "", "", ""
+	i := 0
+	n := 0
+	for i < len(vals) {
+		v := &vals[i]
+		if v.isWS() {
+			i++
+			continue
+		}
+		if n >= 4 {
+			break
+		}
+		if v.isToken(tkIdent) {
+			k := strings.ToLower(v.tok.value)
+			matched := true
+			switch {
+			case k == "normal":
+				// normal applies to any of the four
+			case k == "italic" || k == "oblique":
+				if style != "" {
+					return nil, false
+				}
+				style = k
+			case k == "small-caps":
+				if variant != "" {
+					return nil, false
+				}
+				variant = k
+			case k == "bold" || k == "bolder" || k == "lighter":
+				if weight != "" {
+					return nil, false
+				}
+				weight = k
+			case cssFontStretchKeyword(k) != "":
+				if stretch != "" {
+					return nil, false
+				}
+				stretch = cssFontStretchKeyword(k)
+			default:
+				matched = false
+			}
+			if !matched {
+				break
+			}
+			i++
+			n++
+			continue
+		}
+		if v.isToken(tkNumber) && v.tok.num >= 1 && v.tok.num <= 1000 {
+			// a number is a weight unless it is followed by a font size slot
+			if weight != "" {
+				return nil, false
+			}
+			weight = cssNumberString(v.tok.num)
+			i++
+			n++
+			continue
+		}
+		if v.fn && strings.EqualFold(v.tok.value, "calc") {
+			if c, ok := cssParseCalc(v); ok && c.kind() == "number" {
+				if weight != "" {
+					return nil, false
+				}
+				weight = cssNumberString(c.terms[""])
+				i++
+				n++
+				continue
+			}
+		}
+		break
+	}
+	rest := cssTrimWS(vals[i:])
+	if len(rest) == 0 {
+		return nil, false
+	}
+	// font-size [/ line-height]
+	size, ok := cssNormalizeValue("font-size", rest[:1])
+	if !ok {
+		return nil, false
+	}
+	rest = cssTrimWS(rest[1:])
+	lh := "normal"
+	if len(rest) > 0 && rest[0].isDelim("/") {
+		rest = cssTrimWS(rest[1:])
+		if len(rest) == 0 {
+			return nil, false
+		}
+		if lh, ok = cssNormalizeValue("line-height", rest[:1]); !ok {
+			return nil, false
+		}
+		rest = cssTrimWS(rest[1:])
+	}
+	fam, ok := cssNormalizeFontFamily(rest)
+	if !ok {
+		return nil, false
+	}
+	if style == "" {
+		style = "normal"
+	}
+	if variant == "" {
+		variant = "normal"
+	}
+	if weight == "" {
+		weight = "normal"
+	}
+	if stretch == "" {
+		stretch = "normal"
+	}
+	return [][2]string{
+		{"font-style", style}, {"font-variant-caps", variant}, {"font-variant-ligatures", "normal"},
+		{"font-variant-numeric", "normal"}, {"font-variant-east-asian", "normal"}, {"font-variant-alternates", "normal"},
+		{"font-variant-position", "normal"}, {"font-variant-emoji", "normal"},
+		{"font-weight", weight}, {"font-stretch", stretch}, {"font-size", size}, {"line-height", lh},
+		{"font-family", fam}, {"font-kerning", "auto"}, {"font-optical-sizing", "auto"},
+		{"font-feature-settings", "normal"}, {"font-variation-settings", "normal"}, {"font-size-adjust", "none"},
+		{"font-language-override", "normal"},
+	}, true
+}
+
+func cssFontStretchKeyword(k string) string {
+	switch k {
+	case "ultra-condensed":
+		return "50%"
+	case "extra-condensed":
+		return "62.5%"
+	case "condensed":
+		return "75%"
+	case "semi-condensed":
+		return "87.5%"
+	case "semi-expanded":
+		return "112.5%"
+	case "expanded":
+		return "125%"
+	case "extra-expanded":
+		return "150%"
+	case "ultra-expanded":
+		return "200%"
+	}
+	return ""
+}
+
+func cssExpandBorderLike(name string, vals []cssValue) ([][2]string, bool) {
+	var width, style, color string
+	for _, p := range cssSplitSpaces(vals) {
+		if len(p) != 1 {
+			return nil, false
+		}
+		v := &p[0]
+		if v.isToken(tkIdent) {
+			k := strings.ToLower(v.tok.value)
+			if cssBorderStyles[k] || k == "auto" && name == "outline" {
+				if style != "" {
+					return nil, false
+				}
+				style = k
+				continue
+			}
+			if k == "thin" || k == "medium" || k == "thick" {
+				if width != "" {
+					return nil, false
+				}
+				width = k
+				continue
+			}
+		}
+		if lv, ok := cssLengthValue(v, false, true, false); ok {
+			if width != "" {
+				return nil, false
+			}
+			width = lv
+			continue
+		}
+		if cv, ok := cssColorSpecified(v); ok {
+			if color != "" {
+				return nil, false
+			}
+			color = cv
+			continue
+		}
+		return nil, false
+	}
+	if width == "" {
+		width = "medium"
+	}
+	if style == "" {
+		style = "none"
+	}
+	if color == "" {
+		color = "currentcolor"
+	}
+	sides := map[string][]string{
+		"border":        {"top", "right", "bottom", "left"},
+		"border-top":    {"top"},
+		"border-right":  {"right"},
+		"border-bottom": {"bottom"},
+		"border-left":   {"left"},
+		"border-block":  {"top", "bottom"}, "border-inline": {"left", "right"},
+		"border-block-start": {"top"}, "border-block-end": {"bottom"},
+		"border-inline-start": {"left"}, "border-inline-end": {"right"},
+	}
+	var out [][2]string
+	switch name {
+	case "outline":
+		return [][2]string{{"outline-width", width}, {"outline-style", style}, {"outline-color", color}}, true
+	case "column-rule":
+		return [][2]string{{"column-rule-width", width}, {"column-rule-style", style}, {"column-rule-color", color}}, true
+	}
+	for _, s := range sides[name] {
+		out = append(out, [2]string{"border-" + s + "-width", width}, [2]string{"border-" + s + "-style", style},
+			[2]string{"border-" + s + "-color", color})
+	}
+	if name == "border" {
+		out = append(out, [2]string{"border-image-source", "none"}, [2]string{"border-image-slice", "100%"},
+			[2]string{"border-image-width", "1"}, [2]string{"border-image-outset", "0"}, [2]string{"border-image-repeat", "stretch"})
+	}
+	return out, true
+}
+
+func cssExpandFlex(vals []cssValue) ([][2]string, bool) {
+	if len(vals) == 1 && vals[0].isToken(tkIdent) {
+		switch strings.ToLower(vals[0].tok.value) {
+		case "none":
+			return [][2]string{{"flex-grow", "0"}, {"flex-shrink", "0"}, {"flex-basis", "auto"}}, true
+		case "auto":
+			return [][2]string{{"flex-grow", "1"}, {"flex-shrink", "1"}, {"flex-basis", "auto"}}, true
+		}
+	}
+	var nums []string
+	basis := ""
+	for _, p := range cssSplitSpaces(vals) {
+		if len(p) != 1 {
+			return nil, false
+		}
+		v := &p[0]
+		if v.isToken(tkNumber) && v.tok.num >= 0 && !(v.tok.num == 0 && len(nums) == 2) {
+			if len(nums) >= 2 || basis != "" && len(nums) == 0 && false {
+				return nil, false
+			}
+			nums = append(nums, cssNumberString(v.tok.num))
+			continue
+		}
+		if v.fn {
+			if c, ok := cssParseCalc(v); ok && c.kind() == "number" {
+				nums = append(nums, cssNumberString(c.terms[""]))
+				continue
+			}
+		}
+		if basis != "" {
+			return nil, false
+		}
+		if v.isToken(tkNumber) && v.tok.num == 0 {
+			basis = "0px"
+			continue
+		}
+		b, ok := cssNormalizeValue("flex-basis", p)
+		if !ok {
+			return nil, false
+		}
+		basis = b
+	}
+	if len(nums) == 0 && basis == "" {
+		return nil, false
+	}
+	grow, shrink := "1", "1"
+	if len(nums) > 0 {
+		grow = nums[0]
+	}
+	if len(nums) > 1 {
+		shrink = nums[1]
+	}
+	if basis == "" {
+		basis = "0%"
+	}
+	return [][2]string{{"flex-grow", grow}, {"flex-shrink", shrink}, {"flex-basis", basis}}, true
+}
+
+func cssExpandListStyle(vals []cssValue) ([][2]string, bool) {
+	var typ, pos, img string
+	nones := 0
+	for _, p := range cssSplitSpaces(vals) {
+		if len(p) != 1 {
+			return nil, false
+		}
+		v := &p[0]
+		switch {
+		case v.isIdent("none"):
+			nones++
+		case v.isIdent("inside") || v.isIdent("outside"):
+			if pos != "" {
+				return nil, false
+			}
+			pos = strings.ToLower(v.tok.value)
+		case v.isToken(tkURL) || v.fn && (strings.HasSuffix(strings.ToLower(v.tok.value), "gradient") || strings.EqualFold(v.tok.value, "url")):
+			if img != "" {
+				return nil, false
+			}
+			img = cssSerializeValues(p)
+		case v.isToken(tkIdent) || v.isToken(tkString) || v.fn:
+			if typ != "" {
+				return nil, false
+			}
+			typ = cssSerializeValues(p)
+		default:
+			return nil, false
+		}
+	}
+	for ; nones > 0; nones-- {
+		if typ == "" {
+			typ = "none"
+		} else if img == "" {
+			img = "none"
+		} else {
+			return nil, false
+		}
+	}
+	if typ == "" {
+		typ = "disc"
+	}
+	if pos == "" {
+		pos = "outside"
+	}
+	if img == "" {
+		img = "none"
+	}
+	return [][2]string{{"list-style-type", typ}, {"list-style-position", pos}, {"list-style-image", img}}, true
+}
+
+func cssExpandTextDecoration(vals []cssValue) ([][2]string, bool) {
+	var lines []string
+	style, color, thick := "", "", ""
+	for _, p := range cssSplitSpaces(vals) {
+		if len(p) != 1 {
+			return nil, false
+		}
+		v := &p[0]
+		if v.isToken(tkIdent) {
+			k := strings.ToLower(v.tok.value)
+			switch k {
+			case "none", "underline", "overline", "line-through", "blink":
+				lines = append(lines, k)
+				continue
+			case "solid", "double", "dotted", "dashed", "wavy":
+				style = k
+				continue
+			case "auto", "from-font":
+				thick = k
+				continue
+			}
+		}
+		if cv, ok := cssColorSpecified(v); ok {
+			color = cv
+			continue
+		}
+		if lv, ok := cssLengthValue(v, true, false, false); ok {
+			thick = lv
+			continue
+		}
+		return nil, false
+	}
+	line := "none"
+	if len(lines) > 0 {
+		line = strings.Join(lines, " ")
+	}
+	if style == "" {
+		style = "solid"
+	}
+	if color == "" {
+		color = "currentcolor"
+	}
+	if thick == "" {
+		thick = "auto"
+	}
+	return [][2]string{{"text-decoration-line", line}, {"text-decoration-style", style}, {"text-decoration-color", color},
+		{"text-decoration-thickness", thick}}, true
+}
+
+func cssExpandRadius(vals []cssValue) ([][2]string, bool) {
+	halves := cssSplitOn(vals, "/")
+	if len(halves) > 2 {
+		return nil, false
+	}
+	var sets [2][4]string
+	for h := 0; h < 2; h++ {
+		src := halves[0]
+		if h == 1 {
+			if len(halves) < 2 {
+				sets[1] = sets[0]
+				continue
+			}
+			src = halves[1]
+		}
+		var vs []string
+		for _, p := range cssSplitSpaces(cssTrimWS(src)) {
+			if len(p) != 1 {
+				return nil, false
+			}
+			lv, ok := cssLengthValue(&p[0], true, true, false)
+			if !ok {
+				return nil, false
+			}
+			vs = append(vs, lv)
+		}
+		switch len(vs) {
+		case 1:
+			sets[h] = [4]string{vs[0], vs[0], vs[0], vs[0]}
+		case 2:
+			sets[h] = [4]string{vs[0], vs[1], vs[0], vs[1]}
+		case 3:
+			sets[h] = [4]string{vs[0], vs[1], vs[2], vs[1]}
+		case 4:
+			sets[h] = [4]string{vs[0], vs[1], vs[2], vs[3]}
+		default:
+			return nil, false
+		}
+	}
+	names := []string{"border-top-left-radius", "border-top-right-radius", "border-bottom-right-radius", "border-bottom-left-radius"}
+	var out [][2]string
+	for i, n := range names {
+		v := sets[0][i]
+		if sets[1][i] != v {
+			v += " " + sets[1][i]
+		}
+		out = append(out, [2]string{n, v})
+	}
+	return out, true
+}
+
+func cssExpandAnimation(name string, vals []cssValue) ([][2]string, bool) {
+	longs := cssWholeShorthands[name]
+	cols := make([][]string, len(longs))
+	for _, layer := range cssSplitCommas(vals) {
+		layer = cssTrimWS(layer)
+		vals := map[string]string{}
+		times := 0
+		for _, p := range cssSplitSpaces(layer) {
+			s := cssSerializeValues(p)
+			ls := strings.ToLower(s)
+			v := &p[0]
+			switch {
+			case len(p) == 1 && v.isToken(tkDimension) && cssTimeUnits[strings.ToLower(v.tok.value)]:
+				if times == 0 {
+					vals[longs[1]] = ls
+				} else {
+					if name == "transition" {
+						vals["transition-delay"] = ls
+					} else {
+						vals["animation-delay"] = ls
+					}
+				}
+				times++
+			case ls == "ease" || ls == "linear" || ls == "ease-in" || ls == "ease-out" || ls == "ease-in-out" ||
+				ls == "step-start" || ls == "step-end" || v.fn && (strings.HasPrefix(ls, "cubic-bezier(") || strings.HasPrefix(ls, "steps(") || strings.HasPrefix(ls, "linear(")):
+				vals[longs[2]] = s
+			case name == "animation" && (ls == "infinite" || v.isToken(tkNumber)):
+				vals["animation-iteration-count"] = ls
+			case name == "animation" && (ls == "normal" && vals["animation-direction"] == "" || ls == "reverse" || ls == "alternate" || ls == "alternate-reverse"):
+				vals["animation-direction"] = ls
+			case name == "animation" && (ls == "forwards" || ls == "backwards" || ls == "both" || ls == "none" && vals["animation-fill-mode"] == "" && vals["animation-name"] != ""):
+				vals["animation-fill-mode"] = ls
+			case name == "animation" && (ls == "running" || ls == "paused"):
+				vals["animation-play-state"] = ls
+			case name == "transition" && (ls == "allow-discrete" || ls == "normal"):
+				vals["transition-behavior"] = ls
+			default:
+				vals[longs[0]] = s
+			}
+		}
+		for i, l := range longs {
+			v, ok := vals[l]
+			if !ok {
+				v = cssProps[l].initial
+				if l == "animation-duration" {
+					v = "0s"
+				}
+			}
+			cols[i] = append(cols[i], v)
+		}
+	}
+	var out [][2]string
+	for i, l := range longs {
+		out = append(out, [2]string{l, strings.Join(cols[i], ", ")})
+	}
+	return out, true
+}
+
+// ---------------------------------------------------------------------------
+// background
+
+var cssBgRepeat = map[string]bool{"repeat-x": true, "repeat-y": true, "repeat": true, "space": true, "round": true, "no-repeat": true}
+var cssBgBox = map[string]bool{"border-box": true, "padding-box": true, "content-box": true, "text": true}
+
+func cssExpandBackground(vals []cssValue) ([][2]string, bool) {
+	layers := cssSplitCommas(vals)
+	var color string
+	cols := map[string][]string{}
+	for li, layer := range layers {
+		layer = cssTrimWS(layer)
+		if len(layer) == 0 {
+			return nil, false
+		}
+		img, rep, att, posX, posY, size, origin, clip := "", "", "", "", "", "", "", ""
+		parts := cssSplitSpaces(layer)
+		for i := 0; i < len(parts); i++ {
+			p := parts[i]
+			v := &p[0]
+			if len(p) != 1 {
+				return nil, false
+			}
+			k := ""
+			if v.isToken(tkIdent) {
+				k = strings.ToLower(v.tok.value)
+			}
+			switch {
+			case k == "none" || v.isToken(tkURL) || v.fn && cssIsImageFunction(v.tok.value):
+				if img != "" {
+					return nil, false
+				}
+				if k == "none" {
+					img = "none"
+				} else {
+					s, ok := cssNormalizeImage(v)
+					if !ok {
+						return nil, false
+					}
+					img = s
+				}
+			case cssBgRepeat[k]:
+				if rep != "" {
+					return nil, false
+				}
+				rep = k
+				if (k == "repeat" || k == "space" || k == "round" || k == "no-repeat") && i+1 < len(parts) && len(parts[i+1]) == 1 && parts[i+1][0].isToken(tkIdent) {
+					k2 := strings.ToLower(parts[i+1][0].tok.value)
+					if k2 == "repeat" || k2 == "space" || k2 == "round" || k2 == "no-repeat" {
+						rep = cssRepeatShort(k, k2)
+						i++
+					}
+				}
+			case k == "scroll" || k == "fixed" || k == "local":
+				if att != "" {
+					return nil, false
+				}
+				att = k
+			case k == "text" && origin == "" && clip == "":
+				// text is a <bg-clip> only: origin keeps its initial value
+				clip = k
+			case cssBgBox[k]:
+				if origin == "" && clip != "text" {
+					origin = k
+				} else if clip == "" {
+					clip = k
+				} else {
+					return nil, false
+				}
+			case k == "left" || k == "right" || k == "top" || k == "bottom" || k == "center" || cssIsLengthish(v):
+				if posX != "" {
+					return nil, false
+				}
+				// collect position components
+				j := i
+				for j < len(parts) && len(parts[j]) == 1 {
+					pv := &parts[j][0]
+					pk := ""
+					if pv.isToken(tkIdent) {
+						pk = strings.ToLower(pv.tok.value)
+					}
+					if pk == "left" || pk == "right" || pk == "top" || pk == "bottom" || pk == "center" || cssIsLengthish(pv) {
+						j++
+						continue
+					}
+					break
+				}
+				var pvals []cssValue
+				for k2 := i; k2 < j; k2++ {
+					if k2 > i {
+						pvals = append(pvals, cssValue{tok: cssTk{typ: tkWhitespace}})
+					}
+					pvals = append(pvals, parts[k2]...)
+				}
+				// a size after /
+				x, y, ok := cssParseBgPosition(pvals)
+				if !ok {
+					return nil, false
+				}
+				posX, posY = x, y
+				i = j - 1
+				if j < len(parts) && len(parts[j]) == 1 && parts[j][0].isDelim("/") {
+					// size: one or two values
+					var svals []string
+					k2 := j + 1
+					for k2 < len(parts) && len(svals) < 2 && len(parts[k2]) == 1 {
+						sv := &parts[k2][0]
+						if sv.isIdent("auto") || sv.isIdent("cover") || sv.isIdent("contain") {
+							svals = append(svals, strings.ToLower(sv.tok.value))
+							k2++
+							if svals[0] == "cover" || svals[0] == "contain" {
+								break
+							}
+							continue
+						}
+						if lv, ok := cssLengthValue(sv, true, true, false); ok {
+							svals = append(svals, lv)
+							k2++
+							continue
+						}
+						break
+					}
+					if len(svals) == 0 {
+						return nil, false
+					}
+					if len(svals) == 1 && svals[0] != "cover" && svals[0] != "contain" {
+						svals = append(svals, "auto")
+					}
+					size = strings.Join(svals, " ")
+					if len(svals) == 2 && svals[1] == "auto" && svals[0] == "auto" {
+						size = "auto"
+					}
+					i = k2 - 1
+				}
+			case k == "/":
+				return nil, false
+			default:
+				if v.isDelim("/") {
+					return nil, false
+				}
+				cv, ok := cssColorSpecified(v)
+				if !ok || li != len(layers)-1 || color != "" {
+					return nil, false
+				}
+				color = cv
+			}
+		}
+		if img == "" {
+			img = "none"
+		}
+		if rep == "" {
+			rep = "repeat"
+		}
+		if att == "" {
+			att = "scroll"
+		}
+		if posX == "" {
+			posX, posY = "0%", "0%"
+		}
+		if size == "" {
+			size = "auto"
+		}
+		if origin == "" {
+			origin = "padding-box"
+			if clip == "" {
+				clip = "border-box"
+			}
+		}
+		if clip == "" {
+			clip = origin
+		}
+		cols["background-image"] = append(cols["background-image"], img)
+		cols["background-repeat"] = append(cols["background-repeat"], rep)
+		cols["background-attachment"] = append(cols["background-attachment"], att)
+		cols["background-position-x"] = append(cols["background-position-x"], posX)
+		cols["background-position-y"] = append(cols["background-position-y"], posY)
+		cols["background-size"] = append(cols["background-size"], size)
+		cols["background-origin"] = append(cols["background-origin"], origin)
+		cols["background-clip"] = append(cols["background-clip"], clip)
+	}
+	if color == "" {
+		color = "transparent"
+	}
+	out := [][2]string{{"background-color", color}}
+	for _, l := range []string{"background-image", "background-position-x", "background-position-y", "background-size",
+		"background-repeat", "background-attachment", "background-origin", "background-clip"} {
+		out = append(out, [2]string{l, strings.Join(cols[l], ", ")})
+	}
+	return out, true
+}
+
+func cssRepeatShort(x, y string) string {
+	switch {
+	case x == y:
+		return x
+	case x == "repeat" && y == "no-repeat":
+		return "repeat-x"
+	case x == "no-repeat" && y == "repeat":
+		return "repeat-y"
+	}
+	return x + " " + y
+}
+
+func cssIsLengthish(v *cssValue) bool {
+	if v.isToken(tkNumber) && v.tok.num == 0 || v.isToken(tkPercentage) {
+		return true
+	}
+	if v.isToken(tkDimension) && cssLengthUnits[strings.ToLower(v.tok.value)] {
+		return true
+	}
+	if v.fn {
+		if _, ok := cssLengthValue(v, true, false, false); ok {
+			return true
+		}
+	}
+	return false
+}
+
+func cssIsImageFunction(name string) bool {
+	switch strings.ToLower(name) {
+	case "url", "linear-gradient", "radial-gradient", "conic-gradient", "repeating-linear-gradient",
+		"repeating-radial-gradient", "repeating-conic-gradient", "image-set", "-webkit-image-set", "cross-fade",
+		"-webkit-linear-gradient", "-webkit-radial-gradient", "-webkit-gradient", "element", "image", "paint", "src":
+		return true
+	}
+	return false
+}
+
+// cssParseBgPosition parses a <bg-position> into x and y components, in the
+// form Chrome computes (keywords to percentages, `right 5px` to calc()).
+func cssParseBgPosition(vals []cssValue) (string, string, bool) {
+	parts := cssSplitSpaces(cssTrimWS(vals))
+	type item struct {
+		kw  string
+		len string
+	}
+	var items []item
+	for _, p := range parts {
+		if len(p) != 1 {
+			return "", "", false
+		}
+		v := &p[0]
+		if v.isToken(tkIdent) {
+			k := strings.ToLower(v.tok.value)
+			switch k {
+			case "left", "right", "top", "bottom", "center":
+				items = append(items, item{kw: k})
+				continue
+			}
+			return "", "", false
+		}
+		lv, ok := cssLengthValue(v, true, false, false)
+		if !ok {
+			return "", "", false
+		}
+		items = append(items, item{len: lv})
+	}
+	kwPct := map[string]string{"left": "0%", "top": "0%", "center": "50%", "right": "100%", "bottom": "100%"}
+	isX := func(k string) bool { return k == "left" || k == "right" }
+	isY := func(k string) bool { return k == "top" || k == "bottom" }
+	offset := func(kw, l string) string {
+		if kw == "right" || kw == "bottom" {
+			if strings.HasSuffix(l, "%") {
+				n := strings.TrimSuffix(l, "%")
+				f := cssParseFloat(n)
+				return cssNumberString(100-f) + "%"
+			}
+			if l == "0px" {
+				return "100%"
+			}
+			return "calc(100% - " + l + ")"
+		}
+		return l
+	}
+	switch len(items) {
+	case 1:
+		it := items[0]
+		if it.len != "" {
+			return it.len, "50%", true
+		}
+		if isY(it.kw) {
+			return "50%", kwPct[it.kw], true
+		}
+		return kwPct[it.kw], "50%", true
+	case 2:
+		a, b := items[0], items[1]
+		if a.kw != "" && b.kw != "" {
+			if isY(a.kw) || isX(b.kw) {
+				a, b = b, a
+			}
+			if isX(b.kw) || isY(a.kw) {
+				return "", "", false
+			}
+			return kwPct[a.kw], kwPct[b.kw], true
+		}
+		x, y := a.len, b.len
+		if a.kw != "" {
+			if isY(a.kw) {
+				return "", "", false
+			}
+			x = kwPct[a.kw]
+		}
+		if b.kw != "" {
+			if isX(b.kw) {
+				return "", "", false
+			}
+			y = kwPct[b.kw]
+		}
+		return x, y, true
+	case 3, 4:
+		// keyword offset pairs
+		var x, y string
+		i := 0
+		for i < len(items) {
+			it := items[i]
+			if it.kw == "" {
+				return "", "", false
+			}
+			val := kwPct[it.kw]
+			if i+1 < len(items) && items[i+1].len != "" {
+				val = offset(it.kw, items[i+1].len)
+				if it.kw == "center" {
+					return "", "", false
+				}
+				i++
+			}
+			i++
+			switch {
+			case isX(it.kw):
+				if x != "" {
+					return "", "", false
+				}
+				x = val
+			case isY(it.kw):
+				if y != "" {
+					return "", "", false
+				}
+				y = val
+			default:
+				if x == "" {
+					x = val
+				} else {
+					y = val
+				}
+			}
+		}
+		if x == "" {
+			x = "50%"
+		}
+		if y == "" {
+			y = "50%"
+		}
+		return x, y, true
+	}
+	return "", "", false
+}

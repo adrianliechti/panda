@@ -1,0 +1,574 @@
+package js
+
+import (
+	"errors"
+	"math"
+	"sync"
+	"time"
+
+	"panda/js/parser"
+)
+
+// ---------------------------------------------------------------------------
+// realms
+
+// Realm is a global environment: a global object plus its own set of
+// intrinsics (ECMA-262 §9.3). Realms of one Runtime share the job queue and
+// atoms, and their objects can reference each other directly.
+type Realm realm
+
+func (re *Realm) in() *realm { return (*realm)(re) }
+
+// Realm returns the main realm.
+func (r *Runtime) Realm() *Realm { return (*Realm)(r.main) }
+
+// CurrentRealm returns the realm of the running function (or the main realm
+// when no JavaScript is running).
+func (r *Runtime) CurrentRealm() *Realm { return (*Realm)(r.realm) }
+
+// NewRealm creates a realm with fresh intrinsics and global object.
+func (r *Runtime) NewRealm() *Realm { return (*Realm)(r.newRealm()) }
+
+// Runtime returns the runtime owning the realm.
+func (re *Realm) Runtime() *Runtime { return re.rt }
+
+// Global returns the realm's global object.
+func (re *Realm) Global() *Object { return re.global }
+
+// SetData attaches arbitrary embedder data to the realm (for example the
+// browsing context); natives read it back with c.Realm().Data().
+func (re *Realm) SetData(v any) { re.hostData = v }
+
+// Data returns the value set with SetData.
+func (re *Realm) Data() any { return re.hostData }
+
+// enter runs fn as an embedder call into JavaScript in realm re (nil: the
+// current realm). When the call is outermost (no JavaScript on the stack),
+// a microtask checkpoint follows.
+func (r *Runtime) enter(re *realm, fn func()) error {
+	prev := r.realm
+	if re != nil {
+		r.realm = re
+	}
+	outer := len(r.frames) == 0 && !r.inJobs
+	err := r.try(fn)
+	r.realm = prev
+	if outer && !r.noAutoJobs && len(r.jobs) > 0 {
+		if _, ok := err.(*InterruptedError); !ok {
+			if jerr := r.checkpoint(); jerr != nil && err == nil {
+				if _, ok := jerr.(*InterruptedError); ok {
+					err = jerr
+				}
+			}
+		}
+	}
+	return err
+}
+
+// checkpoint performs a microtask checkpoint; job errors go to the error
+// reporter. Only an interrupt is returned.
+func (r *Runtime) checkpoint() error {
+	return r.runJobs(func(err error) {
+		if r.errorReporter != nil {
+			r.errorReporter(err)
+		}
+	})
+}
+
+// RunScript runs a classic script in the realm and returns its completion
+// value.
+func (re *Realm) RunScript(name, src string) (v Value, err error) {
+	r := re.rt
+	fc, err := r.compileScript(name, src, false)
+	if err != nil {
+		return Undefined, err
+	}
+	err = r.enter(re.in(), func() { v = r.runProgramCode(fc, objVal(r.global)) })
+	return v, err
+}
+
+// Run runs a compiled script in the realm.
+func (re *Realm) Run(s *Script) (v Value, err error) {
+	r := re.rt
+	fc, err := r.scriptCode(s)
+	if err != nil {
+		return Undefined, err
+	}
+	err = r.enter(re.in(), func() { v = r.runProgramCode(fc, objVal(r.global)) })
+	return v, err
+}
+
+// RunModule parses, links and evaluates a module in the realm and returns
+// its namespace object. Top-level await is awaited by running jobs.
+func (re *Realm) RunModule(name, src string) (*Object, error) {
+	r := re.rt
+	prev := r.realm
+	r.realm = re.in()
+	ns, err := r.RunModule(name, src)
+	r.realm = prev
+	return ns.Object(), err
+}
+
+// RegisterModule defines a synthetic module in the realm's module map.
+func (re *Realm) RegisterModule(name string, exports map[string]Value) {
+	m := &moduleRecord{name: name, synthetic: map[string]*Cell{}, status: modEvaluated}
+	for k, v := range exports {
+		m.synthetic[k] = &Cell{v: v}
+	}
+	re.modules[name] = m
+}
+
+// NewObject creates an ordinary object inheriting from the realm's
+// Object.prototype.
+func (re *Realm) NewObject() *Object {
+	return &Object{shape: re.rt.rootShape, proto: re.objectProto, flags: objExtensible}
+}
+
+// NewArray creates an array with the given elements.
+func (re *Realm) NewArray(vals ...Value) *Object {
+	a := make([]Value, len(vals))
+	copy(a, vals)
+	return &Object{shape: re.rt.rootShape, proto: re.arrayProto, class: classArray, flags: objExtensible | objFastArray, arr: a}
+}
+
+// NewArrayOf creates an array taking ownership of vals.
+func (re *Realm) NewArrayOf(vals []Value) *Object {
+	return &Object{shape: re.rt.rootShape, proto: re.arrayProto, class: classArray, flags: objExtensible | objFastArray, arr: vals}
+}
+
+// NewFunction creates a native function object.
+func (re *Realm) NewFunction(name string, length int, fn Func) *Object {
+	r := re.rt
+	prev := r.realm
+	r.realm = re.in()
+	f := r.newHostFunc(name, length, fn)
+	r.realm = prev
+	return f
+}
+
+// NewError creates an error object (with a stack trace of the current
+// JavaScript stack).
+func (re *Realm) NewError(kind ErrorKind, msg string) *Object {
+	r := re.rt
+	prev := r.realm
+	r.realm = re.in()
+	o := r.newError(int(kind), msg)
+	r.realm = prev
+	return o
+}
+
+// NewSymbol creates a new unique symbol.
+func (re *Realm) NewSymbol(desc string) Value {
+	return symVal(re.rt.atoms.newSymbol(NewString(desc)))
+}
+
+// NewPromise creates a pending promise and its resolving functions. Calling
+// resolve or reject more than once has no effect. resolve follows thenables
+// (the adoption runs as a job).
+func (re *Realm) NewPromise() (p *Object, resolve, reject func(Value)) {
+	r := re.rt
+	prev := r.realm
+	r.realm = re.in()
+	cap := r.newNativeCapability()
+	r.realm = prev
+	resolve = func(v Value) {
+		r.enter(nil, func() { cap.doResolve(r, v) })
+	}
+	reject = func(v Value) {
+		r.enter(nil, func() { cap.doReject(r, v) })
+	}
+	return cap.native, resolve, reject
+}
+
+// NewArrayBuffer creates an ArrayBuffer backed by data (no copy).
+func (re *Realm) NewArrayBuffer(data []byte) *Object {
+	o := &Object{shape: re.rt.rootShape, proto: re.arrayBufferProto, class: classArrayBuffer, flags: objExtensible}
+	o.internal = &arrayBuffer{data: data}
+	return o
+}
+
+// NewUint8Array creates a Uint8Array over a new ArrayBuffer backed by data
+// (no copy).
+func (re *Realm) NewUint8Array(data []byte) *Object {
+	r := re.rt
+	prev := r.realm
+	r.realm = re.in()
+	defer func() { r.realm = prev }()
+	buf := re.NewArrayBuffer(data)
+	return r.newTypedArrayObject(taUint8, r.typedArrayProtos[taUint8], buf, 0, len(data), false)
+}
+
+// Constructor returns the constructor of a host class in this realm.
+func (re *Realm) Constructor(cls *Class) *Object { return re.classRealm(cls).ctor }
+
+// Prototype returns the prototype object of a host class in this realm.
+func (re *Realm) Prototype(cls *Class) *Object { return re.classRealm(cls).proto }
+
+func (re *Realm) classRealm(cls *Class) *classRealm {
+	if cr := re.classes[cls]; cr != nil {
+		return cr
+	}
+	r := re.rt
+	prev := r.realm
+	r.realm = re.in()
+	defer func() { r.realm = prev }()
+	return r.classRealm(cls)
+}
+
+// Install defines the constructors of the given classes as global
+// properties (writable, configurable, not enumerable).
+func (re *Realm) Install(classes ...*Class) {
+	r := re.rt
+	for _, cls := range classes {
+		cr := re.classRealm(cls)
+		r.setOwn(re.global, r.atoms.internGo(cls.spec.Name), objVal(cr.ctor), propHidden)
+	}
+}
+
+// NewInstance creates an instance of a host class with the given host slot.
+func (re *Realm) NewInstance(cls *Class, host any) *Object {
+	return re.rt.newHostObject(cls, re.classRealm(cls).proto, host)
+}
+
+// SetGlobalClass turns the realm's global object into an instance of cls
+// (for example Window) with the given host slot.
+func (re *Realm) SetGlobalClass(cls *Class, host any) {
+	g := re.global
+	g.proto = re.classRealm(cls).proto
+	g.hclass = cls
+	g.internal = host
+	g.class = classHost
+	if cls.exotic != nil {
+		g.exotic = cls.exotic
+	}
+	re.rt.protoEpoch++
+}
+
+// ---------------------------------------------------------------------------
+// runtime-level API
+
+// Global returns the main realm's global object.
+func (r *Runtime) Global() *Object { return r.main.global }
+
+// Atom interns a property name. Atoms are valid for the lifetime of the
+// runtime and shared by its realms.
+func (r *Runtime) Atom(name string) Atom { return r.atoms.internGo(name) }
+
+// AtomString returns the name of an atom (symbol atoms return their
+// description).
+func (r *Runtime) AtomString(a Atom) string { return r.atoms.goString(a) }
+
+// SymbolAtom returns the atom of a symbol value (0 if v is not a symbol).
+func (r *Runtime) SymbolAtom(v Value) Atom {
+	if v.k != KindSymbol {
+		return 0
+	}
+	return v.sym().atom
+}
+
+// Well-known symbols as atoms (valid in every runtime).
+const (
+	SymbolAsyncIterator      Atom = symAsyncIterator
+	SymbolHasInstance        Atom = symHasInstance
+	SymbolIsConcatSpreadable Atom = symIsConcatSpreadable
+	SymbolIterator           Atom = symIterator
+	SymbolMatch              Atom = symMatch
+	SymbolMatchAll           Atom = symMatchAll
+	SymbolReplace            Atom = symReplace
+	SymbolSearch             Atom = symSearch
+	SymbolSpecies            Atom = symSpecies
+	SymbolSplit              Atom = symSplit
+	SymbolToPrimitive        Atom = symToPrimitive
+	SymbolToStringTag        Atom = symToStringTag
+	SymbolUnscopables        Atom = symUnscopables
+	SymbolDispose            Atom = symDispose
+	SymbolAsyncDispose       Atom = symAsyncDispose
+)
+
+// EnqueueJob adds a microtask implemented in Go. A returned error is
+// reported like an exception thrown by a job.
+func (r *Runtime) EnqueueJob(fn func() error) {
+	r.enqueueJob(func() {
+		if err := fn(); err != nil {
+			r.throwGoError(err)
+		}
+	})
+}
+
+// SetAutoRunJobs controls the automatic microtask checkpoint performed when
+// the outermost call from Go into JavaScript returns (default on).
+func (r *Runtime) SetAutoRunJobs(on bool) { r.noAutoJobs = !on }
+
+// SetErrorReporter installs the callback receiving exceptions thrown by jobs
+// (microtasks). Without one, RunJobs returns the first such error and
+// automatic checkpoints drop them.
+func (r *Runtime) SetErrorReporter(fn func(err error)) { r.errorReporter = fn }
+
+// RejectionOp is the operation reported to a promise rejection tracker
+// (HTML HostPromiseRejectionTracker).
+type RejectionOp int
+
+const (
+	// RejectionReject: a promise was rejected without a handler.
+	RejectionReject RejectionOp = rejectionReject
+	// RejectionHandle: a handler was added to a rejected promise.
+	RejectionHandle RejectionOp = rejectionHandle
+)
+
+// SetPromiseRejectionTracker installs the HostPromiseRejectionTracker hook.
+func (r *Runtime) SetPromiseRejectionTracker(fn func(p *Object, op RejectionOp)) {
+	if fn == nil {
+		r.rejectionTracker = nil
+		return
+	}
+	r.rejectionTracker = func(p *Object, op int) { fn(p, RejectionOp(op)) }
+}
+
+// SetImportMeta installs a hook that populates import.meta for a module
+// (the engine pre-sets "url" to the module name).
+func (r *Runtime) SetImportMeta(fn func(module string, meta *Object)) {
+	if fn == nil {
+		r.importMeta = nil
+		return
+	}
+	r.importMeta = func(m *moduleRecord, meta *Object) { fn(m.name, meta) }
+}
+
+// ErrTimeout is the interrupt value used by SetDeadline.
+var ErrTimeout = errors.New("js: execution deadline exceeded")
+
+// SetDeadline interrupts running JavaScript at time t with ErrTimeout. A
+// zero time cancels the deadline.
+func (r *Runtime) SetDeadline(t time.Time) {
+	r.deadlineMu.Lock()
+	defer r.deadlineMu.Unlock()
+	if r.deadline != nil {
+		r.deadline.Stop()
+		r.deadline = nil
+	}
+	if t.IsZero() {
+		return
+	}
+	r.deadline = time.AfterFunc(time.Until(t), func() { r.Interrupt(ErrTimeout) })
+}
+
+// ToString converts v with ToString.
+func (r *Runtime) ToString(v Value) (s string, err error) {
+	if v.k == KindString {
+		return v.str().String(), nil
+	}
+	err = r.enter(nil, func() { s = r.toString(v).String() })
+	return
+}
+
+// ToNumber converts v with ToNumber.
+func (r *Runtime) ToNumber(v Value) (f float64, err error) {
+	if v.k == KindNumber {
+		return v.n, nil
+	}
+	err = r.enter(nil, func() { f = r.toNumber(v) })
+	return
+}
+
+// ToObject converts v with ToObject.
+func (r *Runtime) ToObject(v Value) (o *Object, err error) {
+	if v.k == KindObject {
+		return v.obj(), nil
+	}
+	err = r.enter(nil, func() { o = r.toObject(v) })
+	return
+}
+
+// ToPropertyKey converts v to a property key atom.
+func (r *Runtime) ToPropertyKey(v Value) (a Atom, err error) {
+	err = r.enter(nil, func() { a = r.toPropertyKey(v) })
+	return
+}
+
+// Call calls a function value.
+func (r *Runtime) Call(fn Value, this Value, args ...Value) (Value, error) {
+	if !fn.isCallable() {
+		return Undefined, &Exception{r: r, val: objVal(r.newError(errType, "not a function"))}
+	}
+	return fn.obj().Call(this, args...)
+}
+
+// ---------------------------------------------------------------------------
+// compiled scripts
+
+// Script is a parsed classic script that can be run in any number of
+// runtimes and realms. The bytecode is generated once per runtime.
+type Script struct {
+	name string
+	src  string
+	prog *parser.Program
+	mu   sync.Mutex
+}
+
+// Compile parses a classic script.
+func Compile(name, src string) (*Script, error) {
+	prog, err := parser.Parse(src, parser.Options{File: name})
+	if err != nil {
+		return nil, err
+	}
+	return &Script{name: name, src: src, prog: prog}, nil
+}
+
+// Name returns the script name.
+func (s *Script) Name() string { return s.name }
+
+func (r *Runtime) scriptCode(s *Script) (*funcCode, error) {
+	if fc := r.scriptCache[s]; fc != nil {
+		return fc, nil
+	}
+	s.mu.Lock() // the AST is shared; compile one runtime at a time
+	fc, err := r.compile(s.prog, &sourceInfo{file: s.name, src: s.src}, progScript, nil)
+	s.mu.Unlock()
+	if err != nil {
+		return nil, r.syntaxErrorFrom(err)
+	}
+	if r.scriptCache == nil {
+		r.scriptCache = map[*Script]*funcCode{}
+	}
+	r.scriptCache[s] = fc
+	return fc, nil
+}
+
+// RunCompiled runs a compiled script in the main realm.
+func (r *Runtime) RunCompiled(s *Script) (Value, error) { return r.Realm().Run(s) }
+
+// ---------------------------------------------------------------------------
+// values
+
+// Str returns a string value (alias of StringValue). ASCII strings are not
+// copied.
+func Str(s string) Value { return strVal(NewString(s)) }
+
+// AsString returns the Go string (UTF-8; lone surrogates become U+FFFD) when
+// v is a string.
+func (v Value) AsString() (string, bool) {
+	if v.k != KindString {
+		return "", false
+	}
+	return v.str().String(), true
+}
+
+// Truthy implements ToBoolean.
+func (v Value) Truthy() bool { return toBoolean(v) }
+
+// IsCallable reports whether v is a function.
+func (v Value) IsCallable() bool { return v.isCallable() }
+
+// StrictEquals implements ===.
+func (v Value) StrictEquals(w Value) bool { return strictEquals(v, w) }
+
+// SameValue implements Object.is.
+func (v Value) SameValue(w Value) bool { return sameValue(v, w) }
+
+// Int returns the number payload truncated to an int64 (0 for NaN and
+// non-numbers, saturating at the int64 range).
+func (v Value) Int() int64 {
+	if v.k != KindNumber || v.n != v.n {
+		return 0
+	}
+	if v.n >= math.MaxInt64 {
+		return math.MaxInt64
+	}
+	if v.n <= math.MinInt64 {
+		return math.MinInt64
+	}
+	return int64(v.n)
+}
+
+// String returns a printable form of v without running user code: strings
+// are returned verbatim, other primitives as by ToString, objects as
+// "[object Class]".
+func (v Value) String() string {
+	switch v.k {
+	case KindUndefined:
+		return "undefined"
+	case KindNull:
+		return "null"
+	case KindBool:
+		if v.n != 0 {
+			return "true"
+		}
+		return "false"
+	case KindNumber:
+		return numberToGoString(v.n)
+	case KindString:
+		return v.str().String()
+	case KindSymbol:
+		if d := v.sym().desc; d != nil {
+			return "Symbol(" + d.String() + ")"
+		}
+		return "Symbol()"
+	case KindBigInt:
+		return v.big().String()
+	case KindObject:
+		return "[object " + v.obj().ClassName() + "]"
+	}
+	return ""
+}
+
+// Export converts a primitive to the corresponding Go value: nil
+// (undefined/null), bool, float64, string, *big.Int, *Object.
+func (v Value) Export() any {
+	switch v.k {
+	case KindBool:
+		return v.n != 0
+	case KindNumber:
+		return v.n
+	case KindString:
+		return v.str().String()
+	case KindBigInt:
+		return v.big()
+	case KindObject:
+		return v.obj()
+	case KindSymbol:
+		return v.sym()
+	}
+	return nil
+}
+
+// ToValue converts common Go values: nil, Value, *Object, bool, string,
+// integers, floats, Func, []Value. Other types yield undefined.
+func ToValue(x any) Value {
+	switch v := x.(type) {
+	case nil:
+		return Null
+	case Value:
+		return v
+	case *Object:
+		return ObjectValue(v)
+	case bool:
+		return Bool(v)
+	case string:
+		return Str(v)
+	case int:
+		return Number(float64(v))
+	case int8:
+		return Number(float64(v))
+	case int16:
+		return Number(float64(v))
+	case int32:
+		return Number(float64(v))
+	case int64:
+		return Number(float64(v))
+	case uint:
+		return Number(float64(v))
+	case uint8:
+		return Number(float64(v))
+	case uint16:
+		return Number(float64(v))
+	case uint32:
+		return Number(float64(v))
+	case uint64:
+		return Number(float64(v))
+	case float32:
+		return Number(float64(v))
+	case float64:
+		return Number(v)
+	}
+	return Undefined
+}

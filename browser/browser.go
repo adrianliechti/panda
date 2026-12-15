@@ -1,0 +1,196 @@
+// Package browser implements a headless, layout-free web browser in pure Go.
+//
+// Documents are parsed with golang.org/x/net/html, scripts run in goja and the
+// DOM is exposed to JavaScript through hand-written bindings. There is no
+// rendering: geometry is synthesized so that automation clients can still
+// "click" on elements.
+package browser
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"log/slog"
+	"net/http"
+	"net/http/cookiejar"
+	"sync"
+	"time"
+
+	"golang.org/x/net/publicsuffix"
+
+	"panda"
+)
+
+// DefaultUserAgent is used when Options.UserAgent is empty.
+const DefaultUserAgent = panda.UserAgent
+
+// Options configure a Browser.
+type Options struct {
+	UserAgent string
+	// NavigationTimeout bounds fetching a document and running its scripts.
+	NavigationTimeout time.Duration
+	// ScriptTimeout bounds a single synchronous run of JavaScript.
+	ScriptTimeout time.Duration
+	// HTTPClient overrides the default client. Its Jar is used for cookies.
+	HTTPClient *http.Client
+	// Transport, when HTTPClient is nil, is the round tripper of the default
+	// client (tests use it to serve pages in-process).
+	Transport http.RoundTripper
+	Logger    *slog.Logger
+	// ViewportWidth/Height are reported to scripts (window.innerWidth...).
+	ViewportWidth, ViewportHeight int
+	// Languages are the preferred languages (navigator.languages and
+	// Accept-Language); default en-US, en. See Profile.
+	Languages []string
+	// SkipStylesheets disables fetching <link rel=stylesheet> and @import
+	// sheets: links fire load without a sheet (Lightpanda's default).
+	SkipStylesheets bool
+}
+
+// Browser holds state shared by its pages: the HTTP client, cookies and
+// localStorage.
+type Browser struct {
+	opts   Options
+	client *http.Client
+	log    *slog.Logger
+
+	mu           sync.Mutex
+	localStorage map[string]*storageArea // by origin
+	pages        map[string]*Page
+	contexts     map[string]bool
+}
+
+// New creates a Browser.
+func New(opts Options) *Browser {
+	if opts.UserAgent == "" {
+		opts.UserAgent = DefaultUserAgent
+	}
+	if opts.NavigationTimeout == 0 {
+		opts.NavigationTimeout = 30 * time.Second
+	}
+	if opts.ScriptTimeout == 0 {
+		opts.ScriptTimeout = 10 * time.Second
+	}
+	if opts.ViewportWidth == 0 {
+		opts.ViewportWidth = 1920
+	}
+	if opts.ViewportHeight == 0 {
+		opts.ViewportHeight = 1080
+	}
+	if opts.Logger == nil {
+		opts.Logger = slog.New(slog.DiscardHandler)
+	}
+	client := opts.HTTPClient
+	if client == nil {
+		jar, _ := cookiejar.New(&cookiejar.Options{PublicSuffixList: publicsuffix.List})
+		client = &http.Client{Jar: newCookieJar(jar), Timeout: opts.NavigationTimeout, Transport: opts.Transport}
+	}
+	return &Browser{
+		opts:         opts,
+		client:       client,
+		log:          opts.Logger,
+		localStorage: map[string]*storageArea{},
+		pages:        map[string]*Page{},
+		contexts:     map[string]bool{},
+	}
+}
+
+// Options returns the browser's effective options.
+func (b *Browser) Options() Options { return b.opts }
+
+// Client returns the HTTP client used for all requests.
+func (b *Browser) Client() *http.Client { return b.client }
+
+// Pages lists the open pages.
+func (b *Browser) Pages() []*Page {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := make([]*Page, 0, len(b.pages))
+	for _, p := range b.pages {
+		out = append(out, p)
+	}
+	return out
+}
+
+// Page returns the open page with the given id.
+func (b *Browser) Page(id string) *Page {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.pages[id]
+}
+
+// Close closes every page.
+func (b *Browser) Close() {
+	for _, p := range b.Pages() {
+		p.Close()
+	}
+}
+
+func (b *Browser) storageFor(origin string) *storageArea {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	s := b.localStorage[origin]
+	if s == nil {
+		s = newStorageArea()
+		b.localStorage[origin] = s
+	}
+	return s
+}
+
+func newID() string {
+	var buf [16]byte
+	_, _ = rand.Read(buf[:])
+	return hex.EncodeToString(buf[:])
+}
+
+// storageArea is a Web Storage area. It is shared between pages, hence the lock.
+type storageArea struct {
+	mu    sync.Mutex
+	keys  []string
+	items map[string]string
+}
+
+func newStorageArea() *storageArea { return &storageArea{items: map[string]string{}} }
+
+func (s *storageArea) get(k string) (string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v, ok := s.items[k]
+	return v, ok
+}
+
+func (s *storageArea) set(k, v string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.items[k]; !ok {
+		s.keys = append(s.keys, k)
+	}
+	s.items[k] = v
+}
+
+func (s *storageArea) remove(k string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.items[k]; !ok {
+		return
+	}
+	delete(s.items, k)
+	for i, key := range s.keys {
+		if key == k {
+			s.keys = append(s.keys[:i], s.keys[i+1:]...)
+			break
+		}
+	}
+}
+
+func (s *storageArea) clear() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.keys = nil
+	s.items = map[string]string{}
+}
+
+func (s *storageArea) list() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.keys...)
+}

@@ -1,0 +1,1193 @@
+package js
+
+import (
+	"math"
+	"sort"
+)
+
+// classID identifies the internal class of an object.
+type classID uint8
+
+const (
+	classObject classID = iota
+	classArray
+	classFunction
+	classBoundFunction
+	classError
+	classBoolean
+	classNumber
+	classString
+	classSymbol
+	classBigInt
+	classDate
+	classRegExp
+	classArguments
+	classMap
+	classSet
+	classWeakMap
+	classWeakSet
+	classWeakRef
+	classFinalizationRegistry
+	classPromise
+	classProxy
+	classArrayBuffer
+	classSharedArrayBuffer
+	classTypedArray
+	classDataView
+	classGenerator
+	classAsyncGenerator
+	classIterator // builtin iterators (array/map/set/string/regexp/...)
+	classModuleNS
+	classForInIterator
+	classHost
+	classDisposableStack
+	classAsyncDisposableStack
+	classAsyncFromSyncIterator
+	classVarObject // variable environment object of a sloppy direct eval
+)
+
+type objFlags uint16
+
+const (
+	objExtensible objFlags = 1 << iota
+	objCallable
+	objConstructor
+	objFastArray      // elements stored densely in arr
+	objLengthReadonly // array length is not writable
+	objClassCtor      // class constructor: [[Call]] throws
+	objIsHTMLDDA
+)
+
+// Object is a JavaScript object.
+type Object struct {
+	shape *Shape
+	slots []Value
+	proto *Object
+	// arr holds dense elements for fast arrays (holes are kindEmpty).
+	arr []Value
+	// internal holds class-specific data (*closure, *nativeFunc, ...).
+	internal any
+	// exotic overrides the ordinary internal methods (nil = ordinary).
+	exotic exoticObject
+	// alen is the length of an array in slow (dictionary element) mode.
+	alen  uint32
+	class classID
+	flags objFlags
+	// hclass is the host class of host objects (internal holds the host
+	// slot then).
+	hclass *Class
+	// weak holds WeakMap/WeakSet entries keyed by this object.
+	weak weakSlots
+}
+
+// exoticObject is implemented by objects with non-ordinary internal methods
+// (ECMA-262 §10.4, §10.5).
+type exoticObject interface {
+	getOwnProperty(r *Runtime, o *Object, key Atom) (PropertyDescriptor, bool)
+	defineOwnProperty(r *Runtime, o *Object, key Atom, d *PropertyDescriptor) bool
+	hasProperty(r *Runtime, o *Object, key Atom) bool
+	get(r *Runtime, o *Object, key Atom, receiver Value) Value
+	set(r *Runtime, o *Object, key Atom, v, receiver Value) bool
+	deleteProperty(r *Runtime, o *Object, key Atom) bool
+	ownKeys(r *Runtime, o *Object) []Atom
+}
+
+// protoExotic is implemented by exotics that also override the prototype /
+// extensibility internal methods (Proxy).
+type protoExotic interface {
+	getPrototypeOf(r *Runtime, o *Object) *Object
+	setPrototypeOf(r *Runtime, o *Object, p *Object) bool
+	isExtensible(r *Runtime, o *Object) bool
+	preventExtensions(r *Runtime, o *Object) bool
+}
+
+// baseExotic provides ordinary behavior; exotics embed it and override what
+// they need. Dispatch goes through Object.exotic, so overridden
+// getOwnProperty/defineOwnProperty are honored by the generic algorithms.
+type baseExotic struct{}
+
+func (baseExotic) getOwnProperty(r *Runtime, o *Object, key Atom) (PropertyDescriptor, bool) {
+	return r.ordinaryGetOwnProperty(o, key)
+}
+func (baseExotic) defineOwnProperty(r *Runtime, o *Object, key Atom, d *PropertyDescriptor) bool {
+	return r.ordinaryDefineOwnProperty(o, key, d)
+}
+func (baseExotic) hasProperty(r *Runtime, o *Object, key Atom) bool {
+	return r.ordinaryHasProperty(o, key)
+}
+func (baseExotic) get(r *Runtime, o *Object, key Atom, receiver Value) Value {
+	return r.ordinaryGet(o, key, receiver)
+}
+func (baseExotic) set(r *Runtime, o *Object, key Atom, v, receiver Value) bool {
+	return r.ordinarySet(o, key, v, receiver)
+}
+func (baseExotic) deleteProperty(r *Runtime, o *Object, key Atom) bool {
+	return r.ordinaryDelete(o, key)
+}
+func (baseExotic) ownKeys(r *Runtime, o *Object) []Atom {
+	return r.ordinaryOwnPropertyKeys(o)
+}
+
+// PropertyDescriptor is a Property Descriptor record (§6.2.6).
+type PropertyDescriptor struct {
+	Value                              Value
+	Getter, Setter                     Value
+	Writable, Enumerable, Configurable bool
+	HasValue, HasWritable              bool
+	HasGet, HasSet                     bool
+	HasEnumerable, HasConfigurable     bool
+}
+
+func (d *PropertyDescriptor) isAccessor() bool { return d.HasGet || d.HasSet }
+func (d *PropertyDescriptor) isData() bool     { return d.HasValue || d.HasWritable }
+func (d *PropertyDescriptor) isGeneric() bool  { return !d.isAccessor() && !d.isData() }
+
+func dataDesc(v Value, flags propFlags) PropertyDescriptor {
+	return PropertyDescriptor{Value: v, Writable: flags&propWritable != 0, Enumerable: flags&propEnumerable != 0,
+		Configurable: flags&propConfigurable != 0, HasValue: true, HasWritable: true, HasEnumerable: true, HasConfigurable: true}
+}
+
+func slotDesc(v Value, flags propFlags) PropertyDescriptor {
+	if flags&propAccessor != 0 {
+		a := v.accessor()
+		return PropertyDescriptor{Getter: a.getterValue(), Setter: a.setterValue(), HasGet: true, HasSet: true,
+			Enumerable: flags&propEnumerable != 0, Configurable: flags&propConfigurable != 0, HasEnumerable: true, HasConfigurable: true}
+	}
+	return dataDesc(v, flags)
+}
+
+// ---------------------------------------------------------------------------
+// object creation helpers
+
+func (r *Runtime) newObjectProto(proto *Object, class classID) *Object {
+	return &Object{shape: r.rootShape, proto: proto, class: class, flags: objExtensible}
+}
+
+// NewObject creates an ordinary object inheriting from Object.prototype.
+func (r *Runtime) NewObject() *Object {
+	return &Object{shape: r.rootShape, proto: r.objectProto, flags: objExtensible}
+}
+
+func (r *Runtime) newArrayFrom(vals []Value) *Object {
+	return &Object{shape: r.rootShape, proto: r.arrayProto, class: classArray, flags: objExtensible | objFastArray, arr: vals}
+}
+
+func (r *Runtime) newArray(n int) *Object {
+	return r.newArrayFrom(make([]Value, 0, n))
+}
+
+// ---------------------------------------------------------------------------
+// raw own-property manipulation (no checks)
+
+// addProp appends a new own property (the key must not exist).
+func (r *Runtime) addProp(o *Object, key Atom, v Value, flags propFlags) {
+	s := o.shape
+	if s.dict {
+		s.entries = append(s.entries, shapeEntry{key, flags})
+		if key.isIndex() {
+			s.hasIndex = true
+		}
+		if s.index != nil {
+			s.index[key] = int32(len(s.entries) - 1)
+		} else if len(s.entries) > shapeLinearMax {
+			s.buildIndex()
+		}
+	} else if len(s.entries) >= shapeMaxShared {
+		s = s.cloneDict()
+		s.entries = append(s.entries, shapeEntry{key, flags})
+		if key.isIndex() {
+			s.hasIndex = true
+		}
+		if s.index != nil {
+			s.index[key] = int32(len(s.entries) - 1)
+		} else if len(s.entries) > shapeLinearMax {
+			s.buildIndex()
+		}
+		o.shape = s
+	} else {
+		o.shape = s.withProp(key, flags)
+	}
+	o.slots = append(o.slots, v)
+}
+
+// setOwn defines or overwrites an own data property with the given flags
+// (used to build builtin objects; bypasses extensibility checks).
+func (r *Runtime) setOwn(o *Object, key Atom, v Value, flags propFlags) {
+	if key.isIndex() && o.flags&objFastArray != 0 {
+		if flags == propDefault {
+			i := key.index()
+			if int(i) < len(o.arr) {
+				o.arr[i] = v
+				return
+			}
+			if int(i) == len(o.arr) {
+				o.arr = append(o.arr, v)
+				return
+			}
+		}
+		r.arrayToSlow(o)
+	}
+	if i := o.shape.find(key); i >= 0 {
+		if o.shape.entries[i].flags != flags {
+			r.makeDict(o)
+			o.shape.entries[i].flags = flags
+		}
+		o.slots[i] = v
+		return
+	}
+	r.addProp(o, key, v, flags)
+}
+
+func (r *Runtime) setOwnAccessor(o *Object, key Atom, get, set *Object, flags propFlags) {
+	r.setOwn(o, key, accessorVal(&accessor{get, set}), flags|propAccessor)
+}
+
+func (r *Runtime) makeDict(o *Object) {
+	if !o.shape.dict {
+		o.shape = o.shape.cloneDict()
+	}
+}
+
+// removeSlot deletes the own property at shape index i.
+func (r *Runtime) removeSlot(o *Object, i int) {
+	r.makeDict(o)
+	s := o.shape
+	copy(s.entries[i:], s.entries[i+1:])
+	s.entries = s.entries[:len(s.entries)-1]
+	copy(o.slots[i:], o.slots[i+1:])
+	o.slots[len(o.slots)-1] = Undefined
+	o.slots = o.slots[:len(o.slots)-1]
+	if len(s.entries) > shapeLinearMax {
+		s.buildIndex()
+	} else {
+		s.index = nil
+	}
+}
+
+// arrayLen returns the length of an Array object.
+func arrayLen(o *Object) uint32 {
+	if o.flags&objFastArray != 0 {
+		return uint32(len(o.arr))
+	}
+	return o.alen
+}
+
+// arrayToSlow moves fast elements into the shape.
+func (r *Runtime) arrayToSlow(o *Object) {
+	if o.flags&objFastArray == 0 {
+		return
+	}
+	arr := o.arr
+	o.flags &^= objFastArray
+	o.arr = nil
+	if o.class == classArray {
+		o.alen = uint32(len(arr))
+	}
+	r.makeDict(o)
+	// indices must come before existing string keys in the shape for
+	// natural ordering; ownKeys sorts indices anyway.
+	for i, v := range arr {
+		if v.k != kindEmpty {
+			r.addProp(o, indexAtom(uint32(i)), v, propDefault)
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// [[GetPrototypeOf]] etc. (§10.1.1 - §10.1.4)
+
+func (r *Runtime) getPrototypeOf(o *Object) *Object {
+	if pe, ok := o.exotic.(protoExotic); ok {
+		return pe.getPrototypeOf(r, o)
+	}
+	return o.proto
+}
+
+// ordinarySetPrototypeOf implements §10.1.2.1.
+func (r *Runtime) ordinarySetPrototypeOf(o *Object, v *Object) bool {
+	if v == o.proto {
+		return true
+	}
+	if o.flags&objExtensible == 0 {
+		return false
+	}
+	if o == r.objectProto {
+		// Object.prototype is an immutable prototype exotic object
+		return false
+	}
+	for p := v; p != nil; {
+		if p == o {
+			return false
+		}
+		if _, ok := p.exotic.(protoExotic); ok {
+			break
+		}
+		p = p.proto
+	}
+	o.proto = v
+	return true
+}
+
+func (r *Runtime) setPrototypeOf(o *Object, v *Object) bool {
+	if pe, ok := o.exotic.(protoExotic); ok {
+		return pe.setPrototypeOf(r, o, v)
+	}
+	return r.ordinarySetPrototypeOf(o, v)
+}
+
+func (r *Runtime) isExtensible(o *Object) bool {
+	if pe, ok := o.exotic.(protoExotic); ok {
+		return pe.isExtensible(r, o)
+	}
+	return o.flags&objExtensible != 0
+}
+
+func (r *Runtime) preventExtensions(o *Object) bool {
+	if pe, ok := o.exotic.(protoExotic); ok {
+		return pe.preventExtensions(r, o)
+	}
+	if ta, ok := o.internal.(*typedArray); ok && ta.isLengthTracking() {
+		return false
+	}
+	o.flags &^= objExtensible
+	return true
+}
+
+// ---------------------------------------------------------------------------
+// [[GetOwnProperty]] (§10.1.5)
+
+func (r *Runtime) getOwnProperty(o *Object, key Atom) (PropertyDescriptor, bool) {
+	if o.exotic != nil {
+		return o.exotic.getOwnProperty(r, o, key)
+	}
+	return r.ordinaryGetOwnProperty(o, key)
+}
+
+// ordinaryGetOwnProperty implements §10.1.5.1 OrdinaryGetOwnProperty (plus
+// the Array exotic length property).
+func (r *Runtime) ordinaryGetOwnProperty(o *Object, key Atom) (PropertyDescriptor, bool) {
+	if o.flags&objFastArray != 0 && key.isIndex() {
+		i := key.index()
+		if int(i) < len(o.arr) && o.arr[i].k != kindEmpty {
+			return dataDesc(o.arr[i], propDefault), true
+		}
+		return PropertyDescriptor{}, false
+	}
+	if o.class == classArray && key == atomLength {
+		f := propWritable
+		if o.flags&objLengthReadonly != 0 {
+			f = 0
+		}
+		return dataDesc(Number(float64(arrayLen(o))), f), true
+	}
+	if i := o.shape.find(key); i >= 0 {
+		return slotDesc(o.slots[i], o.shape.entries[i].flags), true
+	}
+	return PropertyDescriptor{}, false
+}
+
+// ---------------------------------------------------------------------------
+// [[DefineOwnProperty]] (§10.1.6)
+
+func (r *Runtime) defineOwnProperty(o *Object, key Atom, d *PropertyDescriptor) bool {
+	if o.exotic != nil {
+		return o.exotic.defineOwnProperty(r, o, key, d)
+	}
+	if o.class == classArray {
+		return r.arrayDefineOwnProperty(o, key, d)
+	}
+	return r.ordinaryDefineOwnProperty(o, key, d)
+}
+
+// definePropertyOrThrow implements §7.3.8 DefinePropertyOrThrow.
+func (r *Runtime) definePropertyOrThrow(o *Object, key Atom, d *PropertyDescriptor) {
+	if !r.defineOwnProperty(o, key, d) {
+		panic(r.newTypeError("cannot redefine property: %s", r.atoms.goString(key)))
+	}
+}
+
+// createDataProperty implements §7.3.5 CreateDataProperty.
+func (r *Runtime) createDataProperty(o *Object, key Atom, v Value) bool {
+	if o.exotic == nil && o.flags&objExtensible != 0 {
+		// fast path: absent property on an ordinary extensible object
+		if o.flags&objFastArray != 0 && key.isIndex() {
+			i := key.index()
+			if int(i) < len(o.arr) {
+				o.arr[i] = v
+				return true
+			}
+			if int(i) == len(o.arr) && o.flags&objLengthReadonly == 0 {
+				o.arr = append(o.arr, v)
+				return true
+			}
+		} else if !(o.class == classArray && (key == atomLength || key.isIndex())) {
+			if i := o.shape.find(key); i < 0 {
+				r.addProp(o, key, v, propDefault)
+				return true
+			}
+		}
+	}
+	d := dataDesc(v, propDefault)
+	return r.defineOwnProperty(o, key, &d)
+}
+
+// createDataPropertyOrThrow implements §7.3.7.
+func (r *Runtime) createDataPropertyOrThrow(o *Object, key Atom, v Value) {
+	if !r.createDataProperty(o, key, v) {
+		panic(r.newTypeError("cannot define property %s", r.atoms.goString(key)))
+	}
+}
+
+// ordinaryDefineOwnProperty implements §10.1.6.1.
+func (r *Runtime) ordinaryDefineOwnProperty(o *Object, key Atom, d *PropertyDescriptor) bool {
+	current, has := r.getOwnPropertyForDefine(o, key)
+	ext := o.flags&objExtensible != 0
+	if o.exotic != nil {
+		ext = r.isExtensible(o)
+	}
+	return r.validateAndApplyPropertyDescriptor(o, key, ext, d, current, has)
+}
+
+func (r *Runtime) getOwnPropertyForDefine(o *Object, key Atom) (PropertyDescriptor, bool) {
+	if o.flags&objFastArray != 0 && key.isIndex() {
+		i := key.index()
+		if int(i) < len(o.arr) && o.arr[i].k != kindEmpty {
+			return dataDesc(o.arr[i], propDefault), true
+		}
+		return PropertyDescriptor{}, false
+	}
+	if i := o.shape.find(key); i >= 0 {
+		return slotDesc(o.slots[i], o.shape.entries[i].flags), true
+	}
+	return PropertyDescriptor{}, false
+}
+
+// validateAndApplyPropertyDescriptor implements §10.1.6.3.
+func (r *Runtime) validateAndApplyPropertyDescriptor(o *Object, key Atom, extensible bool, d *PropertyDescriptor, current PropertyDescriptor, has bool) bool {
+	if !has {
+		if !extensible {
+			return false
+		}
+		if o == nil {
+			return true
+		}
+		if d.isAccessor() {
+			var flags propFlags = propAccessor
+			if d.Enumerable {
+				flags |= propEnumerable
+			}
+			if d.Configurable {
+				flags |= propConfigurable
+			}
+			a := &accessor{}
+			if d.HasGet {
+				a.get = d.Getter.Object()
+			}
+			if d.HasSet {
+				a.set = d.Setter.Object()
+			}
+			r.putOwnSlot(o, key, accessorVal(a), flags)
+		} else {
+			var flags propFlags
+			if d.Writable {
+				flags |= propWritable
+			}
+			if d.Enumerable {
+				flags |= propEnumerable
+			}
+			if d.Configurable {
+				flags |= propConfigurable
+			}
+			v := d.Value
+			if !d.HasValue {
+				v = Undefined
+			}
+			r.putOwnSlot(o, key, v, flags)
+		}
+		return true
+	}
+	// current exists
+	if !current.Configurable {
+		if d.HasConfigurable && d.Configurable {
+			return false
+		}
+		if d.HasEnumerable && d.Enumerable != current.Enumerable {
+			return false
+		}
+		if !d.isGeneric() && d.isAccessor() != current.isAccessor() {
+			return false
+		}
+		if current.isAccessor() {
+			if d.HasGet && !sameValue(d.Getter, current.Getter) {
+				return false
+			}
+			if d.HasSet && !sameValue(d.Setter, current.Setter) {
+				return false
+			}
+		} else if !current.Writable {
+			if d.HasWritable && d.Writable {
+				return false
+			}
+			if d.HasValue && !sameValue(d.Value, current.Value) {
+				return false
+			}
+		}
+	}
+	if o == nil {
+		return true
+	}
+	// apply
+	enumerable := current.Enumerable
+	if d.HasEnumerable {
+		enumerable = d.Enumerable
+	}
+	configurable := current.Configurable
+	if d.HasConfigurable {
+		configurable = d.Configurable
+	}
+	var flags propFlags
+	if enumerable {
+		flags |= propEnumerable
+	}
+	if configurable {
+		flags |= propConfigurable
+	}
+	if current.isAccessor() && d.isData() || (!current.isAccessor() && d.isAccessor()) {
+		// convert kind
+		if d.isAccessor() {
+			a := &accessor{}
+			if d.HasGet {
+				a.get = d.Getter.Object()
+			}
+			if d.HasSet {
+				a.set = d.Setter.Object()
+			}
+			r.putOwnSlot(o, key, accessorVal(a), flags|propAccessor)
+		} else {
+			if d.HasWritable && d.Writable {
+				flags |= propWritable
+			}
+			v := Undefined
+			if d.HasValue {
+				v = d.Value
+			}
+			r.putOwnSlot(o, key, v, flags)
+		}
+		return true
+	}
+	if current.isAccessor() {
+		g, s := current.Getter.Object(), current.Setter.Object()
+		if d.HasGet {
+			g = d.Getter.Object()
+		}
+		if d.HasSet {
+			s = d.Setter.Object()
+		}
+		r.putOwnSlot(o, key, accessorVal(&accessor{g, s}), flags|propAccessor)
+		return true
+	}
+	writable := current.Writable
+	if d.HasWritable {
+		writable = d.Writable
+	}
+	if writable {
+		flags |= propWritable
+	}
+	v := current.Value
+	if d.HasValue {
+		v = d.Value
+	}
+	r.putOwnSlot(o, key, v, flags)
+	return true
+}
+
+// putOwnSlot stores an own property value+flags, creating it if needed.
+func (r *Runtime) putOwnSlot(o *Object, key Atom, v Value, flags propFlags) {
+	if o.flags&objFastArray != 0 && key.isIndex() {
+		i := int(key.index())
+		if flags == propDefault {
+			if i < len(o.arr) {
+				o.arr[i] = v
+				return
+			}
+			if i == len(o.arr) {
+				o.arr = append(o.arr, v)
+				return
+			}
+			if i < len(o.arr)+1024 && o.class == classArray {
+				for len(o.arr) < i {
+					o.arr = append(o.arr, empty)
+				}
+				o.arr = append(o.arr, v)
+				return
+			}
+		}
+		r.arrayToSlow(o)
+	}
+	if i := o.shape.find(key); i >= 0 {
+		if o.shape.entries[i].flags != flags {
+			r.makeDict(o)
+			o.shape.entries[i].flags = flags
+		}
+		o.slots[i] = v
+		return
+	}
+	r.addProp(o, key, v, flags)
+	if o.class == classArray && key.isIndex() && o.flags&objFastArray == 0 {
+		if idx := key.index(); idx >= o.alen {
+			o.alen = idx + 1
+		}
+	}
+}
+
+// arrayDefineOwnProperty implements §10.4.2.1 for Array exotic objects.
+func (r *Runtime) arrayDefineOwnProperty(o *Object, key Atom, d *PropertyDescriptor) bool {
+	if key == atomLength {
+		return r.arraySetLength(o, d)
+	}
+	idx, isIdx := r.atoms.arrayIndex(key)
+	if isIdx {
+		length := arrayLen(o)
+		if idx >= length && o.flags&objLengthReadonly != 0 {
+			return false
+		}
+		if o.flags&objFastArray != 0 {
+			// fast path for plain data definitions
+			if !d.isAccessor() && (!d.HasWritable || d.Writable) && (!d.HasEnumerable || d.Enumerable) && (!d.HasConfigurable || d.Configurable) {
+				i := int(idx)
+				if key.isIndex() && i < len(o.arr) && o.arr[i].k != kindEmpty {
+					if d.HasValue {
+						o.arr[i] = d.Value
+					}
+					return true
+				}
+				if d.HasWritable && d.HasEnumerable && d.HasConfigurable && key.isIndex() {
+					if o.flags&objExtensible == 0 {
+						return false
+					}
+					v := d.Value
+					if !d.HasValue {
+						v = Undefined
+					}
+					if i < len(o.arr) {
+						o.arr[i] = v
+						return true
+					}
+					if i < len(o.arr)+1024 {
+						for len(o.arr) < i {
+							o.arr = append(o.arr, empty)
+						}
+						o.arr = append(o.arr, v)
+						return true
+					}
+				}
+			}
+			r.arrayToSlow(o)
+		}
+		if !r.ordinaryDefineOwnProperty(o, key, d) {
+			return false
+		}
+		if idx >= o.alen {
+			o.alen = idx + 1
+		}
+		return true
+	}
+	return r.ordinaryDefineOwnProperty(o, key, d)
+}
+
+// arraySetLength implements §10.4.2.4 ArraySetLength.
+func (r *Runtime) arraySetLength(o *Object, d *PropertyDescriptor) bool {
+	curWritable := o.flags&objLengthReadonly == 0
+	if !d.HasValue {
+		if d.HasConfigurable && d.Configurable || d.HasEnumerable && d.Enumerable || d.isAccessor() {
+			return false
+		}
+		if d.HasWritable && d.Writable && !curWritable {
+			return false
+		}
+		if d.HasWritable && !d.Writable {
+			o.flags |= objLengthReadonly
+		}
+		return true
+	}
+	newLen := r.toUint32(d.Value)
+	numberLen := r.toNumber(d.Value)
+	if float64(newLen) != numberLen {
+		panic(r.newRangeError("invalid array length"))
+	}
+	if d.HasConfigurable && d.Configurable || d.HasEnumerable && d.Enumerable || d.isAccessor() {
+		return false
+	}
+	oldLen := arrayLen(o)
+	if !curWritable {
+		if d.HasWritable && d.Writable {
+			return false
+		}
+		return newLen == oldLen
+	}
+	if newLen >= oldLen {
+		r.setArrayLength(o, newLen)
+		if d.HasWritable && !d.Writable {
+			o.flags |= objLengthReadonly
+		}
+		return true
+	}
+	ok := r.truncateArray(o, newLen)
+	if d.HasWritable && !d.Writable {
+		o.flags |= objLengthReadonly
+	}
+	return ok
+}
+
+// setArrayLength grows an array's length (newLen >= current).
+func (r *Runtime) setArrayLength(o *Object, newLen uint32) {
+	if o.flags&objFastArray != 0 {
+		if int(newLen)-len(o.arr) <= 1<<20 {
+			for uint32(len(o.arr)) < newLen {
+				o.arr = append(o.arr, empty)
+			}
+			return
+		}
+		r.arrayToSlow(o)
+	}
+	o.alen = newLen
+}
+
+// truncateArray deletes elements >= newLen; returns false if a
+// non-configurable element stopped the deletion.
+func (r *Runtime) truncateArray(o *Object, newLen uint32) bool {
+	if o.flags&objFastArray != 0 {
+		for i := int(newLen); i < len(o.arr); i++ {
+			o.arr[i] = Undefined
+		}
+		o.arr = o.arr[:newLen]
+		return true
+	}
+	// slow: collect index keys >= newLen, delete in descending order
+	var idxs []uint32
+	for _, e := range o.shape.entries {
+		if i, ok := r.atoms.arrayIndex(e.key); ok && i >= newLen {
+			idxs = append(idxs, i)
+		}
+	}
+	sort.Slice(idxs, func(a, b int) bool { return idxs[a] > idxs[b] })
+	for _, i := range idxs {
+		key := r.indexKey(i)
+		if !r.ordinaryDelete(o, key) {
+			o.alen = i + 1
+			return false
+		}
+	}
+	o.alen = newLen
+	return true
+}
+
+// indexKey returns the atom for an array index (any uint32).
+func (r *Runtime) indexKey(i uint32) Atom {
+	if i < uint32(atomIndexBit) {
+		return indexAtom(i)
+	}
+	return r.atoms.internGo(uitoa(uint64(i)))
+}
+
+// ---------------------------------------------------------------------------
+// [[HasProperty]] (§10.1.7)
+
+func (r *Runtime) hasProperty(o *Object, key Atom) bool {
+	for o != nil {
+		if o.exotic != nil {
+			return o.exotic.hasProperty(r, o, key)
+		}
+		if r.hasOwnFast(o, key) {
+			return true
+		}
+		o = o.proto
+	}
+	return false
+}
+
+func (r *Runtime) hasOwnFast(o *Object, key Atom) bool {
+	if o.flags&objFastArray != 0 && key.isIndex() {
+		i := key.index()
+		return int(i) < len(o.arr) && o.arr[i].k != kindEmpty
+	}
+	if o.class == classArray && key == atomLength {
+		return true
+	}
+	return o.shape.find(key) >= 0
+}
+
+// ordinaryHasProperty implements §10.1.7.1.
+func (r *Runtime) ordinaryHasProperty(o *Object, key Atom) bool {
+	if _, ok := r.getOwnProperty(o, key); ok {
+		return true
+	}
+	p := r.getPrototypeOf(o)
+	if p == nil {
+		return false
+	}
+	return r.hasProperty(p, key)
+}
+
+// hasOwnProperty implements §7.3.12 HasOwnProperty.
+func (r *Runtime) hasOwnProperty(o *Object, key Atom) bool {
+	if o.exotic == nil {
+		return r.hasOwnFast(o, key)
+	}
+	_, ok := r.getOwnProperty(o, key)
+	return ok
+}
+
+// ---------------------------------------------------------------------------
+// [[Get]] (§10.1.8)
+
+// get implements O.[[Get]](P, Receiver).
+func (r *Runtime) get(o *Object, key Atom, receiver Value) Value {
+	for obj := o; obj != nil; obj = obj.proto {
+		if obj.exotic != nil {
+			return obj.exotic.get(r, obj, key, receiver)
+		}
+		if key.isIndex() && obj.flags&objFastArray != 0 {
+			i := key.index()
+			if int(i) < len(obj.arr) {
+				if v := obj.arr[i]; v.k != kindEmpty {
+					return v
+				}
+			}
+			if !obj.shape.hasIndex {
+				continue
+			}
+		}
+		if i := obj.shape.find(key); i >= 0 {
+			v := obj.slots[i]
+			if v.k == kindAccessor {
+				g := v.accessor().get
+				if g == nil {
+					return Undefined
+				}
+				return r.call(objVal(g), receiver)
+			}
+			return v
+		}
+		if obj.class == classArray && key == atomLength {
+			return Number(float64(arrayLen(obj)))
+		}
+	}
+	return Undefined
+}
+
+// ordinaryGet implements §10.1.8.1 OrdinaryGet.
+func (r *Runtime) ordinaryGet(o *Object, key Atom, receiver Value) Value {
+	d, ok := r.getOwnProperty(o, key)
+	if !ok {
+		p := r.getPrototypeOf(o)
+		if p == nil {
+			return Undefined
+		}
+		return r.get(p, key, receiver)
+	}
+	if d.isAccessor() {
+		if d.Getter.k != KindObject {
+			return Undefined
+		}
+		return r.call(d.Getter, receiver)
+	}
+	return d.Value
+}
+
+// getV implements §7.3.3 GetV (property lookup on any value).
+func (r *Runtime) getV(v Value, key Atom) Value {
+	if v.k == KindObject {
+		return r.get(v.obj(), key, v)
+	}
+	switch v.k {
+	case KindString:
+		s := v.str()
+		if key == atomLength {
+			return Number(float64(s.n))
+		}
+		if key.isIndex() {
+			if i := int(key.index()); i < s.n {
+				return strVal(r.charString(s.At(i)))
+			}
+		}
+		return r.get(r.stringProto, key, v)
+	case KindNumber:
+		return r.get(r.numberProto, key, v)
+	case KindBool:
+		return r.get(r.booleanProto, key, v)
+	case KindSymbol:
+		return r.get(r.symbolProto, key, v)
+	case KindBigInt:
+		return r.get(r.bigintProto, key, v)
+	}
+	panic(r.newTypeError("cannot read property '%s' of %s", r.atoms.goString(key), r.typeofString(v)))
+}
+
+// ---------------------------------------------------------------------------
+// [[Set]] (§10.1.9)
+
+// set implements O.[[Set]](P, V, Receiver) with fast paths for ordinary
+// objects.
+func (r *Runtime) set(o *Object, key Atom, v Value, receiver Value) bool {
+	if receiver.k == KindObject && receiver.obj() == o && o.exotic == nil {
+		// own data property fast path
+		if key.isIndex() && o.flags&objFastArray != 0 {
+			i := int(key.index())
+			if i < len(o.arr) && o.arr[i].k != kindEmpty {
+				o.arr[i] = v
+				return true
+			}
+		} else if i := o.shape.find(key); i >= 0 {
+			f := o.shape.entries[i].flags
+			if f&propAccessor == 0 {
+				if f&propWritable == 0 {
+					return false
+				}
+				o.slots[i] = v
+				return true
+			}
+		}
+		// walk the prototype chain looking for setters/readonly
+		for p := o.proto; p != nil; p = p.proto {
+			if p.exotic != nil {
+				return r.ordinarySet(o, key, v, receiver)
+			}
+			if key.isIndex() && p.flags&objFastArray != 0 {
+				if int(key.index()) < len(p.arr) && p.arr[key.index()].k != kindEmpty {
+					return r.ordinarySet(o, key, v, receiver)
+				}
+				if !p.shape.hasIndex {
+					continue
+				}
+			}
+			if i := p.shape.find(key); i >= 0 {
+				f := p.shape.entries[i].flags
+				if f&propAccessor != 0 {
+					s := p.slots[i].accessor().set
+					if s == nil {
+						return false
+					}
+					r.call(objVal(s), receiver, v)
+					return true
+				}
+				if f&propWritable == 0 {
+					return false
+				}
+				break
+			}
+			if p.class == classArray && key == atomLength {
+				return r.ordinarySet(o, key, v, receiver)
+			}
+		}
+		// add a new own property
+		if o.flags&objExtensible == 0 {
+			if o.class == classArray && key == atomLength {
+				return r.ordinarySet(o, key, v, receiver)
+			}
+			return false
+		}
+		if o.class == classArray {
+			if key == atomLength {
+				return r.ordinarySet(o, key, v, receiver)
+			}
+			if key.isIndex() && o.flags&objFastArray != 0 {
+				i := int(key.index())
+				if o.flags&objLengthReadonly != 0 && i >= len(o.arr) {
+					return false
+				}
+				if i == len(o.arr) {
+					o.arr = append(o.arr, v)
+					return true
+				}
+				if i < len(o.arr) {
+					o.arr[i] = v
+					return true
+				}
+				if i < len(o.arr)+1024 {
+					for len(o.arr) < i {
+						o.arr = append(o.arr, empty)
+					}
+					o.arr = append(o.arr, v)
+					return true
+				}
+			}
+			d := dataDesc(v, propDefault)
+			return r.arrayDefineOwnProperty(o, key, &d)
+		}
+		if o.flags&objFastArray != 0 && key.isIndex() {
+			d := dataDesc(v, propDefault)
+			return r.defineOwnProperty(o, key, &d)
+		}
+		if o.shape.find(key) >= 0 {
+			return r.ordinarySet(o, key, v, receiver)
+		}
+		r.addProp(o, key, v, propDefault)
+		return true
+	}
+	if o.exotic != nil {
+		return o.exotic.set(r, o, key, v, receiver)
+	}
+	return r.ordinarySet(o, key, v, receiver)
+}
+
+// ordinarySet implements §10.1.9.1 OrdinarySet.
+func (r *Runtime) ordinarySet(o *Object, key Atom, v Value, receiver Value) bool {
+	ownDesc, ok := r.getOwnProperty(o, key)
+	return r.ordinarySetWithOwnDescriptor(o, key, v, receiver, ownDesc, ok)
+}
+
+// ordinarySetWithOwnDescriptor implements §10.1.9.2.
+func (r *Runtime) ordinarySetWithOwnDescriptor(o *Object, key Atom, v Value, receiver Value, ownDesc PropertyDescriptor, has bool) bool {
+	if !has {
+		parent := r.getPrototypeOf(o)
+		if parent != nil {
+			return r.set(parent, key, v, receiver)
+		}
+		ownDesc = dataDesc(Undefined, propDefault)
+	}
+	if ownDesc.isData() {
+		if !ownDesc.Writable {
+			return false
+		}
+		if receiver.k != KindObject {
+			return false
+		}
+		ro := receiver.obj()
+		existing, ok := r.getOwnProperty(ro, key)
+		if ok {
+			if existing.isAccessor() {
+				return false
+			}
+			if !existing.Writable {
+				return false
+			}
+			d := PropertyDescriptor{Value: v, HasValue: true}
+			return r.defineOwnProperty(ro, key, &d)
+		}
+		return r.createDataProperty(ro, key, v)
+	}
+	if ownDesc.Setter.k != KindObject {
+		return false
+	}
+	r.call(ownDesc.Setter, receiver, v)
+	return true
+}
+
+// ---------------------------------------------------------------------------
+// [[Delete]] (§10.1.10)
+
+func (r *Runtime) deleteProperty(o *Object, key Atom) bool {
+	if o.exotic != nil {
+		return o.exotic.deleteProperty(r, o, key)
+	}
+	return r.ordinaryDelete(o, key)
+}
+
+// ordinaryDelete implements §10.1.10.1 OrdinaryDelete.
+func (r *Runtime) ordinaryDelete(o *Object, key Atom) bool {
+	if o.flags&objFastArray != 0 && key.isIndex() {
+		i := int(key.index())
+		if i < len(o.arr) {
+			if i == len(o.arr)-1 && o.class != classArray {
+				o.arr = o.arr[:i]
+			} else {
+				o.arr[i] = empty
+			}
+		}
+		return true
+	}
+	if o.class == classArray && key == atomLength {
+		return false
+	}
+	i := o.shape.find(key)
+	if i < 0 {
+		return true
+	}
+	if o.shape.entries[i].flags&propConfigurable == 0 {
+		return false
+	}
+	r.removeSlot(o, i)
+	return true
+}
+
+// ---------------------------------------------------------------------------
+// [[OwnPropertyKeys]] (§10.1.11)
+
+func (r *Runtime) ownPropertyKeys(o *Object) []Atom {
+	if o.exotic != nil {
+		return o.exotic.ownKeys(r, o)
+	}
+	return r.ordinaryOwnPropertyKeys(o)
+}
+
+// ordinaryOwnPropertyKeys implements §10.1.11.1: integer indices ascending,
+// then strings and symbols in creation order.
+func (r *Runtime) ordinaryOwnPropertyKeys(o *Object) []Atom {
+	keys := make([]Atom, 0, len(o.arr)+len(o.shape.entries)+1)
+	for i, v := range o.arr {
+		if v.k != kindEmpty {
+			keys = append(keys, indexAtom(uint32(i)))
+		}
+	}
+	nIdx := len(keys)
+	hasBigIdx := false
+	if o.shape.hasIndex || o.flags&objFastArray == 0 {
+		for _, e := range o.shape.entries {
+			if e.key.isIndex() {
+				keys = append(keys, e.key)
+			} else if _, ok := r.atoms.arrayIndex(e.key); ok {
+				keys = append(keys, e.key)
+				hasBigIdx = true
+			}
+		}
+		if len(keys) > nIdx || hasBigIdx {
+			sort.Slice(keys, func(a, b int) bool {
+				ia, _ := r.atoms.arrayIndex(keys[a])
+				ib, _ := r.atoms.arrayIndex(keys[b])
+				return ia < ib
+			})
+		}
+	}
+	if o.class == classArray {
+		keys = append(keys, atomLength)
+	}
+	for _, e := range o.shape.entries {
+		if e.key.isIndex() {
+			continue
+		}
+		ent := &r.atoms.entries[e.key]
+		if ent.sym != nil || ent.hasIndex {
+			continue
+		}
+		keys = append(keys, e.key)
+	}
+	for _, e := range o.shape.entries {
+		if e.key.isIndex() {
+			continue
+		}
+		if s := r.atoms.entries[e.key].sym; s != nil && !s.private {
+			keys = append(keys, e.key)
+		}
+	}
+	return keys
+}
+
+func uitoa(u uint64) string {
+	if u == 0 {
+		return "0"
+	}
+	var b [20]byte
+	i := len(b)
+	for u > 0 {
+		i--
+		b[i] = byte('0' + u%10)
+		u /= 10
+	}
+	return string(b[i:])
+}
+
+// isIntegralNumber reports whether f is an integer.
+func isIntegralNumber(f float64) bool {
+	return f == math.Trunc(f) && !math.IsInf(f, 0)
+}

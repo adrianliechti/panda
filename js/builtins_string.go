@@ -1,0 +1,922 @@
+package js
+
+import (
+	"math"
+	"strings"
+	"unicode"
+	"unicode/utf16"
+)
+
+// String builtins (§22.1) and String exotic objects (§10.4.3).
+
+type stringExotic struct{ baseExotic }
+
+func (r *Runtime) newStringObject(s *String, proto *Object) *Object {
+	o := &Object{shape: r.rootShape, proto: proto, class: classString, flags: objExtensible, internal: strVal(s), exotic: stringExotic{}}
+	r.addProp(o, atomLength, Number(float64(s.Len())), 0)
+	return o
+}
+
+func stringOf(o *Object) *String { return o.internal.(Value).str() }
+
+func (stringExotic) getOwnProperty(r *Runtime, o *Object, key Atom) (PropertyDescriptor, bool) {
+	if key.isIndex() {
+		s := stringOf(o)
+		if i := int(key.index()); i < s.Len() {
+			return dataDesc(strVal(r.charString(s.At(i))), propEnumerable), true
+		}
+	}
+	return r.ordinaryGetOwnProperty(o, key)
+}
+
+func (e stringExotic) defineOwnProperty(r *Runtime, o *Object, key Atom, d *PropertyDescriptor) bool {
+	if key.isIndex() {
+		s := stringOf(o)
+		if i := int(key.index()); i < s.Len() {
+			cur := dataDesc(strVal(r.charString(s.At(i))), propEnumerable)
+			return r.validateAndApplyPropertyDescriptor(nil, key, false, d, cur, true)
+		}
+	}
+	return r.ordinaryDefineOwnProperty(o, key, d)
+}
+
+func (e stringExotic) hasProperty(r *Runtime, o *Object, key Atom) bool {
+	if key.isIndex() && int(key.index()) < stringOf(o).Len() {
+		return true
+	}
+	return r.ordinaryHasProperty(o, key)
+}
+
+func (e stringExotic) get(r *Runtime, o *Object, key Atom, receiver Value) Value {
+	if key.isIndex() {
+		s := stringOf(o)
+		if i := int(key.index()); i < s.Len() {
+			return strVal(r.charString(s.At(i)))
+		}
+	}
+	return r.ordinaryGet(o, key, receiver)
+}
+
+func (e stringExotic) set(r *Runtime, o *Object, key Atom, v, receiver Value) bool {
+	if key.isIndex() && int(key.index()) < stringOf(o).Len() {
+		return false
+	}
+	return r.ordinarySet(o, key, v, receiver)
+}
+
+func (e stringExotic) deleteProperty(r *Runtime, o *Object, key Atom) bool {
+	if key.isIndex() && int(key.index()) < stringOf(o).Len() {
+		return false
+	}
+	return r.ordinaryDelete(o, key)
+}
+
+func (e stringExotic) ownKeys(r *Runtime, o *Object) []Atom {
+	n := stringOf(o).Len()
+	keys := make([]Atom, 0, n+len(o.shape.entries))
+	for i := 0; i < n; i++ {
+		keys = append(keys, indexAtom(uint32(i)))
+	}
+	for _, k := range r.ordinaryOwnPropertyKeys(o) {
+		if k.isIndex() && int(k.index()) < n {
+			continue
+		}
+		keys = append(keys, k)
+	}
+	return keys
+}
+
+// thisStringValue / ToString(RequireObjectCoercible(this)).
+func (r *Runtime) thisStr(this Value, method string) *String {
+	if this.k == KindString {
+		return this.str()
+	}
+	if this.IsNullish() {
+		panic(r.newTypeError("String.prototype.%s called on %s", method, r.typeofString(this)))
+	}
+	return r.toString(this)
+}
+
+func (r *Runtime) thisStringValue(v Value) *String {
+	if v.k == KindString {
+		return v.str()
+	}
+	if v.k == KindObject && v.obj().class == classString {
+		return stringOf(v.obj())
+	}
+	panic(r.newTypeError("not a string"))
+}
+
+func isRegExp(r *Runtime, v Value) bool {
+	if v.k != KindObject {
+		return false
+	}
+	m := r.get(v.obj(), symMatch, v)
+	if m.k != KindUndefined {
+		return toBoolean(m)
+	}
+	return v.obj().class == classRegExp
+}
+
+func (r *Runtime) initString() {
+	proto := r.newStringObject(emptyString, r.objectProto)
+	r.stringProto = proto
+	ctor := r.newNativeCtor("String", 1, func(r *Runtime, this Value, args []Value) Value {
+		if len(args) == 0 {
+			return strVal(emptyString)
+		}
+		if args[0].k == KindSymbol {
+			return StringValue(r.symbolDescriptiveString(args[0].sym()))
+		}
+		return strVal(r.toString(args[0]))
+	}, func(r *Runtime, args []Value, nt *Object) Value {
+		s := emptyString
+		if len(args) > 0 {
+			s = r.toString(args[0])
+		}
+		return objVal(r.newStringObject(s, r.getPrototypeFromConstructor(nt, r.stringProto)))
+	}, proto)
+	r.setOwn(r.global, atomString, objVal(ctor), propHidden)
+
+	r.defineFunc(ctor, "fromCharCode", 1, func(r *Runtime, this Value, args []Value) Value {
+		if len(args) == 1 {
+			return strVal(r.charString(r.toUint16(args[0])))
+		}
+		u := make([]uint16, len(args))
+		for i, a := range args {
+			u[i] = r.toUint16(a)
+		}
+		return strVal(newStringU16(u))
+	})
+	r.defineFunc(ctor, "fromCodePoint", 1, func(r *Runtime, this Value, args []Value) Value {
+		var b stringBuilder
+		for _, a := range args {
+			n := r.toNumber(a)
+			if n != math.Trunc(n) || n < 0 || n > 0x10ffff || math.IsNaN(n) {
+				panic(r.newRangeError("invalid code point"))
+			}
+			b.writeRune(rune(n))
+		}
+		return strVal(b.String())
+	})
+	r.defineFunc(ctor, "raw", 1, func(r *Runtime, this Value, args []Value) Value {
+		cooked := r.toObject(arg(args, 0))
+		raw := r.toObject(r.get(cooked, atomRaw, objVal(cooked)))
+		n := r.lengthOf(raw)
+		var b stringBuilder
+		for i := int64(0); i < n; i++ {
+			b.writeString(r.toString(r.getIdx(raw, i)))
+			if i+1 < n && int(i+1) < len(args) {
+				b.writeString(r.toString(args[i+1]))
+			}
+		}
+		return strVal(b.String())
+	})
+
+	def := func(name string, length int, fn func(s *String, args []Value) Value) {
+		r.defineFunc(proto, name, length, func(r *Runtime, this Value, args []Value) Value {
+			return fn(r.thisStr(this, name), args)
+		})
+	}
+	r.defineFunc(proto, "toString", 0, func(r *Runtime, this Value, args []Value) Value {
+		return strVal(r.thisStringValue(this))
+	})
+	r.defineFunc(proto, "valueOf", 0, func(r *Runtime, this Value, args []Value) Value {
+		return strVal(r.thisStringValue(this))
+	})
+	def("at", 1, func(s *String, args []Value) Value {
+		rel := r.toIntegerOrInfinity(arg(args, 0))
+		k := rel
+		if rel < 0 {
+			k = float64(s.Len()) + rel
+		}
+		if k < 0 || k >= float64(s.Len()) {
+			return Undefined
+		}
+		return strVal(r.charString(s.At(int(k))))
+	})
+	def("charAt", 1, func(s *String, args []Value) Value {
+		p := r.toIntegerOrInfinity(arg(args, 0))
+		if p < 0 || p >= float64(s.Len()) {
+			return strVal(emptyString)
+		}
+		return strVal(r.charString(s.At(int(p))))
+	})
+	def("charCodeAt", 1, func(s *String, args []Value) Value {
+		p := r.toIntegerOrInfinity(arg(args, 0))
+		if p < 0 || p >= float64(s.Len()) {
+			return nanValue
+		}
+		return Number(float64(s.At(int(p))))
+	})
+	def("codePointAt", 1, func(s *String, args []Value) Value {
+		p := r.toIntegerOrInfinity(arg(args, 0))
+		if p < 0 || p >= float64(s.Len()) {
+			return Undefined
+		}
+		c, _ := s.codePointAt(int(p))
+		return Number(float64(c))
+	})
+	def("concat", 1, func(s *String, args []Value) Value {
+		for _, a := range args {
+			s = concatStrings(s, r.toString(a))
+		}
+		return strVal(s)
+	})
+	def("endsWith", 1, func(s *String, args []Value) Value {
+		if isRegExp(r, arg(args, 0)) {
+			panic(r.newTypeError("first argument must not be a regular expression"))
+		}
+		search := r.toString(arg(args, 0))
+		end := s.Len()
+		if e := arg(args, 1); e.k != KindUndefined {
+			end = int(math.Max(0, math.Min(r.toIntegerOrInfinity(e), float64(s.Len()))))
+		}
+		start := end - search.Len()
+		if start < 0 {
+			return False
+		}
+		return Bool(s.Substring(start, end).Equals(search))
+	})
+	def("startsWith", 1, func(s *String, args []Value) Value {
+		if isRegExp(r, arg(args, 0)) {
+			panic(r.newTypeError("first argument must not be a regular expression"))
+		}
+		search := r.toString(arg(args, 0))
+		start := int(math.Max(0, math.Min(r.toIntegerOrInfinity(arg(args, 1)), float64(s.Len()))))
+		if start+search.Len() > s.Len() {
+			return False
+		}
+		return Bool(s.Substring(start, start+search.Len()).Equals(search))
+	})
+	def("includes", 1, func(s *String, args []Value) Value {
+		if isRegExp(r, arg(args, 0)) {
+			panic(r.newTypeError("first argument must not be a regular expression"))
+		}
+		search := r.toString(arg(args, 0))
+		start := int(math.Max(0, math.Min(r.toIntegerOrInfinity(arg(args, 1)), float64(s.Len()))))
+		return Bool(s.IndexOf(search, start) >= 0)
+	})
+	def("indexOf", 1, func(s *String, args []Value) Value {
+		search := r.toString(arg(args, 0))
+		start := int(math.Max(0, math.Min(r.toIntegerOrInfinity(arg(args, 1)), float64(s.Len()))))
+		return Int(int64(s.IndexOf(search, start)))
+	})
+	def("lastIndexOf", 1, func(s *String, args []Value) Value {
+		search := r.toString(arg(args, 0))
+		pos := math.Inf(1)
+		if n := r.toNumber(arg(args, 1)); !math.IsNaN(n) {
+			pos = r.toIntegerOrInfinity(Number(n))
+		}
+		start := int(math.Max(0, math.Min(pos, float64(s.Len()))))
+		return Int(int64(s.LastIndexOf(search, start)))
+	})
+	def("isWellFormed", 0, func(s *String, args []Value) Value {
+		u := s.U16()
+		for i := 0; i < len(u); i++ {
+			c := u[i]
+			if c >= 0xd800 && c <= 0xdbff {
+				if i+1 < len(u) && u[i+1] >= 0xdc00 && u[i+1] <= 0xdfff {
+					i++
+					continue
+				}
+				return False
+			}
+			if c >= 0xdc00 && c <= 0xdfff {
+				return False
+			}
+		}
+		return True
+	})
+	def("toWellFormed", 0, func(s *String, args []Value) Value {
+		u := append([]uint16(nil), s.U16()...)
+		for i := 0; i < len(u); i++ {
+			c := u[i]
+			if c >= 0xd800 && c <= 0xdbff {
+				if i+1 < len(u) && u[i+1] >= 0xdc00 && u[i+1] <= 0xdfff {
+					i++
+					continue
+				}
+				u[i] = 0xfffd
+			} else if c >= 0xdc00 && c <= 0xdfff {
+				u[i] = 0xfffd
+			}
+		}
+		return strVal(newStringU16(u))
+	})
+	def("localeCompare", 1, func(s *String, args []Value) Value {
+		t := r.toString(arg(args, 0))
+		return Int(int64(localeCompare(s.String(), t.String())))
+	})
+	def("normalize", 0, func(s *String, args []Value) Value {
+		f := "NFC"
+		if a := arg(args, 0); a.k != KindUndefined {
+			f = r.toString(a).String()
+		}
+		switch f {
+		case "NFC", "NFD", "NFKC", "NFKD":
+		default:
+			panic(r.newRangeError("invalid normalization form"))
+		}
+		return strVal(normalizeString(s, f))
+	})
+	pad := func(atStart bool) func(s *String, args []Value) Value {
+		return func(s *String, args []Value) Value {
+			maxLen := r.toLength(arg(args, 0))
+			if maxLen <= int64(s.Len()) {
+				return strVal(s)
+			}
+			filler := asciiString(" ")
+			if f := arg(args, 1); f.k != KindUndefined {
+				filler = r.toString(f)
+			}
+			if filler.Len() == 0 {
+				return strVal(s)
+			}
+			fillLen := int(maxLen) - s.Len()
+			if maxLen > 1<<30 {
+				panic(r.newRangeError("invalid string length"))
+			}
+			var b stringBuilder
+			for b.len() < fillLen {
+				b.writeString(filler)
+			}
+			fill := b.String().Substring(0, fillLen)
+			if atStart {
+				return strVal(concatStrings(fill, s))
+			}
+			return strVal(concatStrings(s, fill))
+		}
+	}
+	def("padStart", 1, pad(true))
+	def("padEnd", 1, pad(false))
+	def("repeat", 1, func(s *String, args []Value) Value {
+		n := r.toIntegerOrInfinity(arg(args, 0))
+		if n < 0 || math.IsInf(n, 1) {
+			panic(r.newRangeError("invalid repeat count"))
+		}
+		if n == 0 || s.Len() == 0 {
+			return strVal(emptyString)
+		}
+		if float64(s.Len())*n > 1<<30 {
+			panic(r.newRangeError("invalid string length"))
+		}
+		s.flatten()
+		if s.u == nil {
+			return strVal(asciiString(strings.Repeat(s.a, int(n))))
+		}
+		u := make([]uint16, 0, s.Len()*int(n))
+		for i := 0; i < int(n); i++ {
+			u = append(u, s.u...)
+		}
+		return strVal(newStringU16(u))
+	})
+	def("slice", 2, func(s *String, args []Value) Value {
+		n := int64(s.Len())
+		from := relIndex(r, arg(args, 0), n, 0)
+		to := relIndex(r, arg(args, 1), n, n)
+		if from >= to {
+			return strVal(emptyString)
+		}
+		return strVal(s.Substring(int(from), int(to)))
+	})
+	def("substring", 2, func(s *String, args []Value) Value {
+		n := float64(s.Len())
+		start := math.Max(0, math.Min(r.toIntegerOrInfinity(arg(args, 0)), n))
+		end := n
+		if e := arg(args, 1); e.k != KindUndefined {
+			end = math.Max(0, math.Min(r.toIntegerOrInfinity(e), n))
+		}
+		if start > end {
+			start, end = end, start
+		}
+		return strVal(s.Substring(int(start), int(end)))
+	})
+	def("substr", 2, func(s *String, args []Value) Value {
+		n := int64(s.Len())
+		start := relIndex(r, arg(args, 0), n, 0)
+		l := n - start
+		if e := arg(args, 1); e.k != KindUndefined {
+			l = int64(math.Max(0, math.Min(r.toIntegerOrInfinity(e), float64(n-start))))
+		}
+		if l <= 0 {
+			return strVal(emptyString)
+		}
+		return strVal(s.Substring(int(start), int(start+l)))
+	})
+	def("toLowerCase", 0, func(s *String, args []Value) Value { return strVal(r.caseConvert(s, false)) })
+	def("toUpperCase", 0, func(s *String, args []Value) Value { return strVal(r.caseConvert(s, true)) })
+	def("toLocaleLowerCase", 0, func(s *String, args []Value) Value { return strVal(r.caseConvert(s, false)) })
+	def("toLocaleUpperCase", 0, func(s *String, args []Value) Value { return strVal(r.caseConvert(s, true)) })
+	def("trim", 0, func(s *String, args []Value) Value { return strVal(trimString(s, 3)) })
+	ts := r.defineFunc(proto, "trimStart", 0, func(r *Runtime, this Value, args []Value) Value {
+		return strVal(trimString(r.thisStr(this, "trimStart"), 1))
+	})
+	te := r.defineFunc(proto, "trimEnd", 0, func(r *Runtime, this Value, args []Value) Value {
+		return strVal(trimString(r.thisStr(this, "trimEnd"), 2))
+	})
+	r.setOwn(proto, r.atoms.internGo("trimLeft"), objVal(ts), propHidden)
+	r.setOwn(proto, r.atoms.internGo("trimRight"), objVal(te), propHidden)
+	// split/replace/match/search dispatch to Symbol methods
+	r.defineFunc(proto, "split", 2, func(r *Runtime, this Value, args []Value) Value {
+		r.requireObjectCoercible(this)
+		sep, limit := arg(args, 0), arg(args, 1)
+		if !sep.IsNullish() {
+			if m := r.getMethod(sep, symSplit); m.k != KindUndefined {
+				return r.call(m, sep, this, limit)
+			}
+		}
+		s := r.toString(this)
+		lim := uint32(math.MaxUint32)
+		if limit.k != KindUndefined {
+			lim = r.toUint32(limit)
+		}
+		sepStr := r.toString(sep)
+		if lim == 0 {
+			return objVal(r.newArrayFrom([]Value{}))
+		}
+		if sep.k == KindUndefined {
+			return objVal(r.newArrayFrom([]Value{strVal(s)}))
+		}
+		n := s.Len()
+		if sepStr.Len() == 0 {
+			cnt := n
+			if uint32(cnt) > lim {
+				cnt = int(lim)
+			}
+			vals := make([]Value, cnt)
+			for i := 0; i < cnt; i++ {
+				vals[i] = strVal(r.charString(s.At(i)))
+			}
+			return objVal(r.newArrayFrom(vals))
+		}
+		if n == 0 {
+			return objVal(r.newArrayFrom([]Value{strVal(s)}))
+		}
+		var vals []Value
+		p := 0
+		for {
+			q := s.IndexOf(sepStr, p)
+			if q < 0 {
+				break
+			}
+			vals = append(vals, strVal(s.Substring(p, q)))
+			if uint32(len(vals)) == lim {
+				return objVal(r.newArrayFrom(vals))
+			}
+			p = q + sepStr.Len()
+		}
+		vals = append(vals, strVal(s.Substring(p, n)))
+		return objVal(r.newArrayFrom(vals))
+	})
+	r.defineFunc(proto, "replace", 2, func(r *Runtime, this Value, args []Value) Value {
+		r.requireObjectCoercible(this)
+		sv, rv := arg(args, 0), arg(args, 1)
+		if !sv.IsNullish() {
+			if m := r.getMethod(sv, symReplace); m.k != KindUndefined {
+				return r.call(m, sv, this, rv)
+			}
+		}
+		s := r.toString(this)
+		search := r.toString(sv)
+		functional := rv.isCallable()
+		var replStr *String
+		if !functional {
+			replStr = r.toString(rv)
+		}
+		pos := s.IndexOf(search, 0)
+		if pos < 0 {
+			return strVal(s)
+		}
+		var repl *String
+		if functional {
+			repl = r.toString(r.call(rv, Undefined, strVal(search), Number(float64(pos)), strVal(s)))
+		} else {
+			repl = r.getSubstitution(search, s, pos, nil, Undefined, replStr)
+		}
+		return strVal(concatStrings(concatStrings(s.Substring(0, pos), repl), s.Substring(pos+search.Len(), s.Len())))
+	})
+	r.defineFunc(proto, "replaceAll", 2, func(r *Runtime, this Value, args []Value) Value {
+		r.requireObjectCoercible(this)
+		sv, rv := arg(args, 0), arg(args, 1)
+		if !sv.IsNullish() {
+			if isRegExp(r, sv) {
+				flags := r.get(sv.obj(), atomFlags, sv)
+				r.requireObjectCoercible(flags)
+				if !strings.Contains(r.toString(flags).String(), "g") {
+					panic(r.newTypeError("replaceAll must be called with a global RegExp"))
+				}
+			}
+			if m := r.getMethod(sv, symReplace); m.k != KindUndefined {
+				return r.call(m, sv, this, rv)
+			}
+		}
+		s := r.toString(this)
+		search := r.toString(sv)
+		functional := rv.isCallable()
+		var replStr *String
+		if !functional {
+			replStr = r.toString(rv)
+		}
+		adv := max(1, search.Len())
+		var positions []int
+		pos := s.IndexOf(search, 0)
+		for pos >= 0 {
+			positions = append(positions, pos)
+			if pos+adv > s.Len() {
+				break
+			}
+			pos = s.IndexOf(search, pos+adv)
+		}
+		end := 0
+		var b stringBuilder
+		for _, p := range positions {
+			b.writeString(s.Substring(end, p))
+			if functional {
+				b.writeString(r.toString(r.call(rv, Undefined, strVal(search), Number(float64(p)), strVal(s))))
+			} else {
+				b.writeString(r.getSubstitution(search, s, p, nil, Undefined, replStr))
+			}
+			end = p + search.Len()
+		}
+		if end < s.Len() {
+			b.writeString(s.Substring(end, s.Len()))
+		}
+		return strVal(b.String())
+	})
+	regexpDispatch := func(name string, sym Atom, flags string) {
+		r.defineFunc(proto, name, 1, func(r *Runtime, this Value, args []Value) Value {
+			r.requireObjectCoercible(this)
+			rx := arg(args, 0)
+			if !rx.IsNullish() {
+				if name == "matchAll" && isRegExp(r, rx) {
+					fl := r.get(rx.obj(), atomFlags, rx)
+					r.requireObjectCoercible(fl)
+					if !strings.Contains(r.toString(fl).String(), "g") {
+						panic(r.newTypeError("matchAll must be called with a global RegExp"))
+					}
+				}
+				if m := r.getMethod(rx, sym); m.k != KindUndefined {
+					return r.call(m, rx, this)
+				}
+			}
+			s := r.toString(this)
+			var pat Value = rx
+			if rx.k == KindUndefined {
+				pat = Undefined
+			}
+			re := r.regexpCreate(pat, StringValue(flags))
+			return r.invoke(objVal(re), sym, strVal(s))
+		})
+	}
+	regexpDispatch("match", symMatch, "")
+	regexpDispatch("matchAll", symMatchAll, "g")
+	regexpDispatch("search", symSearch, "")
+
+	// String.prototype[Symbol.iterator]
+	sip := r.newObjectProto(r.iteratorProto, classObject)
+	r.stringIteratorProto = sip
+	type strIter struct {
+		s    *String
+		pos  int
+		done bool
+	}
+	r.defineFunc(sip, "next", 0, func(r *Runtime, this Value, args []Value) Value {
+		var it *strIter
+		if this.k == KindObject {
+			it, _ = this.obj().internal.(*strIter)
+		}
+		if it == nil {
+			panic(r.newTypeError("not a String Iterator"))
+		}
+		if it.done || it.pos >= it.s.Len() {
+			it.done = true
+			return objVal(r.createIterResult(Undefined, true))
+		}
+		_, n := it.s.codePointAt(it.pos)
+		v := it.s.Substring(it.pos, it.pos+n)
+		if n == 1 {
+			v = r.charString(it.s.At(it.pos))
+		}
+		it.pos += n
+		return objVal(r.createIterResult(strVal(v), false))
+	})
+	r.setOwn(sip, symToStringTag, StringValue("String Iterator"), propConfigurable)
+	r.defineFuncSym(proto, symIterator, "[Symbol.iterator]", 0, func(r *Runtime, this Value, args []Value) Value {
+		s := r.thisStr(this, "[Symbol.iterator]")
+		o := r.newObjectProto(sip, classIterator)
+		o.internal = &strIter{s: s}
+		return objVal(o)
+	})
+	// Annex B HTML methods
+	html := func(name, tag, attr string) {
+		r.defineFunc(proto, name, len(attr)&1, func(r *Runtime, this Value, args []Value) Value {
+			s := r.thisStr(this, name)
+			var b stringBuilder
+			b.writeASCII("<" + tag)
+			if attr != "" {
+				v := r.toString(arg(args, 0))
+				b.writeASCII(" " + attr + "=\"")
+				b.writeString(NewString(strings.ReplaceAll(v.WTF8(), "\"", "&quot;")))
+				b.writeASCII("\"")
+			}
+			b.writeASCII(">")
+			b.writeString(s)
+			b.writeASCII("</" + tag + ">")
+			return strVal(b.String())
+		})
+	}
+	html("anchor", "a", "name")
+	html("big", "big", "")
+	html("blink", "blink", "")
+	html("bold", "b", "")
+	html("fixed", "tt", "")
+	html("fontcolor", "font", "color")
+	html("fontsize", "font", "size")
+	html("italics", "i", "")
+	html("link", "a", "href")
+	html("small", "small", "")
+	html("strike", "strike", "")
+	html("sub", "sub", "")
+	html("sup", "sup", "")
+}
+
+// getSubstitution implements §22.1.3.19.1 GetSubstitution.
+func (r *Runtime) getSubstitution(matched, str *String, position int, captures []Value, namedCaptures Value, replacement *String) *String {
+	if replacement.IndexOf(asciiString("$"), 0) < 0 {
+		return replacement
+	}
+	var b stringBuilder
+	m := len(captures)
+	n := replacement.Len()
+	tailPos := position + matched.Len()
+	for i := 0; i < n; i++ {
+		c := replacement.At(i)
+		if c != '$' || i+1 >= n {
+			b.writeUnit(c)
+			continue
+		}
+		d := replacement.At(i + 1)
+		switch {
+		case d == '$':
+			b.writeUnit('$')
+			i++
+		case d == '&':
+			b.writeString(matched)
+			i++
+		case d == '`':
+			b.writeString(str.Substring(0, position))
+			i++
+		case d == '\'':
+			if tailPos < str.Len() {
+				b.writeString(str.Substring(tailPos, str.Len()))
+			}
+			i++
+		case d >= '0' && d <= '9':
+			digits := int(d - '0')
+			consumed := 1
+			if i+2 < n {
+				d2 := replacement.At(i + 2)
+				if d2 >= '0' && d2 <= '9' {
+					two := digits*10 + int(d2-'0')
+					if two >= 1 && two <= m {
+						digits = two
+						consumed = 2
+					}
+				}
+			}
+			if digits >= 1 && digits <= m {
+				if v := captures[digits-1]; v.k != KindUndefined {
+					b.writeString(r.toString(v))
+				}
+				i += consumed
+			} else {
+				b.writeUnit('$')
+			}
+		case d == '<':
+			if namedCaptures.k == KindUndefined {
+				b.writeUnit('$')
+				continue
+			}
+			end := -1
+			for j := i + 2; j < n; j++ {
+				if replacement.At(j) == '>' {
+					end = j
+					break
+				}
+			}
+			if end < 0 {
+				b.writeUnit('$')
+				continue
+			}
+			name := replacement.Substring(i+2, end)
+			v := r.get(r.toObject(namedCaptures), r.atoms.intern(name), namedCaptures)
+			if v.k != KindUndefined {
+				b.writeString(r.toString(v))
+			}
+			i = end
+		default:
+			b.writeUnit('$')
+		}
+	}
+	return b.String()
+}
+
+// caseConvert implements toLowerCase / toUpperCase with full Unicode case
+// mappings for the common special cases.
+func (r *Runtime) caseConvert(s *String, upper bool) *String {
+	s.flatten()
+	if s.u == nil {
+		if upper {
+			return asciiString(strings.ToUpper(s.a))
+		}
+		return asciiString(strings.ToLower(s.a))
+	}
+	u := s.u
+	var b stringBuilder
+	for i := 0; i < len(u); i++ {
+		c := rune(u[i])
+		if c >= 0xd800 && c <= 0xdbff && i+1 < len(u) && u[i+1] >= 0xdc00 && u[i+1] <= 0xdfff {
+			c = 0x10000 + (c-0xd800)<<10 + rune(u[i+1]-0xdc00)
+			i++
+		}
+		if upper {
+			switch c {
+			case 0xdf:
+				b.writeASCII("SS")
+				continue
+			case 0x149:
+				b.writeRune(0x2bc)
+				b.writeRune('N')
+				continue
+			case 0x1f0:
+				b.writeRune('J')
+				b.writeRune(0x30c)
+				continue
+			case 0xfb00:
+				b.writeASCII("FF")
+				continue
+			case 0xfb01:
+				b.writeASCII("FI")
+				continue
+			case 0xfb02:
+				b.writeASCII("FL")
+				continue
+			case 0xfb03:
+				b.writeASCII("FFI")
+				continue
+			case 0xfb04:
+				b.writeASCII("FFL")
+				continue
+			case 0x390:
+				b.writeRune(0x399)
+				b.writeRune(0x308)
+				b.writeRune(0x301)
+				continue
+			case 0x3b0:
+				b.writeRune(0x3a5)
+				b.writeRune(0x308)
+				b.writeRune(0x301)
+				continue
+			case 0x587:
+				b.writeRune(0x535)
+				b.writeRune(0x552)
+				continue
+			}
+			b.writeRune(unicode.ToUpper(c))
+		} else {
+			switch c {
+			case 0x130:
+				b.writeRune('i')
+				b.writeRune(0x307)
+				continue
+			case 0x3a3:
+				// final sigma
+				if isFinalSigma(u, i) {
+					b.writeRune(0x3c2)
+				} else {
+					b.writeRune(0x3c3)
+				}
+				continue
+			}
+			b.writeRune(unicode.ToLower(c))
+		}
+	}
+	return b.String()
+}
+
+func isFinalSigma(u []uint16, i int) bool {
+	// preceded by a cased letter and not followed by one
+	before := false
+	for j := i - 1; j >= 0; j-- {
+		c := rune(u[j])
+		if unicode.Is(unicode.Mn, c) || c == '\'' || c == 0xad || c == 0x2019 {
+			continue
+		}
+		before = unicode.IsLetter(c) && (unicode.IsUpper(c) || unicode.IsLower(c) || unicode.IsTitle(c))
+		break
+	}
+	if !before {
+		return false
+	}
+	for j := i + 1; j < len(u); j++ {
+		c := rune(u[j])
+		if unicode.Is(unicode.Mn, c) || c == '\'' || c == 0xad || c == 0x2019 {
+			continue
+		}
+		return !(unicode.IsLetter(c) && (unicode.IsUpper(c) || unicode.IsLower(c) || unicode.IsTitle(c)))
+	}
+	return true
+}
+
+func localeCompare(a, b string) int {
+	ra := utf16.Encode([]rune(a))
+	rb := utf16.Encode([]rune(b))
+	// simple: compare case-insensitively first, then by code units
+	la, lb := strings.ToLower(a), strings.ToLower(b)
+	if la != lb {
+		if la < lb {
+			return -1
+		}
+		return 1
+	}
+	for i := 0; i < len(ra) && i < len(rb); i++ {
+		if ra[i] != rb[i] {
+			// lowercase sorts before uppercase
+			if ra[i] > rb[i] {
+				return -1
+			}
+			return 1
+		}
+	}
+	switch {
+	case len(ra) < len(rb):
+		return -1
+	case len(ra) > len(rb):
+		return 1
+	}
+	return 0
+}
+
+// normalizeString implements String.prototype.normalize for the forms
+// supported by the built-in tables (canonical composition/decomposition of
+// Latin letters with common diacritics). Other text is returned unchanged.
+func normalizeString(s *String, form string) *String {
+	u := s.U16()
+	ascii := true
+	for _, c := range u {
+		if c >= 0x80 {
+			ascii = false
+			break
+		}
+	}
+	if ascii {
+		return s
+	}
+	runes := []rune(string(utf16.Decode(u)))
+	// decompose
+	var dec []rune
+	for _, c := range runes {
+		if d, ok := decompTable[c]; ok {
+			dec = append(dec, d[0], d[1])
+		} else {
+			dec = append(dec, c)
+		}
+	}
+	if form == "NFD" || form == "NFKD" {
+		return NewString(string(dec))
+	}
+	var out []rune
+	for i := 0; i < len(dec); i++ {
+		c := dec[i]
+		if i+1 < len(dec) {
+			if comp, ok := compTable[[2]rune{c, dec[i+1]}]; ok {
+				out = append(out, comp)
+				i++
+				continue
+			}
+		}
+		out = append(out, c)
+	}
+	return NewString(string(out))
+}
+
+var decompTable = map[rune][2]rune{}
+var compTable = map[[2]rune]rune{}
+
+func init() {
+	// Latin-1 Supplement and Latin Extended-A canonical decompositions
+	bases := "AAAAAA_CEEEEIIII_NOOOOO__UUUUY__aaaaaa_ceeeeiiii_nooooo__uuuuy_y"
+	marks := []rune{0x300, 0x301, 0x302, 0x303, 0x308, 0x30a, 0, 0x327, 0x300, 0x301, 0x302, 0x308, 0x300, 0x301, 0x302, 0x308,
+		0, 0x303, 0x300, 0x301, 0x302, 0x303, 0x308, 0, 0, 0x300, 0x301, 0x302, 0x308, 0x301, 0, 0,
+		0x300, 0x301, 0x302, 0x303, 0x308, 0x30a, 0, 0x327, 0x300, 0x301, 0x302, 0x308, 0x300, 0x301, 0x302, 0x308,
+		0, 0x303, 0x300, 0x301, 0x302, 0x303, 0x308, 0, 0, 0x300, 0x301, 0x302, 0x308, 0x301, 0, 0x308}
+	for i, m := range marks {
+		if m == 0 || bases[i] == '_' {
+			continue
+		}
+		c := rune(0xc0 + i)
+		decompTable[c] = [2]rune{rune(bases[i]), m}
+		compTable[[2]rune{rune(bases[i]), m}] = c
+	}
+}

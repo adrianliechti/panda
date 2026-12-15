@@ -1,0 +1,600 @@
+package browser
+
+import (
+	"github.com/dop251/goja"
+	"golang.org/x/net/html"
+)
+
+// All DOM mutations made through the JavaScript API go through these
+// primitives so that mutation observers, script execution, focus and the
+// synthetic layout stay consistent.
+
+type mutationRecord struct {
+	typ            string
+	target         *html.Node
+	added, removed []*html.Node
+	prev, next     *html.Node
+	attrName       string
+	oldValue       *string
+}
+
+type observerOptions struct {
+	childList, attributes, characterData, subtree bool
+	attributeOldValue, characterDataOldValue      bool
+	attributeFilter                               []string
+}
+
+type mutationRegistration struct {
+	target *html.Node
+	opts   observerOptions
+}
+
+type mutationObserver struct {
+	obj      *goja.Object
+	callback goja.Callable
+	regs     []mutationRegistration
+	records  []mutationRecord
+}
+
+// MutationHook lets automation layers (CDP's DOM domain) observe changes.
+type MutationHook func(rec MutationInfo)
+
+// MutationInfo describes a DOM change for hooks.
+type MutationInfo struct {
+	Type     string // childList, attributes, characterData
+	Target   *html.Node
+	Added    []*html.Node
+	Removed  []*html.Node
+	Prev     *html.Node
+	AttrName string
+}
+
+func (c *Context) queueMutation(rec mutationRecord) {
+	c.mutationVersion++
+	c.layoutCache = nil
+	c.htmlMutation(&rec) // element insertion/removal/attribute steps (html_steps.go)
+	if len(c.ce.face) > 0 {
+		c.faceRefresh()
+	}
+	if c.mutationHook != nil {
+		c.mutationHook(MutationInfo{Type: rec.typ, Target: rec.target, Added: rec.added, Removed: rec.removed, Prev: rec.prev, AttrName: rec.attrName})
+	}
+	if len(c.mutationObservers) == 0 {
+		return
+	}
+	queued := false
+	for _, mo := range c.mutationObservers {
+		var match *observerOptions
+		for i := range mo.regs {
+			r := &mo.regs[i]
+			if !containsNode(r.target, rec.target) {
+				continue
+			}
+			if r.target != rec.target && !r.opts.subtree {
+				continue
+			}
+			switch rec.typ {
+			case "childList":
+				if !r.opts.childList {
+					continue
+				}
+			case "attributes":
+				if !r.opts.attributes {
+					continue
+				}
+				if len(r.opts.attributeFilter) > 0 {
+					found := false
+					for _, f := range r.opts.attributeFilter {
+						if f == rec.attrName {
+							found = true
+						}
+					}
+					if !found {
+						continue
+					}
+				}
+			case "characterData":
+				if !r.opts.characterData {
+					continue
+				}
+			}
+			match = &r.opts
+			break
+		}
+		if match == nil {
+			continue
+		}
+		r := rec
+		if (rec.typ == "attributes" && !match.attributeOldValue) || (rec.typ == "characterData" && !match.characterDataOldValue) {
+			r.oldValue = nil
+		}
+		mo.records = append(mo.records, r)
+		queued = true
+	}
+	if queued && !c.mutationDeliveryQueued {
+		c.mutationDeliveryQueued = true
+		c.queueMicrotask(c.deliverMutations)
+	}
+}
+
+func (c *Context) deliverMutations() {
+	c.mutationDeliveryQueued = false
+	for _, mo := range append([]*mutationObserver(nil), c.mutationObservers...) {
+		if len(mo.records) == 0 {
+			continue
+		}
+		recs := c.recordsToJS(mo.records)
+		mo.records = nil
+		_, _ = c.Call(mo.callback, mo.obj, recs, mo.obj)
+	}
+}
+
+func (c *Context) recordsToJS(recs []mutationRecord) goja.Value {
+	items := make([]goja.Value, len(recs))
+	cl := c.classes["MutationRecord"]
+	for i, r := range recs {
+		o := cl.instance()
+		_ = o.Set("type", r.typ)
+		_ = o.Set("target", c.wrap(r.target))
+		_ = o.Set("addedNodes", c.nodeList(r.added))
+		_ = o.Set("removedNodes", c.nodeList(r.removed))
+		_ = o.Set("previousSibling", c.wrap(r.prev))
+		_ = o.Set("nextSibling", c.wrap(r.next))
+		if r.attrName != "" {
+			_ = o.Set("attributeName", r.attrName)
+		} else {
+			_ = o.Set("attributeName", goja.Null())
+		}
+		_ = o.Set("attributeNamespace", goja.Null())
+		if r.oldValue != nil {
+			_ = o.Set("oldValue", *r.oldValue)
+		} else {
+			_ = o.Set("oldValue", goja.Null())
+		}
+		items[i] = o
+	}
+	return c.array(items)
+}
+
+func (c *Context) installMutationObserver() {
+	vm := c.vm
+	c.defineClass("MutationRecord", nil, nil)
+	var mos map[*goja.Object]*mutationObserver = map[*goja.Object]*mutationObserver{}
+	cl := c.defineClass("MutationObserver", nil, func(call goja.ConstructorCall) *goja.Object {
+		fn, ok := goja.AssertFunction(call.Argument(0))
+		if !ok {
+			c.throwType("Failed to construct 'MutationObserver': parameter 1 is not of type 'MutationCallback'.")
+		}
+		mos[call.This] = &mutationObserver{obj: call.This, callback: fn}
+		return nil
+	})
+	get := func(this goja.Value) *mutationObserver {
+		o, _ := this.(*goja.Object)
+		mo := mos[o]
+		if mo == nil {
+			c.throwType("Illegal invocation")
+		}
+		return mo
+	}
+	cl.method("observe", func(call goja.FunctionCall) goja.Value {
+		mo := get(call.This)
+		target := c.nodeArg(call.Argument(0))
+		if target == nil {
+			c.throwType("Failed to execute 'observe' on 'MutationObserver': parameter 1 is not of type 'Node'.")
+		}
+		var opts observerOptions
+		o, _ := call.Argument(1).(*goja.Object)
+		has := func(k string) bool { return o != nil && o.Get(k) != nil && !goja.IsUndefined(o.Get(k)) }
+		b := func(k string) bool { return has(k) && o.Get(k).ToBoolean() }
+		opts.childList, opts.subtree = b("childList"), b("subtree")
+		opts.attributes, opts.characterData = b("attributes"), b("characterData")
+		opts.attributeOldValue, opts.characterDataOldValue = b("attributeOldValue"), b("characterDataOldValue")
+		if has("attributeFilter") {
+			var f []string
+			_ = vm.ExportTo(o.Get("attributeFilter"), &f)
+			opts.attributeFilter = f
+			if !has("attributes") {
+				opts.attributes = true
+			}
+		}
+		if (opts.attributeOldValue) && !has("attributes") {
+			opts.attributes = true
+		}
+		if opts.characterDataOldValue && !has("characterData") {
+			opts.characterData = true
+		}
+		if !opts.childList && !opts.attributes && !opts.characterData {
+			c.throwType("Failed to execute 'observe' on 'MutationObserver': The options object must set at least one of 'attributes', 'characterData', or 'childList' to true.")
+		}
+		for i := range mo.regs {
+			if mo.regs[i].target == target {
+				mo.regs[i].opts = opts
+				return goja.Undefined()
+			}
+		}
+		mo.regs = append(mo.regs, mutationRegistration{target: target, opts: opts})
+		registered := false
+		for _, x := range c.mutationObservers {
+			if x == mo {
+				registered = true
+			}
+		}
+		if !registered {
+			c.mutationObservers = append(c.mutationObservers, mo)
+		}
+		return goja.Undefined()
+	})
+	cl.method("disconnect", func(call goja.FunctionCall) goja.Value {
+		mo := get(call.This)
+		mo.regs = nil
+		mo.records = nil
+		for i, x := range c.mutationObservers {
+			if x == mo {
+				c.mutationObservers = append(c.mutationObservers[:i:i], c.mutationObservers[i+1:]...)
+				break
+			}
+		}
+		return goja.Undefined()
+	})
+	cl.method("takeRecords", func(call goja.FunctionCall) goja.Value {
+		mo := get(call.This)
+		v := c.recordsToJS(mo.records)
+		mo.records = nil
+		return v
+	})
+	_ = c.window.Set("WebKitMutationObserver", cl.ctor)
+}
+
+// ---------------------------------------------------------------------------
+// Mutation primitives
+
+func (c *Context) isFragment(n *html.Node) bool { return n.Type == html.DocumentNode && c.fragments[n] }
+
+func (c *Context) isDocument(n *html.Node) bool {
+	return n.Type == html.DocumentNode && !c.fragments[n]
+}
+
+// validateInsert implements the pre-insertion validity checks.
+func (c *Context) validateInsert(parent, node, ref *html.Node) {
+	c.checkInsertion(parent, node, ref, nil)
+}
+
+// validateReplace implements the replace validity checks (node replacing
+// child).
+func (c *Context) validateReplace(parent, node, child *html.Node) {
+	c.checkInsertion(parent, node, nil, child)
+}
+
+// validateReplaceAll checks node can replace all of parent's children.
+func (c *Context) validateReplaceAll(parent, node *html.Node) {
+	if c.isDocument(parent) {
+		// Validate against an empty document.
+		first, last := parent.FirstChild, parent.LastChild
+		parent.FirstChild, parent.LastChild = nil, nil
+		defer func() { parent.FirstChild, parent.LastChild = first, last }()
+	}
+	c.validateInsert(parent, node, nil)
+}
+
+func (c *Context) checkInsertion(parent, node, ref, replaced *html.Node) {
+	hre := func(msg string) { c.throwDOM("HierarchyRequestError", msg) }
+	if !(parent.Type == html.DocumentNode || parent.Type == html.ElementNode) {
+		hre("This node type does not support this method.")
+	}
+	if c.hostIncludingContains(node, parent) {
+		hre("The new child element contains the parent.")
+	}
+	if replaced != nil && replaced.Parent != parent {
+		c.throwDOM("NotFoundError", "The node to be replaced is not a child of this node.")
+	}
+	if ref != nil && ref.Parent != parent {
+		c.throwDOM("NotFoundError", "The node before which the new node is to be inserted is not a child of this node.")
+	}
+	if c.isDocument(node) {
+		hre("Nodes of type '#document' may not be inserted inside nodes of type '" + nodeName(parent) + "'.")
+	}
+	if !c.isDocument(parent) {
+		if node.Type == html.DoctypeNode {
+			hre("Nodes of type 'DocumentType' may not be inserted inside nodes of type '" + nodeName(parent) + "'.")
+		}
+		return
+	}
+	if node.Type == html.TextNode {
+		hre("Nodes of type '#text' may not be inserted inside nodes of type '#document'.")
+	}
+	// The position the node goes to: before ref, or where replaced is.
+	at := ref
+	if replaced != nil {
+		at = replaced
+	}
+	hasElement := false
+	hasDoctype := false
+	for ch := parent.FirstChild; ch != nil; ch = ch.NextSibling {
+		if ch == replaced || ch == node {
+			continue
+		}
+		switch ch.Type {
+		case html.ElementNode:
+			hasElement = true
+		case html.DoctypeNode:
+			hasDoctype = true
+		}
+	}
+	doctypeAfter := func() bool {
+		if at == nil {
+			return false
+		}
+		start := at
+		if replaced != nil {
+			start = at.NextSibling
+		}
+		for ch := start; ch != nil; ch = ch.NextSibling {
+			if ch.Type == html.DoctypeNode && ch != node {
+				return true
+			}
+		}
+		return false
+	}
+	elementBefore := func() bool {
+		if at == nil {
+			return hasElement
+		}
+		for ch := at.PrevSibling; ch != nil; ch = ch.PrevSibling {
+			if ch.Type == html.ElementNode && ch != node {
+				return true
+			}
+		}
+		return false
+	}
+	checkElement := func() {
+		if hasElement {
+			hre("Only one element on document allowed.")
+		}
+		if replaced == nil && ref != nil && ref.Type == html.DoctypeNode {
+			hre("The element cannot be inserted before the doctype.")
+		}
+		if doctypeAfter() {
+			hre("The element cannot be inserted before the doctype.")
+		}
+	}
+	switch {
+	case c.isFragment(node):
+		elements := 0
+		for ch := node.FirstChild; ch != nil; ch = ch.NextSibling {
+			switch ch.Type {
+			case html.ElementNode:
+				elements++
+			case html.TextNode:
+				hre("Nodes of type '#text' may not be inserted inside nodes of type '#document'.")
+			}
+		}
+		if elements > 1 {
+			hre("Only one element on document allowed.")
+		}
+		if elements == 1 {
+			checkElement()
+		}
+	case node.Type == html.ElementNode:
+		checkElement()
+	case node.Type == html.DoctypeNode:
+		if hasDoctype {
+			hre("Only one doctype on document allowed.")
+		}
+		if elementBefore() {
+			hre("The doctype must come before the document element.")
+		}
+	}
+}
+
+// insertBefore inserts node (or a fragment's children) into parent before ref.
+func (c *Context) insertBefore(parent, node, ref *html.Node) {
+	c.validateInsert(parent, node, ref)
+	if ref == node {
+		ref = node.NextSibling
+	}
+	var nodes []*html.Node
+	if c.isFragment(node) {
+		nodes = childNodes(node)
+		if len(nodes) > 0 {
+			// A shadow root can be connected: its children are removed
+			// from the document first.
+			connected := c.connectedAnywhere(node)
+			for _, n := range nodes {
+				node.RemoveChild(n)
+			}
+			c.queueMutation(mutationRecord{typ: "childList", target: node, removed: nodes})
+			if connected {
+				for _, n := range nodes {
+					c.disconnectedCallbacks(n)
+				}
+			}
+		}
+	} else {
+		if node.Parent != nil {
+			// Moving a node within the same document keeps it connected:
+			// no disconnected/connected callbacks (as Lightpanda does).
+			if c.connectedAnywhere(node) && c.connectedAnywhere(parent) && c.ownerDocument(node) == c.docForInsert(parent) {
+				c.quietMove = node
+				defer func() { c.quietMove = nil }()
+			}
+			c.removeNode(node)
+		}
+		nodes = []*html.Node{node}
+	}
+	if len(nodes) == 0 {
+		return
+	}
+	var prev *html.Node
+	if ref != nil {
+		prev = ref.PrevSibling
+	} else {
+		prev = parent.LastChild
+	}
+	doc := c.docForInsert(parent)
+	for _, n := range nodes {
+		c.adopt(n, doc)
+		parent.InsertBefore(n, ref)
+	}
+	c.queueMutation(mutationRecord{typ: "childList", target: parent, added: nodes, prev: prev, next: ref})
+	c.afterInsert(nodes)
+}
+
+func (c *Context) appendChild(parent, node *html.Node) { c.insertBefore(parent, node, nil) }
+
+func (c *Context) afterInsert(nodes []*html.Node) {
+	for _, n := range nodes {
+		if !c.connectedAnywhere(n) {
+			continue
+		}
+		if c.quietMove != n {
+			c.connectedCallbacks(n)
+		}
+		if !c.isConnected(n) {
+			continue
+		}
+		c.framesConnected(n) // iframes get browsing contexts (frames.go)
+		c.cssInserted(n)     // style load events, stylesheet links (css_hooks.go)
+		var scripts []*html.Node
+		if isScriptElement(n) {
+			scripts = append(scripts, n)
+		} else if isTag(n, "link") {
+			c.linkConnected(n)
+		}
+		walkDescendants(n, func(d *html.Node) bool {
+			if isScriptElement(d) {
+				scripts = append(scripts, d)
+			} else if isTag(d, "link") {
+				c.linkConnected(d)
+			}
+			return true
+		})
+		for _, s := range scripts {
+			c.scriptConnected(s)
+		}
+	}
+	if len(nodes) > 0 && nodes[0].Parent != nil && isScriptElement(nodes[0].Parent) {
+		c.scriptChildrenChanged(nodes[0].Parent)
+	}
+}
+
+// removeNode detaches node from its parent.
+func (c *Context) removeNode(node *html.Node) {
+	parent := node.Parent
+	if parent == nil {
+		return
+	}
+	prev, next := node.PrevSibling, node.NextSibling
+	connected := c.connectedAnywhere(node)
+	doc := c.ownerDocument(parent)
+	parent.RemoveChild(node)
+	if doc != c.doc {
+		c.nodeDocs[node] = doc
+	}
+	if c.focused != nil && containsNode(node, c.focused) {
+		c.focused = nil
+	}
+	c.queueMutation(mutationRecord{typ: "childList", target: parent, removed: []*html.Node{node}, prev: prev, next: next})
+	if connected && c.quietMove != node {
+		c.disconnectedCallbacks(node)
+		c.framesDisconnected(node)
+		c.cssRemoved(node) // stylesheet links (css_link.go)
+	}
+}
+
+// replaceChildren removes all children of parent and inserts nodes.
+func (c *Context) replaceChildren(parent *html.Node, nodes []*html.Node) {
+	removed := childNodes(parent)
+	wasConnected := len(removed) > 0 && c.connectedAnywhere(parent)
+	oldDoc := c.ownerDocument(parent)
+	for _, n := range removed {
+		parent.RemoveChild(n)
+		if oldDoc != c.doc {
+			c.nodeDocs[n] = oldDoc
+		}
+	}
+	if wasConnected {
+		for _, n := range removed {
+			c.disconnectedCallbacks(n)
+			c.framesDisconnected(n)
+		}
+		c.cssRemoved(parent) // stylesheet links (css_link.go)
+	}
+	if c.focused != nil && c.focused != parent && containsNode(parent, c.focused) {
+		c.focused = nil
+	}
+	var added []*html.Node
+	for _, n := range nodes {
+		if c.isFragment(n) {
+			for _, ch := range childNodes(n) {
+				n.RemoveChild(ch)
+				added = append(added, ch)
+			}
+			continue
+		}
+		detach(n)
+		added = append(added, n)
+	}
+	doc := c.docForInsert(parent)
+	for _, n := range added {
+		c.adopt(n, doc)
+		parent.AppendChild(n)
+	}
+	if len(removed) > 0 || len(added) > 0 {
+		c.queueMutation(mutationRecord{typ: "childList", target: parent, added: added, removed: removed})
+	}
+	c.afterInsert(added)
+}
+
+func (c *Context) setAttribute(n *html.Node, name, val string) {
+	old, had := getAttr(n, name)
+	setAttrRaw(n, name, val)
+	rec := mutationRecord{typ: "attributes", target: n, attrName: name}
+	if had {
+		rec.oldValue = &old
+	}
+	c.queueMutation(rec)
+	c.attributeChanged(n, name, old, had, &val)
+	c.frameAttrChanged(n, name)
+	c.eventAttrChanged(n, name) // js_events.go
+	c.cssAttrChanged(n, name)
+	if isScriptElement(n) {
+		c.scriptAttrChanged(n, name, had)
+	}
+}
+
+func (c *Context) removeAttribute(n *html.Node, name string) {
+	old, had := getAttr(n, name)
+	if !had {
+		return
+	}
+	removeAttrRaw(n, name)
+	c.queueMutation(mutationRecord{typ: "attributes", target: n, attrName: name, oldValue: &old})
+	c.attributeChanged(n, name, old, had, nil)
+	c.frameAttrChanged(n, name)
+	c.eventAttrChanged(n, name) // js_events.go
+	c.cssAttrChanged(n, name)
+}
+
+func (c *Context) setData(n *html.Node, data string) {
+	old := n.Data
+	n.Data = data
+	c.queueMutation(mutationRecord{typ: "characterData", target: n, oldValue: &old})
+}
+
+func (c *Context) isConnected(n *html.Node) bool {
+	r := rootOf(n)
+	for r != nil {
+		if r == c.doc {
+			return true
+		}
+		host := c.shadowHosts[r]
+		if host == nil {
+			return false
+		}
+		r = rootOf(host)
+	}
+	return false
+}
+
+// SetMutationHook registers a callback for every DOM change.
+func (c *Context) SetMutationHook(h MutationHook) { c.mutationHook = h }

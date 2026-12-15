@@ -1,0 +1,1208 @@
+package browser
+
+// CSS values: lengths, calc(), colors, display, and the validation and
+// serialization of specified values.
+
+import (
+	"math"
+	"strconv"
+	"strings"
+)
+
+var cssLengthUnits = map[string]bool{
+	"px": true, "em": true, "rem": true, "ex": true, "rex": true, "ch": true, "rch": true, "cap": true, "rcap": true,
+	"ic": true, "ric": true, "lh": true, "rlh": true, "vw": true, "vh": true, "vmin": true, "vmax": true, "vi": true,
+	"vb": true, "svw": true, "svh": true, "svi": true, "svb": true, "svmin": true, "svmax": true, "lvw": true, "lvh": true,
+	"lvi": true, "lvb": true, "lvmin": true, "lvmax": true, "dvw": true, "dvh": true, "dvi": true, "dvb": true,
+	"dvmin": true, "dvmax": true, "cqw": true, "cqh": true, "cqi": true, "cqb": true, "cqmin": true, "cqmax": true,
+	"cm": true, "mm": true, "q": true, "in": true, "pt": true, "pc": true,
+}
+
+var cssAngleUnits = map[string]bool{"deg": true, "rad": true, "grad": true, "turn": true}
+var cssTimeUnits = map[string]bool{"s": true, "ms": true}
+var cssResolutionUnits = map[string]bool{"dpi": true, "dpcm": true, "dppx": true, "x": true}
+
+var cssMathFunctions = map[string]bool{
+	"calc": true, "min": true, "max": true, "clamp": true, "round": true, "mod": true, "rem": true, "sin": true,
+	"cos": true, "tan": true, "asin": true, "acos": true, "atan": true, "atan2": true, "pow": true, "sqrt": true,
+	"hypot": true, "log": true, "exp": true, "abs": true, "sign": true, "-webkit-calc": true, "calc-size": true,
+}
+
+// cssCalc is a simplified calculation: a sum of unit terms ("" for numbers,
+// "%" for percentages), or an opaque expression when it can't be summed.
+type cssCalc struct {
+	terms  map[string]float64
+	opaque string
+	isNum  bool
+}
+
+// cssDimKind classifies a value for validation: "length", "percentage",
+// "number", "angle", "time", "length-percentage"...
+func cssUnitKind(unit string) string {
+	u := strings.ToLower(unit)
+	switch {
+	case u == "":
+		return "number"
+	case u == "%":
+		return "percentage"
+	case cssLengthUnits[u]:
+		return "length"
+	case cssAngleUnits[u]:
+		return "angle"
+	case cssTimeUnits[u]:
+		return "time"
+	case cssResolutionUnits[u]:
+		return "resolution"
+	case u == "fr":
+		return "flex"
+	}
+	return ""
+}
+
+// cssParseCalc evaluates a math function into a sum of terms.
+func cssParseCalc(v *cssValue) (*cssCalc, bool) {
+	name := strings.ToLower(v.tok.value)
+	args := cssTrimWS(v.children)
+	switch name {
+	case "calc", "-webkit-calc":
+		return cssCalcSum(args)
+	case "min", "max", "clamp":
+		var items []*cssCalc
+		for _, a := range cssSplitCommas(args) {
+			c, ok := cssCalcSum(cssTrimWS(a))
+			if !ok {
+				return nil, false
+			}
+			items = append(items, c)
+		}
+		if name == "clamp" && len(items) != 3 || len(items) == 0 {
+			return nil, false
+		}
+		// only resolvable here when all terms share one unit
+		unit := ""
+		for i, it := range items {
+			if it.opaque != "" || len(it.terms) > 1 {
+				return &cssCalc{opaque: cssSerializeCalcFn(v)}, true
+			}
+			for u := range it.terms {
+				if i == 0 {
+					unit = u
+				} else if u != unit {
+					return &cssCalc{opaque: cssSerializeCalcFn(v)}, true
+				}
+			}
+		}
+		vals := make([]float64, len(items))
+		for i, it := range items {
+			vals[i] = it.terms[unit]
+		}
+		var r float64
+		switch name {
+		case "min":
+			r = vals[0]
+			for _, x := range vals[1:] {
+				r = math.Min(r, x)
+			}
+		case "max":
+			r = vals[0]
+			for _, x := range vals[1:] {
+				r = math.Max(r, x)
+			}
+		case "clamp":
+			r = math.Max(vals[0], math.Min(vals[1], vals[2]))
+		}
+		return &cssCalc{terms: map[string]float64{unit: r}, isNum: unit == ""}, true
+	}
+	if cssMathFunctions[name] {
+		return &cssCalc{opaque: cssSerializeCalcFn(v)}, true
+	}
+	return nil, false
+}
+
+func cssSerializeCalcFn(v *cssValue) string {
+	return strings.ToLower(v.tok.value) + "(" + cssSerializeValues(cssTrimWS(v.children)) + ")"
+}
+
+// cssCalcSum parses `a + b - c * d / e` with standard precedence.
+func cssCalcSum(vals []cssValue) (*cssCalc, bool) {
+	// split at top-level + and - (which must be surrounded by whitespace)
+	var terms [][]cssValue
+	var signs []float64
+	cur := []cssValue{}
+	sign := 1.0
+	for i := 0; i < len(vals); i++ {
+		v := vals[i]
+		if (v.isDelim("+") || v.isDelim("-")) && i > 0 && vals[i-1].isWS() && i+1 < len(vals) && vals[i+1].isWS() {
+			terms = append(terms, cssTrimWS(cur))
+			signs = append(signs, sign)
+			cur = []cssValue{}
+			if v.isDelim("-") {
+				sign = -1
+			} else {
+				sign = 1
+			}
+			continue
+		}
+		cur = append(cur, v)
+	}
+	terms = append(terms, cssTrimWS(cur))
+	signs = append(signs, sign)
+	res := &cssCalc{terms: map[string]float64{}}
+	for i, t := range terms {
+		p, ok := cssCalcProduct(t)
+		if !ok {
+			return nil, false
+		}
+		if p.opaque != "" {
+			return &cssCalc{opaque: "calc(" + cssSerializeValues(vals) + ")"}, true
+		}
+		for u, x := range p.terms {
+			res.terms[u] += signs[i] * x
+		}
+	}
+	// numbers can't mix with dimensions
+	if _, hasNum := res.terms[""]; hasNum && len(res.terms) > 1 {
+		return nil, false
+	}
+	_, res.isNum = res.terms[""]
+	return res, true
+}
+
+func cssCalcProduct(vals []cssValue) (*cssCalc, bool) {
+	if len(vals) == 0 {
+		return nil, false
+	}
+	var acc *cssCalc
+	op := "*"
+	expectOperand := true
+	for i := 0; i < len(vals); i++ {
+		v := vals[i]
+		if v.isWS() {
+			continue
+		}
+		if !expectOperand {
+			if v.isDelim("*") || v.isDelim("/") {
+				op = v.tok.value
+				expectOperand = true
+				continue
+			}
+			return nil, false
+		}
+		var operand *cssCalc
+		switch {
+		case v.isToken(tkNumber):
+			operand = &cssCalc{terms: map[string]float64{"": v.tok.num}, isNum: true}
+		case v.isToken(tkPercentage):
+			operand = &cssCalc{terms: map[string]float64{"%": v.tok.num}}
+		case v.isToken(tkDimension):
+			u := strings.ToLower(v.tok.value)
+			if cssUnitKind(u) == "" {
+				return nil, false
+			}
+			operand = &cssCalc{terms: map[string]float64{u: v.tok.num}}
+		case v.block == '(':
+			c, ok := cssCalcSum(cssTrimWS(v.children))
+			if !ok {
+				return nil, false
+			}
+			operand = c
+		case v.fn:
+			c, ok := cssParseCalc(&v)
+			if !ok {
+				if strings.EqualFold(v.tok.value, "var") || strings.EqualFold(v.tok.value, "env") {
+					return &cssCalc{opaque: "x"}, true
+				}
+				return nil, false
+			}
+			operand = c
+		case v.isToken(tkIdent):
+			switch strings.ToLower(v.tok.value) {
+			case "pi":
+				operand = &cssCalc{terms: map[string]float64{"": math.Pi}, isNum: true}
+			case "e":
+				operand = &cssCalc{terms: map[string]float64{"": math.E}, isNum: true}
+			default:
+				return nil, false
+			}
+		default:
+			return nil, false
+		}
+		expectOperand = false
+		if operand.opaque != "" {
+			return &cssCalc{opaque: "x"}, true
+		}
+		if acc == nil {
+			acc = operand
+			continue
+		}
+		switch {
+		case op == "*" && acc.isNum:
+			n := acc.terms[""]
+			acc = &cssCalc{terms: map[string]float64{}, isNum: operand.isNum}
+			for u, x := range operand.terms {
+				acc.terms[u] = x * n
+			}
+		case op == "*" && operand.isNum:
+			n := operand.terms[""]
+			for u := range acc.terms {
+				acc.terms[u] *= n
+			}
+		case op == "/" && operand.isNum:
+			n := operand.terms[""]
+			if n == 0 {
+				return nil, false
+			}
+			for u := range acc.terms {
+				acc.terms[u] /= n
+			}
+		default:
+			return nil, false
+		}
+	}
+	if expectOperand || acc == nil {
+		return nil, false
+	}
+	return acc, true
+}
+
+// kind of a calculation: "number", "length", "percentage", "length-percentage",
+// "angle", "time"...
+func (c *cssCalc) kind() string {
+	if c.opaque != "" {
+		return "any"
+	}
+	k := ""
+	hasPct := false
+	for u := range c.terms {
+		uk := cssUnitKind(u)
+		if uk == "percentage" {
+			hasPct = true
+			continue
+		}
+		if k == "" {
+			k = uk
+		} else if k != uk {
+			return "invalid"
+		}
+	}
+	switch {
+	case k == "" && hasPct:
+		return "percentage"
+	case k == "":
+		return "number"
+	case hasPct && k == "length":
+		return "length-percentage"
+	case hasPct:
+		return k + "-percentage"
+	}
+	return k
+}
+
+// String serializes a calculation as a specified value (calc() kept unless it
+// is a single term).
+func (c *cssCalc) String() string {
+	if c.opaque != "" {
+		return c.opaque
+	}
+	units := make([]string, 0, len(c.terms))
+	for u := range c.terms {
+		units = append(units, u)
+	}
+	cssSortCalcUnits(units)
+	var parts []string
+	for _, u := range units {
+		parts = append(parts, cssNumberString(c.terms[u])+u)
+	}
+	if len(parts) == 1 {
+		return "calc(" + parts[0] + ")"
+	}
+	s := "calc(" + parts[0]
+	for _, p := range parts[1:] {
+		if strings.HasPrefix(p, "-") {
+			s += " - " + p[1:]
+		} else {
+			s += " + " + p
+		}
+	}
+	return s + ")"
+}
+
+func cssSortCalcUnits(units []string) {
+	rank := func(u string) string {
+		switch u {
+		case "":
+			return "0"
+		case "%":
+			return "1"
+		}
+		return "2" + u
+	}
+	for i := 1; i < len(units); i++ {
+		for j := i; j > 0 && rank(units[j]) < rank(units[j-1]); j-- {
+			units[j], units[j-1] = units[j-1], units[j]
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Validation of single component values
+
+// cssLengthValue reports whether a component value is a <length-percentage>
+// (allowPct) and returns its specified serialization.
+func cssLengthValue(v *cssValue, allowPct, nonNeg, quirk bool) (string, bool) {
+	switch {
+	case v.isToken(tkNumber):
+		if v.tok.num == 0 {
+			return "0px", true
+		}
+		if quirk {
+			if nonNeg && v.tok.num < 0 {
+				return "", false
+			}
+			return cssNumberString(v.tok.num) + "px", true
+		}
+		return "", false
+	case v.isToken(tkDimension):
+		u := strings.ToLower(v.tok.value)
+		if !cssLengthUnits[u] {
+			return "", false
+		}
+		if nonNeg && v.tok.num < 0 {
+			return "", false
+		}
+		return cssNumberString(v.tok.num) + u, true
+	case v.isToken(tkPercentage):
+		if !allowPct || nonNeg && v.tok.num < 0 {
+			return "", false
+		}
+		return cssNumberString(v.tok.num) + "%", true
+	case v.fn:
+		if strings.EqualFold(v.tok.value, "anchor-size") {
+			return cssAnchorSize(v)
+		}
+		if strings.EqualFold(v.tok.value, "anchor") {
+			return cssSerializeValues([]cssValue{*v}), true
+		}
+		c, ok := cssParseCalc(v)
+		if !ok {
+			return "", false
+		}
+		k := c.kind()
+		switch k {
+		case "length", "any":
+		case "percentage", "length-percentage":
+			if !allowPct {
+				return "", false
+			}
+		case "number":
+			if c.terms[""] == 0 {
+				return "", false
+			}
+			return "", false
+		default:
+			return "", false
+		}
+		if c.opaque != "" {
+			return cssSerializeValues([]cssValue{*v}), true
+		}
+		return c.String(), true
+	}
+	return "", false
+}
+
+// cssAnchorSize serializes anchor-size() with the anchor name first.
+func cssAnchorSize(v *cssValue) (string, bool) {
+	parts := cssSplitCommas(cssTrimWS(v.children))
+	head := cssSplitSpaces(cssTrimWS(parts[0]))
+	var name, size string
+	for _, h := range head {
+		if len(h) != 1 || !h[0].isToken(tkIdent) {
+			return "", false
+		}
+		t := h[0].tok.value
+		if strings.HasPrefix(t, "--") {
+			name = t
+		} else {
+			size = strings.ToLower(t)
+		}
+	}
+	s := strings.TrimSpace(name + " " + size)
+	if len(parts) > 1 {
+		fb := cssTrimWS(parts[1])
+		if len(fb) == 1 && fb[0].fn {
+			if fv, ok := cssLengthValue(&fb[0], true, false, false); ok {
+				s += ", " + fv
+			} else {
+				return "", false
+			}
+		} else if len(fb) == 1 {
+			fv, ok := cssLengthValue(&fb[0], true, false, false)
+			if !ok {
+				return "", false
+			}
+			s += ", " + fv
+		} else {
+			return "", false
+		}
+	}
+	return "anchor-size(" + s + ")", true
+}
+
+func cssNumberValue(v *cssValue, nonNeg, integer bool) (string, bool) {
+	switch {
+	case v.isToken(tkNumber):
+		if nonNeg && v.tok.num < 0 || integer && !v.tok.isInt {
+			return "", false
+		}
+		return cssNumberString(v.tok.num), true
+	case v.fn:
+		c, ok := cssParseCalc(v)
+		if !ok {
+			return "", false
+		}
+		if c.opaque != "" {
+			return cssSerializeValues([]cssValue{*v}), true
+		}
+		if c.kind() != "number" {
+			return "", false
+		}
+		n := c.terms[""]
+		if integer {
+			n = math.Round(n)
+		}
+		return "calc(" + cssNumberString(n) + ")", true
+	}
+	return "", false
+}
+
+// ---------------------------------------------------------------------------
+// Specified values
+
+// cssNormalizeValue validates a property's value and serializes it as the
+// CSSOM specified value. vals is trimmed, without var() or wide keywords.
+func cssNormalizeValue(name string, vals []cssValue) (string, bool) {
+	vals = cssTrimWS(vals)
+	if len(vals) == 0 {
+		return "", false
+	}
+	for i := range vals {
+		if vals[i].isToken(tkBadString) || vals[i].isToken(tkBadURL) || vals[i].isToken(tkRBrace) || vals[i].isToken(tkRParen) || vals[i].isToken(tkRBracket) {
+			return "", false
+		}
+	}
+	if s, ok, handled := cssNormalizeSpecial(name, vals); handled {
+		return s, ok
+	}
+	p := cssProps[name]
+	if p == nil {
+		return cssSerializeValues(vals), true
+	}
+	single := len(vals) == 1
+	v := &vals[0]
+	kw := ""
+	if single && v.isToken(tkIdent) {
+		kw = strings.ToLower(v.tok.value)
+	}
+	switch p.kind {
+	case pkKeyword:
+		if kw != "" && p.keywords[kw] {
+			return kw, true
+		}
+		return cssNormalizeKeywordList(name, p, vals)
+	case pkLength:
+		if kw != "" && p.keywords[kw] {
+			return kw, true
+		}
+		if !single {
+			return "", false
+		}
+		return cssLengthValue(v, true, p.nonNeg, false)
+	case pkBorderWidth:
+		if kw == "thin" || kw == "medium" || kw == "thick" {
+			return kw, true
+		}
+		if !single {
+			return "", false
+		}
+		return cssLengthValue(v, false, true, false)
+	case pkColor:
+		if kw != "" && p.keywords[kw] {
+			return kw, true
+		}
+		if !single {
+			return "", false
+		}
+		return cssColorSpecified(v)
+	case pkNumber:
+		if kw != "" && p.keywords[kw] {
+			return kw, true
+		}
+		if !single {
+			return "", false
+		}
+		if name == "opacity" || strings.HasSuffix(name, "-opacity") {
+			if v.isToken(tkPercentage) {
+				return cssNumberString(v.tok.num) + "%", true
+			}
+		}
+		return cssNumberValue(v, p.nonNeg, false)
+	case pkInteger:
+		if kw != "" && p.keywords[kw] {
+			return kw, true
+		}
+		if !single {
+			return "", false
+		}
+		s, ok := cssNumberValue(v, false, true)
+		if ok && p.nonNeg && v.isToken(tkNumber) && v.tok.num < 1 {
+			return "", false
+		}
+		return s, ok
+	case pkLengths:
+		parts := cssSplitSpaces(vals)
+		if len(parts) > 2 {
+			if strings.HasSuffix(name, "radius") {
+				return cssNormalizeRadius(vals)
+			}
+			return "", false
+		}
+		var out []string
+		for _, part := range parts {
+			if len(part) != 1 {
+				return "", false
+			}
+			s, ok := cssLengthValue(&part[0], name != "border-spacing", true, false)
+			if !ok {
+				return "", false
+			}
+			out = append(out, s)
+		}
+		if len(out) == 2 && out[0] == out[1] {
+			out = out[:1]
+		}
+		return strings.Join(out, " "), true
+	case pkFontSize:
+		if kw != "" && cssFontSizeKeyword(kw) {
+			return kw, true
+		}
+		if !single {
+			return "", false
+		}
+		return cssLengthValue(v, true, true, false)
+	case pkLineHeight:
+		if kw == "normal" {
+			return kw, true
+		}
+		if !single {
+			return "", false
+		}
+		if v.isToken(tkNumber) {
+			if v.tok.num < 0 {
+				return "", false
+			}
+			return cssNumberString(v.tok.num), true
+		}
+		if v.fn {
+			if c, ok := cssParseCalc(v); ok && c.kind() == "number" {
+				return c.String(), true
+			}
+		}
+		return cssLengthValue(v, true, true, false)
+	case pkFontWeight:
+		if kw == "normal" || kw == "bold" || kw == "bolder" || kw == "lighter" {
+			return kw, true
+		}
+		if !single {
+			return "", false
+		}
+		if v.isToken(tkNumber) {
+			if v.tok.num < 1 || v.tok.num > 1000 {
+				return "", false
+			}
+			return cssNumberString(v.tok.num), true
+		}
+		return cssNumberValue(v, true, false)
+	case pkFontFamily:
+		return cssNormalizeFontFamily(vals)
+	case pkDisplay:
+		d, ok := cssParseDisplay(vals)
+		return d, ok
+	case pkImage:
+		return cssNormalizeImageList(vals)
+	case pkTime:
+		var out []string
+		for _, part := range cssSplitCommas(vals) {
+			part = cssTrimWS(part)
+			if len(part) != 1 || !(part[0].isToken(tkDimension) && cssTimeUnits[strings.ToLower(part[0].tok.value)] || part[0].fn) {
+				return "", false
+			}
+			out = append(out, cssSerializeValues(part))
+		}
+		return strings.Join(out, ", "), true
+	}
+	return cssNormalizeAny(name, vals)
+}
+
+// cssNormalizeKeywordList handles multi-keyword values of keyword properties.
+func cssNormalizeKeywordList(name string, p *cssPropInfo, vals []cssValue) (string, bool) {
+	parts := cssSplitSpaces(vals)
+	var kws []string
+	for _, part := range parts {
+		if len(part) != 1 || !part[0].isToken(tkIdent) {
+			return "", false
+		}
+		k := strings.ToLower(part[0].tok.value)
+		if !p.keywords[k] {
+			return "", false
+		}
+		kws = append(kws, k)
+	}
+	if len(kws) == 0 {
+		return "", false
+	}
+	switch name {
+	case "align-items", "align-self", "align-content", "justify-items", "justify-self", "justify-content":
+		// [first | last] baseline, [safe | unsafe] <position>, legacy <side>
+		if len(kws) == 2 {
+			switch {
+			case kws[1] == "baseline" && kws[0] == "first":
+				return "baseline", true
+			case kws[1] == "baseline" && kws[0] == "last":
+				return "last baseline", true
+			case kws[0] == "safe" || kws[0] == "unsafe":
+				if kws[1] == "baseline" || kws[1] == "normal" || kws[1] == "auto" || kws[1] == "stretch" || kws[1] == "legacy" {
+					return "", false
+				}
+				return kws[0] + " " + kws[1], true
+			case kws[0] == "legacy" && (kws[1] == "left" || kws[1] == "right" || kws[1] == "center"):
+				return "legacy " + kws[1], true
+			case kws[1] == "legacy" && (kws[0] == "left" || kws[0] == "right" || kws[0] == "center"):
+				return "legacy " + kws[0], true
+			}
+			return "", false
+		}
+		if len(kws) == 1 {
+			switch kws[0] {
+			case "first", "last", "safe", "unsafe":
+				return "", false
+			case "legacy":
+				if name != "justify-items" {
+					return "", false
+				}
+			}
+			return kws[0], true
+		}
+		return "", false
+	}
+	if len(kws) == 1 {
+		return kws[0], true
+	}
+	return "", false
+}
+
+func cssNormalizeRadius(vals []cssValue) (string, bool) {
+	return "", false
+}
+
+func cssFontSizeKeyword(k string) bool {
+	switch k {
+	case "xx-small", "x-small", "small", "medium", "large", "x-large", "xx-large", "xxx-large", "larger", "smaller", "math":
+		return true
+	}
+	return false
+}
+
+func cssNormalizeFontFamily(vals []cssValue) (string, bool) {
+	var fams []string
+	for _, part := range cssSplitCommas(vals) {
+		part = cssTrimWS(part)
+		if len(part) == 0 {
+			return "", false
+		}
+		if len(part) == 1 && part[0].isToken(tkString) {
+			fams = append(fams, cssQuoteString(part[0].tok.value))
+			continue
+		}
+		var names []string
+		for _, w := range cssSplitSpaces(part) {
+			if len(w) != 1 || !w[0].isToken(tkIdent) {
+				return "", false
+			}
+			names = append(names, w[0].tok.value)
+		}
+		if len(names) == 1 {
+			switch strings.ToLower(names[0]) {
+			case "serif", "sans-serif", "monospace", "cursive", "fantasy", "system-ui", "math", "emoji", "fangsong",
+				"ui-serif", "ui-sans-serif", "ui-monospace", "ui-rounded", "-webkit-body":
+				fams = append(fams, strings.ToLower(names[0]))
+				continue
+			case "inherit", "initial", "unset", "default", "revert", "revert-layer":
+				return "", false
+			}
+		}
+		fams = append(fams, strings.Join(names, " "))
+	}
+	return strings.Join(fams, ", "), true
+}
+
+// cssNormalizeAny serializes a loosely validated value.
+func cssNormalizeAny(name string, vals []cssValue) (string, bool) {
+	switch name {
+	case "font-style":
+		parts := cssSplitSpaces(vals)
+		if len(parts) == 1 && len(parts[0]) == 1 && parts[0][0].isToken(tkIdent) {
+			k := strings.ToLower(parts[0][0].tok.value)
+			if k == "normal" || k == "italic" || k == "oblique" {
+				return k, true
+			}
+			return "", false
+		}
+		if len(parts) == 2 && parts[0][0].isIdent("oblique") && len(parts[1]) == 1 && parts[1][0].isToken(tkDimension) && cssAngleUnits[strings.ToLower(parts[1][0].tok.value)] {
+			return "oblique " + cssSerializeValues(parts[1]), true
+		}
+		return "", false
+	case "text-transform":
+		// none | math-auto | [capitalize | uppercase | lowercase] ||
+		// full-width || full-size-kana; only the case transform is kept
+		parts := cssSplitSpaces(vals)
+		var cs string
+		seen := map[string]bool{}
+		for _, p := range parts {
+			if len(p) != 1 || !p[0].isToken(tkIdent) {
+				return "", false
+			}
+			k := strings.ToLower(p[0].tok.value)
+			switch k {
+			case "none", "math-auto":
+				if len(parts) != 1 {
+					return "", false
+				}
+				return k, true
+			case "capitalize", "uppercase", "lowercase":
+				if cs != "" {
+					return "", false
+				}
+				cs = k
+			case "full-width", "full-size-kana":
+				if seen[k] {
+					return "", false
+				}
+				seen[k] = true
+			default:
+				return "", false
+			}
+		}
+		if cs == "" {
+			cs = "none"
+		}
+		return cs, true
+	case "text-indent":
+		var out []string
+		hasLen := false
+		for _, p := range cssSplitSpaces(vals) {
+			if len(p) != 1 {
+				return "", false
+			}
+			if p[0].isToken(tkIdent) {
+				k := strings.ToLower(p[0].tok.value)
+				if k != "hanging" && k != "each-line" {
+					return "", false
+				}
+				out = append(out, k)
+				continue
+			}
+			s, ok := cssLengthValue(&p[0], true, false, false)
+			if !ok || hasLen {
+				return "", false
+			}
+			hasLen = true
+			out = append([]string{s}, out...)
+		}
+		if !hasLen {
+			return "", false
+		}
+		return strings.Join(out, " "), true
+	case "clip":
+		if len(vals) == 1 && vals[0].isIdent("auto") {
+			return "auto", true
+		}
+		if len(vals) == 1 && vals[0].fn && strings.EqualFold(vals[0].tok.value, "rect") {
+			args := cssTrimWS(vals[0].children)
+			parts := cssSplitCommas(args)
+			if len(parts) == 1 {
+				parts = cssSplitSpaces(args)
+			}
+			if len(parts) != 4 {
+				return "", false
+			}
+			var out []string
+			for _, p := range parts {
+				p = cssTrimWS(p)
+				if len(p) != 1 {
+					return "", false
+				}
+				if p[0].isIdent("auto") {
+					out = append(out, "auto")
+					continue
+				}
+				s, ok := cssLengthValue(&p[0], false, false, false)
+				if !ok {
+					return "", false
+				}
+				out = append(out, s)
+			}
+			return "rect(" + strings.Join(out, ", ") + ")", true
+		}
+		return "", false
+	case "cursor":
+		parts := cssSplitCommas(vals)
+		last := cssTrimWS(parts[len(parts)-1])
+		if len(last) != 1 || !last[0].isToken(tkIdent) {
+			return "", false
+		}
+		return cssLowerIdents(vals), true
+	case "transform":
+		if len(vals) == 1 && vals[0].isIdent("none") {
+			return "none", true
+		}
+		for _, p := range vals {
+			if p.isWS() {
+				continue
+			}
+			if !p.fn {
+				return "", false
+			}
+		}
+		return cssSerializeValues(vals), true
+	case "text-combine-upright":
+		return "", false
+	case "shape-outside", "clip-path", "offset-path":
+		return cssNormalizeShape(vals)
+	case "background-position-x", "background-position-y", "object-position", "perspective-origin", "transform-origin",
+		"background-repeat", "background-size", "background-attachment", "background-origin", "background-clip":
+		return cssLowerKeywordsValue(vals), true
+	case "content":
+		return cssSerializeValues(vals), true
+	case "zoom":
+		if len(vals) == 1 {
+			if vals[0].isIdent("normal") || vals[0].isIdent("reset") {
+				return strings.ToLower(vals[0].tok.value), true
+			}
+			if vals[0].isToken(tkNumber) && vals[0].tok.num >= 0 || vals[0].isToken(tkPercentage) && vals[0].tok.num >= 0 {
+				return cssSerializeValues(vals), true
+			}
+		}
+		return "", false
+	case "column-count":
+		if len(vals) == 1 && vals[0].isIdent("auto") {
+			return "auto", true
+		}
+		if len(vals) == 1 && vals[0].isToken(tkNumber) && vals[0].tok.isInt && vals[0].tok.num >= 1 {
+			return cssNumberString(vals[0].tok.num), true
+		}
+		return "", false
+	case "tab-size":
+		if len(vals) == 1 && vals[0].isToken(tkNumber) && vals[0].tok.num >= 0 {
+			return cssNumberString(vals[0].tok.num), true
+		}
+		if len(vals) == 1 {
+			return cssLengthValue(&vals[0], false, true, false)
+		}
+		return "", false
+	case "text-decoration-line":
+		for _, p := range vals {
+			if p.isWS() {
+				continue
+			}
+			if !p.isToken(tkIdent) {
+				return "", false
+			}
+			switch strings.ToLower(p.tok.value) {
+			case "none", "underline", "overline", "line-through", "blink", "spelling-error", "grammar-error":
+			default:
+				return "", false
+			}
+		}
+		return cssLowerIdents(vals), true
+	case "scroll-snap-align", "place-content", "place-items", "place-self", "overscroll-behavior", "gap":
+		parts := cssSplitSpaces(vals)
+		if len(parts) == 2 && cssSerializeValues(parts[0]) == cssSerializeValues(parts[1]) {
+			vals = parts[0]
+		}
+		if name == "gap" {
+			var out []string
+			for _, p := range cssSplitSpaces(vals) {
+				if len(p) != 1 {
+					return "", false
+				}
+				if p[0].isIdent("normal") {
+					out = append(out, "normal")
+					continue
+				}
+				s, ok := cssLengthValue(&p[0], true, true, false)
+				if !ok {
+					return "", false
+				}
+				out = append(out, s)
+			}
+			if len(out) > 2 {
+				return "", false
+			}
+			return strings.Join(out, " "), true
+		}
+		return cssLowerIdents(vals), true
+	case "font", "background", "border", "border-top", "border-right", "border-bottom", "border-left", "outline",
+		"flex", "flex-flow", "list-style", "column-rule", "columns", "text-decoration", "border-radius",
+		"border-block", "border-inline", "border-block-start", "border-block-end", "border-inline-start", "border-inline-end":
+		if _, ok := cssExpandWhole(name, vals, nil); !ok {
+			return "", false
+		}
+		return cssWholeShorthandText(name, vals), true
+	}
+	return cssSerializeValues(vals), true
+}
+
+// cssWholeShorthandText serializes a shorthand kept whole: url()s keep their
+// written form and unitless zero widths become 0px.
+func cssWholeShorthandText(name string, vals []cssValue) string {
+	cp := make([]cssValue, len(vals))
+	copy(cp, vals)
+	zeroPx := false
+	switch name {
+	case "border", "border-top", "border-right", "border-bottom", "border-left", "outline", "column-rule",
+		"border-block", "border-inline", "border-block-start", "border-block-end", "border-inline-start", "border-inline-end":
+		zeroPx = true
+	}
+	for i := range cp {
+		v := &cp[i]
+		switch {
+		case v.isToken(tkURL):
+			v.tok = cssTk{typ: tkDelim, value: "url(" + v.tok.value + ")"}
+		case zeroPx && v.isToken(tkNumber) && v.tok.num == 0:
+			v.tok = cssTk{typ: tkDelim, value: "0px"}
+		case v.isToken(tkIdent) && !strings.HasPrefix(v.tok.value, "--") && name != "font":
+			// keywords are ASCII case-insensitive; font family names keep
+			// their case
+			v.tok.value = strings.ToLower(v.tok.value)
+		}
+	}
+	return cssSerializeValues(cp)
+}
+
+func cssNormalizeShape(vals []cssValue) (string, bool) {
+	if len(vals) == 1 && vals[0].isIdent("none") {
+		return "none", true
+	}
+	for i := range vals {
+		v := &vals[i]
+		if v.fn {
+			switch strings.ToLower(v.tok.value) {
+			case "inset":
+				// lengths may not be unitless (except 0)
+				for _, a := range v.children {
+					if a.isToken(tkNumber) && a.tok.num != 0 {
+						return "", false
+					}
+				}
+			case "circle", "ellipse", "polygon", "path", "url", "linear-gradient", "radial-gradient", "rect", "xywh", "shape", "ray":
+			default:
+				return "", false
+			}
+		}
+	}
+	return cssSerializeValues(vals), true
+}
+
+func cssLowerIdents(vals []cssValue) string {
+	cp := make([]cssValue, len(vals))
+	copy(cp, vals)
+	for i := range cp {
+		if cp[i].isToken(tkIdent) {
+			cp[i].tok.value = strings.ToLower(cp[i].tok.value)
+		}
+	}
+	return cssSerializeValues(cp)
+}
+
+func cssLowerKeywordsValue(vals []cssValue) string {
+	cp := make([]cssValue, len(vals))
+	copy(cp, vals)
+	for i := range cp {
+		if cp[i].isToken(tkIdent) {
+			cp[i].tok.value = strings.ToLower(cp[i].tok.value)
+		}
+		if cp[i].isToken(tkNumber) && cp[i].tok.num == 0 {
+			cp[i].tok = cssTk{typ: tkDimension, num: 0, value: "px"}
+		}
+	}
+	return cssSerializeValues(cp)
+}
+
+// cssNormalizeSpecial handles properties whose serialization differs from
+// their generic kind. handled is false to fall through.
+func cssNormalizeSpecial(name string, vals []cssValue) (string, bool, bool) {
+	switch name {
+	case "content":
+		return cssSerializeValues(vals), true, true
+	}
+	return "", false, false
+}
+
+// ---------------------------------------------------------------------------
+// Display
+
+type cssDisplay struct {
+	outer, inner string
+	listItem     bool
+	box          string // none, contents, or "" for a box
+	internal     string // table-row, ruby-text...
+	legacy       string // -webkit-box...
+}
+
+// cssParseDisplay validates a display value and returns its short form.
+func cssParseDisplay(vals []cssValue) (string, bool) {
+	var kws []string
+	for _, p := range cssSplitSpaces(vals) {
+		if len(p) != 1 || !p[0].isToken(tkIdent) {
+			return "", false
+		}
+		kws = append(kws, strings.ToLower(p[0].tok.value))
+	}
+	if len(kws) == 0 || len(kws) > 3 {
+		return "", false
+	}
+	if len(kws) == 1 {
+		switch k := kws[0]; k {
+		case "none", "contents", "block", "inline", "inline-block", "flex", "inline-flex", "grid", "inline-grid",
+			"table", "inline-table", "list-item", "flow-root", "ruby", "ruby-text", "table-row-group",
+			"table-header-group", "table-footer-group", "table-row", "table-cell", "table-column-group",
+			"table-column", "table-caption", "-webkit-box", "-webkit-inline-box", "math", "inline-math":
+			if k == "math" {
+				return "inline", true
+			}
+			return k, true
+		case "flow":
+			return "block", true
+		case "-webkit-flex":
+			return "flex", true
+		case "-webkit-inline-flex":
+			return "inline-flex", true
+		case "inline-list-item":
+			return "inline list-item", true
+		}
+		return "", false
+	}
+	outer, inner := "", ""
+	list := false
+	for _, k := range kws {
+		switch k {
+		case "block", "inline", "run-in":
+			if outer != "" {
+				return "", false
+			}
+			outer = k
+		case "flow", "flow-root", "table", "flex", "grid", "ruby", "math":
+			if inner != "" {
+				return "", false
+			}
+			inner = k
+		case "list-item":
+			if list {
+				return "", false
+			}
+			list = true
+		default:
+			return "", false
+		}
+	}
+	if list && inner != "" && inner != "flow" && inner != "flow-root" {
+		return "", false
+	}
+	if outer == "" {
+		outer = "block"
+		if inner == "ruby" {
+			outer = "inline"
+		}
+	}
+	if inner == "" {
+		inner = "flow"
+	}
+	if inner == "math" {
+		if outer == "block" {
+			return "block", true
+		}
+		return "inline", true
+	}
+	if list {
+		switch {
+		case outer == "block" && inner == "flow":
+			return "list-item", true
+		case outer == "inline" && inner == "flow":
+			return "inline list-item", true
+		}
+		if outer == "block" && inner == "flow-root" {
+			return "flow-root list-item", true
+		}
+		return outer + " " + inner + " list-item", true
+	}
+	switch outer + " " + inner {
+	case "block flow":
+		return "block", true
+	case "inline flow":
+		return "inline", true
+	case "inline flow-root":
+		return "inline-block", true
+	case "block flow-root":
+		return "flow-root", true
+	case "block table":
+		return "table", true
+	case "inline table":
+		return "inline-table", true
+	case "block flex":
+		return "flex", true
+	case "inline flex":
+		return "inline-flex", true
+	case "block grid":
+		return "grid", true
+	case "inline grid":
+		return "inline-grid", true
+	case "inline ruby":
+		return "ruby", true
+	case "block ruby":
+		return "block ruby", true
+	}
+	return outer + " " + inner, true
+}
+
+// cssBlockify returns the blockified form of a display value.
+func cssBlockify(d string) string {
+	switch d {
+	case "inline", "inline-block", "run-in", "table-row-group", "table-column", "table-column-group",
+		"table-header-group", "table-footer-group", "table-row", "table-cell", "table-caption", "ruby-text",
+		"ruby-base", "inline list-item":
+		if d == "inline list-item" {
+			return "list-item"
+		}
+		return "block"
+	case "inline-table":
+		return "table"
+	case "inline-flex":
+		return "flex"
+	case "inline-grid":
+		return "grid"
+	case "-webkit-inline-box":
+		return "-webkit-box"
+	case "ruby":
+		return "block ruby"
+	case "inline flow-root list-item":
+		return "flow-root list-item"
+	}
+	return d
+}
+
+// ---------------------------------------------------------------------------
+// Number formatting
+
+func init() {
+	_ = strconv.Itoa
+}

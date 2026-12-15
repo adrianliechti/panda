@@ -1,0 +1,769 @@
+package browser
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"runtime/debug"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/dop251/goja"
+)
+
+// Page is a browser tab. All document and JavaScript state is owned by the
+// page's event loop goroutine; other goroutines interact through Do and the
+// higher-level helpers built on it.
+type Page struct {
+	ID               string
+	BrowserContextID string
+
+	b   *Browser
+	log interface {
+		Debug(string, ...any)
+		Warn(string, ...any)
+	}
+
+	tasks     chan func()
+	closed    chan struct{}
+	closeOnce sync.Once
+
+	subsMu sync.Mutex
+	subs   map[int]func(Event)
+	subSeq int
+
+	// Everything below is owned by the loop goroutine.
+	ctx            *Context
+	pendingNav     *navRequest
+	fx             *pageFrames // browsing contexts (frames.go)
+	inflight       int
+	loaded         bool
+	idleGen        int
+	loaderID       string
+	history        []historyEntry
+	histIdx        int
+	sessionStorage map[string]*storageArea
+	timer          *time.Timer
+
+	viewportW, viewportH int
+	dialogMu             sync.Mutex
+	dialogAccepts        bool
+	dialogText           string
+
+	cfgMu        sync.Mutex
+	initScripts  []InitScript
+	bindings     []string
+	extraHeaders http.Header
+	userAgent    string
+}
+
+// InitScript is evaluated in every new document before its own scripts.
+type InitScript struct {
+	ID     string
+	Source string
+}
+
+type historyEntry struct {
+	url   *url.URL
+	state goja.Value
+	ctx   *Context
+}
+
+type navRequest struct {
+	url         *url.URL
+	method      string
+	body        []byte
+	contentType string
+	referrer    string
+	content     *string // literal document content (about:blank, setContent)
+	replace     bool
+	histIndex   int // >=0 when navigating through history
+	onCommit    func(loaderID string, err error)
+}
+
+// NewPage opens a new tab showing about:blank.
+func (b *Browser) NewPage() *Page {
+	return b.NewPageInContext("")
+}
+
+// NewPageInContext opens a new tab tagged with a browser context id.
+func (b *Browser) NewPageInContext(browserContextID string) *Page {
+	p := &Page{
+		ID:               strings.ToUpper(newID()[:32]),
+		BrowserContextID: browserContextID,
+		b:                b,
+		log:              b.log,
+		tasks:            make(chan func(), 1024),
+		closed:           make(chan struct{}),
+		subs:             map[int]func(Event){},
+		sessionStorage:   map[string]*storageArea{},
+		histIdx:          -1,
+		dialogAccepts:    true,
+	}
+	b.mu.Lock()
+	b.pages[p.ID] = p
+	b.mu.Unlock()
+	go p.run()
+	blank, _ := url.Parse("about:blank")
+	empty := ""
+	done := make(chan struct{})
+	p.post(func() {
+		p.navigate(&navRequest{url: blank, content: &empty, histIndex: -1})
+		close(done)
+	})
+	<-done
+	return p
+}
+
+// Browser returns the browser that owns this page.
+func (p *Page) Browser() *Browser { return p.b }
+
+// Close stops the event loop and discards the page.
+func (p *Page) Close() {
+	p.closeOnce.Do(func() {
+		done := make(chan struct{})
+		select {
+		case p.tasks <- func() {
+			if p.ctx != nil {
+				p.ctx.dispose()
+				p.emit(ContextDestroyedEvent{Context: p.ctx})
+			}
+			close(done)
+		}:
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+			}
+		default:
+		}
+		close(p.closed)
+		p.b.mu.Lock()
+		delete(p.b.pages, p.ID)
+		p.b.mu.Unlock()
+		p.emit(PageClosedEvent{})
+	})
+}
+
+// Closed reports whether the page has been closed.
+func (p *Page) Closed() bool {
+	select {
+	case <-p.closed:
+		return true
+	default:
+		return false
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Event loop
+
+func (p *Page) post(fn func()) {
+	select {
+	case p.tasks <- fn:
+	default:
+		go func() {
+			select {
+			case p.tasks <- fn:
+			case <-p.closed:
+			}
+		}()
+	}
+}
+
+// ErrPageClosed is returned when a page is used after Close.
+var ErrPageClosed = errors.New("page closed")
+
+// Do runs fn on the page's event loop with the current document context and
+// waits for it to return.
+func (p *Page) Do(fn func(c *Context)) error {
+	done := make(chan struct{})
+	var panicVal any
+	task := func() {
+		defer close(done)
+		defer func() {
+			if r := recover(); r != nil {
+				panicVal = r
+			}
+		}()
+		fn(p.ctx)
+	}
+	select {
+	case p.tasks <- task:
+	case <-p.closed:
+		return ErrPageClosed
+	}
+	select {
+	case <-done:
+	case <-p.closed:
+		return ErrPageClosed
+	}
+	if panicVal != nil {
+		if ex, ok := panicVal.(*goja.Exception); ok {
+			return ex
+		}
+		if err, ok := panicVal.(error); ok {
+			return err
+		}
+		return fmt.Errorf("%v", panicVal)
+	}
+	return nil
+}
+
+func (p *Page) run() {
+	p.timer = time.NewTimer(time.Hour)
+	for {
+		p.runDueTimers()
+		p.handlePendingNav()
+		wait := time.Hour
+		if d, ok := p.nextTimerDelay(); ok {
+			wait = d
+		}
+		if !p.timer.Stop() {
+			select {
+			case <-p.timer.C:
+			default:
+			}
+		}
+		p.timer.Reset(wait)
+		select {
+		case fn := <-p.tasks:
+			p.runTask(fn)
+		case <-p.timer.C:
+		case <-p.closed:
+			p.timer.Stop()
+			return
+		}
+	}
+}
+
+func (p *Page) runDueTimers() {
+	// Timers of the page's document and of its frames and popups.
+	p.runAllTimers()
+}
+
+func (p *Page) handlePendingNav() {
+	for p.pendingNav != nil {
+		req := p.pendingNav
+		p.pendingNav = nil
+		p.navigate(req)
+	}
+}
+
+// requestNavigation schedules a navigation from within the event loop. It
+// runs after the current task, like a browser's navigation task.
+func (p *Page) requestNavigation(req *navRequest) {
+	if req.histIndex == 0 && req.content == nil {
+		req.histIndex = -1
+	}
+	// A fragment navigation completes synchronously (HTML "navigate to a
+	// fragment"): the URL changes and popstate fires before it returns.
+	if req.content == nil && p.ctx != nil && req.method != http.MethodPost && req.url.Scheme != "javascript" &&
+		req.url.Fragment != "" && sameDocumentURL(p.ctx.url, req.url) {
+		p.navigate(req)
+		return
+	}
+	p.pendingNav = req
+}
+
+// ---------------------------------------------------------------------------
+// Events
+
+// Subscribe registers fn for page events. fn is called synchronously from the
+// event loop or from network goroutines and must not block or call back into
+// the page synchronously.
+func (p *Page) Subscribe(fn func(Event)) (unsubscribe func()) {
+	p.subsMu.Lock()
+	p.subSeq++
+	id := p.subSeq
+	p.subs[id] = fn
+	p.subsMu.Unlock()
+	return func() {
+		p.subsMu.Lock()
+		delete(p.subs, id)
+		p.subsMu.Unlock()
+	}
+}
+
+func (p *Page) emit(ev Event) {
+	p.subsMu.Lock()
+	fns := make([]func(Event), 0, len(p.subs))
+	for _, fn := range p.subs {
+		fns = append(fns, fn)
+	}
+	p.subsMu.Unlock()
+	for _, fn := range fns {
+		fn(ev)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Configuration used by automation clients
+
+// AddInitScript registers a script that runs at the start of every new document.
+func (p *Page) AddInitScript(source string) string {
+	p.cfgMu.Lock()
+	defer p.cfgMu.Unlock()
+	id := fmt.Sprint(len(p.initScripts) + 1)
+	p.initScripts = append(p.initScripts, InitScript{ID: id, Source: source})
+	return id
+}
+
+// RemoveInitScript unregisters a script added with AddInitScript.
+func (p *Page) RemoveInitScript(id string) {
+	p.cfgMu.Lock()
+	defer p.cfgMu.Unlock()
+	for i, s := range p.initScripts {
+		if s.ID == id {
+			p.initScripts = append(p.initScripts[:i], p.initScripts[i+1:]...)
+			return
+		}
+	}
+}
+
+// AddBinding installs a global function name(payload) in every document of
+// the page; calls are reported as BindingCalledEvent.
+func (p *Page) AddBinding(name string) {
+	p.cfgMu.Lock()
+	for _, b := range p.bindings {
+		if b == name {
+			p.cfgMu.Unlock()
+			return
+		}
+	}
+	p.bindings = append(p.bindings, name)
+	p.cfgMu.Unlock()
+	p.post(func() {
+		if p.ctx != nil {
+			p.ctx.installBinding(name)
+		}
+	})
+}
+
+// SetExtraHeaders sets headers sent with every request of the page.
+func (p *Page) SetExtraHeaders(h http.Header) {
+	p.cfgMu.Lock()
+	defer p.cfgMu.Unlock()
+	p.extraHeaders = h
+}
+
+// SetUserAgent overrides the user agent for this page.
+func (p *Page) SetUserAgent(ua string) {
+	p.cfgMu.Lock()
+	defer p.cfgMu.Unlock()
+	p.userAgent = ua
+}
+
+func (p *Page) userAgentString() string {
+	p.cfgMu.Lock()
+	defer p.cfgMu.Unlock()
+	if p.userAgent != "" {
+		return p.userAgent
+	}
+	return p.b.opts.UserAgent
+}
+
+func (p *Page) config() ([]InitScript, []string, http.Header) {
+	p.cfgMu.Lock()
+	defer p.cfgMu.Unlock()
+	return append([]InitScript(nil), p.initScripts...), append([]string(nil), p.bindings...), p.extraHeaders.Clone()
+}
+
+// ---------------------------------------------------------------------------
+// Public navigation API
+
+// Navigate loads rawURL and waits for the load event or ctx's end.
+func (p *Page) Navigate(ctx context.Context, rawURL string) error {
+	u, err := p.resolveURL(rawURL)
+	if err != nil {
+		return err
+	}
+	return p.navigateAndWait(ctx, &navRequest{url: u, method: http.MethodGet, histIndex: -1})
+}
+
+// SetContent replaces the document with the given HTML and waits for load.
+func (p *Page) SetContent(ctx context.Context, htmlSrc string) error {
+	cur := p.URL()
+	u, _ := url.Parse(cur)
+	if u == nil {
+		u, _ = url.Parse("about:blank")
+	}
+	return p.navigateAndWait(ctx, &navRequest{url: u, content: &htmlSrc, histIndex: -1, replace: true})
+}
+
+func (p *Page) navigateAndWait(ctx context.Context, req *navRequest) error {
+	type result struct {
+		loader string
+		err    error
+	}
+	committed := make(chan result, 1)
+	loads := make(chan string, 16)
+	unsub := p.Subscribe(func(ev Event) {
+		if le, ok := ev.(LifecycleEvent); ok && le.Name == "load" {
+			select {
+			case loads <- le.LoaderID:
+			default:
+			}
+		}
+	})
+	defer unsub()
+	req.onCommit = func(loader string, err error) { committed <- result{loader, err} }
+	p.post(func() { p.navigate(req) })
+	var loader string
+	select {
+	case r := <-committed:
+		if r.err != nil {
+			return r.err
+		}
+		loader = r.loader
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-p.closed:
+		return ErrPageClosed
+	}
+	for {
+		select {
+		case l := <-loads:
+			if l == loader {
+				return nil
+			}
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-p.closed:
+			return ErrPageClosed
+		}
+	}
+}
+
+// StartNavigation begins loading rawURL. onCommit is called (from the event
+// loop) once the response has been received and the new document created, or
+// with an error.
+func (p *Page) StartNavigation(rawURL string, referrer string, onCommit func(loaderID string, err error)) {
+	u, err := p.resolveURL(rawURL)
+	if err != nil {
+		onCommit("", err)
+		return
+	}
+	p.post(func() {
+		p.navigate(&navRequest{url: u, method: http.MethodGet, referrer: referrer, histIndex: -1, onCommit: onCommit})
+	})
+}
+
+// Reload reloads the current document.
+func (p *Page) Reload(onCommit func(string, error)) {
+	p.post(func() {
+		u := p.currentURL()
+		p.navigate(&navRequest{url: u, method: http.MethodGet, replace: true, histIndex: -1, onCommit: onCommit})
+	})
+}
+
+// GoHistory moves through session history by delta entries.
+func (p *Page) GoHistory(delta int) {
+	p.post(func() { p.historyGo(delta) })
+}
+
+// HistoryEntries returns the URLs in session history and the current index.
+func (p *Page) HistoryEntries() (urls []string, current int) {
+	_ = p.Do(func(c *Context) {
+		for _, e := range p.history {
+			urls = append(urls, e.url.String())
+		}
+		current = p.histIdx
+	})
+	return
+}
+
+func (p *Page) resolveURL(raw string) (*url.URL, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, errors.New("empty URL")
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return nil, err
+	}
+	if u.Scheme == "" {
+		// Bare host such as "example.com/path".
+		u, err = url.Parse("https://" + raw)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return u, nil
+}
+
+// URL returns the current document URL.
+func (p *Page) URL() string {
+	var s string
+	if err := p.Do(func(c *Context) {
+		if c != nil {
+			s = c.url.String()
+		}
+	}); err != nil {
+		return ""
+	}
+	return s
+}
+
+// Title returns the document title.
+func (p *Page) Title() string {
+	var s string
+	_ = p.Do(func(c *Context) {
+		if c != nil {
+			s = c.documentTitle()
+		}
+	})
+	return s
+}
+
+// HTML serializes the current document.
+func (p *Page) HTML() string {
+	var s string
+	_ = p.Do(func(c *Context) {
+		if c != nil {
+			s = renderDocument(c.doc)
+		}
+	})
+	return s
+}
+
+// WaitIdle waits until the document has loaded and the network has been idle
+// for quiet, or until ctx ends.
+func (p *Page) WaitIdle(ctx context.Context, quiet time.Duration) error {
+	tick := time.NewTicker(50 * time.Millisecond)
+	defer tick.Stop()
+	var idleSince time.Time
+	for {
+		var loaded bool
+		var inflight int
+		var pendingTimer time.Duration = -1
+		if err := p.Do(func(c *Context) {
+			loaded = p.loaded
+			inflight = p.inflight
+			if c != nil {
+				if d, ok := c.nextTimerDelay(); ok {
+					pendingTimer = d
+				}
+			}
+		}); err != nil {
+			return err
+		}
+		busy := !loaded || inflight > 0 || (pendingTimer >= 0 && pendingTimer < quiet)
+		if busy {
+			idleSince = time.Time{}
+		} else if idleSince.IsZero() {
+			idleSince = time.Now()
+		} else if time.Since(idleSince) >= quiet {
+			return nil
+		}
+		select {
+		case <-tick.C:
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-p.closed:
+			return ErrPageClosed
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Navigation (event loop only)
+
+func (p *Page) currentURL() *url.URL {
+	if p.ctx != nil {
+		u := *p.ctx.url
+		return &u
+	}
+	u, _ := url.Parse("about:blank")
+	return u
+}
+
+func (p *Page) navigate(req *navRequest) {
+	commit := func(loader string, err error) {
+		if req.onCommit != nil {
+			req.onCommit(loader, err)
+			req.onCommit = nil
+		}
+	}
+	u := req.url
+	if u.Scheme == "javascript" {
+		if p.ctx != nil {
+			src, _ := url.PathUnescape(strings.TrimPrefix(u.String(), "javascript:"))
+			p.ctx.runScriptSource(src, "javascript:")
+		}
+		commit(p.loaderID, nil)
+		return
+	}
+	// Same-document fragment navigation.
+	if req.content == nil && p.ctx != nil && req.method != http.MethodPost && u.Fragment != "" && sameDocumentURL(p.ctx.url, u) {
+		p.ctx.fragmentNavigate(u, req.histIndex)
+		commit(p.loaderID, nil)
+		return
+	}
+
+	loaderID := strings.ToUpper(newID()[:32])
+	p.emit(NavigationStartedEvent{URL: u.String(), LoaderID: loaderID})
+
+	var res *fetchedDocument
+	var err error
+	if req.content != nil {
+		res = &fetchedDocument{url: u, body: []byte(*req.content), contentType: "text/html"}
+	} else {
+		res, err = p.fetchDocument(req, loaderID)
+	}
+	if err != nil {
+		p.log.Warn("navigation failed", "url", u.String(), "err", err)
+		p.emit(NavigationFailedEvent{URL: u.String(), LoaderID: loaderID, Err: err})
+		commit("", err)
+		return
+	}
+
+	// Commit: discard the old document.
+	if old := p.ctx; old != nil {
+		old.dispose()
+		p.emit(ContextDestroyedEvent{Context: old})
+	}
+	p.loaderID = loaderID
+	p.loaded = false
+	p.idleGen++
+	p.inflight = 0
+
+	c := newContext(p, res.url, res.body, res.contentType, loaderID)
+	p.ctx = c
+	p.attachTopContext(c)
+	switch {
+	case req.histIndex >= 0:
+		p.histIdx = req.histIndex
+		p.history[p.histIdx] = historyEntry{url: res.url, ctx: c}
+	case req.replace && p.histIdx >= 0:
+		p.history[p.histIdx] = historyEntry{url: res.url, ctx: c}
+	default:
+		p.history = append(p.history[:p.histIdx+1], historyEntry{url: res.url, ctx: c})
+		p.histIdx = len(p.history) - 1
+	}
+	p.emit(NavigatedEvent{URL: res.url.String(), LoaderID: loaderID, Context: c, Status: res.status, MimeType: res.contentType})
+	p.emit(LifecycleEvent{Name: "init", LoaderID: loaderID})
+	c.install()
+	p.emit(ContextCreatedEvent{Context: c})
+	commit(loaderID, nil)
+
+	c.load()
+}
+
+// onDocumentLoaded is called by the context after the load event.
+func (p *Page) onDocumentLoaded(c *Context) {
+	if c != p.ctx {
+		return
+	}
+	p.loaded = true
+	p.emit(LifecycleEvent{Name: "load", LoaderID: c.loaderID})
+	p.checkNetworkIdle()
+}
+
+func (p *Page) requestStarted() {
+	p.inflight++
+	p.idleGen++
+}
+
+func (p *Page) requestFinished() {
+	if p.inflight > 0 {
+		p.inflight--
+	}
+	p.checkNetworkIdle()
+}
+
+func (p *Page) checkNetworkIdle() {
+	if !p.loaded || p.inflight > 0 {
+		return
+	}
+	p.idleGen++
+	gen := p.idleGen
+	c := p.ctx
+	time.AfterFunc(500*time.Millisecond, func() {
+		p.post(func() {
+			if gen != p.idleGen || c != p.ctx || c.idleEmitted {
+				return
+			}
+			c.idleEmitted = true
+			p.emit(LifecycleEvent{Name: "networkAlmostIdle", LoaderID: c.loaderID})
+			p.emit(LifecycleEvent{Name: "networkIdle", LoaderID: c.loaderID})
+		})
+	})
+}
+
+func (p *Page) historyGo(delta int) {
+	if delta == 0 {
+		p.navigate(&navRequest{url: p.currentURL(), method: http.MethodGet, replace: true, histIndex: -1})
+		return
+	}
+	idx := p.histIdx + delta
+	if idx < 0 || idx >= len(p.history) {
+		return
+	}
+	e := p.history[idx]
+	if e.ctx != nil && e.ctx == p.ctx {
+		p.histIdx = idx
+		p.ctx.popState(e.url, e.state)
+		return
+	}
+	p.navigate(&navRequest{url: e.url, method: http.MethodGet, histIndex: idx})
+}
+
+func sameDocumentURL(a, b *url.URL) bool {
+	x, y := *a, *b
+	x.Fragment, y.Fragment = "", ""
+	x.RawFragment, y.RawFragment = "", ""
+	return x.String() == y.String()
+}
+
+// SetDialogBehavior sets how confirm() and prompt() are answered.
+func (p *Page) SetDialogBehavior(accept bool, promptText string) {
+	p.dialogMu.Lock()
+	defer p.dialogMu.Unlock()
+	p.dialogAccepts = accept
+	p.dialogText = promptText
+}
+
+func (p *Page) dialogAccept() bool {
+	p.dialogMu.Lock()
+	defer p.dialogMu.Unlock()
+	return p.dialogAccepts
+}
+
+func (p *Page) dialogPromptText() string {
+	p.dialogMu.Lock()
+	defer p.dialogMu.Unlock()
+	return p.dialogText
+}
+
+// SetViewport changes the viewport size reported to scripts.
+func (p *Page) SetViewport(w, h int) {
+	_ = p.Do(func(c *Context) {
+		p.viewportW, p.viewportH = w, h
+		if c != nil {
+			c.layoutCache = nil
+		}
+	})
+}
+
+// runTask runs one event-loop task. A panic (a bug in panda or in a Go
+// callback) is logged and reported instead of killing the process.
+func (p *Page) runTask(fn func()) {
+	defer func() {
+		if r := recover(); r != nil {
+			stack := string(debug.Stack())
+			p.b.log.Error("panda: panic in page task", "page", p.ID, "panic", r, "stack", stack)
+			c := p.ctx
+			if c != nil {
+				c.depth = 0
+				if c.vm != nil {
+					c.vm.ClearInterrupt()
+				}
+			}
+			p.emit(ExceptionEvent{Context: c, Message: fmt.Sprintf("internal error: %v", r), Stack: stack})
+		}
+	}()
+	fn()
+}

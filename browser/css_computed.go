@@ -1,0 +1,1662 @@
+package browser
+
+// Computed values (getComputedStyle) from the cascade: inheritance, initial
+// values, CSS-wide keywords, var() substitution and value computation.
+
+import (
+	"math"
+	"net/url"
+	"strconv"
+	"strings"
+
+	"golang.org/x/net/html"
+)
+
+// cssPx formats a pixel length like Chrome (6 significant digits).
+func cssPx(f float64) string { return cssNum(f) + "px" }
+
+func cssNum(f float64) string {
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return "0"
+	}
+	if f == 0 {
+		return "0"
+	}
+	a := math.Abs(f)
+	var s string
+	if a >= 1e6 {
+		s = strconv.FormatFloat(math.Round(f), 'f', -1, 64)
+	} else {
+		s = strconv.FormatFloat(f, 'g', 6, 64)
+		if strings.ContainsAny(s, "e") {
+			s = strconv.FormatFloat(f, 'f', 6, 64)
+			s = strings.TrimRight(strings.TrimRight(s, "0"), ".")
+		}
+	}
+	if s == "-0" {
+		s = "0"
+	}
+	return s
+}
+
+// cssHasComputedStyle reports whether getComputedStyle has values for n.
+func (c *Context) cssHasComputedStyle(n *html.Node) bool {
+	return n != nil && n.Type == html.ElementNode && c.isConnected(n)
+}
+
+// cssInheritParent returns the element a node inherits from (flat tree).
+func (c *Context) cssInheritParent(n *html.Node) *html.Node {
+	p := n.Parent
+	if p == nil {
+		return nil
+	}
+	if p.Type == html.ElementNode {
+		if c.shadowRoots[p] != nil {
+			if slot := c.cssAssignedSlot(n); slot != nil {
+				return slot
+			}
+		}
+		return p
+	}
+	if h := c.shadowHosts[p]; h != nil {
+		return h
+	}
+	return nil
+}
+
+func (c *Context) cssParentStyle(es *cssElemStyle) *cssElemStyle {
+	if es.pseudo != "" {
+		return c.cssStyleOf(es.n, "")
+	}
+	p := c.cssInheritParent(es.n)
+	if p == nil {
+		return nil
+	}
+	return c.cssStyleOf(p, "")
+}
+
+// cssComputedValue is getComputedStyle(n, pseudo).getPropertyValue(name).
+func (c *Context) cssComputedValue(n *html.Node, pseudo, name string) string {
+	if !c.cssHasComputedStyle(n) {
+		return ""
+	}
+	if !strings.HasPrefix(name, "--") {
+		name = cssCanonicalProperty(name)
+		if name == "" {
+			return ""
+		}
+	}
+	es := c.cssStyleOf(n, pseudo)
+	if strings.HasPrefix(name, "--") {
+		v, _ := c.cssCustom(es, name)
+		return v
+	}
+	if p := cssProps[name]; p != nil && p.kind == pkAny && (cssBlockShorthands[name] != nil || cssWholeShorthands[name] != nil) {
+		return c.cssComputedShorthand(es, name)
+	}
+	if l, ok := cssLogicalToPhysical[name]; ok && l != "" {
+		name = l
+	}
+	v := c.cssGet(es, name)
+	// resolved values that differ from the computed ones
+	switch name {
+	case "caret-color":
+		if v == "auto" {
+			return c.cssGet(es, "color")
+		}
+	case "letter-spacing":
+		if v == "0px" {
+			return "normal"
+		}
+	case "word-spacing":
+		if v == "normal" {
+			return "0px"
+		}
+	case "line-height":
+		if f, err := strconv.ParseFloat(v, 64); err == nil {
+			return cssPx(f * c.cssFontSize(es))
+		}
+	case "transform":
+		return c.cssTransformMatrix(es, v)
+	}
+	return v
+}
+
+// cssComputedShorthand serializes a shorthand from its computed longhands.
+func (c *Context) cssComputedShorthand(es *cssElemStyle, name string) string {
+	if longs := cssBlockShorthands[name]; longs != nil {
+		vals := make([]string, len(longs))
+		for i, l := range longs {
+			vals[i] = c.cssComputedValue(es.n, es.pseudo, l)
+		}
+		if len(vals) == 4 {
+			t, r, b, l := vals[0], vals[1], vals[2], vals[3]
+			switch {
+			case t == r && r == b && b == l:
+				return t
+			case t == b && r == l:
+				return t + " " + r
+			case r == l:
+				return t + " " + r + " " + b
+			}
+			return strings.Join(vals, " ")
+		}
+		if vals[0] == vals[1] {
+			return vals[0]
+		}
+		return vals[0] + " " + vals[1]
+	}
+	get := func(l string) string { return c.cssComputedValue(es.n, es.pseudo, l) }
+	switch name {
+	case "border", "border-top", "border-right", "border-bottom", "border-left":
+		sides := []string{"top", "right", "bottom", "left"}
+		if name != "border" {
+			sides = []string{strings.TrimPrefix(name, "border-")}
+		}
+		var first string
+		for i, s := range sides {
+			v := get("border-"+s+"-width") + " " + get("border-"+s+"-style") + " " + get("border-"+s+"-color")
+			if i == 0 {
+				first = v
+			} else if v != first {
+				return ""
+			}
+		}
+		return first
+	case "outline":
+		return get("outline-color") + " " + get("outline-style") + " " + get("outline-width")
+	case "column-rule":
+		return get("column-rule-width") + " " + get("column-rule-style") + " " + get("column-rule-color")
+	case "flex":
+		return get("flex-grow") + " " + get("flex-shrink") + " " + get("flex-basis")
+	case "flex-flow":
+		return get("flex-direction") + " " + get("flex-wrap")
+	case "gap":
+		r, cg := get("row-gap"), get("column-gap")
+		if r == cg {
+			return r
+		}
+		return r + " " + cg
+	case "place-content", "place-items", "place-self":
+		longs := cssWholeShorthands[name]
+		a, b := get(longs[0]), get(longs[1])
+		if a == b {
+			return a
+		}
+		return a + " " + b
+	case "list-style":
+		return get("list-style-position") + " " + get("list-style-image") + " " + get("list-style-type")
+	case "text-decoration":
+		return get("text-decoration-line") + " " + get("text-decoration-style") + " " + get("text-decoration-color")
+	case "background-position":
+		x := strings.Split(get("background-position-x"), ", ")
+		y := strings.Split(get("background-position-y"), ", ")
+		var out []string
+		for i := range x {
+			yy := "0%"
+			if i < len(y) {
+				yy = y[i]
+			}
+			out = append(out, x[i]+" "+yy)
+		}
+		return strings.Join(out, ", ")
+	case "background":
+		return get("background-color") + " " + get("background-image") + " " + get("background-repeat") + " " +
+			get("background-attachment") + " " + c.cssComputedShorthand(es, "background-position") + " / " +
+			get("background-size") + " " + get("background-origin") + " " + get("background-clip")
+	case "border-radius":
+		return get("border-top-left-radius")
+	case "white-space":
+		col, wrap := get("white-space-collapse"), get("text-wrap-mode")
+		switch col + " " + wrap {
+		case "collapse wrap":
+			return "normal"
+		case "preserve nowrap":
+			return "pre"
+		case "collapse nowrap":
+			return "nowrap"
+		case "preserve wrap":
+			return "pre-wrap"
+		case "preserve-breaks wrap":
+			return "pre-line"
+		case "break-spaces wrap":
+			return "break-spaces"
+		}
+		return col + " " + wrap
+	case "font":
+		return get("font-style") + " " + get("font-variant-caps") + " " + get("font-weight") + " " +
+			get("font-size") + " / " + get("line-height") + " " + get("font-family")
+	case "overflow":
+		x, y := get("overflow-x"), get("overflow-y")
+		if x == y {
+			return x
+		}
+		return x + " " + y
+	}
+	var parts []string
+	for _, l := range cssLeafLonghands(name) {
+		if cssProps[l] != nil {
+			parts = append(parts, get(l))
+		}
+	}
+	return strings.Join(parts, " ")
+}
+
+// cssInitial returns a property's initial computed value.
+func cssInitial(prop string) string {
+	if p := cssProps[prop]; p != nil {
+		return p.initial
+	}
+	return ""
+}
+
+// cssDeclFor returns the cascaded declaration of a longhand, considering its
+// logical/physical twin.
+func (c *Context) cssDeclFor(es *cssElemStyle, prop string) (cssExpanded, cssKey, *cssMatched, bool) {
+	ex, k, m, ok := es.cascaded(prop, nil, false)
+	if twin := cssPhysicalToLogical[prop]; twin != "" {
+		ex2, k2, m2, ok2 := es.cascaded(twin, nil, false)
+		if ok2 && (!ok || k.less(k2) || k == k2 && m2 == m && m.block.index(twin) > m.block.index(prop)) {
+			return ex2, k2, m2, true
+		}
+	}
+	return ex, k, m, ok
+}
+
+func (b *cssDeclBlock) index(prop string) int {
+	if b.expanded == nil {
+		b.expand()
+	}
+	if i, ok := b.expanded[prop]; ok {
+		return i
+	}
+	return -1
+}
+
+// cssGet returns the computed value of a longhand.
+func (c *Context) cssGet(es *cssElemStyle, prop string) string {
+	if v, ok := es.computed[prop]; ok {
+		return v
+	}
+	if es.inProgress == nil {
+		es.inProgress = map[string]bool{}
+	}
+	if es.inProgress[prop] {
+		return cssInitial(prop)
+	}
+	es.inProgress[prop] = true
+	v := c.cssCompute(es, prop)
+	delete(es.inProgress, prop)
+	es.computed[prop] = v
+	return v
+}
+
+func (c *Context) cssInherited(es *cssElemStyle, prop string) string {
+	if ps := c.cssParentStyle(es); ps != nil {
+		return c.cssGet(ps, prop)
+	}
+	return cssInitial(prop)
+}
+
+// cssSpecified resolves the cascaded value of prop to a specified value:
+// CSS-wide keywords, var() and pending shorthands are handled. It returns
+// "" with inherit=true when the value is inherited.
+func (c *Context) cssSpecified(es *cssElemStyle, prop string) (val string, base *url.URL, inherit bool) {
+	info := cssProps[prop]
+	inheritedProp := info != nil && info.inherited
+	ex, _, m, ok := c.cssDeclFor(es, prop)
+	for guard := 0; guard < 4; guard++ {
+		if !ok {
+			return "", nil, inheritedProp
+		}
+		if m != nil {
+			base = m.base
+		}
+		v := ex.value
+		if ex.shorthand != "" {
+			sub, valid := c.cssSubstituteVars(es, ex.raw)
+			if !valid {
+				return "", nil, inheritedProp
+			}
+			v, valid = cssLonghandFromShorthand(ex.shorthand, sub, prop)
+			if !valid {
+				return "", nil, inheritedProp
+			}
+		} else if cssHasVarText(v) {
+			sub, valid := c.cssSubstituteVars(es, v)
+			if !valid {
+				return "", nil, inheritedProp
+			}
+			vals := cssTrimWS(cssParseComponents(sub))
+			if len(vals) == 1 && vals[0].isToken(tkIdent) && cssIsWideKeyword(vals[0].tok.value) {
+				v = strings.ToLower(vals[0].tok.value)
+			} else {
+				norm, valid := cssNormalizeValue(prop, vals)
+				if !valid {
+					return "", nil, inheritedProp
+				}
+				v = norm
+			}
+		}
+		switch strings.ToLower(v) {
+		case "inherit":
+			return "", nil, true
+		case "initial":
+			return cssInitial(prop), nil, false
+		case "unset":
+			return "", nil, inheritedProp
+		case "revert":
+			if m != nil && m.ua {
+				return "", nil, inheritedProp
+			}
+			ex, _, m, ok = c.cssUADecl(es, prop)
+			continue
+		case "revert-layer":
+			ex, _, m, ok = c.cssRevertLayer(es, prop, m)
+			continue
+		}
+		return v, base, false
+	}
+	return "", nil, inheritedProp
+}
+
+// cssUADecl finds the user-agent declaration of a property.
+func (c *Context) cssUADecl(es *cssElemStyle, prop string) (cssExpanded, cssKey, *cssMatched, bool) {
+	var best cssExpanded
+	var bestKey cssKey
+	var bestM *cssMatched
+	found := false
+	for i := range es.matched {
+		m := &es.matched[i]
+		if !m.ua {
+			continue
+		}
+		ex, ok := m.block.lookup(prop)
+		if !ok {
+			continue
+		}
+		k := cssKeyOf(m, ex.important)
+		if !found || bestKey.less(k) {
+			best, bestKey, bestM, found = ex, k, m, true
+		}
+	}
+	return best, bestKey, bestM, found
+}
+
+// cssLonghandFromShorthand expands a shorthand (after var() substitution)
+// and returns one longhand's value.
+func cssLonghandFromShorthand(shorthand, value, prop string) (string, bool) {
+	vals := cssTrimWS(cssParseComponents(value))
+	if len(vals) == 1 && vals[0].isToken(tkIdent) && cssIsWideKeyword(vals[0].tok.value) {
+		return strings.ToLower(vals[0].tok.value), true
+	}
+	if longs := cssBlockShorthands[shorthand]; longs != nil {
+		parts, ok := cssExpandShorthand(shorthand, vals)
+		if !ok {
+			return "", false
+		}
+		for i, l := range longs {
+			if l == prop || cssLogicalToPhysical[l] == prop {
+				return parts[i], true
+			}
+		}
+		return "", false
+	}
+	exp, ok := cssExpandWhole(shorthand, vals, nil)
+	if !ok {
+		return "", false
+	}
+	for _, kv := range exp {
+		if kv[0] == prop || cssLogicalToPhysical[kv[0]] == prop {
+			return kv[1], true
+		}
+	}
+	return cssInitial(prop), true
+}
+
+// ---------------------------------------------------------------------------
+// Custom properties and var()
+
+// cssCustom returns the computed value of a custom property.
+func (c *Context) cssCustom(es *cssElemStyle, name string) (string, bool) {
+	key := name
+	if v, ok := es.computed[key]; ok {
+		return v, v != "" || es.customSet[name]
+	}
+	if es.inProgress == nil {
+		es.inProgress = map[string]bool{}
+	}
+	if es.inProgress[key] {
+		return "", false // cycle: invalid at computed-value time
+	}
+	es.inProgress[key] = true
+	defer delete(es.inProgress, key)
+	reg := c.cssRegisteredProperty(name)
+	inherits := reg == nil || reg.inherits
+	ex, _, _, ok := es.cascaded(name, nil, false)
+	var v string
+	valid := true
+	if !ok {
+		if inherits {
+			if ps := c.cssParentStyle(es); ps != nil {
+				v, valid = c.cssCustom(ps, name)
+			} else {
+				valid = false
+			}
+		} else {
+			valid = false
+		}
+		if !valid && reg != nil && reg.hasInitial {
+			v, valid = reg.initial, true
+		}
+	} else {
+		raw := ex.value
+		switch strings.ToLower(strings.TrimSpace(raw)) {
+		case "inherit", "unset":
+			if ps := c.cssParentStyle(es); ps != nil && (inherits || strings.TrimSpace(raw) == "inherit") {
+				v, valid = c.cssCustom(ps, name)
+			} else {
+				valid = false
+			}
+		case "initial":
+			valid = false
+		default:
+			if cssHasVarText(raw) {
+				v, valid = c.cssSubstituteVars(es, raw)
+			} else {
+				v = raw
+			}
+		}
+		if !valid && reg != nil && reg.hasInitial {
+			v, valid = reg.initial, true
+		}
+	}
+	if !valid {
+		v = ""
+	}
+	if es.customSet == nil {
+		es.customSet = map[string]bool{}
+	}
+	es.customSet[name] = valid
+	es.computed[key] = v
+	return v, valid
+}
+
+// cssSubstituteVars replaces var() functions in a value. It reports false
+// when the value is invalid at computed-value time.
+func (c *Context) cssSubstituteVars(es *cssElemStyle, text string) (string, bool) {
+	vals := cssParseComponents(text)
+	out, ok := c.cssSubstVals(es, vals, 0)
+	if !ok {
+		return "", false
+	}
+	return strings.TrimSpace(cssRawText(out)), true
+}
+
+func (c *Context) cssSubstVals(es *cssElemStyle, vals []cssValue, depth int) ([]cssValue, bool) {
+	if depth > 32 {
+		return nil, false
+	}
+	var out []cssValue
+	for i := range vals {
+		v := vals[i]
+		if v.fn && strings.EqualFold(v.tok.value, "var") {
+			args := cssTrimWS(v.children)
+			if len(args) == 0 || !args[0].isToken(tkIdent) || !strings.HasPrefix(args[0].tok.value, "--") {
+				return nil, false
+			}
+			name := args[0].tok.value
+			rest := cssTrimWS(args[1:])
+			val, ok := c.cssCustom(es, name)
+			if ok && strings.TrimSpace(val) != "" || ok && len(rest) == 0 {
+				sub, ok2 := c.cssSubstVals(es, cssParseComponents(val), depth+1)
+				if !ok2 {
+					return nil, false
+				}
+				out = append(out, sub...)
+				continue
+			}
+			if len(rest) > 0 && rest[0].isToken(tkComma) {
+				fb, ok2 := c.cssSubstVals(es, rest[1:], depth+1)
+				if !ok2 {
+					return nil, false
+				}
+				out = append(out, fb...)
+				continue
+			}
+			if ok {
+				continue
+			}
+			return nil, false
+		}
+		if v.fn && strings.EqualFold(v.tok.value, "env") {
+			args := cssSplitCommas(cssTrimWS(v.children))
+			if len(args) > 1 {
+				fb, ok2 := c.cssSubstVals(es, args[1], depth+1)
+				if !ok2 {
+					return nil, false
+				}
+				out = append(out, cssTrimWS(fb)...)
+				continue
+			}
+			out = append(out, cssValue{tok: cssTk{typ: tkDimension, num: 0, value: "px", repr: "0"}})
+			continue
+		}
+		if v.fn || v.block != 0 {
+			ch, ok := c.cssSubstVals(es, v.children, depth)
+			if !ok {
+				return nil, false
+			}
+			v.children = ch
+		}
+		out = append(out, v)
+	}
+	return out, true
+}
+
+// registered custom properties (@property, CSS.registerProperty)
+type cssRegProp struct {
+	syntax     string
+	inherits   bool
+	initial    string
+	hasInitial bool
+}
+
+func (c *Context) cssRegisteredProperty(name string) *cssRegProp {
+	st := c.cssState()
+	if p := st.registered[name]; p != nil {
+		return p
+	}
+	if c.doc == nil {
+		return nil
+	}
+	sc := c.cssScopeFor(c.doc)
+	for _, r := range sc.properties {
+		if r.name == name && r.decls != nil {
+			p := &cssRegProp{syntax: strings.Trim(r.decls.get("syntax"), "\"'"), inherits: r.decls.get("inherits") == "true"}
+			if r.decls.find("initial-value") >= 0 {
+				p.initial, p.hasInitial = r.decls.get("initial-value"), true
+			}
+			if p.syntax == "" {
+				continue
+			}
+			return p
+		}
+	}
+	return nil
+}
+
+// ---------------------------------------------------------------------------
+// Computation
+
+var cssFontSizeKeywords = map[string]float64{
+	"xx-small": 9, "x-small": 10, "small": 13, "medium": 16, "large": 18, "x-large": 24, "xx-large": 32, "xxx-large": 48,
+}
+
+func (c *Context) cssRootStyle(es *cssElemStyle) *cssElemStyle {
+	root := documentElement(c.ownerDocument(es.n))
+	if root == nil || root == es.n && es.pseudo == "" {
+		return nil
+	}
+	return c.cssStyleOf(root, "")
+}
+
+// cssFontSize returns an element's computed font size in px.
+func (c *Context) cssFontSize(es *cssElemStyle) float64 {
+	v := c.cssGet(es, "font-size")
+	f, _ := strconv.ParseFloat(strings.TrimSuffix(v, "px"), 64)
+	if f == 0 && v != "0px" {
+		return 16
+	}
+	return f
+}
+
+func (c *Context) cssParentFontSize(es *cssElemStyle) float64 {
+	if ps := c.cssParentStyle(es); ps != nil {
+		return c.cssFontSize(ps)
+	}
+	return 16
+}
+
+// cssLengthPx converts an absolute or font/viewport-relative length to px.
+// pctBase < 0 leaves percentages unresolved.
+func (c *Context) cssLengthPx(es *cssElemStyle, v *cssValue, fontSize float64, pctBase float64) (float64, bool) {
+	unit := func(n float64, u string) (float64, bool) {
+		vw, vh := c.viewport()
+		switch strings.ToLower(u) {
+		case "px":
+			return n, true
+		case "em":
+			return n * fontSize, true
+		case "rem":
+			rs := 16.0
+			if r := c.cssRootStyle(es); r != nil {
+				rs = c.cssFontSize(r)
+			} else if es.pseudo == "" && es.n == documentElement(c.ownerDocument(es.n)) {
+				rs = fontSize
+			}
+			return n * rs, true
+		case "ex", "rex":
+			return n * fontSize * 0.5, true
+		case "ch", "rch":
+			return n * fontSize * 0.5, true
+		case "cap", "rcap":
+			return n * fontSize * 0.7, true
+		case "ic", "ric":
+			return n * fontSize, true
+		case "lh", "rlh":
+			return n * fontSize * 1.2, true
+		case "vw", "svw", "lvw", "dvw", "vi", "svi", "lvi", "dvi", "cqw", "cqi":
+			return n * vw / 100, true
+		case "vh", "svh", "lvh", "dvh", "vb", "svb", "lvb", "dvb", "cqh", "cqb":
+			return n * vh / 100, true
+		case "vmin", "svmin", "lvmin", "dvmin", "cqmin":
+			return n * math.Min(vw, vh) / 100, true
+		case "vmax", "svmax", "lvmax", "dvmax", "cqmax":
+			return n * math.Max(vw, vh) / 100, true
+		case "cm":
+			return n * 96 / 2.54, true
+		case "mm":
+			return n * 96 / 25.4, true
+		case "q":
+			return n * 96 / 101.6, true
+		case "in":
+			return n * 96, true
+		case "pt":
+			return n * 96 / 72, true
+		case "pc":
+			return n * 16, true
+		case "%":
+			if pctBase < 0 {
+				return 0, false
+			}
+			return n * pctBase / 100, true
+		}
+		return 0, false
+	}
+	switch {
+	case v.isToken(tkNumber) && v.tok.num == 0:
+		return 0, true
+	case v.isToken(tkDimension):
+		return unit(v.tok.num, v.tok.value)
+	case v.isToken(tkPercentage):
+		return unit(v.tok.num, "%")
+	case v.fn:
+		cl, ok := cssParseCalc(v)
+		if !ok || cl.opaque != "" {
+			return 0, false
+		}
+		total := 0.0
+		for u, x := range cl.terms {
+			if u == "" {
+				if x != 0 {
+					return 0, false
+				}
+				continue
+			}
+			px, ok := unit(x, u)
+			if !ok {
+				return 0, false
+			}
+			total += px
+		}
+		return total, true
+	}
+	return 0, false
+}
+
+// cssCompute computes a longhand's value.
+func (c *Context) cssCompute(es *cssElemStyle, prop string) string {
+	spec, base, inherit := c.cssSpecified(es, prop)
+	if inherit {
+		return c.cssInherited(es, prop)
+	}
+	if spec == "" {
+		spec = cssInitial(prop)
+		base = nil
+	}
+	info := cssProps[prop]
+	if info == nil {
+		return spec
+	}
+	if strings.EqualFold(spec, "-webkit-fill-available") {
+		spec = "stretch" // a legacy alias
+	}
+	switch prop {
+	case "display":
+		return c.cssComputeDisplay(es, spec)
+	case "font-size":
+		return c.cssComputeFontSize(es, spec)
+	case "font-weight":
+		return c.cssComputeFontWeight(es, spec)
+	case "line-height":
+		return c.cssComputeLineHeight(es, spec)
+	case "color":
+		if strings.EqualFold(spec, "currentcolor") {
+			return c.cssInherited(es, "color")
+		}
+		return cssColorComputed(spec, c.cssInherited(es, "color"))
+	case "position":
+		return spec
+	case "float":
+		if c.cssGet(es, "position") == "absolute" || c.cssGet(es, "position") == "fixed" {
+			return "none"
+		}
+		return spec
+	case "width", "height":
+		return c.cssComputeSize(es, prop, spec)
+	case "opacity", "fill-opacity", "stroke-opacity", "flood-opacity", "stop-opacity":
+		vals := cssTrimWS(cssParseComponents(spec))
+		if len(vals) == 1 {
+			if vals[0].isToken(tkPercentage) {
+				return cssNum(math.Max(0, math.Min(1, vals[0].tok.num/100)))
+			}
+			if vals[0].isToken(tkNumber) {
+				return cssNum(math.Max(0, math.Min(1, vals[0].tok.num)))
+			}
+			if vals[0].fn {
+				if cl, ok := cssParseCalc(&vals[0]); ok && cl.opaque == "" {
+					return cssNum(math.Max(0, math.Min(1, cl.terms[""])))
+				}
+			}
+		}
+		return spec
+	case "border-top-width", "border-right-width", "border-bottom-width", "border-left-width":
+		side := strings.TrimSuffix(strings.TrimPrefix(prop, "border-"), "-width")
+		if s := c.cssGet(es, "border-"+side+"-style"); s == "none" || s == "hidden" {
+			return "0px"
+		}
+	case "visibility", "pointer-events", "cursor", "text-transform", "white-space-collapse", "text-wrap-mode":
+		return spec
+	case "content":
+		return c.cssComputeContent(es, spec)
+	case "transform":
+		return c.cssComputeTransform(es, spec)
+	case "z-index":
+		return spec
+	}
+	switch info.kind {
+	case pkColor:
+		if strings.EqualFold(spec, "currentcolor") {
+			return c.cssGet(es, "color")
+		}
+		return cssColorComputed(spec, c.cssGet(es, "color"))
+	case pkBorderWidth:
+		switch spec {
+		case "thin":
+			return "1px"
+		case "medium":
+			return "3px"
+		case "thick":
+			return "5px"
+		}
+		v := c.cssComputeLengths(es, spec, false)
+		// line widths snap to whole device pixels: down, but at least 1px
+		if px, err := strconv.ParseFloat(strings.TrimSuffix(v, "px"), 64); err == nil && strings.HasSuffix(v, "px") {
+			switch {
+			case px >= 1:
+				return cssPx(math.Floor(px))
+			case px > 0:
+				return "1px"
+			}
+		}
+		return v
+	case pkLength, pkLengths:
+		return c.cssComputeLengths(es, spec, false)
+	case pkNumber, pkInteger:
+		vals := cssTrimWS(cssParseComponents(spec))
+		if len(vals) == 1 && vals[0].fn {
+			if cl, ok := cssParseCalc(&vals[0]); ok && cl.opaque == "" && cl.isNum {
+				n := cl.terms[""]
+				if info.kind == pkInteger {
+					n = math.Round(n)
+				}
+				return cssNum(n)
+			}
+		}
+		return spec
+	case pkImage:
+		return c.cssComputeImages(spec, base)
+	}
+	return c.cssComputeAny(es, prop, spec, base)
+}
+
+// cssComputeLengths converts every length in a value to px.
+func (c *Context) cssComputeLengths(es *cssElemStyle, spec string, _ bool) string {
+	vals := cssParseComponents(spec)
+	fs := c.cssFontSize(es)
+	changed := false
+	var walk func(vals []cssValue)
+	walk = func(vals []cssValue) {
+		for i := range vals {
+			v := &vals[i]
+			if v.isToken(tkDimension) && cssLengthUnits[strings.ToLower(v.tok.value)] || v.fn && cssMathFunctions[strings.ToLower(v.tok.value)] {
+				if px, ok := c.cssLengthPx(es, v, fs, -1); ok {
+					*v = cssValue{tok: cssTk{typ: tkDelim, value: cssPx(px)}}
+					changed = true
+				} else if r, ok := c.cssComputeCalcPct(es, v, fs); ok {
+					*v = cssValue{tok: cssTk{typ: tkDelim, value: r}}
+					changed = true
+				}
+			} else if v.fn && strings.EqualFold(v.tok.value, "rect") {
+				walk(v.children)
+			}
+		}
+	}
+	walk(vals)
+	if !changed {
+		return spec
+	}
+	return cssSerializeValues(vals)
+}
+
+// cssComputeCalcPct computes a calc() mixing a percentage with lengths:
+// the lengths become one px term.
+func (c *Context) cssComputeCalcPct(es *cssElemStyle, v *cssValue, fs float64) (string, bool) {
+	if !v.fn {
+		return "", false
+	}
+	cl, ok := cssParseCalc(v)
+	if !ok || cl.opaque != "" {
+		return "", false
+	}
+	pct, hasPct := cl.terms["%"]
+	if !hasPct {
+		return "", false
+	}
+	total := 0.0
+	for u, x := range cl.terms {
+		switch u {
+		case "%":
+		case "":
+			if x != 0 {
+				return "", false
+			}
+		default:
+			px, ok := c.cssLengthPx(es, &cssValue{tok: cssTk{typ: tkDimension, num: x, value: u}}, fs, -1)
+			if !ok {
+				return "", false
+			}
+			total += px
+		}
+	}
+	if total == 0 {
+		return cssNumberString(pct) + "%", true
+	}
+	return (&cssCalc{terms: map[string]float64{"%": pct, "px": total}}).String(), true
+}
+
+func (c *Context) cssComputeAny(es *cssElemStyle, prop, spec string, base *url.URL) string {
+	if strings.Contains(spec, "url(") {
+		return c.cssResolveURLs(spec, base)
+	}
+	vals := cssParseComponents(spec)
+	hasLen := false
+	var scan func(vals []cssValue)
+	scan = func(vals []cssValue) {
+		for i := range vals {
+			v := &vals[i]
+			if v.isToken(tkDimension) {
+				u := strings.ToLower(v.tok.value)
+				if cssLengthUnits[u] && u != "px" {
+					hasLen = true
+				}
+			} else if v.fn && strings.EqualFold(v.tok.value, "rect") {
+				scan(v.children)
+			}
+		}
+	}
+	scan(vals)
+	if hasLen {
+		return c.cssComputeLengths(es, spec, false)
+	}
+	return spec
+}
+
+func (c *Context) cssComputeImages(spec string, base *url.URL) string {
+	lower := strings.ToLower(spec)
+	if !strings.Contains(lower, "url(") && !strings.Contains(lower, "image-set(") && !strings.Contains(lower, "gradient(") {
+		return spec
+	}
+	return c.cssResolveURLs(spec, base)
+}
+
+var cssGradientFns = map[string]bool{
+	"linear-gradient": true, "repeating-linear-gradient": true, "radial-gradient": true,
+	"repeating-radial-gradient": true, "conic-gradient": true, "repeating-conic-gradient": true,
+}
+
+// cssComputeGradient computes a gradient function in place: colors, lengths
+// and angles computed, positions as percentages, a two-position color stop
+// split in two.
+func cssComputeGradient(v *cssValue) {
+	name := strings.ToLower(v.tok.value)
+	v.tok.value = name
+	args := cssSplitCommas(v.children)
+	var out [][]cssValue
+	for i, a := range args {
+		parts := cssSplitSpaces(cssTrimWS(a))
+		var words []string
+		color := ""
+		for _, p := range parts {
+			if len(p) != 1 {
+				words = append(words, cssSerializeValues(p))
+				continue
+			}
+			x := p[0]
+			if _, kw, ok := cssParseColor(&x); ok && kw == "" && !(x.isToken(tkIdent) && cssGradientKeyword(x.tok.value)) {
+				color = cssColorComputed(cssSerializeValues([]cssValue{x}), "")
+				continue
+			} else if ok && kw == "currentcolor" {
+				color = "currentcolor"
+				continue
+			}
+			words = append(words, cssGradientWord(x))
+		}
+		if i == 0 && color == "" {
+			words = cssGradientPrelude(name, words)
+			if len(words) == 0 {
+				continue
+			}
+			out = append(out, []cssValue{{tok: cssTk{typ: tkDelim, value: strings.Join(words, " ")}}})
+			continue
+		}
+		if color != "" && len(words) == 2 {
+			out = append(out, []cssValue{{tok: cssTk{typ: tkDelim, value: color + " " + words[0]}}})
+			out = append(out, []cssValue{{tok: cssTk{typ: tkDelim, value: color + " " + words[1]}}})
+			continue
+		}
+		item := strings.Join(append([]string{color}, words...), " ")
+		out = append(out, []cssValue{{tok: cssTk{typ: tkDelim, value: strings.TrimSpace(item)}}})
+	}
+	var children []cssValue
+	for i, o := range out {
+		if i > 0 {
+			children = append(children, cssValue{tok: cssTk{typ: tkComma}}, cssValue{tok: cssTk{typ: tkWhitespace}})
+		}
+		children = append(children, o...)
+	}
+	v.children = children
+}
+
+func cssGradientKeyword(k string) bool {
+	switch strings.ToLower(k) {
+	case "to", "at", "from", "in", "circle", "ellipse", "closest-side", "closest-corner", "farthest-side",
+		"farthest-corner", "left", "right", "top", "bottom", "center":
+		return true
+	}
+	return false
+}
+
+// cssGradientWord computes one component of a gradient argument.
+func cssGradientWord(x cssValue) string {
+	switch {
+	case x.isToken(tkIdent):
+		return strings.ToLower(x.tok.value)
+	case x.isToken(tkNumber) && x.tok.num == 0:
+		return "0px"
+	case x.isToken(tkDimension):
+		u := strings.ToLower(x.tok.value)
+		switch u {
+		case "deg":
+			return cssNum(x.tok.num) + "deg"
+		case "turn":
+			return cssNum(x.tok.num*360) + "deg"
+		case "rad":
+			return cssNum(x.tok.num*180/math.Pi) + "deg"
+		case "grad":
+			return cssNum(x.tok.num*0.9) + "deg"
+		case "px":
+			return cssPx(x.tok.num)
+		}
+		if f, ok := cssAbsoluteLengthPx[u]; ok {
+			return cssPx(x.tok.num * f)
+		}
+	}
+	return cssSerializeValues([]cssValue{x})
+}
+
+var cssAbsoluteLengthPx = map[string]float64{"cm": 96 / 2.54, "mm": 96 / 25.4, "q": 96 / 101.6, "in": 96, "pt": 96.0 / 72, "pc": 16}
+
+// cssGradientPrelude computes a gradient's first argument when it is not a
+// color stop: "to" sides in canonical order, positions as percentages, the
+// default direction left out.
+func cssGradientPrelude(name string, words []string) []string {
+	pos := func(ws []string) []string {
+		pct := map[string]string{"left": "0%", "top": "0%", "center": "50%", "right": "100%", "bottom": "100%"}
+		if len(ws) == 1 {
+			switch ws[0] {
+			case "top", "bottom":
+				ws = []string{"center", ws[0]}
+			default:
+				ws = []string{ws[0], "center"}
+			}
+		}
+		if len(ws) == 2 && (ws[0] == "top" || ws[0] == "bottom" || ws[1] == "left" || ws[1] == "right") {
+			ws[0], ws[1] = ws[1], ws[0]
+		}
+		out := make([]string, len(ws))
+		for i, w := range ws {
+			if p, ok := pct[w]; ok {
+				out[i] = p
+			} else {
+				out[i] = w
+			}
+		}
+		return out
+	}
+	var out []string
+	for i := 0; i < len(words); i++ {
+		w := words[i]
+		switch w {
+		case "to":
+			sides := words[i+1:]
+			if len(sides) == 2 && (sides[0] == "top" || sides[0] == "bottom") {
+				sides = []string{sides[1], sides[0]}
+			}
+			if strings.Contains(name, "linear") && len(sides) == 1 && sides[0] == "bottom" {
+				return out
+			}
+			return append(append(out, "to"), sides...)
+		case "at":
+			return append(append(out, "at"), pos(words[i+1:])...)
+		}
+		out = append(out, w)
+	}
+	if strings.Contains(name, "linear") && len(out) == 1 && out[0] == "180deg" {
+		return nil
+	}
+	return out
+}
+
+// cssImageSetArgs computes image-set() options: a string is a url(), and
+// a resolution is in dppx.
+func cssImageSetArgs(args []cssValue) {
+	for i := range args {
+		a := &args[i]
+		switch {
+		case a.isToken(tkString):
+			*a = cssValue{tok: cssTk{typ: tkURL, value: a.tok.value}}
+		case a.isToken(tkDimension):
+			f := map[string]float64{"x": 1, "dppx": 1, "dpi": 1.0 / 96, "dpcm": 2.54 / 96}[strings.ToLower(a.tok.value)]
+			if f != 0 {
+				a.tok = cssTk{typ: tkDelim, value: cssNum(a.tok.num*f) + "dppx"}
+			}
+		}
+	}
+}
+
+// cssResolveURLs makes url()s absolute and quoted.
+func (c *Context) cssResolveURLs(spec string, base *url.URL) string {
+	if base == nil {
+		base = c.baseURL()
+	}
+	vals := cssParseComponents(spec)
+	var fix func(vs []cssValue)
+	fix = func(vs []cssValue) {
+		for i := range vs {
+			v := &vs[i]
+			if v.isToken(tkURL) {
+				v.tok.value = cssResolveRef(base, v.tok.value)
+				continue
+			}
+			if v.fn && (strings.EqualFold(v.tok.value, "url") || strings.EqualFold(v.tok.value, "src")) {
+				args := cssTrimWS(v.children)
+				if len(args) == 1 && args[0].isToken(tkString) {
+					*v = cssValue{tok: cssTk{typ: tkURL, value: cssResolveRef(base, args[0].tok.value)}}
+				}
+				continue
+			}
+			if v.fn && cssGradientFns[strings.ToLower(v.tok.value)] {
+				cssComputeGradient(v)
+				continue
+			}
+			if v.fn && (strings.EqualFold(v.tok.value, "image-set") || strings.EqualFold(v.tok.value, "-webkit-image-set")) {
+				v.tok.value = strings.ToLower(v.tok.value)
+				cssImageSetArgs(v.children)
+			}
+			if v.fn || v.block != 0 {
+				fix(v.children)
+			}
+		}
+	}
+	fix(vals)
+	return cssSerializeValues(vals)
+}
+
+func cssResolveRef(base *url.URL, ref string) string {
+	if ref == "" {
+		return ref
+	}
+	u, err := url.Parse(strings.TrimSpace(ref))
+	if err != nil || base == nil {
+		return ref
+	}
+	return base.ResolveReference(u).String()
+}
+
+func (c *Context) cssComputeFontSize(es *cssElemStyle, spec string) string {
+	parent := c.cssParentFontSize(es)
+	if px, ok := cssFontSizeKeywords[spec]; ok {
+		return cssPx(px)
+	}
+	switch spec {
+	case "larger":
+		return cssPx(parent * 1.2)
+	case "smaller":
+		return cssPx(parent / 1.2)
+	case "math":
+		return cssPx(parent)
+	}
+	vals := cssTrimWS(cssParseComponents(spec))
+	if len(vals) == 1 {
+		if px, ok := c.cssLengthPx(es, &vals[0], parent, parent); ok {
+			return cssPx(math.Max(0, px)) // calc() clamps to the range
+		}
+	}
+	return cssPx(parent)
+}
+
+func (c *Context) cssComputeFontWeight(es *cssElemStyle, spec string) string {
+	switch spec {
+	case "normal":
+		return "400"
+	case "bold":
+		return "700"
+	case "bolder", "lighter":
+		p := 400.0
+		if ps := c.cssParentStyle(es); ps != nil {
+			p, _ = strconv.ParseFloat(c.cssGet(ps, "font-weight"), 64)
+		}
+		if spec == "bolder" {
+			switch {
+			case p < 350:
+				return "400"
+			case p < 550:
+				return "700"
+			case p < 900:
+				return "900"
+			}
+			return cssNum(p)
+		}
+		switch {
+		case p < 100:
+			return cssNum(p)
+		case p < 550:
+			return "100"
+		case p < 750:
+			return "400"
+		}
+		return "700"
+	}
+	vals := cssTrimWS(cssParseComponents(spec))
+	if len(vals) == 1 && vals[0].fn {
+		if cl, ok := cssParseCalc(&vals[0]); ok && cl.isNum {
+			return cssNum(math.Max(1, math.Min(1000, cl.terms[""])))
+		}
+	}
+	return spec
+}
+
+func (c *Context) cssComputeLineHeight(es *cssElemStyle, spec string) string {
+	if spec == "normal" {
+		return spec
+	}
+	vals := cssTrimWS(cssParseComponents(spec))
+	if len(vals) != 1 {
+		return spec
+	}
+	fs := c.cssFontSize(es)
+	// a number computes to itself (children scale it by their font size)
+	if vals[0].isToken(tkNumber) {
+		return cssNum(vals[0].tok.num)
+	}
+	if px, ok := c.cssLengthPx(es, &vals[0], fs, fs); ok {
+		return cssPx(px)
+	}
+	if vals[0].fn {
+		if cl, ok := cssParseCalc(&vals[0]); ok && cl.isNum {
+			return cssNum(cl.terms[""])
+		}
+	}
+	return spec
+}
+
+// cssComputeSize returns width/height: the layout size for rendered
+// elements whose size isn't a definite length.
+func (c *Context) cssComputeSize(es *cssElemStyle, prop, spec string) string {
+	if es.pseudo != "" {
+		if spec == "auto" {
+			return "auto"
+		}
+		return c.cssComputeLengths(es, spec, false)
+	}
+	vals := cssTrimWS(cssParseComponents(spec))
+	if len(vals) == 1 {
+		if px, ok := c.cssLengthPx(es, &vals[0], c.cssFontSize(es), -1); ok {
+			return cssPx(px)
+		}
+	}
+	if c.cssGet(es, "display") == "none" || !c.isRendered(es.n) {
+		return spec
+	}
+	disp := c.cssGet(es, "display")
+	if disp == "inline" || disp == "contents" {
+		return "auto"
+	}
+	b := c.box(es.n)
+	if prop == "width" {
+		return cssPx(b.w)
+	}
+	return cssPx(b.h)
+}
+
+// ---------------------------------------------------------------------------
+// display
+
+// cssComputeDisplay applies blockification and the root element rules.
+func (c *Context) cssComputeDisplay(es *cssElemStyle, spec string) string {
+	if es.pseudo != "" {
+		return spec
+	}
+	n := es.n
+	doc := c.ownerDocument(n)
+	isRoot := documentElement(doc) == n
+	if isRoot {
+		if spec == "contents" {
+			return "block"
+		}
+		return cssBlockify(spec)
+	}
+	if spec == "none" || spec == "contents" {
+		return spec
+	}
+	pos := c.cssGet(es, "position")
+	if pos == "absolute" || pos == "fixed" {
+		return cssBlockify(spec)
+	}
+	if f := c.cssGet(es, "float"); f != "none" && f != "" {
+		return cssBlockify(spec)
+	}
+	// flex and grid items
+	if p := c.cssLayoutParent(n); p != nil {
+		pd := c.cssGet(c.cssStyleOf(p, ""), "display")
+		if strings.Contains(pd, "flex") || strings.Contains(pd, "grid") || pd == "-webkit-box" || pd == "-webkit-inline-box" {
+			return cssBlockify(spec)
+		}
+	}
+	return spec
+}
+
+// cssLayoutParent is the box parent, skipping display:contents ancestors.
+func (c *Context) cssLayoutParent(n *html.Node) *html.Node {
+	p := c.cssInheritParent(n)
+	for p != nil {
+		if c.cssGet(c.cssStyleOf(p, ""), "display") != "contents" {
+			return p
+		}
+		p = c.cssInheritParent(p)
+	}
+	return nil
+}
+
+// ---------------------------------------------------------------------------
+// Helpers for layout and other packages
+
+// cssDisplay returns an element's computed display.
+func (c *Context) cssDisplay(n *html.Node) string {
+	if !c.cssHasComputedStyle(n) {
+		return ""
+	}
+	return c.cssGet(c.cssStyleOf(n, ""), "display")
+}
+
+// cssProp returns a computed longhand of a connected element.
+func (c *Context) cssProp(n *html.Node, prop string) string {
+	return c.cssComputedValue(n, "", prop)
+}
+
+// cssComputeContent serializes content: components separated by single
+// spaces, keywords lowercase; none and normal compute to normal on elements.
+func (c *Context) cssComputeContent(es *cssElemStyle, spec string) string {
+	vals := cssTrimWS(cssParseComponents(spec))
+	if len(vals) == 1 && vals[0].isToken(tkIdent) {
+		k := strings.ToLower(vals[0].tok.value)
+		if k == "none" && es.pseudo == "" || k == "normal" {
+			return "normal"
+		}
+		return k
+	}
+	var parts []string
+	for i := range vals {
+		v := vals[i]
+		if v.isWS() {
+			continue
+		}
+		if v.isToken(tkIdent) {
+			v.tok.value = strings.ToLower(v.tok.value)
+		}
+		if v.fn {
+			v.tok.value = strings.ToLower(v.tok.value)
+		}
+		if v.isToken(tkURL) {
+			parts = append(parts, c.cssResolveURLs(cssSerializeValues([]cssValue{v}), nil))
+			continue
+		}
+		parts = append(parts, cssSerializeValues([]cssValue{v}))
+	}
+	return strings.Join(parts, " ")
+}
+
+// cssRevertLayer finds the declaration revert-layer rolls back to: the
+// cascade without the layer of m and the layers after it.
+func (c *Context) cssRevertLayer(es *cssElemStyle, prop string, cur *cssMatched) (cssExpanded, cssKey, *cssMatched, bool) {
+	var best cssExpanded
+	var bestKey cssKey
+	var bestM *cssMatched
+	found := false
+	for i := range es.matched {
+		m := &es.matched[i]
+		if cur != nil && !cur.ua {
+			if !m.ua && (m.ctx != cur.ctx || m.layer >= cur.layer) {
+				continue
+			}
+		} else if cur != nil && cur.ua {
+			continue
+		}
+		ex, ok := m.block.lookup(prop)
+		if !ok {
+			continue
+		}
+		k := cssKeyOf(m, ex.important)
+		if !found || bestKey.less(k) {
+			best, bestKey, bestM, found = ex, k, m, true
+		}
+	}
+	return best, bestKey, bestM, found
+}
+
+// cssComputeTransform returns the resolved transform: a matrix() for
+// transform functions that only need lengths and angles.
+func (c *Context) cssComputeTransform(es *cssElemStyle, spec string) string { return spec }
+
+// cssMat4 is a 4x4 matrix, m[row][col] (DOMMatrix's mXY is m[Y-1][X-1]).
+type cssMat4 [4][4]float64
+
+func cssIdentity() cssMat4 {
+	return cssMat4{{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}, {0, 0, 0, 1}}
+}
+
+func (a cssMat4) mul(b cssMat4) cssMat4 {
+	var r cssMat4
+	for i := 0; i < 4; i++ {
+		for j := 0; j < 4; j++ {
+			for k := 0; k < 4; k++ {
+				r[i][j] += a[i][k] * b[k][j]
+			}
+		}
+	}
+	return r
+}
+
+// cssSinCos is exact for multiples of 90 degrees.
+func cssSinCos(deg float64) (float64, float64) {
+	if q := deg / 90; q == math.Trunc(q) {
+		switch ((int(q) % 4) + 4) % 4 {
+		case 0:
+			return 0, 1
+		case 1:
+			return 1, 0
+		case 2:
+			return 0, -1
+		default:
+			return -1, 0
+		}
+	}
+	r := deg * math.Pi / 180
+	return math.Sin(r), math.Cos(r)
+}
+
+func cssAngleDeg(v *cssValue) (float64, bool) {
+	switch {
+	case v.isToken(tkNumber) && v.tok.num == 0:
+		return 0, true
+	case v.isToken(tkDimension):
+		switch strings.ToLower(v.tok.value) {
+		case "deg":
+			return v.tok.num, true
+		case "turn":
+			return v.tok.num * 360, true
+		case "rad":
+			return v.tok.num * 180 / math.Pi, true
+		case "grad":
+			return v.tok.num * 0.9, true
+		}
+	case v.fn:
+		if cl, ok := cssParseCalc(v); ok && cl.opaque == "" {
+			total := 0.0
+			for u, x := range cl.terms {
+				d, ok := cssAngleDeg(&cssValue{tok: cssTk{typ: tkDimension, num: x, value: u}})
+				if !ok {
+					return 0, false
+				}
+				total += d
+			}
+			return total, true
+		}
+	}
+	return 0, false
+}
+
+// cssTransformMatrix resolves a transform list to matrix() or matrix3d().
+func (c *Context) cssTransformMatrix(es *cssElemStyle, spec string) string {
+	if spec == "none" || spec == "" {
+		return spec
+	}
+	fs := c.cssFontSize(es)
+	var bw, bh float64
+	if es.pseudo == "" && c.isRendered(es.n) {
+		b := c.box(es.n)
+		bw, bh = b.w, b.h
+	}
+	m := cssIdentity()
+	for _, f := range cssTrimWS(cssParseComponents(spec)) {
+		if f.isWS() {
+			continue
+		}
+		if !f.fn {
+			return spec
+		}
+		var args []cssValue
+		for _, a := range cssSplitCommas(f.children) {
+			a = cssTrimWS(a)
+			if len(a) != 1 {
+				return spec
+			}
+			args = append(args, a[0])
+		}
+		num := func(i int) (float64, bool) {
+			if i >= len(args) {
+				return 0, false
+			}
+			v := &args[i]
+			switch {
+			case v.isToken(tkNumber):
+				return v.tok.num, true
+			case v.isToken(tkPercentage):
+				return v.tok.num / 100, true
+			case v.fn:
+				if cl, ok := cssParseCalc(v); ok && cl.opaque == "" && cl.isNum {
+					return cl.terms[""], true
+				}
+			}
+			return 0, false
+		}
+		length := func(i int, ref float64) (float64, bool) {
+			if i >= len(args) {
+				return 0, true
+			}
+			return c.cssLengthPx(es, &args[i], fs, ref)
+		}
+		angle := func(i int) (float64, bool) {
+			if i >= len(args) {
+				return 0, false
+			}
+			return cssAngleDeg(&args[i])
+		}
+		t := cssIdentity()
+		ok := true
+		switch strings.ToLower(f.tok.value) {
+		case "matrix":
+			if len(args) != 6 {
+				return spec
+			}
+			var v [6]float64
+			for i := range v {
+				if v[i], ok = num(i); !ok {
+					return spec
+				}
+			}
+			t[0][0], t[1][0], t[0][1], t[1][1], t[0][3], t[1][3] = v[0], v[1], v[2], v[3], v[4], v[5]
+		case "matrix3d":
+			if len(args) != 16 {
+				return spec
+			}
+			for i := 0; i < 16; i++ {
+				x, ok := num(i)
+				if !ok {
+					return spec
+				}
+				t[i%4][i/4] = x
+			}
+		case "translate":
+			var x, y float64
+			x, ok = length(0, bw)
+			if ok {
+				y, ok = length(1, bh)
+			}
+			t[0][3], t[1][3] = x, y
+		case "translatex":
+			t[0][3], ok = length(0, bw)
+		case "translatey":
+			t[1][3], ok = length(0, bh)
+		case "translatez":
+			t[2][3], ok = length(0, -1)
+		case "translate3d":
+			var x, y, z float64
+			x, ok = length(0, bw)
+			if ok {
+				y, ok = length(1, bh)
+			}
+			if ok {
+				z, ok = length(2, -1)
+			}
+			t[0][3], t[1][3], t[2][3] = x, y, z
+		case "scale", "scale3d":
+			var x, y, z float64 = 1, 1, 1
+			if x, ok = num(0); ok {
+				y = x
+				if len(args) > 1 {
+					y, ok = num(1)
+				}
+				if ok && len(args) > 2 {
+					z, ok = num(2)
+				}
+			}
+			t[0][0], t[1][1], t[2][2] = x, y, z
+		case "scalex":
+			t[0][0], ok = num(0)
+		case "scaley":
+			t[1][1], ok = num(0)
+		case "scalez":
+			t[2][2], ok = num(0)
+		case "rotate", "rotatez":
+			var a float64
+			if a, ok = angle(0); ok {
+				sn, cs := cssSinCos(a)
+				t[0][0], t[1][0], t[0][1], t[1][1] = cs, sn, -sn, cs
+			}
+		case "rotatex":
+			var a float64
+			if a, ok = angle(0); ok {
+				sn, cs := cssSinCos(a)
+				t[1][1], t[2][1], t[1][2], t[2][2] = cs, sn, -sn, cs
+			}
+		case "rotatey":
+			var a float64
+			if a, ok = angle(0); ok {
+				sn, cs := cssSinCos(a)
+				t[0][0], t[2][0], t[0][2], t[2][2] = cs, -sn, sn, cs
+			}
+		case "rotate3d":
+			var x, y, z, a float64
+			x, ok = num(0)
+			if ok {
+				y, ok = num(1)
+			}
+			if ok {
+				z, ok = num(2)
+			}
+			if ok {
+				a, ok = angle(3)
+			}
+			if !ok {
+				return spec
+			}
+			l := math.Sqrt(x*x + y*y + z*z)
+			if l == 0 {
+				break
+			}
+			x, y, z = x/l, y/l, z/l
+			sn, cs := cssSinCos(a)
+			k := 1 - cs
+			t[0][0], t[1][0], t[2][0] = 1+k*(x*x-1), z*sn+x*y*k, -y*sn+x*z*k
+			t[0][1], t[1][1], t[2][1] = -z*sn+x*y*k, 1+k*(y*y-1), x*sn+y*z*k
+			t[0][2], t[1][2], t[2][2] = y*sn+x*z*k, -x*sn+y*z*k, 1+k*(z*z-1)
+		case "skew":
+			var ax, ay float64
+			if ax, ok = angle(0); ok && len(args) > 1 {
+				ay, ok = angle(1)
+			}
+			t[0][1], t[1][0] = math.Tan(ax*math.Pi/180), math.Tan(ay*math.Pi/180)
+		case "skewx":
+			var a float64
+			a, ok = angle(0)
+			t[0][1] = math.Tan(a * math.Pi / 180)
+		case "skewy":
+			var a float64
+			a, ok = angle(0)
+			t[1][0] = math.Tan(a * math.Pi / 180)
+		case "perspective":
+			if len(args) == 1 && args[0].isIdent("none") {
+				break
+			}
+			var d float64
+			if d, ok = length(0, -1); ok && d != 0 {
+				t[3][2] = -1 / math.Max(d, 1)
+			}
+		default:
+			return spec
+		}
+		if !ok {
+			return spec
+		}
+		m = m.mul(t)
+	}
+	n := func(x float64) string {
+		if math.Abs(x) < 1e-12 {
+			return "0"
+		}
+		return cssNum(x)
+	}
+	if m[2][0] == 0 && m[3][0] == 0 && m[2][1] == 0 && m[3][1] == 0 && m[0][2] == 0 && m[1][2] == 0 &&
+		m[2][2] == 1 && m[3][2] == 0 && m[2][3] == 0 && m[3][3] == 1 {
+		return "matrix(" + n(m[0][0]) + ", " + n(m[1][0]) + ", " + n(m[0][1]) + ", " + n(m[1][1]) + ", " +
+			n(m[0][3]) + ", " + n(m[1][3]) + ")"
+	}
+	parts := make([]string, 16)
+	for i := 0; i < 16; i++ {
+		parts[i] = n(m[i%4][i/4])
+	}
+	return "matrix3d(" + strings.Join(parts, ", ") + ")"
+}
