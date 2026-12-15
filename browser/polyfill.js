@@ -300,7 +300,13 @@
   listIter(CSSStyleDeclaration.prototype, false);
   for (const p of [NodeList.prototype, HTMLCollection.prototype, DOMTokenList.prototype, NamedNodeMap.prototype, CSSStyleDeclaration.prototype]) {
     Object.defineProperty(p, 'length', {
-      get() { let n = 0; while (Object.prototype.hasOwnProperty.call(this, n)) n++; return n; },
+      get() {
+        const l = N.listLength ? N.listLength(this) : -1;
+        if (l >= 0) return l;
+        let n = 0;
+        while (Object.prototype.hasOwnProperty.call(this, n)) n++;
+        return n;
+      },
       configurable: true,
     });
   }

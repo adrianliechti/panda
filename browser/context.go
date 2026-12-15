@@ -358,9 +358,6 @@ func (c *Context) dispose() {
 	}
 	c.onDispose = nil
 	c.unmapWrappers()
-	if c.realm != nil {
-		c.realm.SetJobsEnabled(false) // HTML: jobs of a realm whose document is gone don't run
-	}
 	c.timers = nil
 	c.timerMap = map[int]*jsTimer{}
 	// A frame's realm stays usable by the realms holding its objects. The

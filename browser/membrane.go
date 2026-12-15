@@ -496,6 +496,15 @@ func (c *Context) installRealmHelpers(n *js.Object) {
 	vm := c.realm
 	c.installFunctionSource()
 	_ = n.Set("realmGone", newFn(vm, "realmGone", func(*js.Call) (js.Value, error) { return js.Bool(c.disposed), nil }))
+	// N.listLength(o): the length of an indexed list object (dynobj.go), or -1.
+	_ = n.Set("listLength", newFn(vm, "listLength", func(call *js.Call) (js.Value, error) {
+		if o := call.Arg(0).Object(); o != nil {
+			if l, ok := o.Host().(dynLen); ok {
+				return js.Int(int64(l.dynLen())), nil
+			}
+		}
+		return js.Int(-1), nil
+	}))
 	_ = n.Set("foreignBrand", newFn(vm, "foreignBrand", func(call *js.Call) (js.Value, error) {
 		if b := c.foreignBrand(call.Arg(0)); b != "" {
 			return js.Str(b), nil
