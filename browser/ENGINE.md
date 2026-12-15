@@ -15,11 +15,24 @@ port code that was written for goja. `tools/gojaport` does most of that work.
   `Page.currentContext()`. Those hooks are the rejection tracker, the error
   reporter, the module fetcher and import.meta.
 - **Objects cross realms directly.** The goja-era membrane, which used
-  proxies, is gone. membrane.go keeps only three things:
-  - the incumbent-realm stack: `pushRealm`, `incumbent`, `callIn`;
+  proxies, is gone. What membrane.go keeps:
+  - `incumbent`: the realm of the innermost script on the stack
+    (`Runtime.ScriptRealm`), else the Go-side realm stack (`pushRealm`,
+    `callIn`);
   - `importValue`: a realm's global object, or another realm's WindowProxy,
     maps to the WindowProxy the receiving realm uses;
-  - `foreignTarget`, used by `dispatchEvent` for another realm's events.
+  - `Page.ownerOf(o)`: the realm owning an object. It checks, in order,
+    `Page.globals`, `Page.proxyFrames`, `Page.classOwner` (host classes),
+    then the end of the prototype chain, whose `constructor` is that
+    realm's `Object`; this also works for a realm that is gone.
+    `foreignTarget`, `foreignNode`, `foreignBrand`, `foreignBytes`, the
+    `N.forwardMethod`/`N.foreignNative` helpers and `nodeHome` (main's
+    cross-realm helpers) are built on it.
+- **Windows seen by the caller.** Every native returns a Window as the
+  caller's realm sees it: class members through `boundary`/`callerWindow`,
+  `newFn` and `defineAccessor` natives through `mapWindow`. Both use
+  `Call.CallerRealm`. A member invoked on a WindowProxy runs on its Window
+  (`unwrapProxyThis`, `Call.SetThis`).
 - **WindowProxy** (frames.go, `windowFor` / `newWindowProxy`) is a JavaScript
   `Proxy`. Its traps call `windowProxy`'s Go methods, which forward to the
   frame's current Window and enforce cross-origin rules.
@@ -27,7 +40,12 @@ port code that was written for goja. `tools/gojaport` does most of that work.
   `Context.wrappers` is the page-wide map (`Page.nodeWrappers`). A wrapper
   holds its `*html.Node` in the host slot. `nodeOfObj` is therefore a brand
   check that works for wrappers from any realm. `setWrapper` records the
-  nodes a realm wrapped, and `dispose` unmaps them.
+  nodes a realm wrapped. `dispose` moves them to a map of the disposed
+  realm's own (`unmapWrappers`): code still holding the realm's objects keeps
+  their identity, and the page does not keep a gone document alive.
+- **Gone realms.** `dispose` calls `Realm.SetCallbacksEnabled(false)`: the
+  realm's own functions are no longer called back by promise jobs, while its
+  builtins and awaits, still used by other realms, run on (as in Chrome).
 - **Timeouts.** `Context.guard` sets `Runtime.SetDeadline` when page-level
   JavaScript nesting (`Page.jsDepth`) starts at 0. The deadline is cleared,
   and any interrupt reset, when the nesting is back to 0.
@@ -50,10 +68,12 @@ port code that was written for goja. `tools/gojaport` does most of that work.
 - Methods are `js.Func` (`func(*js.Call) (js.Value, error)`). Getters are
   `func(this js.Value) (js.Value, error)`. Setters are
   `func(this, v js.Value) error`.
-- Every member goes through `c.boundary`, which does two things:
-  - It converts a `*hostThrow` panic into the native's error result.
-  - It handles a brand check that fails on another realm's object (the
-    `foreignThis` panic) by running the member of that object's own realm.
+- Every member goes through `c.boundary`, which converts a `*hostThrow`
+  panic into the native's error result and maps a returned Window to the
+  caller's view.
+- A member invoked on another live realm's platform object (or global) runs
+  that realm's native of the same class and name (`foreignOwner`,
+  `forwardMember`, `class.members`): the object's state lives in its realm.
 - Methods and setters are also `[CEReactions]` scopes (custom elements).
 
 ### Throwing
@@ -121,7 +141,9 @@ throw through `*hostThrow`. Use them only inside bindings, or defer
     specifier with the import map, then fetches through the page.
   - `loadModuleGraph` prefetches the static graph before a module script
     becomes ready, so the engine then links it synchronously.
-  - `import()` goes through the same fetcher.
+  - `import()` goes through the same fetcher. It always runs from a task of
+    its own (`Runtime.SetImportScheduler`, `Page.importScheduler`), so even
+    a module map hit settles after already queued tasks.
   - `import.meta.url` is preset by the engine. `Page.importMetaHook` adds
     `resolve()` and strips the fragment that makes inline module names
     unique.
@@ -183,6 +205,11 @@ into the working tree file by file, as a three-way merge:
 
 Edits that were made by hand show up as conflicts only where the new code
 touched the same lines.
+
+The merge of main 54362f6 (commit 3487ffe) used it this way: base = the
+codemod output of 33c1b08, theirs = the codemod output of 54362f6, both
+completed with the unchanged (goja-free) files of their trees; 104 browser
+files merged, 8 with conflicts.
 
 ### Hand-fix patterns (not automated)
 
