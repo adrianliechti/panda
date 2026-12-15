@@ -1,0 +1,187 @@
+package browser
+
+import (
+	"strconv"
+	"sync"
+
+	"panda/js"
+)
+
+// Dynamic objects: objects whose properties are computed by Go (NodeList,
+// HTMLCollection, NamedNodeMap, DOMTokenList, CSSStyleDeclaration,
+// DOMStringMap, Storage, the named properties objects of documents, forms
+// and windows...). The goja-era code implemented goja.DynamicObject; the
+// same Go types now back exotic host objects (js.Exotic) through
+// dynamicObject.
+//
+// Get returns undefined for absent keys (Has is asked only then), Set
+// reports whether it stored the value, Keys lists the own keys (array
+// indices first). Types with indexed properties implement dynLen.
+type dynamicObject interface {
+	Get(key string) js.Value
+	Set(key string, val js.Value) bool
+	Has(key string) bool
+	Delete(key string) bool
+	Keys() []string
+}
+
+type dynLen interface{ dynLen() int }
+
+// dynKind selects the exotic behavior of a dynamic object.
+type dynKind uint8
+
+const (
+	dynIndexed    dynKind = 1 << iota // array-index keys go to Get/Set (needs dynLen)
+	dynSetItem                        // indexed setter
+	dynSetNamed                       // named setter (Set) and deleter (Delete)
+	dynOverride                       // [LegacyOverrideBuiltIns]: names shadow the prototype chain
+	dynEnumerable                     // named properties are enumerable
+)
+
+// Kinds of the dynamic objects.
+const (
+	dynKindList    = dynIndexed                                            // NodeList, HTMLCollection, NamedNodeMap, DOMTokenList, CSS lists
+	dynKindOptions = dynIndexed | dynSetItem | dynSetNamed                 // HTMLOptionsCollection
+	dynKindDecl    = dynIndexed | dynSetItem | dynSetNamed | dynEnumerable // CSSStyleDeclaration
+	dynKindForm    = dynIndexed | dynOverride                              // a form's or select's own named/indexed properties
+	dynKindNamed   = dynOverride                                           // document and window named properties
+	dynKindMap     = dynSetNamed | dynOverride | dynEnumerable             // DOMStringMap
+	dynKindStorage = dynSetNamed | dynEnumerable                           // Storage
+)
+
+var dynClasses struct {
+	sync.Mutex
+	m map[dynKind]*js.Class
+}
+
+func dynClass(k dynKind) *js.Class {
+	dynClasses.Lock()
+	defer dynClasses.Unlock()
+	if cl := dynClasses.m[k]; cl != nil {
+		return cl
+	}
+	x := &js.Exotic{
+		Named: func(o *js.Object, name string) (v js.Value, ok bool) {
+			d := dynOf(o)
+			defer dynRecover(o)
+			v = d.Get(name)
+			if v.IsUndefined() && !d.Has(name) {
+				return js.Undefined, false
+			}
+			return v, true
+		},
+		Names: func(o *js.Object) []string {
+			defer dynRecover(o)
+			return dynOf(o).Keys()
+		},
+		OverrideBuiltins: k&dynOverride != 0,
+		NamedEnumerable:  k&dynEnumerable != 0,
+	}
+	if k&dynIndexed != 0 {
+		x.Len = func(o *js.Object) int {
+			defer dynRecover(o)
+			if l, ok := dynOf(o).(dynLen); ok {
+				return l.dynLen()
+			}
+			return 0
+		}
+		x.Item = func(o *js.Object, i int) js.Value {
+			defer dynRecover(o)
+			return dynOf(o).Get(strconv.Itoa(i))
+		}
+	}
+	if k&dynSetItem != 0 {
+		x.SetItem = func(o *js.Object, i int, v js.Value) (err error) {
+			defer catchThrow(&err)
+			if !dynOf(o).Set(strconv.Itoa(i), v) {
+				return js.NotHandled
+			}
+			return nil
+		}
+	}
+	if k&dynSetNamed != 0 {
+		x.SetNamed = func(o *js.Object, name string, v js.Value) (err error) {
+			defer catchThrow(&err)
+			d := dynOf(o)
+			// goja.DynamicObject semantics: a name the object does not have
+			// that the prototype chain has (cssText, setProperty...) is set
+			// through the prototype chain.
+			if !d.Has(name) && dynProtoHas(o, name) {
+				return dynOrdinarySet(o, name, v)
+			}
+			if !d.Set(name, v) {
+				return dynOrdinarySet(o, name, v)
+			}
+			return nil
+		}
+		x.DeleteNamed = func(o *js.Object, name string) (ok bool) {
+			defer dynRecover(o)
+			return dynOf(o).Delete(name)
+		}
+	}
+	cl := js.NewClass(js.ClassSpec{Name: "DynamicObject", Exotic: x, NoToStringTag: true})
+	if dynClasses.m == nil {
+		dynClasses.m = map[dynKind]*js.Class{}
+	}
+	dynClasses.m[k] = cl
+	return cl
+}
+
+func dynOf(o *js.Object) dynamicObject {
+	d, _ := o.Host().(dynamicObject)
+	if d == nil {
+		return noDyn{}
+	}
+	return d
+}
+
+// dynRecover turns a host exception thrown by a hook into a JavaScript
+// exception.
+func dynRecover(o *js.Object) {
+	if r := recover(); r != nil {
+		if t, ok := r.(*hostThrow); ok {
+			o.Runtime().Throw(t.Unwrap())
+		}
+		panic(r)
+	}
+}
+
+func dynProtoHas(o *js.Object, name string) bool {
+	p, err := o.Prototype()
+	if err != nil || p == nil {
+		return false
+	}
+	ok, err := p.Has(name)
+	return err == nil && ok
+}
+
+// dynOrdinarySet declines a write the dynamic object does not handle:
+// the engine continues with the ordinary algorithm (a prototype setter, or
+// an own data property).
+func dynOrdinarySet(o *js.Object, name string, v js.Value) error { return js.NotHandled }
+
+type noDyn struct{}
+
+func (noDyn) Get(string) js.Value       { return js.Undefined }
+func (noDyn) Set(string, js.Value) bool { return false }
+func (noDyn) Has(string) bool           { return false }
+func (noDyn) Delete(string) bool        { return false }
+func (noDyn) Keys() []string            { return nil }
+
+// newDynamic creates the dynamic object d of kind k with prototype proto.
+func (c *Context) newDynamic(k dynKind, d dynamicObject, proto *js.Object) *js.Object {
+	o := c.realm.NewInstance(dynClass(k), d)
+	_ = o.SetPrototype(proto)
+	return o
+}
+
+func (l *listObject) dynLen() int        { return len(l.items()) }
+func (m *namedNodeMap) dynLen() int      { return len(m.n.Attr) }
+func (t *tokenList) dynLen() int         { return len(t.tokens()) }
+func (d *cssStyleDecl) dynLen() int      { return len(d.names()) }
+func (l *cssRuleList) dynLen() int       { return len(l.rules()) }
+func (s *selectIndexed) dynLen() int     { return len(s.c.selectOptions(s.sel)) }
+func (f *formNamed) dynLen() int         { return len(f.items()) }
+func (k *cssKeyframesList) dynLen() int  { return len(k.r.children) }
+func (l *cssStyleSheetList) dynLen() int { return len(l.sheets()) }
+func (m *cssMediaListObj) dynLen() int   { return len(m.ml.queries) }

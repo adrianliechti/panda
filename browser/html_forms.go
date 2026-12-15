@@ -64,8 +64,7 @@ func (c *Context) radioNodeList(l *listObject, key string) js.Value {
 func (c *Context) newFormControls(form *html.Node, compute func() []*html.Node) js.Value {
 	l := &listObject{c: c, compute: compute, live: true, named: true, version: -1}
 	d := &formControlsDyn{listObject: l, form: form}
-	o := c.realm.NewDynamicObject(d)
-	_ = o.SetPrototype(c.classes["HTMLFormControlsCollection"].proto)
+	o := c.newDynamic(dynKindList, d, c.classes["HTMLFormControlsCollection"].proto)
 	c.lists[o] = l
 	c.hstate().formControls[o] = d
 	return o.Value()
@@ -139,11 +138,10 @@ func (c *Context) formWrapped(o *js.Object) {
 	n := c.nodeOfObj(o)
 	var d *js.Object
 	if n.Data == "select" {
-		d = c.realm.NewDynamicObject(&selectIndexed{c: c, sel: n})
+		d = c.newDynamic(dynKindForm, &selectIndexed{c: c, sel: n}, protoOf(o))
 	} else {
-		d = c.realm.NewDynamicObject(&formNamed{c: c, form: n})
+		d = c.newDynamic(dynKindForm, &formNamed{c: c, form: n}, protoOf(o))
 	}
-	_ = d.SetPrototype(protoOf(o))
 	_ = o.SetPrototype(d)
 }
 
@@ -194,8 +192,7 @@ func (d *optionsDyn) Set(key string, val js.Value) bool {
 
 func (c *Context) newOptionsCollection(sel *html.Node) js.Value {
 	l := &listObject{c: c, compute: func() []*html.Node { return c.selectOptions(sel) }, live: true, named: true, version: -1}
-	o := c.realm.NewDynamicObject(&optionsDyn{listObject: l, sel: sel})
-	_ = o.SetPrototype(c.classes["HTMLOptionsCollection"].proto)
+	o := c.newDynamic(dynKindOptions, &optionsDyn{listObject: l, sel: sel}, c.classes["HTMLOptionsCollection"].proto)
 	c.lists[o] = l
 	return o.Value()
 }

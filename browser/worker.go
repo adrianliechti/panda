@@ -4,7 +4,6 @@ import (
 	"context"
 	"net/http"
 	"net/url"
-	"reflect"
 	"strconv"
 	"sync"
 
@@ -112,8 +111,6 @@ func (ws *workerState) terminate() {
 // ---------------------------------------------------------------------------
 // Realm-neutral values
 
-var arrayBufferType = reflect.TypeOf(goja.ArrayBuffer{})
-
 type neutralObj struct {
 	keys []string
 	vals []any
@@ -127,22 +124,20 @@ func exportNeutral(v js.Value) any {
 		return v
 	}
 	if o.ClassName() == "Array" {
-		n := int(toInt(get(o, "length")))
+		n := int(toInt(jsGet(o, "length")))
 		out := make([]any, n)
 		for i := 0; i < n; i++ {
-			out[i] = exportNeutral(get(o, strconv.Itoa(i)))
+			out[i] = exportNeutral(jsGet(o, strconv.Itoa(i)))
 		}
 		return out
 	}
-	if o.ExportType() == arrayBufferType {
-		if ab, ok := exportValue(o.Value()).(goja.ArrayBuffer); ok {
-			return append([]byte{}, ab.Bytes()...)
-		}
+	if b, ok := arrayBufferBytes(o.Value()); ok {
+		return append([]byte{}, b...)
 	}
 	keys := keysOf(o)
 	out := &neutralObj{keys: keys, vals: make([]any, len(keys))}
 	for i, k := range keys {
-		out.vals[i] = exportNeutral(get(o, k))
+		out.vals[i] = exportNeutral(jsGet(o, k))
 	}
 	return out
 }
@@ -297,7 +292,7 @@ func (c *Context) installWorkerNatives(n *js.Object) {
 	_ = n.Set("defineHandlerProps", newFn(vm, "defineHandlerProps", func(call *js.Call) (js.Value, error) {
 		proto, _ := asObj(call.Arg(0))
 		var names []string
-		_ = vm.ExportTo(call.Arg(1), &names)
+		_ = exportTo(call.Arg(1), &names)
 		if proto != nil {
 			c.defineHandlerProps(proto, names)
 		}
@@ -311,7 +306,7 @@ func (c *Context) installWorkerNatives(n *js.Object) {
 		data := exportNeutral(call.Arg(0))
 		ws.toOwner(func() {
 			o := ws.owner
-			if fn, ok := assertFunction(get(o.native, "workerMessage")); ok {
+			if fn, ok := assertFunction(jsGet(o.native, "workerMessage")); ok {
 				_, _ = o.Call(fn, js.Undefined, ws.obj.Value(), importNeutral(o.realm, data))
 			}
 		})
@@ -338,15 +333,14 @@ func (c *Context) installWorkerNatives(n *js.Object) {
 			}
 		}
 		return js.Undefined, js.DOMException("NetworkError", "Failed to execute 'importScripts' on 'WorkerGlobalScope': The script at '"+raw+"' failed to load.")
-		return js.Undefined, nil
 	}))
 	// N.workerRunScript(src, url): runs a classic script in the global
 	// scope; its exceptions propagate to the caller.
 	_ = n.Set("workerRunScript", newFn(vm, "workerRunScript", func(call *js.Call) (js.Value, error) {
 		prg, err := c.page.b.compile(call.String(1), call.String(0), false)
 		if err != nil {
-			if ctor, ok := asObj(get(vm.Global(), "SyntaxError")); ok {
-				if ex, err2 := construct(ctor.Value(), js.Str(err.Error())); err2 == nil {
+			if ctor, ok := asObj(jsGet(vm.Global(), "SyntaxError")); ok {
+				if ex, err2 := jsConstruct(ctor.Value(), js.Str(err.Error())); err2 == nil {
 					return js.Undefined, js.Throw(ex.Value())
 				}
 			}
@@ -362,7 +356,7 @@ func (c *Context) installWorkerNatives(n *js.Object) {
 	// owner (or its owners).
 	_ = n.Set("ownerBlob", newFn(vm, "ownerBlob", func(call *js.Call) (js.Value, error) {
 		for o := ws.owner; o != nil && !o.disposed; {
-			if fn, ok := assertFunction(get(o.native, "blobLookup")); ok {
+			if fn, ok := assertFunction(jsGet(o.native, "blobLookup")); ok {
 				if v, err := fn(js.Undefined, call.Arg(0)); err == nil && !v.IsNull() && !v.IsUndefined() {
 					return importNeutral(vm, exportNeutral(v)), nil
 				}
@@ -406,7 +400,7 @@ func (ws *workerState) begin(blob js.Value) {
 	case !blob.IsUndefined():
 		src := ""
 		if o, ok := asObj(blob); ok {
-			if b, ok := exportNeutral(get(o, "bytes")).([]byte); ok {
+			if b, ok := exportNeutral(jsGet(o, "bytes")).([]byte); ok {
 				src = string(b)
 			}
 		}
@@ -519,7 +513,7 @@ func (ws *workerState) deliverOne() {
 	if ws.shared {
 		deliver = "globalConnect"
 	}
-	if fn, ok := assertFunction(get(c.native, deliver)); ok {
+	if fn, ok := assertFunction(jsGet(c.native, deliver)); ok {
 		_, _ = c.Call(fn, js.Undefined, importNeutral(c.realm, data))
 	}
 }

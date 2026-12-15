@@ -203,9 +203,9 @@ func (c *Context) hiddenByAttr(n *html.Node) bool {
 }
 
 func (c *Context) domRect(b rect) js.Value {
-	ctor, ok := asObj(get(c.window, "DOMRect"))
+	ctor, ok := asObj(jsGet(c.window, "DOMRect"))
 	if ok {
-		v, err := construct(ctor.Value(), js.Number(b.x), js.Number(b.y), js.Number(b.w), js.Number(b.h))
+		v, err := jsConstruct(ctor.Value(), js.Number(b.x), js.Number(b.y), js.Number(b.w), js.Number(b.h))
 		if err == nil {
 			return v.Value()
 		}

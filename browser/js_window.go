@@ -105,7 +105,7 @@ func (c *Context) installWindow() {
 			args = append(args, call.Args()[2:]...)
 		}
 		if _, ok := assertFunction(fn); !ok {
-			if _, isSym := fn.(*goja.Symbol); isSym {
+			if fn.IsSymbol() {
 				c.throwType("Failed to execute 'setTimeout' on 'Window': Cannot convert a Symbol value to a string")
 			}
 			fn = js.Str(toStr(fn))
@@ -127,7 +127,7 @@ func (c *Context) installWindow() {
 	_ = w.Set("clearTimeout", newFn(vm, "clearTimeout", clear))
 	_ = w.Set("clearInterval", newFn(vm, "clearInterval", clear))
 	for _, name := range []string{"setTimeout", "setInterval"} {
-		if f, ok := asObj(get(w, name)); ok {
+		if f, ok := asObj(jsGet(w, name)); ok {
 			_ = defineData(f, "length", js.Int(1), false, false, true)
 		}
 	}
@@ -206,7 +206,7 @@ func (c *Context) installWindow() {
 	}))
 
 	// Dialogs (answered automatically, reported as page events)
-	dialog := func(typ string, def func(call *js.Call) js.Value) func(*js.Call) js.Value {
+	dialog := func(typ string, def func(call *js.Call) (js.Value, error)) func(*js.Call) (js.Value, error) {
 		return func(call *js.Call) (js.Value, error) {
 			msg := ""
 			if call.Len() > 0 && !call.Args()[0].IsUndefined() {
@@ -217,7 +217,7 @@ func (c *Context) installWindow() {
 				defPrompt = toStr(call.Args()[1])
 			}
 			c.page.emit(DialogEvent{Type: typ, Message: msg, DefaultPrompt: defPrompt, URL: c.url.String()})
-			return def(call), nil
+			return def(call)
 		}
 	}
 	_ = w.Set("alert", newFn(vm, "alert", dialog("alert", func(*js.Call) (js.Value, error) { return js.Undefined, nil })))
@@ -254,13 +254,13 @@ func (c *Context) installWindow() {
 		data := call.Arg(0)
 		var ports js.Value = vm.NewArray().Value()
 		// polyfill.js: structured serialization with the transfer list.
-		if prep, ok := assertFunction(get(c.native, "prepareWindowMessage")); ok {
+		if prep, ok := assertFunction(jsGet(c.native, "prepareWindowMessage")); ok {
 			r, err := prep(js.Undefined, call.Args()...)
 			if err != nil {
 				return js.Undefined, err
 			}
 			o := toObj(r)
-			data, ports = get(o, "data"), get(o, "ports")
+			data, ports = jsGet(o, "data"), jsGet(o, "ports")
 		}
 		origin := c.origin()
 		c.addTimer(newFn(vm, "", func(*js.Call) (js.Value, error) {
@@ -289,7 +289,7 @@ func (c *Context) installWindow() {
 		v := call.Arg(0)
 		msg := toStr(v)
 		if o, ok := asObj(v); ok {
-			if m := get(o, "message"); !m.IsUndefined() {
+			if m := jsGet(o, "message"); !m.IsUndefined() {
 				msg = toStr(m)
 			}
 		}
@@ -370,7 +370,7 @@ func (c *Context) installLocation() {
 		}
 		c.requestNavigation(&navRequest{url: &u, method: http.MethodGet, histIndex: -1})
 	})
-	method := func(name string, fn func(call *js.Call) js.Value) {
+	method := func(name string, fn func(call *js.Call) (js.Value, error)) {
 		f := newFn(vm, "", fn).Object()
 		_ = defineData(loc, name, f.Value(), false, false, true)
 	}
@@ -599,8 +599,7 @@ func (s *storageMap) Keys() []string { return s.area.list() }
 
 func (c *Context) storageObject(area *storageArea, kind string) *js.Object {
 	sm := &storageMap{c: c, area: area, kind: kind}
-	o := c.realm.NewDynamicObject(sm)
-	_ = o.SetPrototype(c.classes["Storage"].proto)
+	o := c.newDynamic(dynKindStorage, sm, c.classes["Storage"].proto)
 	c.storages[o] = sm
 	return o
 }
@@ -732,7 +731,7 @@ func (c *Context) installConsole() {
 		group++
 		return js.Undefined, nil
 	}))
-	_ = console.Set("groupCollapsed", get(console, "group"))
+	_ = console.Set("groupCollapsed", jsGet(console, "group"))
 	_ = console.Set("groupEnd", newFn(vm, "groupEnd", func(call *js.Call) (js.Value, error) {
 		if group > 0 {
 			group--
@@ -754,7 +753,7 @@ func (c *Context) installConsole() {
 	}))
 	_ = console.Set("countReset", newFn(vm, "countReset", func(call *js.Call) (js.Value, error) { delete(counts, label(call)); return js.Undefined, nil }))
 	_ = console.Set("time", newFn(vm, "time", func(call *js.Call) (js.Value, error) { timers[label(call)] = time.Now(); return js.Undefined, nil }))
-	timeLog := func(end bool) func(*js.Call) js.Value {
+	timeLog := func(end bool) func(*js.Call) (js.Value, error) {
 		return func(call *js.Call) (js.Value, error) {
 			l := label(call)
 			if t, ok := timers[l]; ok {
@@ -814,7 +813,7 @@ func (c *Context) formatConsole(args []js.Value) string {
 		start = ai
 	}
 	for _, a := range args[start:] {
-		if s, ok := exportValue(a).(string); ok && a.ExportType() != nil && a.ExportType().Kind() == 24 {
+		if s, ok := a.AsString(); ok {
 			parts = append(parts, s)
 			continue
 		}
@@ -858,14 +857,14 @@ func (c *Context) FormatValue(v js.Value, depth int) string {
 		return nodeName(n)
 	}
 	if _, isFn := assertFunction(o.Value()); isFn {
-		name := get(o, "name")
+		name := jsGet(o, "name")
 		if !name.IsUndefined() && toStr(name) != "" {
 			return "ƒ " + toStr(name) + "()"
 		}
 		return "ƒ ()"
 	}
 	if o.ClassName() == "Error" {
-		if st := get(o, "stack"); !st.IsUndefined() {
+		if st := jsGet(o, "stack"); !st.IsUndefined() {
 			return toStr(st)
 		}
 		return toStr(o.Value())
@@ -877,10 +876,10 @@ func (c *Context) FormatValue(v js.Value, depth int) string {
 		return "{...}"
 	}
 	if o.ClassName() == "Array" {
-		l := int(toInt(get(o, "length")))
+		l := int(toInt(jsGet(o, "length")))
 		items := make([]string, 0, min(l, 100))
 		for i := 0; i < l && i < 100; i++ {
-			items = append(items, c.FormatValue(get(o, strconv.Itoa(i)), depth-1))
+			items = append(items, c.FormatValue(jsGet(o, strconv.Itoa(i)), depth-1))
 		}
 		if l > 100 {
 			items = append(items, fmt.Sprintf("... %d more", l-100))
@@ -898,7 +897,7 @@ func (c *Context) FormatValue(v js.Value, depth int) string {
 			items = append(items, "...")
 			break
 		}
-		items = append(items, k+": "+c.FormatValue(get(o, k), depth-1))
+		items = append(items, k+": "+c.FormatValue(jsGet(o, k), depth-1))
 	}
 	return "{" + strings.Join(items, ", ") + "}"
 }

@@ -320,8 +320,8 @@ func (c *Context) moduleImport(spec string, base *url.URL) js.Value {
 	vm := c.realm
 	promise, resolve, reject := vm.NewPromise()
 	if c.disposed { // a function outliving its realm (frames.go)
-		if ctor, ok := assertConstructor(get(vm.Global(), "Error")); ok {
-			if e, err := ctor(nil, js.Str("Cannot import module from an inactive browsing context.")); err == nil {
+		if ctor, ok := assertConstructor(jsGet(vm.Global(), "Error")); ok {
+			if e, err := ctor(js.Undefined, js.Str("Cannot import module from an inactive browsing context.")); err == nil {
 				reject(e.Value())
 			}
 		}
@@ -345,7 +345,7 @@ func (c *Context) moduleImport(spec string, base *url.URL) js.Value {
 	if m := c.modules[key]; m != nil {
 		c.page.post(func() {
 			if !c.disposed {
-				resolve(get(m, "exports"))
+				resolve(jsGet(m, "exports"))
 			}
 		})
 		return promise.Value()
@@ -386,7 +386,7 @@ func (c *Context) moduleImport(spec string, base *url.URL) js.Value {
 					return
 				}
 				if m := c.modules[key]; m != nil {
-					resolve(get(m, "exports"))
+					resolve(jsGet(m, "exports"))
 					return
 				}
 				res, err := c.evalModule(key, f.url, f.src)
@@ -427,7 +427,7 @@ func (c *Context) evalModule(key string, u *url.URL, code string) (js.Value, err
 		return p, nil
 	}
 	if m := c.modules[key]; m != nil {
-		return get(m, "exports"), nil
+		return jsGet(m, "exports"), nil
 	}
 	body, async, err := transformModule(code, u.String())
 	if err != nil {
@@ -459,7 +459,7 @@ func (c *Context) evalModule(key string, u *url.URL, code string) (js.Value, err
 		if err != nil {
 			return js.Undefined, err
 		}
-		return get(module, "exports"), nil
+		return jsGet(module, "exports"), nil
 	}
 	wrapper := "(async function(exports, __import, __export, __reexport, __panda_import_meta, __panda_import){'use strict';" + body + "\nreturn exports;\n})"
 	prg, err := c.page.b.compile(u.String(), wrapper, false)
@@ -477,7 +477,7 @@ func (c *Context) evalModule(key string, u *url.URL, code string) (js.Value, err
 	})`)
 	h := toObj(helpers)
 	p, err := c.guard(func() (js.Value, error) {
-		return fn(js.Undefined, exports.Value(), importFn, get(h, "export"), get(h, "reexport"), c.importMeta(u), importFn)
+		return fn(js.Undefined, exports.Value(), importFn, jsGet(h, "export"), jsGet(h, "reexport"), c.importMeta(u), importFn)
 	})
 	if err != nil {
 		return js.Undefined, err
@@ -496,7 +496,7 @@ func (c *Context) moduleRequire(base *url.URL) js.Value {
 		}
 		key := target.String()
 		if m := c.modules[key]; m != nil {
-			return get(m, "exports"), nil
+			return jsGet(m, "exports"), nil
 		}
 		f := c.takeModuleSource(key)
 		if f == nil {
@@ -512,7 +512,7 @@ func (c *Context) moduleRequire(base *url.URL) js.Value {
 			}
 			return js.Undefined, err
 		}
-		return get(c.modules[key], "exports"), nil
+		return jsGet(c.modules[key], "exports"), nil
 	})
 }
 

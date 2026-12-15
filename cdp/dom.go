@@ -587,7 +587,7 @@ func domPerformSearch(r *request) (any, error) {
 		}`, js.Undefined, js.Str(p.Query)); err == nil && !v.IsUndefined() && !v.IsNull() {
 			arr := v.Object()
 			for _, k := range keysOf(arr) {
-				if n := c.NodeOf(get(arr, k)); n != nil {
+				if n := c.NodeOf(jsGet(arr, k)); n != nil {
 					found = append(found, n)
 				}
 			}

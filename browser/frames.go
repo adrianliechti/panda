@@ -730,11 +730,64 @@ func (c *Context) windowFor(f *frame) js.Value {
 	if p := r.winProxies[f]; p != nil {
 		return p.Value()
 	}
-	p := c.realm.NewDynamicObject(&windowProxy{c: c, f: f})
-	_ = p.SetPrototype(nil)
+	p := c.newWindowProxy(&windowProxy{c: c, f: f})
 	r.winProxies[f] = p
 	r.winFrames[p] = f
 	return p.Value()
+}
+
+// windowProxyFactory builds a WindowProxy as a JavaScript Proxy whose traps
+// call windowProxy's methods (string keys) or, for symbol keys and
+// descriptors, the target Window when it is same-origin.
+const windowProxyFactory = `'use strict'; (function (get, set, has, del, keys, target) {
+  const sym = (k) => typeof k === 'symbol';
+  return new Proxy(Object.create(null), {
+    get(t, k) { if (sym(k)) { const w = target(); return w ? w[k] : undefined; } return get(k); },
+    set(t, k, v) { if (sym(k)) { const w = target(); if (w) w[k] = v; return true; } return set(k, v); },
+    has(t, k) { if (sym(k)) { const w = target(); return w ? k in w : false; } return has(k); },
+    deleteProperty(t, k) { if (sym(k)) { const w = target(); return w ? delete w[k] : true; } return del(k); },
+    ownKeys(t) { const w = target(); return w ? Reflect.ownKeys(w) : keys(); },
+    getOwnPropertyDescriptor(t, k) {
+      const w = target();
+      if (w) { const d = Reflect.getOwnPropertyDescriptor(w, k); if (d) d.configurable = true; return d; }
+      if (!sym(k) && has(k)) return { value: get(k), writable: false, enumerable: false, configurable: true };
+      return undefined;
+    },
+    defineProperty(t, k, d) { const w = target(); return w ? Reflect.defineProperty(w, k, d) : false; },
+    getPrototypeOf(t) { const w = target(); return w ? Object.getPrototypeOf(w) : null; },
+    setPrototypeOf() { return false; },
+    preventExtensions() { return false; },
+  });
+})`
+
+func (c *Context) newWindowProxy(w *windowProxy) *js.Object {
+	r := c.fx()
+	if r.proxyFactory == nil {
+		v, err := c.realm.RunScript("panda:windowproxy", windowProxyFactory)
+		if err != nil {
+			panic(err)
+		}
+		r.proxyFactory, _ = assertFunction(v)
+	}
+	vm := c.realm
+	fn := func(f js.Func) js.Value { return newFn(vm, "", f) }
+	p, err := r.proxyFactory(js.Undefined,
+		fn(func(call *js.Call) (js.Value, error) { return w.Get(call.String(0)), nil }),
+		fn(func(call *js.Call) (js.Value, error) { return js.Bool(w.Set(call.String(0), call.Arg(1))), nil }),
+		fn(func(call *js.Call) (js.Value, error) { return js.Bool(w.Has(call.String(0))), nil }),
+		fn(func(call *js.Call) (js.Value, error) { return js.Bool(w.Delete(call.String(0))), nil }),
+		fn(func(call *js.Call) (js.Value, error) { return strArray(vm, w.Keys()).Value(), nil }),
+		fn(func(call *js.Call) (js.Value, error) {
+			if s := w.target(); s != nil && sameOrigin(w.c, s) {
+				return s.window.Value(), nil
+			}
+			return js.Null, nil
+		}),
+	)
+	if err != nil {
+		panic(err)
+	}
+	return p.Object()
 }
 
 var crossOriginWindowProps = map[string]bool{"window": true, "self": true, "location": true, "close": true,
@@ -768,7 +821,7 @@ func (w *windowProxy) Get(key string) js.Value {
 		return js.Undefined
 	}
 	if s == w.c {
-		return get(s.window, key)
+		return jsGet(s.window, key)
 	}
 	if !sameOrigin(w.c, s) && key == "location" {
 		return w.c.crossOriginLocation(w.f)
@@ -785,7 +838,7 @@ func (w *windowProxy) Get(key string) js.Value {
 	var v js.Value
 	w.c.callIn(s, func() {
 		defer w.c.pushRealm(w.c)()
-		v = get(s.window, key)
+		v = jsGet(s.window, key)
 	})
 	if v.IsUndefined() {
 		return js.Undefined
@@ -987,7 +1040,7 @@ func (c *Context) postMessage(call *js.Call) {
 	src := c.incumbent()
 	targetOrigin := "/"
 	if o, ok := asObj(call.Arg(1)); ok && !isNullish(o.Value()) {
-		if t := get(o, "targetOrigin"); !t.IsUndefined() {
+		if t := jsGet(o, "targetOrigin"); !t.IsUndefined() {
 			targetOrigin = toStr(t)
 		}
 	} else if a := call.Arg(1); !a.IsUndefined() {
@@ -1015,15 +1068,15 @@ func (c *Context) postMessage(call *js.Call) {
 	// transferred objects (MessagePorts...) live; the result is imported.
 	transfer := call.Arg(2)
 	if o, ok := asObj(call.Arg(1)); ok {
-		transfer = get(o, "transfer")
+		transfer = jsGet(o, "transfer")
 	}
 	var prepIn *Context
-	if t, ok := asObj(transfer); ok && !get(t, "length").IsUndefined() && toInt(get(t, "length")) > 0 &&
+	if t, ok := asObj(transfer); ok && !jsGet(t, "length").IsUndefined() && toInt(jsGet(t, "length")) > 0 &&
 		src != c && !src.disposed && src.native != nil {
 		prepIn = src
 	}
 	if prepIn != nil {
-		prep, _ := assertFunction(get(prepIn.native, "prepareWindowMessage"))
+		prep, _ := assertFunction(jsGet(prepIn.native, "prepareWindowMessage"))
 		args := prepIn.importArgs(c, call.Args())
 		var r js.Value
 		c.callIn(prepIn, func() {
@@ -1037,16 +1090,16 @@ func (c *Context) postMessage(call *js.Call) {
 			r = v
 		})
 		if o, ok := asObj(c.importValue(prepIn, r)); ok {
-			data, ports = get(o, "data"), get(o, "ports")
+			data, ports = jsGet(o, "data"), jsGet(o, "ports")
 		}
-	} else if prep, ok := assertFunction(get(c.native, "prepareWindowMessage")); ok {
+	} else if prep, ok := assertFunction(jsGet(c.native, "prepareWindowMessage")); ok {
 		// polyfill.js: structured serialization with the transfer list.
 		r, err := prep(js.Undefined, call.Args()...)
 		if err != nil {
 			throwErr(err)
 		}
 		o := toObj(r)
-		data, ports = get(o, "data"), get(o, "ports")
+		data, ports = jsGet(o, "data"), jsGet(o, "ports")
 	} else if c.helpers.structuredClone != nil {
 		v, err := c.helpers.structuredClone(js.Undefined, data)
 		if err != nil {
@@ -1396,7 +1449,7 @@ func (c *Context) installFrameHelpers() {
 			if d == nil || d == c || d.disposed || d.realm == nil || d.native == nil || d.origin() != c.origin() {
 				continue
 			}
-			deliver, ok := assertFunction(get(d.native, "bcDeliver"))
+			deliver, ok := assertFunction(jsGet(d.native, "bcDeliver"))
 			if !ok {
 				continue
 			}

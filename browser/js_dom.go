@@ -245,8 +245,7 @@ func (l *listObject) Keys() []string {
 
 func (c *Context) newList(class string, live, named bool, compute func() []*html.Node) js.Value {
 	l := &listObject{c: c, compute: compute, live: live, named: named, version: -1}
-	o := c.realm.NewDynamicObject(l)
-	_ = o.SetPrototype(c.classes[class].proto)
+	o := c.newDynamic(dynKindList, l, c.classes[class].proto)
 	c.lists[o] = l
 	return o.Value()
 }
@@ -454,7 +453,7 @@ func (c *Context) installDOMClasses() {
 		return c.wrap(items[i]), nil
 	})
 	hc := c.defineClass("HTMLCollection", nil, nil)
-	hc.method("item", exportValue(get(nl.proto, "item")).(func(*js.Call) js.Value))
+	hc.method("item", exportValue(jsGet(nl.proto, "item")).(func(*js.Call) (js.Value, error)))
 	hc.method("namedItem", func(call *js.Call) (js.Value, error) {
 		name := call.String(0)
 		for _, n := range c.listItems(call.This()) {
@@ -568,7 +567,7 @@ func (c *Context) installDOMClasses() {
 	node.method("getRootNode", func(call *js.Call) (js.Value, error) {
 		n := rootOf(c.thisNode(call.This()))
 		if o, ok := asObj(call.Arg(0)); ok {
-			if v := get(o, "composed"); !v.IsUndefined() && v.Truthy() {
+			if v := jsGet(o, "composed"); !v.IsUndefined() && v.Truthy() {
 				for c.shadowHosts[n] != nil {
 					n = rootOf(c.shadowHosts[n])
 				}
@@ -1416,12 +1415,12 @@ func (c *Context) installElement(elem *class) {
 		if a == nil {
 			return js.Undefined, js.TypeError("parameter 1 is not of type 'Attr'.")
 		}
-		name := toStr(get(a, "name"))
+		name := toStr(jsGet(a, "name"))
 		old := js.Value(js.Null)
 		if hasAttr(n, name) {
 			old = c.attrNode(n, name)
 		}
-		c.setAttribute(n, name, toStr(get(a, "value")))
+		c.setAttribute(n, name, toStr(jsGet(a, "value")))
 		c.attrNodes[attrKey{n, name}] = a
 		c.attrOwners[a] = n
 		return old, nil
@@ -1432,7 +1431,7 @@ func (c *Context) installElement(elem *class) {
 		if a == nil {
 			return js.Undefined, js.TypeError("parameter 1 is not of type 'Attr'.")
 		}
-		name := toStr(get(a, "name"))
+		name := toStr(jsGet(a, "name"))
 		if !hasAttr(n, name) || (c.attrOwners[a] != nil && c.attrOwners[a] != n) {
 			return js.Undefined, js.DOMException("NotFoundError", "The attribute was not found.")
 		}
@@ -1450,7 +1449,7 @@ func (c *Context) installElement(elem *class) {
 	elem.method("webkitMatchesSelector", matchesFn)
 	c.selSetLength(elem.proto, "matches", 1)
 	c.selSetLength(elem.proto, "webkitMatchesSelector", 1)
-	_ = elem.proto.Set("msMatchesSelector", get(elem.proto, "matches"))
+	_ = elem.proto.Set("msMatchesSelector", jsGet(elem.proto, "matches"))
 	elem.method("closest", func(call *js.Call) (js.Value, error) {
 		n := c.thisElement(call.This())
 		sel := call.String(0)
@@ -1698,8 +1697,8 @@ func (c *Context) installAttr(node *class) {
 		if a == nil {
 			return js.Undefined, js.TypeError("parameter 1 is not of type 'Attr'.")
 		}
-		name := toStr(get(a, "name"))
-		c.setAttribute(n, name, toStr(get(a, "value")))
+		name := toStr(jsGet(a, "name"))
+		c.setAttribute(n, name, toStr(jsGet(a, "value")))
 		c.attrNodes[attrKey{n, name}] = a
 		c.attrOwners[a] = n
 		return js.Null, nil
@@ -1763,8 +1762,7 @@ func (c *Context) namedNodeMap(n *html.Node) js.Value {
 	if v := c.nnms[n]; v != nil {
 		return v.Value()
 	}
-	o := c.realm.NewDynamicObject(&namedNodeMap{c: c, n: n})
-	_ = o.SetPrototype(c.classes["NamedNodeMap"].proto)
+	o := c.newDynamic(dynKindList, &namedNodeMap{c: c, n: n}, c.classes["NamedNodeMap"].proto)
 	c.nnms[n] = o
 	c.nnmOwners[o] = n
 	return o.Value()
@@ -2072,7 +2070,7 @@ func (c *Context) installDocument(document *class) {
 		}
 		is := ""
 		if o, ok := asObj(call.Arg(1)); ok {
-			if v := get(o, "is"); !v.IsUndefined() {
+			if v := jsGet(o, "is"); !v.IsUndefined() {
 				is = toStr(v)
 			}
 		}
@@ -2157,7 +2155,7 @@ func (c *Context) installDocument(document *class) {
 		}
 		deep := call.Arg(1)
 		if o, ok := asObj(deep); ok {
-			deep = get(o, "deep")
+			deep = jsGet(o, "deep")
 		}
 		return c.wrap(c.cloneInto(n, !deep.IsUndefined() && deep.Truthy(), docOf(call.This()))), nil
 	})

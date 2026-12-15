@@ -256,7 +256,7 @@ func (c *Context) installHTMLMedia(media, audio, video *class) {
 		return js.Undefined, nil
 	})
 	media.method("getStartDate", func(call *js.Call) (js.Value, error) {
-		v, _ := construct(get(vm.Global(), "Date"), js.Number(math.NaN()))
+		v, _ := jsConstruct(jsGet(vm.Global(), "Date"), js.Number(math.NaN()))
 		return v.Value(), nil
 	})
 

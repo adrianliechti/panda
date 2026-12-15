@@ -30,7 +30,7 @@ func toError(r any) error {
 	case error:
 		return v
 	case *js.Object:
-		if m := get(v, "message"); !m.IsUndefined() {
+		if m := jsGet(v, "message"); !m.IsUndefined() {
 			return errors.New(toStr(m))
 		}
 		return errors.New(toStr(v.Value()))

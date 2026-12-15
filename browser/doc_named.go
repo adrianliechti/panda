@@ -73,7 +73,7 @@ func (d *docNamed) Get(key string) js.Value {
 		if isTag(nodes[0], "iframe") {
 			if f := d.c.frameOf(nodes[0]); f != nil {
 				if w, ok := asObj(d.c.wrap(nodes[0])); ok {
-					if v := get(w, "contentWindow"); !v.IsUndefined() && !v.IsNull() {
+					if v := jsGet(w, "contentWindow"); !v.IsUndefined() && !v.IsNull() {
 						return v
 					}
 				}
@@ -97,8 +97,7 @@ func (c *Context) docWrapped(o *js.Object, doc *html.Node) {
 	if c.xmlDocs[doc] || c.fragments[doc] {
 		return
 	}
-	d := c.realm.NewDynamicObject(&docNamed{c: c, doc: doc})
-	_ = d.SetPrototype(protoOf(o))
+	d := c.newDynamic(dynKindNamed, &docNamed{c: c, doc: doc}, protoOf(o))
 	_ = o.SetPrototype(d)
 }
 

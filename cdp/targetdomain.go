@@ -160,7 +160,7 @@ func init() {
 			"product":         r.s.conn.srv.product(),
 			"revision":        "@panda",
 			"userAgent":       r.s.conn.srv.b.Options().UserAgent,
-			"jsVersion":       "goja",
+			"jsVersion":       "panda/js",
 		}, nil
 	}
 	handlers["Browser.close"] = func(r *request) (any, error) {

@@ -53,10 +53,10 @@ func (c *Context) iterableToArray(v js.Value) ([]js.Value, bool) {
 	if !ok {
 		return nil, false
 	}
-	n := int(toInt(get(o, "length")))
+	n := int(toInt(jsGet(o, "length")))
 	out := make([]js.Value, n)
 	for i := range out {
-		out[i] = get(o, itoaPos(i))
+		out[i] = jsGet(o, itoaPos(i))
 	}
 	return out, true
 }
@@ -75,7 +75,7 @@ func (c *Context) sequenceArg(v js.Value, method, iface string) []js.Value {
 
 func (c *Context) frozenArray(items []js.Value) js.Value {
 	arr := c.array(items)
-	if freeze, ok := assertFunction(get(get(c.realm.Global(), "Object").Object(), "freeze")); ok {
+	if freeze, ok := assertFunction(jsGet(jsGet(c.realm.Global(), "Object").Object(), "freeze")); ok {
 		_, _ = freeze(js.Undefined, arr.Value())
 	}
 	return arr.Value()
@@ -108,7 +108,7 @@ func (c *Context) installEventExtras() {
 			vals[f.name] = toValue(vm, f.def)
 		}
 		member := func(k string) js.Value {
-			v := get(init, k)
+			v := jsGet(init, k)
 			if v.IsUndefined() {
 				return js.Undefined
 			}
@@ -178,7 +178,7 @@ func (c *Context) installEventExtras() {
 		}
 		return js.Null, nil
 	})
-	if vals, ok := asObj(get(get(get(c.realm.Global(), "Array").Object(), "prototype").Object(), "values")); ok {
+	if vals, ok := asObj(jsGet(jsGet(jsGet(c.realm.Global(), "Array").Object(), "prototype").Object(), "values")); ok {
 		_ = defineDataAtom(tl.proto, js.SymbolIterator, vals.Value(), true, false, true)
 	}
 
@@ -205,7 +205,7 @@ func (c *Context) installEventExtras() {
 			if !ok {
 				continue
 			}
-			if c.rangeVisibleFrom(get(ro, "startContainer"), cur) && c.rangeVisibleFrom(get(ro, "endContainer"), cur) {
+			if c.rangeVisibleFrom(jsGet(ro, "startContainer"), cur) && c.rangeVisibleFrom(jsGet(ro, "endContainer"), cur) {
 				out = append(out, r)
 			}
 		}
@@ -274,7 +274,7 @@ func (c *Context) constructEventExtras(class string, es *eventState, init *js.Ob
 		}
 	case class == "MessageEvent":
 		ports := c.sequenceArg(get("ports"), "MessageEvent", "MessageEvent")
-		if mp := get(c.realm.Global(), "MessagePort"); !mp.IsUndefined() {
+		if mp := jsGet(c.realm.Global(), "MessagePort"); !mp.IsUndefined() {
 			for _, p := range ports {
 				if o, ok := asObj(p); !ok || !c.instanceOf(o, mp) {
 					c.throwType("Failed to construct 'MessageEvent': Failed to read the 'ports' property from 'MessageEventInit': Failed to convert value to 'MessagePort'.")
@@ -288,7 +288,7 @@ func (c *Context) constructEventExtras(class string, es *eventState, init *js.Ob
 			if !ok {
 				c.throwType("Failed to construct 'InputEvent': Failed to read the 'targetRanges' property from 'InputEventInit': The provided value cannot be converted to a sequence.")
 			}
-			sr := get(c.realm.Global(), "StaticRange")
+			sr := jsGet(c.realm.Global(), "StaticRange")
 			for _, r := range items {
 				if o, ok := asObj(r); !ok || sr.IsUndefined() || !c.instanceOf(o, sr) {
 					c.throwType("Failed to construct 'InputEvent': Failed to read the 'targetRanges' property from 'InputEventInit': Failed to convert value to 'StaticRange'.")

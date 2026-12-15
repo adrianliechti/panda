@@ -49,7 +49,7 @@ type ceState struct {
 	defining     bool
 	unknown      map[*html.Node]bool // failed creations, exposed as HTMLUnknownElement
 	whenDefined  map[string]js.Value
-	resolvers    map[string]func(any) error
+	resolvers    map[string]func(js.Value)
 	internals    map[*html.Node]*internalsState
 	internalsObj map[*js.Object]*internalsState
 	face         map[*html.Node]*faceRecord
@@ -88,7 +88,7 @@ func (c *Context) ceInit() {
 	c.ce.reactions = map[*html.Node][]ceReaction{}
 	c.ce.unknown = map[*html.Node]bool{}
 	c.ce.whenDefined = map[string]js.Value{}
-	c.ce.resolvers = map[string]func(any) error{}
+	c.ce.resolvers = map[string]func(js.Value){}
 	c.ce.internals = map[*html.Node]*internalsState{}
 	c.ce.internalsObj = map[*js.Object]*internalsState{}
 }
@@ -255,7 +255,7 @@ func (c *Context) upgradeElement(n *html.Node, def *customElementDef) error {
 		err = c.jsError(c.domExceptionValue("NotSupportedError", "Failed to upgrade the element: the definition disables shadow roots but the element has one."))
 	} else {
 		c.customState[n] = "precustomized"
-		res, err = c.guard(func() (js.Value, error) { return construct(def.ctor.Value()) })
+		res, err = c.guard(func() (js.Value, error) { return objValue(jsConstruct(def.ctor.Value())) })
 	}
 	def.constructionStack = def.constructionStack[:len(def.constructionStack)-1]
 	if err == nil && !res.SameValue(c.wrap(n)) {
@@ -321,7 +321,7 @@ func (c *Context) createElementFor(doc *html.Node, n *html.Node, is string, sync
 		c.ceEnqueueUpgrade(n, def)
 		return n
 	}
-	res, err := c.guard(func() (js.Value, error) { return construct(def.ctor.Value()) })
+	res, err := c.guard(func() (js.Value, error) { return objValue(jsConstruct(def.ctor.Value())) })
 	var result *html.Node
 	if err == nil {
 		result = c.nodeArg(res)
@@ -427,7 +427,7 @@ func (c *Context) elementsCreatedAsync(nodes []*html.Node) {
 // ---------------------------------------------------------------------------
 // The [HTMLConstructor] of HTMLElement and its subclasses.
 
-func (c *Context) htmlConstruct(iface string, call *js.Call) *js.Object {
+func (c *Context) htmlConstruct(iface string, call *js.Call, this *js.Object) (*js.Object, error) {
 	nt := call.NewTarget()
 	var def *customElementDef
 	if nt != nil {
@@ -461,8 +461,8 @@ func (c *Context) htmlConstruct(iface string, call *js.Call) *js.Object {
 	if len(def.constructionStack) == 0 {
 		c.ceInit()
 		n := newElement(def.localName, "")
-		c.wrappers[n] = GOJAPORT_CTOR_THIS(call)
-		GOJAPORT_CTOR_THIS(call).SetHost(n)
+		c.wrappers[n] = this
+		this.SetHost(n)
 		c.customState[n] = "custom"
 		c.ce.defs[n] = def
 		if !def.autonomous() {
@@ -471,7 +471,7 @@ func (c *Context) htmlConstruct(iface string, call *js.Call) *js.Object {
 		if def.formAssociated {
 			c.faceRegister(n)
 		}
-		return nil
+		return nil, nil
 	}
 	top := len(def.constructionStack) - 1
 	n := def.constructionStack[top]
@@ -480,19 +480,19 @@ func (c *Context) htmlConstruct(iface string, call *js.Call) *js.Object {
 	}
 	def.constructionStack[top] = nil
 	if existing := c.wrappers[n]; existing != nil {
-		if proto, ok := asObj(get(nt, "prototype")); ok {
+		if proto, ok := asObj(jsGet(nt, "prototype")); ok {
 			_ = existing.SetPrototype(proto)
 		}
-		return existing
+		return existing, nil
 	}
-	c.wrappers[n] = GOJAPORT_CTOR_THIS(call)
-	GOJAPORT_CTOR_THIS(call).SetHost(n)
-	return nil
+	c.wrappers[n] = this
+	this.SetHost(n)
+	return nil, nil
 }
 
 // constructCustomElement is the HTMLElement constructor.
 func (c *Context) constructCustomElement(call *js.Call, this *js.Object) (*js.Object, error) {
-	return c.htmlConstruct("HTMLElement", call), nil
+	return c.htmlConstruct("HTMLElement", call, this)
 }
 
 // ---------------------------------------------------------------------------
@@ -524,7 +524,7 @@ func (c *Context) installCustomElements() {
 		}
 		localName := name
 		if o, ok := asObj(call.Arg(2)); ok {
-			if ext := get(o, "extends"); !isNullish(ext) {
+			if ext := jsGet(o, "extends"); !isNullish(ext) {
 				e := toStr(ext)
 				if validCustomElementName(e) {
 					return js.Undefined, js.DOMException("NotSupportedError", "Failed to execute 'define' on 'CustomElementRegistry': \""+e+"\" is a valid custom element name")
@@ -542,13 +542,13 @@ func (c *Context) installCustomElements() {
 		def := &customElementDef{name: name, localName: localName, ctor: ctor, observed: map[string]bool{}, callbacks: map[string]callable{}}
 		func() {
 			defer func() { c.ce.defining = false }()
-			proto, ok := asObj(get(ctor, "prototype"))
+			proto, ok := asObj(jsGet(ctor, "prototype"))
 			if !ok {
 				c.throwType("Failed to execute 'define' on 'CustomElementRegistry': The prototype of the constructor is not an object.")
 			}
 			readCallbacks := func(names []string) {
 				for _, k := range names {
-					v := get(proto, k)
+					v := jsGet(proto, k)
 					if v.IsUndefined() {
 						continue
 					}
@@ -561,11 +561,11 @@ func (c *Context) installCustomElements() {
 			}
 			readCallbacks(lifecycleCallbackNames)
 			if def.callbacks["attributeChangedCallback"] != nil {
-				for _, s := range c.toStringSeq(get(ctor, "observedAttributes")) {
+				for _, s := range c.toStringSeq(jsGet(ctor, "observedAttributes")) {
 					def.observed[s] = true
 				}
 			}
-			for _, s := range c.toStringSeq(get(ctor, "disabledFeatures")) {
+			for _, s := range c.toStringSeq(jsGet(ctor, "disabledFeatures")) {
 				switch s {
 				case "internals":
 					def.disableInternals = true
@@ -573,7 +573,7 @@ func (c *Context) installCustomElements() {
 					def.disableShadow = true
 				}
 			}
-			if fa := get(ctor, "formAssociated"); !fa.IsUndefined() && fa.Truthy() {
+			if fa := jsGet(ctor, "formAssociated"); !fa.IsUndefined() && fa.Truthy() {
 				def.formAssociated = true
 				readCallbacks(formCallbackNames)
 			}
@@ -668,7 +668,7 @@ func (c *Context) toStringSeq(v js.Value) []string {
 		throwErr(err)
 	}
 	var out []string
-	_ = c.realm.ExportTo(res, &out)
+	_ = exportTo(res, &out)
 	return out
 }
 
@@ -693,7 +693,7 @@ func (c *Context) domExceptionValue(name, msg string) js.Value {
 			return v
 		}
 	}
-	return c.realm.NewError(js.KindError, (nil).Error()).Value()
+	return c.realm.NewError(js.KindError, msg).Value()
 }
 
 // ---------------------------------------------------------------------------

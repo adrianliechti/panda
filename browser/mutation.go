@@ -157,7 +157,6 @@ func (c *Context) recordsToJS(recs []mutationRecord) js.Value {
 }
 
 func (c *Context) installMutationObserver() {
-	vm := c.realm
 	c.defineClass("MutationRecord", nil, nil)
 	var mos map[*js.Object]*mutationObserver = map[*js.Object]*mutationObserver{}
 	cl := c.defineClass("MutationObserver", nil, func(call *js.Call, this *js.Object) (*js.Object, error) {
@@ -184,14 +183,14 @@ func (c *Context) installMutationObserver() {
 		}
 		var opts observerOptions
 		o, _ := asObj(call.Arg(1))
-		has := func(k string) bool { return o != nil && !get(o, k).IsUndefined() && !get(o, k).IsUndefined() }
-		b := func(k string) bool { return has(k) && get(o, k).Truthy() }
+		has := func(k string) bool { return o != nil && !jsGet(o, k).IsUndefined() && !jsGet(o, k).IsUndefined() }
+		b := func(k string) bool { return has(k) && jsGet(o, k).Truthy() }
 		opts.childList, opts.subtree = b("childList"), b("subtree")
 		opts.attributes, opts.characterData = b("attributes"), b("characterData")
 		opts.attributeOldValue, opts.characterDataOldValue = b("attributeOldValue"), b("characterDataOldValue")
 		if has("attributeFilter") {
 			var f []string
-			_ = vm.ExportTo(get(o, "attributeFilter"), &f)
+			_ = exportTo(jsGet(o, "attributeFilter"), &f)
 			opts.attributeFilter = f
 			if !has("attributes") {
 				opts.attributes = true

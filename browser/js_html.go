@@ -175,7 +175,7 @@ func (c *Context) installHTMLClasses() {
 	c.installStyleDecl()
 	elem := c.classes["Element"]
 	he := c.defineClass("HTMLElement", elem, func(call *js.Call, this *js.Object) (*js.Object, error) {
-		return c.constructCustomElement(call), nil
+		return c.constructCustomElement(call, this)
 	})
 	c.defineClass("HTMLUnknownElement", he, nil)
 
@@ -881,8 +881,7 @@ func (c *Context) tokenList(n *html.Node, attrName string) js.Value {
 		return o.Value()
 	}
 	tl := &tokenList{c: c, n: n, attr: attrName}
-	o := c.realm.NewDynamicObject(tl)
-	_ = o.SetPrototype(c.classes["DOMTokenList"].proto)
+	o := c.newDynamic(dynKindList, tl, c.classes["DOMTokenList"].proto)
 	c.tokenListState[o] = tl
 	if attrName == "class" {
 		c.tokenLists[key] = o
@@ -1110,8 +1109,7 @@ func (c *Context) dataset(n *html.Node) js.Value {
 	if o := c.datasets[n]; o != nil {
 		return o.Value()
 	}
-	o := c.realm.NewDynamicObject(&datasetMap{c: c, n: n})
-	_ = o.SetPrototype(c.classes["DOMStringMap"].proto)
+	o := c.newDynamic(dynKindMap, &datasetMap{c: c, n: n}, c.classes["DOMStringMap"].proto)
 	c.datasets[n] = o
 	return o.Value()
 }

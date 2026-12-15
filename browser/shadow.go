@@ -137,7 +137,7 @@ func (c *Context) parseShadowInit(v js.Value) shadowInit {
 		c.throwType("Failed to execute 'attachShadow' on 'Element': parameter 1 is not of type 'ShadowRootInit'.")
 	}
 	var init shadowInit
-	m := get(o, "mode")
+	m := jsGet(o, "mode")
 	if m.IsUndefined() {
 		c.throwType("Failed to execute 'attachShadow' on 'Element': Failed to read the 'mode' property from 'ShadowRootInit': Required member is undefined.")
 	}
@@ -145,11 +145,11 @@ func (c *Context) parseShadowInit(v js.Value) shadowInit {
 	if init.mode != "open" && init.mode != "closed" {
 		c.throwType("Failed to execute 'attachShadow' on 'Element': Failed to read the 'mode' property from 'ShadowRootInit': The provided value '%s' is not a valid enum value of type ShadowRootMode.", init.mode)
 	}
-	b := func(k string) bool { v := get(o, k); return !v.IsUndefined() && v.Truthy() }
+	b := func(k string) bool { v := jsGet(o, k); return !v.IsUndefined() && v.Truthy() }
 	init.delegatesFocus = b("delegatesFocus")
 	init.clonable = b("clonable")
 	init.serializable = b("serializable")
-	if sa := get(o, "slotAssignment"); !sa.IsUndefined() {
+	if sa := jsGet(o, "slotAssignment"); !sa.IsUndefined() {
 		switch toStr(sa) {
 		case "manual":
 			init.manualSlots = true
@@ -216,13 +216,13 @@ func (c *Context) getHTML(n *html.Node, opts js.Value) string {
 	serializable := false
 	include := map[*html.Node]bool{}
 	if o, ok := asObj(opts); ok {
-		if v := get(o, "serializableShadowRoots"); !v.IsUndefined() {
+		if v := jsGet(o, "serializableShadowRoots"); !v.IsUndefined() {
 			serializable = v.Truthy()
 		}
-		if v, ok := asObj(get(o, "shadowRoots")); ok {
+		if v, ok := asObj(jsGet(o, "shadowRoots")); ok {
 			if arr, ok := exportValue(v.Value()).([]any); ok {
 				for i := range arr {
-					if r := c.nodeArg(get(v, itoaPos(i))); r != nil {
+					if r := c.nodeArg(jsGet(v, itoaPos(i))); r != nil {
 						include[r] = true
 					}
 				}
@@ -401,7 +401,7 @@ func (c *Context) installSlots(slot *class) {
 		s := c.thisElement(call.This())
 		flatten := false
 		if o, ok := asObj(call.Arg(0)); ok {
-			if v := get(o, "flatten"); !v.IsUndefined() {
+			if v := jsGet(o, "flatten"); !v.IsUndefined() {
 				flatten = v.Truthy()
 			}
 		}

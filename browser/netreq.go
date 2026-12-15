@@ -154,9 +154,8 @@ func (c *Context) headerPairs(h http.Header) js.Value {
 
 // buildRequest turns a JS request spec into a resourceRequest.
 func (c *Context) buildRequest(spec *js.Object) (resourceRequest, time.Duration) {
-	vm := c.realm
 	str := func(k, def string) string {
-		v := get(spec, k)
+		v := jsGet(spec, k)
 		if isNullish(v) {
 			return def
 		}
@@ -167,9 +166,9 @@ func (c *Context) buildRequest(spec *js.Object) (resourceRequest, time.Duration)
 		c.throwType("Failed to fetch: invalid URL")
 	}
 	headers := http.Header{}
-	if arr, ok := asObj(get(spec, "headers")); ok {
+	if arr, ok := asObj(jsGet(spec, "headers")); ok {
 		var pairs [][]string
-		_ = vm.ExportTo(arr.Value(), &pairs)
+		_ = exportTo(arr.Value(), &pairs)
 		for _, p := range pairs {
 			if len(p) == 2 {
 				headers.Add(p[0], p[1])
@@ -187,7 +186,7 @@ func (c *Context) buildRequest(spec *js.Object) (resourceRequest, time.Duration)
 		}
 	}
 	var body []byte
-	if b := get(spec, "body"); !isNullish(b) {
+	if b := jsGet(spec, "body"); !isNullish(b) {
 		body = bytesOf(b)
 	}
 	cross := urlOrigin(u) != c.origin()
@@ -200,7 +199,7 @@ func (c *Context) buildRequest(spec *js.Object) (resourceRequest, time.Duration)
 	}
 	referrer := strictOriginReferrer(source, u)
 	explicitRef := false
-	if r := get(spec, "referrer"); !isNullish(r) {
+	if r := jsGet(spec, "referrer"); !isNullish(r) {
 		referrer, explicitRef = toStr(r), true
 	}
 	initiator := c.url
@@ -233,7 +232,7 @@ func (c *Context) buildRequest(spec *js.Object) (resourceRequest, time.Duration)
 		}
 	}
 	timeout := c.page.b.opts.NavigationTimeout
-	if t := get(spec, "timeout"); !isNullish(t) && toInt(t) > 0 {
+	if t := jsGet(spec, "timeout"); !isNullish(t) && toInt(t) > 0 {
 		timeout = time.Duration(toInt(t)) * time.Millisecond
 	}
 	return resourceRequest{

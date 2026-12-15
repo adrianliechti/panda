@@ -135,7 +135,7 @@ func (c *Context) installPerfNatives(n *js.Object) {
 					if c.disposed {
 						return
 					}
-					if fn, ok := assertFunction(get(c.native, "resourceTimingsReady")); ok {
+					if fn, ok := assertFunction(jsGet(c.native, "resourceTimingsReady")); ok {
 						if _, err := fn(js.Undefined); err != nil {
 							c.reportException(err)
 						}

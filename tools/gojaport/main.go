@@ -244,6 +244,7 @@ func firstParamName(ft *ast.FuncType) string {
 // file rewriting
 
 type fileRW struct {
+	dropped map[ast.Node]bool // statements deleted (later rules leave them alone)
 	p       *porter
 	f       *ast.File
 	src     []byte
@@ -304,6 +305,15 @@ func (r *fileRW) render(n ast.Node) string {
 }
 
 func (r *fileRW) set(n ast.Node, text, rule string) {
+	if r.dropped[n] {
+		return
+	}
+	if rule == "drop unreachable return" {
+		if r.dropped == nil {
+			r.dropped = map[ast.Node]bool{}
+		}
+		r.dropped[n] = true
+	}
 	r.edits[n] = text
 	r.p.stats[rule]++
 	if strings.Contains(text, "js.") {
@@ -549,7 +559,23 @@ func (r *fileRW) isConvCall(e ast.Expr) bool {
 		return false
 	}
 	o := r.p.info.Uses[id]
-	return o != nil && r.convObj[o]
+	if o == nil {
+		return false
+	}
+	if r.convObj[o] {
+		return true
+	}
+	// a variable or parameter whose function type gains an error result
+	if v, ok := o.(*types.Var); ok {
+		if sig, ok := v.Type().Underlying().(*types.Signature); ok {
+			ps, rs := sig.Params(), sig.Results()
+			if ps.Len() == 1 && rs.Len() == 1 && isValue(rs.At(0).Type()) &&
+				(isFnCall(ps.At(0).Type()) || isValue(ps.At(0).Type()) && ps.At(0).Name() == "this") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // realmExpr finds an expression for the current realm at n: a goja runtime
@@ -717,6 +743,35 @@ func (r *fileRW) visit(n ast.Node) {
 		r.visitFunc(n, n.Type, n.Body)
 	case *ast.FuncDecl:
 		r.visitFunc(n, n.Type, n.Body)
+	case *ast.FuncType:
+		r.visitFuncTypeExpr(n)
+	}
+}
+
+// visitFuncTypeExpr rewrites function types in type positions (parameter,
+// field and variable types) with the shapes of natives, getters, setters
+// and constructors.
+func (r *fileRW) visitFuncTypeExpr(ft *ast.FuncType) {
+	switch r.parent[ft].(type) {
+	case *ast.FuncLit, *ast.FuncDecl:
+		return
+	}
+	sig, ok := r.typeOf(ft).(*types.Signature)
+	if !ok {
+		return
+	}
+	ps, rs := sig.Params(), sig.Results()
+	this := firstParamName(ft) == "this"
+	switch {
+	case ps.Len() == 1 && rs.Len() == 1 && isFnCall(ps.At(0).Type()) && isValue(rs.At(0).Type()):
+		r.set(ft.Results, "(js.Value, error)", "native func type")
+	case ps.Len() == 1 && rs.Len() == 1 && isCtorCall(ps.At(0).Type()) && isObj(rs.At(0).Type()):
+		r.set(ft.Params, "(call *js.Call, this *js.Object)", "ctor func type")
+		r.set(ft.Results, "(*js.Object, error)", "ctor func type")
+	case this && ps.Len() == 1 && rs.Len() == 1 && isValue(ps.At(0).Type()) && isValue(rs.At(0).Type()):
+		r.set(ft.Results, "(js.Value, error)", "getter func type")
+	case this && ps.Len() == 2 && rs.Len() == 0 && isValue(ps.At(0).Type()) && isValue(ps.At(1).Type()):
+		r.set(ft.Params, r.render(ft.Params)+" error", "setter func type")
 	}
 }
 
@@ -1014,7 +1069,7 @@ func (r *fileRW) visitObjMethod(n *ast.CallExpr, sel *ast.SelectorExpr) bool {
 	switch sel.Sel.Name {
 	case "Get":
 		if len(args) == 1 {
-			r.set(n, "get("+o+", "+args[0]+")", "Object.Get")
+			r.set(n, "jsGet("+o+", "+args[0]+")", "Object.Get")
 			return true
 		}
 	case "Set":
@@ -1103,7 +1158,7 @@ func (r *fileRW) visitRuntimeMethod(n *ast.CallExpr, sel *ast.SelectorExpr) bool
 		return true
 	case "Get":
 		if len(args) == 1 {
-			r.set(n, "get("+vm+".Global(), "+args[0]+")", "vm.Get")
+			r.set(n, "jsGet("+vm+".Global(), "+args[0]+")", "vm.Get")
 			return true
 		}
 	case "Set":
@@ -1136,7 +1191,7 @@ func (r *fileRW) visitRuntimeMethod(n *ast.CallExpr, sel *ast.SelectorExpr) bool
 		for i, a := range n.Args {
 			parts[i] = r.asValue(a)
 		}
-		r.set(n, "construct("+strings.Join(parts, ", ")+")", "vm.New")
+		r.set(n, "jsConstruct("+strings.Join(parts, ", ")+")", "vm.New")
 		return true
 	}
 	return false
@@ -1365,6 +1420,7 @@ func (r *fileRW) visitExprStmt(n *ast.ExprStmt) {
 		errText, ok := r.errExpr(call.Args[0])
 		if kind != kNone && ok {
 			r.set(n, r.retWith(kind, errText), "panic -> return err")
+			r.dropNextReturn(n)
 			return
 		}
 		if ok {
@@ -1383,10 +1439,29 @@ func (r *fileRW) visitExprStmt(n *ast.ExprStmt) {
 		switch sel.Sel.Name {
 		case "throwType":
 			r.set(n, r.retWith(kind, "js.TypeError("+strings.Join(args, ", ")+")"), "c.throwType -> return")
+			r.dropNextReturn(n)
 		case "throwDOM":
 			if len(args) == 2 {
 				r.set(n, r.retWith(kind, "js.DOMException("+args[0]+", "+args[1]+")"), "c.throwDOM -> return")
+				r.dropNextReturn(n)
 			}
+		}
+	}
+}
+
+// dropNextReturn deletes the return statement that follows a statement
+// turned into a return (it became unreachable).
+func (r *fileRW) dropNextReturn(n ast.Stmt) {
+	b, ok := r.parent[n].(*ast.BlockStmt)
+	if !ok {
+		return
+	}
+	for i, st := range b.List {
+		if st == n && i+1 < len(b.List) {
+			if ret, ok := b.List[i+1].(*ast.ReturnStmt); ok {
+				r.set(ret, "", "drop unreachable return")
+			}
+			return
 		}
 	}
 }

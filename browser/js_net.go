@@ -194,7 +194,7 @@ func (c *Context) installNetwork() {
 	}))
 	_ = n.Set("setHelpers", newFn(vm, "setHelpers", func(call *js.Call) (js.Value, error) {
 		o := toObj(call.Arg(0))
-		fn := func(k string) callable { f, _ := assertFunction(get(o, k)); return f }
+		fn := func(k string) callable { f, _ := assertFunction(jsGet(o, k)); return f }
 		c.helpers.queueMicrotask = fn("queueMicrotask")
 		c.helpers.domException = fn("domException")
 		c.helpers.structuredClone = fn("structuredClone")
@@ -236,22 +236,13 @@ func bytesOf(v js.Value) []byte {
 	if isNullish(v) {
 		return nil
 	}
-	switch x := exportValue(v).(type) {
-	case goja.ArrayBuffer:
-		return x.Bytes()
-	case []byte:
-		return x
-	case string:
-		return []byte(x)
+	if v.IsString() {
+		s, _ := v.AsString()
+		return []byte(s)
 	}
 	if o, ok := asObj(v); ok {
-		if buf, ok := exportValue(get(o, "buffer")).(goja.ArrayBuffer); ok {
-			off := int(toInt(get(o, "byteOffset")))
-			l := int(toInt(get(o, "byteLength")))
-			b := buf.Bytes()
-			if off+l <= len(b) {
-				return b[off : off+l]
-			}
+		if b, ok := o.Bytes(); ok {
+			return b
 		}
 	}
 	return []byte(toStr(v))
@@ -268,7 +259,7 @@ func (c *Context) nativeFetch(call *js.Call) (js.Value, error) {
 	headers := http.Header{}
 	if arr, ok := asObj(call.Arg(2)); ok {
 		var pairs [][]string
-		_ = vm.ExportTo(arr.Value(), &pairs)
+		_ = exportTo(arr.Value(), &pairs)
 		for _, p := range pairs {
 			if len(p) == 2 {
 				headers.Add(p[0], p[1])

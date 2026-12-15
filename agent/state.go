@@ -329,7 +329,7 @@ func (w *stateWriter) optionCount(sel *html.Node) int {
 	if err != nil {
 		return 0
 	}
-	return int(v.ToInteger())
+	return int(toInt(v))
 }
 
 func attr(n *html.Node, k string) string {

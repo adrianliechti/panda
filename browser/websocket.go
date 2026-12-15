@@ -155,7 +155,7 @@ func (c *Context) installWebSocket(n *js.Object) {
 		}
 		var protocols []string
 		if arr, ok := asObj(fc.Arg(1)); ok {
-			_ = vm.ExportTo(arr.Value(), &protocols)
+			_ = exportTo(arr.Value(), &protocols)
 		}
 		cb, ok := assertFunction(fc.Arg(2))
 		if !ok {

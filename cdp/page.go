@@ -288,8 +288,8 @@ func viewportOf(t *target) (int, int) {
 		v, err := c.Evaluate("[innerWidth, innerHeight]")
 		if err == nil {
 			if o, ok := asObj(v); ok {
-				w = toNum(get(o, "0"))
-				h = toNum(get(o, "1"))
+				w = toNum(jsGet(o, "0"))
+				h = toNum(jsGet(o, "1"))
 			}
 		}
 	})

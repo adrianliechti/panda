@@ -239,7 +239,7 @@ func runOne(name string, timeout time.Duration, verbose bool, transport http.Rou
 				evalErr = err
 				return
 			}
-			ok = v.ToBoolean()
+			ok = v.Truthy()
 		})
 		if err != nil {
 			res.Error = err.Error()

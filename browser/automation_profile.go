@@ -312,7 +312,7 @@ func (c *Context) installUAData(nav *class, prof Profile) {
 		promise, resolve, reject := vm.NewPromise()
 		hints := call.Arg(0)
 		var list []string
-		if err := vm.ExportTo(hints, &list); err != nil || hints.IsUndefined() {
+		if err := exportTo(hints, &list); err != nil || hints.IsUndefined() {
 			reject(newTypeError(vm, "Failed to execute 'getHighEntropyValues' on 'NavigatorUAData': The provided value cannot be converted to a sequence.").Value())
 			return promise.Value(), nil
 		}
@@ -349,7 +349,7 @@ func (c *Context) installUAData(nav *class, prof Profile) {
 }
 
 func freeze(vm *js.Realm, o js.Value) {
-	if f, ok := assertFunction(get(toObj(get(vm.Global(), "Object")), "freeze")); ok {
+	if f, ok := assertFunction(jsGet(toObj(jsGet(vm.Global(), "Object")), "freeze")); ok {
 		_, _ = f(js.Undefined, o)
 	}
 }

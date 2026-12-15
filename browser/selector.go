@@ -2796,7 +2796,7 @@ func (c *Context) selHasCustomState(n *html.Node, name string) bool {
 
 // selSetLength sets the length of the method proto[name].
 func (c *Context) selSetLength(proto *js.Object, name string, n int) {
-	if f, ok := asObj(get(proto, name)); ok {
+	if f, ok := asObj(jsGet(proto, name)); ok {
 		_ = defineData(f, "length", js.Int(int64(n)), false, true, false)
 	}
 }

@@ -72,7 +72,7 @@ func (c *Context) resetOutput(n *html.Node) {
 func (c *Context) legacyFactory(name string, proto *js.Object, build func(call *js.Call) *html.Node) {
 	vm := c.realm
 	create := newFn(vm, "", func(call *js.Call) (js.Value, error) {
-		return c.wrap(build(*js.Call{Arguments: call.Args()})), nil
+		return c.wrap(build(call)), nil
 	})
 	// A script function, so that calling it without new can be detected.
 	mk, err := vm.RunScript("", `(function (make, msg) {

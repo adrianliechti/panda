@@ -627,9 +627,9 @@ func (c *Context) inputValidity(n *html.Node, v *validity) {
 // patternValid reports whether a pattern attribute compiles with the v
 // flag (an invalid pattern is ignored).
 func (c *Context) patternValid(p string) bool {
-	_, err := construct(get(c.realm.Global(), "RegExp"), js.Str("^(?:"+p+")$"), js.Str("v"))
+	_, err := jsConstruct(jsGet(c.realm.Global(), "RegExp"), js.Str("^(?:"+p+")$"), js.Str("v"))
 	if err != nil {
-		_, err = construct(get(c.realm.Global(), "RegExp"), js.Str("^(?:"+p+")$"), js.Str("u"))
+		_, err = jsConstruct(jsGet(c.realm.Global(), "RegExp"), js.Str("^(?:"+p+")$"), js.Str("u"))
 	}
 	return err == nil
 }
@@ -687,7 +687,7 @@ func (c *Context) installInputValueAs(input *class) {
 			m := int(f)
 			f = float64(time.Date(1970+floorDiv(m, 12), time.Month(m-floorDiv(m, 12)*12+1), 1, 0, 0, 0, 0, time.UTC).Unix()) * 1000
 		}
-		d, err := construct(get(vm.Global(), "Date"), js.Number(f))
+		d, err := jsConstruct(jsGet(vm.Global(), "Date"), js.Number(f))
 		if err != nil {
 			return js.Null, nil
 		}

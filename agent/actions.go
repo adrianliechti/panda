@@ -256,18 +256,18 @@ func (s *Session) selectOption(ctx context.Context, t *Tab, id int, option, what
 			return err
 		}
 		o := toObj(v)
-		if get(o, "ok").Truthy() {
-			chosen = toStr(get(o, "label"))
+		if jsGet(o, "ok").Truthy() {
+			chosen = toStr(jsGet(o, "label"))
 			return nil
 		}
-		if d := get(o, "disabled"); !d.IsUndefined() {
+		if d := jsGet(o, "disabled"); !d.IsUndefined() {
 			fail = fmt.Errorf("option %q of %s is disabled", toStr(d), what)
 			return nil
 		}
 		var labels []string
-		_ = c.VM().ExportTo(get(o, "options"), &labels)
+		_ = exportTo(jsGet(o, "options"), &labels)
 		msg := fmt.Sprintf("no option matching %q in %s; options: %s", option, what, strings.Join(labels, " | "))
-		if total := toInt(get(o, "total")); int(total) > len(labels) {
+		if total := toInt(jsGet(o, "total")); int(total) > len(labels) {
 			msg += fmt.Sprintf(" | …(%d more)", int(total)-len(labels))
 		}
 		fail = errors.New(msg)

@@ -76,8 +76,7 @@ func (c *Context) cssRuleObject(r *cssRule) js.Value {
 	}
 	var o *js.Object
 	if r.kind == cssRuleKeyframes {
-		o = c.realm.NewDynamicObject(&cssKeyframesList{c: c, r: r})
-		_ = o.SetPrototype(cl.proto)
+		o = c.newDynamic(dynKindList, &cssKeyframesList{c: c, r: r}, cl.proto)
 	} else {
 		o = cl.instance()
 	}
@@ -135,8 +134,7 @@ func (c *Context) cssRuleListObject(holder **js.Object, rules func() []*cssRule)
 		return *holder
 	}
 	l := &cssRuleList{c: c, rules: rules}
-	o := c.realm.NewDynamicObject(l)
-	_ = o.SetPrototype(c.classes["CSSRuleList"].proto)
+	o := c.newDynamic(dynKindList, l, c.classes["CSSRuleList"].proto)
 	c.cssState().ruleLists[o] = l
 	*holder = o
 	return o
@@ -220,8 +218,7 @@ func (c *Context) cssStyleSheets(root *html.Node) js.Value {
 		return o.Value()
 	}
 	l := &cssStyleSheetList{c: c, root: root}
-	o := c.realm.NewDynamicObject(l)
-	_ = o.SetPrototype(c.classes["StyleSheetList"].proto)
+	o := c.newDynamic(dynKindList, l, c.classes["StyleSheetList"].proto)
 	st.listObjs[root] = o
 	st.sheetLists[o] = l
 	return o.Value()
@@ -264,8 +261,7 @@ func (c *Context) cssMediaObject(ml *cssMediaList) js.Value {
 	if ml.obj != nil {
 		return ml.obj.Value()
 	}
-	o := c.realm.NewDynamicObject(&cssMediaListObj{c: c, ml: ml})
-	_ = o.SetPrototype(c.classes["MediaList"].proto)
+	o := c.newDynamic(dynKindList, &cssMediaListObj{c: c, ml: ml}, c.classes["MediaList"].proto)
 	ml.obj = o
 	c.cssState().mediaObjs[o] = ml
 	return o.Value()
@@ -599,27 +595,27 @@ func (c *Context) cssInstall() {
 		s := &cssSheet{c: c, constructed: true, loaded: true, constructorDoc: c.doc, media: &cssMediaList{}}
 		s.base = c.baseURL()
 		if opts, ok := asObj(call.Arg(0)); ok {
-			if b := get(opts, "baseURL"); !b.IsUndefined() {
+			if b := jsGet(opts, "baseURL"); !b.IsUndefined() {
 				u, err := url.Parse(toStr(b))
 				if err != nil {
 					return nil, js.DOMException("NotAllowedError", "Invalid base URL.")
 				}
 				s.base = c.baseURL().ResolveReference(u)
 			}
-			if m := get(opts, "media"); !m.IsUndefined() {
+			if m := jsGet(opts, "media"); !m.IsUndefined() {
 				if ml := st.mediaObjs[toObject(m)]; ml != nil {
 					s.media.setText(ml.text())
 				} else {
 					s.media.setText(toStr(m))
 				}
 			}
-			if d := get(opts, "disabled"); !d.IsUndefined() {
+			if d := jsGet(opts, "disabled"); !d.IsUndefined() {
 				s.disabled = d.Truthy()
 			}
 		}
 		o := this
 		if proto := call.NewTarget(); proto != nil {
-			if p, ok := asObj(get(proto, "prototype")); ok {
+			if p, ok := asObj(jsGet(proto, "prototype")); ok {
 				_ = o.SetPrototype(p)
 			}
 		}
@@ -1018,7 +1014,7 @@ func cssSplitContainerPrelude(cond string) (string, string) {
 }
 
 func (c *Context) cssFreeze(o *js.Object) {
-	if freeze, ok := assertFunction(get(get(c.realm.Global(), "Object").Object(), "freeze")); ok {
+	if freeze, ok := assertFunction(jsGet(jsGet(c.realm.Global(), "Object").Object(), "freeze")); ok {
 		_, _ = freeze(js.Undefined, o.Value())
 	}
 }

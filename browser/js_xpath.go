@@ -125,7 +125,7 @@ func (c *Context) xpathCompile(src string, resolver js.Value, method, iface stri
 			if fn, ok := assertFunction(o.Value()); ok {
 				res, err = fn(js.Undefined, js.Str(prefix))
 			} else {
-				fn, ok := assertFunction(get(o, "lookupNamespaceURI"))
+				fn, ok := assertFunction(jsGet(o, "lookupNamespaceURI"))
 				if !ok {
 					c.throwType("Failed to execute '%s' on '%s': The provided resolver has no 'lookupNamespaceURI' method.", method, iface)
 				}

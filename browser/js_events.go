@@ -243,7 +243,7 @@ func (c *Context) installEventClasses() {
 	})
 
 	evc := c.defineClass("Event", nil, func(call *js.Call, this *js.Object) (*js.Object, error) {
-		c.constructEvent(call, "Event")
+		c.constructEvent(call, this, "Event")
 		return nil, nil
 	})
 	c.requireNew(evc)
@@ -310,7 +310,7 @@ func (c *Context) installEventClasses() {
 		d := d
 		parent := c.classes[d.parent]
 		ctor := func(call *js.Call, this *js.Object) (*js.Object, error) {
-			c.constructEvent(call, d.name)
+			c.constructEvent(call, this, d.name)
 			return nil, nil
 		}
 		if d.name == "TextEvent" {
@@ -631,11 +631,11 @@ func (c *Context) convertEventMember(class string, f eventField, v js.Value) js.
 	return v
 }
 
-func (c *Context) constructEvent(call *js.Call, class string) {
+func (c *Context) constructEvent(call *js.Call, this *js.Object, class string) {
 	if call.Len() == 0 {
 		c.throwType("Failed to construct '%s': 1 argument required, but only 0 present.", class)
 	}
-	es := &eventState{typ: *js.Call{Arguments: call.Args()}.String(0), initialized: true, class: class}
+	es := &eventState{typ: call.String(0), initialized: true, class: class}
 	es.timeStamp = c.now()
 	es.fields = c.eventDefaults(class)
 	var init *js.Object
@@ -650,7 +650,7 @@ func (c *Context) constructEvent(call *js.Call, class string) {
 		if init == nil {
 			return js.Undefined
 		}
-		v := get(init, k)
+		v := jsGet(init, k)
 		if v.IsUndefined() {
 			return js.Undefined
 		}
@@ -684,8 +684,8 @@ func (c *Context) constructEvent(call *js.Call, class string) {
 		}
 	}
 	c.constructEventExtras(class, es, init, get) // events_ui.go
-	c.events[GOJAPORT_CTOR_THIS(call)] = es
-	c.defineIsTrusted(GOJAPORT_CTOR_THIS(call))
+	c.events[this] = es
+	c.defineIsTrusted(this)
 }
 
 // defineIsTrusted gives an event object its [LegacyUnforgeable] isTrusted.
@@ -752,15 +752,15 @@ func (c *Context) addEventListener(target *js.Object, typv, fn, options js.Value
 	typ := toStr(typv)
 	l := &listener{typ: typ, fn: fn}
 	var signal *js.Object
-	switch o := options.(type) {
-	case *js.Object:
-		get := func(k string) bool { v := get(o, k); return !v.IsUndefined() && v.Truthy() }
+	switch o := options.Object(); {
+	case o != nil:
+		get := func(k string) bool { v := jsGet(o, k); return !v.IsUndefined() && v.Truthy() }
 		l.capture = get("capture")
 		l.once = get("once")
 		l.passive = get("passive")
-		if sv := get(o, "signal"); !sv.IsUndefined() {
+		if sv := jsGet(o, "signal"); !sv.IsUndefined() {
 			s, ok := asObj(sv)
-			if !ok || get(s, "aborted").IsUndefined() {
+			if !ok || jsGet(s, "aborted").IsUndefined() {
 				c.throwType("Failed to execute 'addEventListener' on 'EventTarget': Failed to read the 'signal' property from 'AddEventListenerOptions': Failed to convert value to 'AbortSignal'.")
 			}
 			signal = s
@@ -777,7 +777,7 @@ func (c *Context) addEventListener(target *js.Object, typv, fn, options js.Value
 		c.throwType("Failed to execute 'addEventListener' on 'EventTarget': The callback provided as parameter 2 is not an object.")
 	}
 	if signal != nil {
-		if ab := get(signal, "aborted"); !ab.IsUndefined() && ab.Truthy() {
+		if ab := jsGet(signal, "aborted"); !ab.IsUndefined() && ab.Truthy() {
 			return
 		}
 	}
@@ -799,7 +799,7 @@ func (c *Context) addEventListener(target *js.Object, typv, fn, options js.Value
 func (c *Context) removeEventListener(target *js.Object, typ string, fn, options js.Value) {
 	capture := false
 	if o, ok := asObj(options); ok {
-		if v := get(o, "capture"); !v.IsUndefined() {
+		if v := jsGet(o, "capture"); !v.IsUndefined() {
 			capture = v.Truthy()
 		}
 	} else if !options.IsUndefined() {
@@ -932,7 +932,7 @@ func (c *Context) dispatch(target *js.Object, ev *js.Object) bool {
 	hasRelated := !origRelated.IsUndefined() && !origRelated.IsNull() && !origRelated.IsUndefined()
 	var activationTarget *html.Node
 	es.path = es.path[:0]
-	related := js.Value(nil)
+	related := js.Undefined
 	if hasRelated {
 		related = c.retarget(origRelated, target)
 	}
@@ -1163,7 +1163,7 @@ func (c *Context) callListener(t *js.Object, ev *js.Object, fnv js.Value) {
 		_, err = c.guard(func() (js.Value, error) { return fn(t.Value(), ev.Value()) })
 	} else if o, ok := asObj(fnv); ok {
 		_, err = c.guard(func() (js.Value, error) {
-			h := get(o, "handleEvent")
+			h := jsGet(o, "handleEvent")
 			fn, ok := assertFunction(h)
 			if !ok {
 				throwErr(js.TypeError("The 'handleEvent' property of the event listener is not callable."))
@@ -1240,7 +1240,7 @@ func (c *Context) dispatchSimple(target js.Value, typ string, bubbles, cancelabl
 func (c *Context) dispatchErrorEvent(msg string, errVal js.Value) {
 	file, line, col := "", 0, 0
 	if o, ok := asObj(errVal); ok {
-		if st := get(o, "stack"); !st.IsUndefined() {
+		if st := jsGet(o, "stack"); !st.IsUndefined() {
 			file, line, col = errorPosition(toStr(st))
 		}
 	}

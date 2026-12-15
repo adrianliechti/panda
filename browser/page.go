@@ -47,6 +47,8 @@ type Page struct {
 	histIdx        int
 	sessionStorage map[string]*storageArea
 	timer          *time.Timer
+	rt             *js.Runtime // JavaScript agent shared by the page's realms (jsruntime.go)
+	jsDepth        int         // nesting of Context.guard across the page's realms
 
 	viewportW, viewportH int
 	dialogMu             sync.Mutex

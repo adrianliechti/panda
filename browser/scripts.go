@@ -958,7 +958,7 @@ func (c *Context) runModule(code string, u *url.URL, inline bool) {
 	}
 	if o, ok := asObj(res); ok {
 		if _, isPromise := exportValue(o.Value()).(*js.Object); isPromise {
-			then, _ := assertFunction(get(o, "then"))
+			then, _ := assertFunction(jsGet(o, "then"))
 			report := newFn(c.realm, "", func(call *js.Call) (js.Value, error) {
 				c.reportValue(call.Arg(0))
 				return js.Undefined, nil
@@ -986,17 +986,17 @@ func (c *Context) importMap(spec string) string {
 	if !ok {
 		return ""
 	}
-	imports, ok := asObj(get(o, "imports"))
+	imports, ok := asObj(jsGet(o, "imports"))
 	if !ok {
 		return ""
 	}
-	if t := get(imports, spec); !t.IsUndefined() {
+	if t := jsGet(imports, spec); !t.IsUndefined() {
 		u, _ := c.resolve(toStr(t))
 		return u.String()
 	}
 	for _, k := range keysOf(imports) {
 		if strings.HasSuffix(k, "/") && strings.HasPrefix(spec, k) {
-			u, _ := c.resolve(toStr(get(imports, k)) + strings.TrimPrefix(spec, k))
+			u, _ := c.resolve(toStr(jsGet(imports, k)) + strings.TrimPrefix(spec, k))
 			return u.String()
 		}
 	}

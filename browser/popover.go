@@ -266,7 +266,7 @@ func (c *Context) popoverTargetActivation(node, target *html.Node) {
 func (c *Context) installPopoverAPI(he *class) {
 	source := func(v js.Value) *html.Node {
 		if o, ok := asObj(v); ok {
-			if s := get(o, "source"); !s.IsUndefined() && !isNullish(s) {
+			if s := jsGet(o, "source"); !s.IsUndefined() && !isNullish(s) {
 				return c.nodeArg(s)
 			}
 		}
@@ -286,7 +286,7 @@ func (c *Context) installPopoverAPI(he *class) {
 		var force *bool
 		var invoker *html.Node
 		if o, ok := asObj(arg); ok {
-			if f := get(o, "force"); !f.IsUndefined() {
+			if f := jsGet(o, "force"); !f.IsUndefined() {
 				b := f.Truthy()
 				force = &b
 			}

@@ -12,6 +12,7 @@ import (
 
 	"golang.org/x/net/html"
 	"panda/js"
+	"panda/js/parser"
 
 	"panda/browser"
 )
@@ -85,8 +86,8 @@ func (ec *execContext) remote(v js.Value, byValue bool, group string) (map[strin
 	if v.IsNull() {
 		return map[string]any{"type": "object", "subtype": "null", "value": nil}, nil
 	}
-	if sym, ok := v.(*goja.Symbol); ok {
-		ro := map[string]any{"type": "symbol", "description": sym.String()}
+	if v.IsSymbol() {
+		ro := map[string]any{"type": "symbol", "description": v.String()}
 		if !byValue {
 			ro["objectId"] = ec.t.addObject(ec, v, group)
 		}
@@ -144,7 +145,7 @@ func (ec *execContext) remote(v js.Value, byValue bool, group string) (map[strin
 	switch o.ClassName() {
 	case "Array":
 		ro["subtype"] = "array"
-		ro["description"] = fmt.Sprintf("%s(%d)", className, toInt(get(o, "length")))
+		ro["description"] = fmt.Sprintf("%s(%d)", className, toInt(jsGet(o, "length")))
 	case "Error":
 		ro["subtype"] = "error"
 		ro["description"] = errorDescription(o)
@@ -156,7 +157,7 @@ func (ec *execContext) remote(v js.Value, byValue bool, group string) (map[strin
 		ro["description"] = safeString(o)
 	case "Map", "Set", "WeakMap", "WeakSet":
 		ro["subtype"] = strings.ToLower(o.ClassName())
-		if sz := get(o, "size"); !sz.IsUndefined() {
+		if sz := jsGet(o, "size"); !sz.IsUndefined() {
 			ro["description"] = fmt.Sprintf("%s(%d)", o.ClassName(), toInt(sz))
 		} else {
 			ro["description"] = o.ClassName()
@@ -166,11 +167,11 @@ func (ec *execContext) remote(v js.Value, byValue bool, group string) (map[strin
 		ro["description"] = "Promise"
 	case "ArrayBuffer":
 		ro["subtype"] = "arraybuffer"
-		ro["description"] = fmt.Sprintf("ArrayBuffer(%d)", toInt(get(o, "byteLength")))
+		ro["description"] = fmt.Sprintf("ArrayBuffer(%d)", toInt(jsGet(o, "byteLength")))
 	default:
-		if strings.HasSuffix(className, "Array") && !get(o, "BYTES_PER_ELEMENT").IsUndefined() && !get(o, "BYTES_PER_ELEMENT").IsUndefined() {
+		if strings.HasSuffix(className, "Array") && !jsGet(o, "BYTES_PER_ELEMENT").IsUndefined() && !jsGet(o, "BYTES_PER_ELEMENT").IsUndefined() {
 			ro["subtype"] = "typedarray"
-			ro["description"] = fmt.Sprintf("%s(%d)", className, toInt(get(o, "length")))
+			ro["description"] = fmt.Sprintf("%s(%d)", className, toInt(jsGet(o, "length")))
 		} else {
 			ro["description"] = className
 		}
@@ -199,8 +200,8 @@ func (ec *execContext) className(o *js.Object) (name string) {
 		}
 	}()
 	if p := protoOf(o); p != nil {
-		if ctor, ok := asObj(get(p, "constructor")); ok {
-			if n := get(ctor, "name"); !n.IsUndefined() && toStr(n) != "" {
+		if ctor, ok := asObj(jsGet(p, "constructor")); ok {
+			if n := jsGet(ctor, "name"); !n.IsUndefined() && toStr(n) != "" {
 				return toStr(n)
 			}
 		}
@@ -227,7 +228,7 @@ func safeString(o *js.Object) (s string) {
 	return toStr(o.Value())
 }
 
-var gojaFrameSuffix = regexp.MustCompile(`:(\d+):(\d+)\(\d+\)`)
+var gojaFrameSuffix = regexp.MustCompile(`:(\d+):(\d+)\(\d+\)`) // goja-era frames; the engine's are V8-style
 
 // errorDescription renders an error like V8 does: "Name: message\n    at ...".
 func errorDescription(o *js.Object) (desc string) {
@@ -237,13 +238,13 @@ func errorDescription(o *js.Object) (desc string) {
 		}
 	}()
 	head := "Error"
-	if n := get(o, "name"); !n.IsUndefined() {
+	if n := jsGet(o, "name"); !n.IsUndefined() {
 		head = toStr(n)
 	}
-	if m := get(o, "message"); !m.IsUndefined() && toStr(m) != "" {
+	if m := jsGet(o, "message"); !m.IsUndefined() && toStr(m) != "" {
 		head += ": " + toStr(m)
 	}
-	st := get(o, "stack")
+	st := jsGet(o, "stack")
 	if st.IsUndefined() {
 		return head
 	}
@@ -316,21 +317,21 @@ func (ec *execContext) exceptionDetails(err error) map[string]any {
 	}
 	var thrown js.Value
 	var ex *js.Exception
-	var syn *goja.CompilerSyntaxError
+	var syn *parser.SyntaxError
 	var intr *js.InterruptedError
 	switch {
 	case errors.As(err, &ex):
 		thrown = ex.Value()
 	case errors.As(err, &syn):
-		if v, e2 := construct(get(vm.Global(), "SyntaxError"), js.Str(syn.Message)); e2 == nil {
+		if v, e2 := jsConstruct(jsGet(vm.Global(), "SyntaxError"), js.Str(syn.Msg)); e2 == nil {
 			thrown = v.Value()
 		}
-		d["lineNumber"] = syn.File.Position(syn.Offset).Line - 1
-		d["columnNumber"] = syn.File.Position(syn.Offset).Column - 1
+		d["lineNumber"] = syn.Line - 1
+		d["columnNumber"] = syn.Column - 1
 	case errors.As(err, &intr):
 		d["text"] = "Execution was terminated"
 	default:
-		if v, e2 := construct(get(vm.Global(), "Error"), js.Str(err.Error())); e2 == nil {
+		if v, e2 := jsConstruct(jsGet(vm.Global(), "Error"), js.Str(err.Error())); e2 == nil {
 			thrown = v.Value()
 		}
 	}
@@ -367,8 +368,8 @@ func (ec *execContext) finishEval(r *request, v js.Value, err error, o evalOpts)
 	}
 	if o.awaitPromise {
 		if po, ok := asObj(v); ok {
-			if p, ok := exportValue(po.Value()).(*js.Object); ok {
-				ec.awaitPromise(r, po, p, o)
+			if po.IsPromise() {
+				ec.awaitPromise(r, po, po, o)
 				return
 			}
 		}
@@ -441,7 +442,7 @@ func (ec *execContext) awaitPromise(r *request, po *js.Object, p *js.Object, o e
 	h := t.helpersFor(ec.ctx)
 	if h.then != nil {
 		_, _ = h.then(po.Value(), onFul, onRej)
-	} else if then, ok := assertFunction(get(po, "then")); ok {
+	} else if then, ok := assertFunction(jsGet(po, "then")); ok {
 		_, _ = then(po.Value(), onFul, onRej)
 	}
 }
@@ -650,28 +651,28 @@ func runtimeGetProperties(r *request) (any, error) {
 			return
 		}
 		arr := res.Object()
-		n := int(toInt(get(arr, "length")))
+		n := int(toInt(jsGet(arr, "length")))
 		for i := 0; i < n; i++ {
-			e := get(arr, strconv.Itoa(i)).Object()
-			name := toStr(get(e, "0"))
-			d := get(e, "1").Object()
-			own := get(e, "2").Truthy()
+			e := jsGet(arr, strconv.Itoa(i)).Object()
+			name := toStr(jsGet(e, "0"))
+			d := jsGet(e, "1").Object()
+			own := jsGet(e, "2").Truthy()
 			prop := map[string]any{
 				"name":         name,
-				"configurable": get(d, "configurable").Truthy(),
-				"enumerable":   get(d, "enumerable").Truthy(),
+				"configurable": jsGet(d, "configurable").Truthy(),
+				"enumerable":   jsGet(d, "enumerable").Truthy(),
 				"isOwn":        own,
 			}
-			if g := get(d, "get"); !g.IsUndefined() {
+			if g := jsGet(d, "get"); !g.IsUndefined() {
 				prop["get"], _ = ec.remote(g, false, ref.group)
 			}
-			if s := get(d, "set"); !s.IsUndefined() {
+			if s := jsGet(d, "set"); !s.IsUndefined() {
 				prop["set"], _ = ec.remote(s, false, ref.group)
 			}
 			if _, isAcc := prop["get"]; !isAcc {
 				if _, isSet := prop["set"]; !isSet {
-					prop["value"], _ = ec.remote(get(d, "value"), false, ref.group)
-					prop["writable"] = get(d, "writable").Truthy()
+					prop["value"], _ = ec.remote(jsGet(d, "value"), false, ref.group)
+					prop["writable"] = jsGet(d, "writable").Truthy()
 				}
 			}
 			out = append(out, prop)

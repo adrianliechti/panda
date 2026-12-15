@@ -81,20 +81,20 @@ func (c *Context) cssSetAdopted(root *html.Node, v js.Value) {
 	if !ok {
 		c.throwType("Failed to set the 'adoptedStyleSheets' property: The provided value cannot be converted to a sequence.")
 	}
-	from, _ := assertFunction(get(get(vm.Global(), "Array").Object(), "from"))
+	from, _ := assertFunction(jsGet(jsGet(vm.Global(), "Array").Object(), "from"))
 	lst, err := from(js.Undefined, o.Value())
 	if err != nil {
 		throwErr(err)
 	}
 	arr := lst.Object()
-	n := int(toInt(get(arr, "length")))
+	n := int(toInt(jsGet(arr, "length")))
 	var sheets []*cssSheet
 	for i := 0; i < n; i++ {
-		item := get(arr, itoa(i))
+		item := jsGet(arr, itoa(i))
 		s := c.cssSheetOf(item)
 		if s == nil {
 			if o, ok := asObj(item); ok {
-				if t := o.GetSymbol(js.SymbolToStringTag); !t.IsUndefined() && toStr(t) == "CSSStyleSheet" {
+				if t, _ := o.GetAtom(js.SymbolToStringTag); toStr(t) == "CSSStyleSheet" {
 					// another realm's sheet
 					sheets = append(sheets, &cssSheet{})
 					continue
@@ -151,10 +151,10 @@ func (c *Context) cssAdoptedSheets(root *html.Node) []*cssSheet {
 	if a == nil {
 		return nil
 	}
-	n := int(toInt(get(a, "length")))
+	n := int(toInt(jsGet(a, "length")))
 	var out []*cssSheet
 	for i := 0; i < n; i++ {
-		if s := c.cssSheetOf(get(a, itoa(i))); s != nil && s.constructed {
+		if s := c.cssSheetOf(jsGet(a, itoa(i))); s != nil && s.constructed {
 			out = append(out, s)
 		}
 	}
@@ -175,7 +175,7 @@ func (c *Context) cssCheckVisibility(n *html.Node, opts js.Value) bool {
 			return false
 		}
 		for _, name := range names {
-			if v := get(o, name); !v.IsUndefined() && v.Truthy() {
+			if v := jsGet(o, name); !v.IsUndefined() && v.Truthy() {
 				return true
 			}
 		}
@@ -355,11 +355,11 @@ func (c *Context) cssNatives() *js.Object {
 		if !ok {
 			return js.Undefined, js.TypeError("Failed to execute 'registerProperty' on 'CSS': parameter 1 is not of type 'PropertyDefinition'.")
 		}
-		name := get(o, "name")
+		name := jsGet(o, "name")
 		if name.IsUndefined() {
 			return js.Undefined, js.TypeError("Failed to execute 'registerProperty' on 'CSS': required member name is undefined.")
 		}
-		inh := get(o, "inherits")
+		inh := jsGet(o, "inherits")
 		if inh.IsUndefined() {
 			return js.Undefined, js.TypeError("Failed to execute 'registerProperty' on 'CSS': required member inherits is undefined.")
 		}
@@ -375,10 +375,10 @@ func (c *Context) cssNatives() *js.Object {
 			return js.Undefined, js.DOMException("InvalidModificationError", "The name provided has already been registered.")
 		}
 		rp := &cssRegProp{syntax: "*", inherits: inh.Truthy()}
-		if s := get(o, "syntax"); !s.IsUndefined() {
+		if s := jsGet(o, "syntax"); !s.IsUndefined() {
 			rp.syntax = toStr(s)
 		}
-		if iv := get(o, "initialValue"); !iv.IsUndefined() {
+		if iv := jsGet(o, "initialValue"); !iv.IsUndefined() {
 			rp.initial, rp.hasInitial = strings.TrimSpace(toStr(iv)), true
 		} else if rp.syntax != "*" {
 			return js.Undefined, js.DOMException("SyntaxError", "An initial value must be provided if the syntax is not '*'")

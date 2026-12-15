@@ -20,7 +20,7 @@ func (c *Context) mediaTrackMutation(rec *mutationRecord) {
 		}
 		media, track := t, n
 		c.addTimer(newFn(c.realm, "", func(*js.Call) (js.Value, error) {
-			if fn, ok := assertFunction(get(c.native, "trackInserted")); ok {
+			if fn, ok := assertFunction(jsGet(c.native, "trackInserted")); ok {
 				if _, err := fn(js.Undefined, c.wrap(media), c.wrap(track)); err != nil {
 					c.reportException(err)
 				}

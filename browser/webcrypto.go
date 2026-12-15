@@ -124,9 +124,6 @@ func wcBytes(v js.Value) []byte {
 	if isNullish(v) {
 		return nil
 	}
-	if b, ok := exportValue(v).(goja.ArrayBuffer); ok {
-		return b.Bytes()
-	}
 	return bytesOf(v)
 }
 
@@ -533,7 +530,7 @@ func wcEcPoint(cv elliptic.Curve, data []byte) (*ecdsa.PublicKey, bool) {
 
 func (c *Context) installWebCrypto(n *js.Object) {
 	vm := c.realm
-	set := func(name string, fn func(*js.Call) js.Value) { _ = n.Set(name, newFn(vm, "", fn)) }
+	set := func(name string, fn func(*js.Call) (js.Value, error)) { _ = n.Set(name, newFn(vm, "", fn)) }
 	ab := func(b []byte) js.Value {
 		if b == nil {
 			b = []byte{}
@@ -1183,6 +1180,5 @@ func (c *Context) installWebCrypto(n *js.Object) {
 			return o.Value(), nil
 		}
 		return js.Undefined, js.DOMException("NotSupportedError", "The key can't be exported in this format.")
-		return js.Undefined, nil
 	})
 }

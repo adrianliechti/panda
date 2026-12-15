@@ -128,7 +128,7 @@ func (c *Context) installElementInternals(he *class) {
 		st := c.faceInternals(call.This(), "setValidity")
 		var f validity
 		if o, ok := asObj(call.Arg(0)); ok {
-			get := func(k string) bool { v := get(o, k); return !v.IsUndefined() && v.Truthy() }
+			get := func(k string) bool { v := jsGet(o, k); return !v.IsUndefined() && v.Truthy() }
 			f = validity{valueMissing: get("valueMissing"), typeMismatch: get("typeMismatch"),
 				patternMismatch: get("patternMismatch"), tooLong: get("tooLong"), tooShort: get("tooShort"),
 				rangeUnderflow: get("rangeUnderflow"), rangeOverflow: get("rangeOverflow"),
@@ -187,7 +187,7 @@ func (c *Context) installElementInternals(he *class) {
 	ei.getter("states", func(this js.Value) (js.Value, error) {
 		st := c.internalsOf(this)
 		if st.states == nil {
-			if mk, ok := assertFunction(get(c.native, "newCustomStateSet")); ok {
+			if mk, ok := assertFunction(jsGet(c.native, "newCustomStateSet")); ok {
 				v, err := mk(js.Undefined)
 				if err != nil {
 					return js.Undefined, err
@@ -223,7 +223,7 @@ func (c *Context) hasCustomState(n *html.Node, name string) bool {
 	if st == nil || st.states == nil {
 		return false
 	}
-	has, ok := assertFunction(get(st.states, "has"))
+	has, ok := assertFunction(jsGet(st.states, "has"))
 	if !ok {
 		return false
 	}
@@ -239,12 +239,12 @@ func (c *Context) parentOrHost(n *html.Node) *html.Node {
 }
 
 func (c *Context) isFormDataLike(o *js.Object) bool {
-	fd := get(c.realm.Global(), "FormData")
+	fd := jsGet(c.realm.Global(), "FormData")
 	return !fd.IsUndefined() && c.instanceOf(o, fd)
 }
 
 func (c *Context) isBlobLike(o *js.Object) bool {
-	b := get(c.realm.Global(), "Blob")
+	b := jsGet(c.realm.Global(), "Blob")
 	return !b.IsUndefined() && c.instanceOf(o, b)
 }
 
@@ -253,7 +253,7 @@ func (c *Context) instanceOf(o *js.Object, ctor js.Value) bool {
 	if !ok {
 		return false
 	}
-	proto, ok := asObj(get(co, "prototype"))
+	proto, ok := asObj(jsGet(co, "prototype"))
 	if !ok {
 		return false
 	}
@@ -267,7 +267,7 @@ func (c *Context) instanceOf(o *js.Object, ctor js.Value) bool {
 
 // copyFormData snapshots a FormData's entries as an array of [name, value].
 func (c *Context) copyFormData(o *js.Object) js.Value {
-	entries, ok := assertFunction(get(get(c.realm.Global(), "Array").Object(), "from"))
+	entries, ok := assertFunction(jsGet(jsGet(c.realm.Global(), "Array").Object(), "from"))
 	if !ok {
 		return js.Undefined
 	}
@@ -289,11 +289,11 @@ func (c *Context) faceEntries(n *html.Node) []formEntry {
 		if arr, ok := exportValue(o.Value()).([]any); ok && !c.isBlobLike(o) {
 			var out []formEntry
 			for i := range arr {
-				pair, _ := asObj(get(o, strconv.Itoa(i)))
+				pair, _ := asObj(jsGet(o, strconv.Itoa(i)))
 				if pair == nil {
 					continue
 				}
-				out = append(out, c.faceEntry(toStr(get(pair, "0")), get(pair, "1")))
+				out = append(out, c.faceEntry(toStr(jsGet(pair, "0")), jsGet(pair, "1")))
 			}
 			return out
 		}

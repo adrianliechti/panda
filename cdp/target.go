@@ -202,7 +202,7 @@ func (t *target) contextCreated(c *browser.Context) {
 	}), Function.prototype.toString]`); err == nil {
 		if arr, ok := asObj(v); ok {
 			get := func(i int) callable {
-				f, _ := assertFunction(get(arr, strconv.Itoa(i)))
+				f, _ := assertFunction(jsGet(arr, strconv.Itoa(i)))
 				return f
 			}
 			h.stringify, h.parse, h.then, h.props, h.funcStr = get(0), get(1), get(2), get(3), get(4)

@@ -536,11 +536,11 @@ func anyRequired(nodes []*html.Node) bool {
 var emailRe = mustRe(`^[a-zA-Z0-9.!#$%&'*+/=?^_` + "`" + `{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$`)
 
 func (c *Context) jsRegexMatch(pattern, s string) bool {
-	re, err := construct(get(c.realm.Global(), "RegExp"), js.Str(pattern), js.Str("u"))
+	re, err := jsConstruct(jsGet(c.realm.Global(), "RegExp"), js.Str(pattern), js.Str("u"))
 	if err != nil {
 		return true
 	}
-	test, ok := assertFunction(get(re, "test"))
+	test, ok := assertFunction(jsGet(re, "test"))
 	if !ok {
 		return true
 	}
@@ -1005,7 +1005,7 @@ func (c *Context) installFormElements() {
 			return l, nil
 		}
 		var l js.Value = js.Null
-		if mk, ok := assertFunction(get(c.native, "makeFileList")); ok {
+		if mk, ok := assertFunction(jsGet(c.native, "makeFileList")); ok {
 			if v, err := mk(js.Undefined, vm.NewArray().Value()); err == nil {
 				l = v
 			}
@@ -1018,8 +1018,8 @@ func (c *Context) installFormElements() {
 			return nil
 		}
 		if o, ok := asObj(v); ok {
-			if fl, ok := asObj(get(vm.Global(), "FileList")); ok && protoOf(o) != nil {
-				if p, ok := asObj(get(fl, "prototype")); ok && p == protoOf(o) {
+			if fl, ok := asObj(jsGet(vm.Global(), "FileList")); ok && protoOf(o) != nil {
+				if p, ok := asObj(jsGet(fl, "prototype")); ok && p == protoOf(o) {
 					c.hstate().files[n] = o.Value()
 				}
 			}
@@ -1314,7 +1314,7 @@ func (c *Context) installFormElements() {
 		}
 		return js.Bool(ok), nil
 	})
-	_ = form.proto.Set("reportValidity", get(form.proto, "checkValidity"))
+	_ = form.proto.Set("reportValidity", jsGet(form.proto, "checkValidity"))
 
 	// <label>
 	label := c.classes["HTMLLabelElement"]

@@ -29,7 +29,8 @@ type Context struct {
 	onDispose []func()
 	// worker is set in a dedicated worker's realm (worker.go).
 	worker   *workerState
-	vm       *js.Realm
+	rt       *js.Runtime // shared by every realm of the page (Page.jsRuntime)
+	realm    *js.Realm
 	doc      *html.Node
 	url      *url.URL
 	loaderID string
@@ -124,9 +125,11 @@ type Context struct {
 	interrupt              *time.Timer
 	sel                    selectorState // selector.go
 
+	// wrappers maps nodes to their wrapper objects; a wrapper carries its
+	// node in the host slot (nodeOfObj).
 	wrappers map[*html.Node]*js.Object
-	nodes    map[*js.Object]*html.Node
 	classes  map[string]*class
+	nodeCls  *js.Class // this realm's Node interface, for brand checks
 
 	listeners map[*js.Object][]*listener
 	events    map[*js.Object]*eventState
@@ -204,7 +207,6 @@ func newContext(p *Page, u *url.URL, body []byte, mimeType, loaderID string) *Co
 		readyState:        "loading",
 		timeOrigin:        time.Now(),
 		wrappers:          map[*html.Node]*js.Object{},
-		nodes:             map[*js.Object]*html.Node{},
 		classes:           map[string]*class{},
 		listeners:         map[*js.Object][]*listener{},
 		events:            map[*js.Object]*eventState{},
@@ -328,9 +330,11 @@ func (c *Context) dispose() {
 	c.onDispose = nil
 	c.timers = nil
 	c.timerMap = map[int]*jsTimer{}
-	// A frame's realm stays usable by the realms holding its objects.
-	if c.realm != nil && !c.isChildBrowsingContext() {
-		c.realm.Runtime().Interrupt("context disposed")
+	// A frame's realm stays usable by the realms holding its objects. The
+	// runtime is shared by the page's realms: only interrupt script that is
+	// running now (a guard at depth 0 clears the interrupt).
+	if c.realm != nil && !c.isChildBrowsingContext() && c.page.jsDepth > 0 {
+		c.rt.Interrupt("context disposed")
 	}
 }
 
@@ -338,11 +342,10 @@ func (c *Context) dispose() {
 // Realm setup
 
 func (c *Context) install() {
-	vm := goja.New()
-	c.realm = vm
-	vm.SetMaxCallStackSize(2000)
-	vm.SetPromiseRejectionTracker(c.trackRejection)
-	c.window = vm.Global()
+	c.rt = c.page.jsRuntime()
+	c.realm = c.rt.NewRealm()
+	c.realm.SetData(c)
+	c.window = c.realm.Global()
 
 	c.installEventClasses()
 	c.installDOMClasses()
@@ -362,40 +365,67 @@ func (c *Context) install() {
 	}
 }
 
-// class describes a JavaScript interface backed by Go.
+// class describes a JavaScript interface backed by Go. Classes are created
+// per realm (Context) as js.Class values, so that a wrapper's class tells
+// which realm it belongs to; natives are closures over their Context.
 type class struct {
 	name   string
+	js     *js.Class
 	ctor   *js.Object
 	proto  *js.Object
 	parent *class
 	c      *Context
 }
 
-func (c *Context) defineClass(name string, parent *class, construct func(call *js.Call) *js.Object) *class {
-	vm := c.realm
+// ctorFunc implements `new X(...)`: this is a fresh instance whose
+// prototype comes from new.target; returning nil means this.
+type ctorFunc func(call *js.Call, this *js.Object) (*js.Object, error)
+
+func (c *Context) defineClass(name string, parent *class, construct ctorFunc) *class {
+	return c.defineExoticClass(name, parent, construct, nil)
+}
+
+// defineExoticClass defines a class whose instances have exotic indexed or
+// named properties (WebIDL legacy platform objects). The hooks may be
+// filled in after the call (they are read at use time).
+func (c *Context) defineExoticClass(name string, parent *class, construct ctorFunc, x *js.Exotic) *class {
 	if construct == nil && parent != nil && name != "HTMLUnknownElement" && c.isHTMLElementClass(parent) {
-		construct = func(call *js.Call, this *js.Object) (*js.Object, error) { return c.htmlConstruct(name, call), nil }
+		construct = func(call *js.Call, this *js.Object) (*js.Object, error) { return c.htmlConstruct(name, call, this) }
 	}
-	if construct == nil {
-		construct = func(call *js.Call, this *js.Object) (*js.Object, error) {
-			return nil, js.TypeError("Illegal constructor")
+	spec := js.ClassSpec{
+		Name:   name,
+		Exotic: x,
+		Call: func(*js.Call) (js.Value, error) {
+			return js.Undefined, js.TypeError("Failed to construct '%s': Please use the 'new' operator, this DOM object constructor cannot be called as a function.", name)
+		},
+	}
+	if parent != nil {
+		spec.Parent = parent.js
+	}
+	if strings.HasSuffix(name, "Event") {
+		spec.Length = 1 // event constructors take one required argument, the type
+	}
+	if construct != nil {
+		spec.Construct = func(call *js.Call) (v js.Value, err error) {
+			defer catchThrow(&err)
+			this := call.NewInstance(nil)
+			o, err := construct(call, this)
+			if err != nil {
+				return js.Undefined, err
+			}
+			if o == nil {
+				o = this
+			}
+			return o.Value(), nil
 		}
 	}
-	ctor := toValue(vm, construct).Object()
-	_ = defineData(ctor, "name", js.Str(name), false, true, false)
-	if strings.HasSuffix(name, "Event") && name != "Event" || name == "Event" {
-		// Event constructors take one required argument, the type.
-		_ = defineData(ctor, "length", js.Int(1), false, true, false)
-	}
-	proto := get(ctor, "prototype").Object()
-	if parent != nil {
-		_ = proto.SetPrototype(parent.proto)
-		_ = ctor.SetPrototype(parent.ctor)
-	}
-	_ = defineDataAtom(proto, js.SymbolToStringTag, js.Str(name), false, true, false)
-	_ = defineData(c.window, name, ctor.Value(), true, true, false)
-	cl := &class{name: name, ctor: ctor, proto: proto, parent: parent, c: c}
+	cls := js.NewClass(spec)
+	c.realm.Install(cls)
+	cl := &class{name: name, js: cls, ctor: c.realm.Constructor(cls), proto: c.realm.Prototype(cls), parent: parent, c: c}
 	c.classes[name] = cl
+	if name == "Node" {
+		c.nodeCls = cls
+	}
 	return cl
 }
 
@@ -409,24 +439,67 @@ func (c *Context) isHTMLElementClass(cl *class) bool {
 	return false
 }
 
+// foreignThis is panicked by brand checks (thisNode) that find a wrapper
+// of another realm of the page: the binding boundary then calls the same
+// member on that object, which runs it in its own realm (like the goja-era
+// membrane did for borrowed methods).
+type foreignThis struct{ obj *js.Object }
+
+type memberKind int
+
+const (
+	memberMethod memberKind = iota
+	memberGet
+	memberSet
+)
+
+// boundary is deferred by every class member: it turns a *hostThrow into
+// the error result and forwards members invoked on another realm's
+// wrapper.
+func (c *Context) boundary(v *js.Value, err *error, call *js.Call, name string, kind memberKind, self **js.Object) {
+	r := recover()
+	if r == nil {
+		return
+	}
+	switch t := r.(type) {
+	case *hostThrow:
+		*err = t.Unwrap()
+	case *foreignThis:
+		*v, *err = c.forwardMember(t.obj, call, name, kind, *self)
+	default:
+		panic(r)
+	}
+}
+
+func (c *Context) forwardMember(o *js.Object, call *js.Call, name string, kind memberKind, self *js.Object) (js.Value, error) {
+	switch kind {
+	case memberGet:
+		return o.Get(name)
+	case memberSet:
+		return js.Undefined, o.Set(name, call.Arg(0))
+	}
+	f, err := o.Get(name)
+	if err != nil {
+		return js.Undefined, err
+	}
+	if fo := f.Object(); fo == nil || fo == self || !fo.IsCallable() {
+		return js.Undefined, js.TypeError("Illegal invocation")
+	}
+	return f.Object().Call(o.Value(), call.Args()...)
+}
+
 // method defines a method. Every call is a [CEReactions] scope: custom
 // element reactions it enqueues run before it returns.
-func (cl *class) method(name string, fn func(call *js.Call) js.Value) *class {
+func (cl *class) method(name string, fn js.Func) *class {
 	c := cl.c
-	wrapped := func(call *js.Call) (ret js.Value, err error) {
-		if v, ok := c.forwardThis(call, name); ok { // borrowed by another realm (membrane.go)
-			return v, nil
-		}
+	var self *js.Object
+	wrapped := func(call *js.Call) (v js.Value, err error) {
+		defer c.boundary(&v, &err, call, name, memberMethod, &self)
 		c.ce.stack = append(c.ce.stack, nil)
 		defer c.cePop()
-		return fn(call), nil
+		return fn(call)
 	}
-	f := newFn(cl.c.realm, "", wrapped).Object()
-	_ = defineData(f, "name", js.Str(name), false, true, false)
-	if n, ok := idlMethodLength[name]; ok {
-		_ = defineData(f, "length", js.Int(int64(n)), false, true, false)
-	}
-	_ = defineData(cl.proto, name, f.Value(), true, true, true)
+	self = cl.proto.DefineFunc(name, idlMethodLength[name], wrapped, js.FlagsDefault)
 	return cl
 }
 
@@ -489,76 +562,75 @@ func (cl *class) constant(name string, v any) *class {
 	return cl
 }
 
-func (cl *class) getter(name string, get func(this js.Value) js.Value) *class {
+// getterFunc and setterFunc implement WebIDL attributes; this is the
+// receiver.
+type (
+	getterFunc func(this js.Value) (js.Value, error)
+	setterFunc func(this js.Value, v js.Value) error
+)
+
+func (cl *class) getter(name string, get getterFunc) *class {
 	return cl.accessor(name, get, nil)
 }
 
-func (cl *class) accessor(name string, get func(this js.Value) js.Value, set func(this js.Value, v js.Value)) *class {
+func (cl *class) accessor(name string, get getterFunc, set setterFunc) *class {
 	c := cl.c
+	var g, s js.Func
+	var none *js.Object
 	if get != nil {
-		inner := get
-		get = func(this js.Value) (js.Value, error) {
-			if v, ok := c.forwardGet(this, name); ok { // another realm's object (membrane.go)
-				return v, nil
-			}
-			return inner(this), nil
+		g = func(call *js.Call) (v js.Value, err error) {
+			defer c.boundary(&v, &err, call, name, memberGet, &none)
+			return get(call.This())
 		}
 	}
 	if set != nil {
-		inner := set
-		set = func(this js.Value, v js.Value) error {
-			if c.forwardSet(this, name, v) {
-				return nil
-			}
+		s = func(call *js.Call) (v js.Value, err error) {
+			defer c.boundary(&v, &err, call, name, memberSet, &none)
 			c.ce.stack = append(c.ce.stack, nil)
 			defer c.cePop()
-			inner(this, v)
-			return nil
+			return js.Undefined, set(call.This(), call.Arg(0))
 		}
 	}
-	defineAccessor(cl.c.realm, cl.proto, name, get, set)
+	cl.proto.DefineGetter(name, g, s, js.Enumerable|js.Configurable)
 	return cl
 }
 
-func defineAccessor(vm *js.Realm, obj *js.Object, name string, get func(this js.Value) js.Value, set func(this js.Value, v js.Value)) {
-	var g, s js.Value
+// defineAccessor defines an accessor property on obj (enumerable,
+// configurable) from Go functions.
+func defineAccessor(vm *js.Realm, obj *js.Object, name string, get getterFunc, set setterFunc) {
+	var g, s js.Func
 	if get != nil {
-		g = newFn(vm, "", func(call *js.Call) (js.Value, error) { return get(call.This()), nil })
-		_ = defineData(g.Object(), "name", js.Str("get "+name), false, true, false)
+		g = func(call *js.Call) (v js.Value, err error) {
+			defer catchThrow(&err)
+			return get(call.This())
+		}
 	}
 	if set != nil {
-		s = newFn(vm, "", func(call *js.Call) (js.Value, error) {
-			set(call.This(), call.Arg(0))
-			return js.Undefined, nil
-		})
-		_ = defineData(s.Object(), "name", js.Str("set "+name), false, true, false)
+		s = func(call *js.Call) (v js.Value, err error) {
+			defer catchThrow(&err)
+			return js.Undefined, set(call.This(), call.Arg(0))
+		}
 	}
-	_ = defineAccessorProp(obj, name, g, s, true, true)
+	obj.DefineGetter(name, g, s, js.Enumerable|js.Configurable)
 }
 
-// instance creates a plain object whose prototype is the class prototype.
+// instance creates an instance of the class (an empty host slot).
 func (cl *class) instance() *js.Object {
-	o := cl.c.realm.NewObject()
-	_ = o.SetPrototype(cl.proto)
-	return o
+	return cl.c.realm.NewInstance(cl.js, nil)
 }
 
 // ---------------------------------------------------------------------------
 // Helpers for bindings
 
+// throwType throws a TypeError from the enclosing binding (see hostThrow).
 func (c *Context) throwType(format string, args ...any) {
-	throwErr(js.TypeError(append([]any{format}, args...)))
+	throwErr(js.TypeError(format, args...))
 }
 
-// throwDOM throws a DOMException with the given name.
+// throwDOM throws a DOMException with the given name from the enclosing
+// binding.
 func (c *Context) throwDOM(name, msg string) {
-	if c.helpers.domException != nil {
-		v, err := c.helpers.domException(js.Undefined, js.Str(msg), js.Str(name))
-		if err == nil {
-			throwErr(js.Throw(v))
-		}
-	}
-	throwErr(fmt.Errorf("%s: %s", name, msg))
+	throwErr(js.DOMException(name, msg))
 }
 
 func (c *Context) str(s string) js.Value { return js.Str(s) }
@@ -570,46 +642,16 @@ func (c *Context) strOrNull(s string, ok bool) js.Value {
 	return js.Str(s)
 }
 
-func argString(call *js.Call, i int) string {
-	v := call.Arg(i)
-	if v.IsUndefined() {
-		return "undefined"
-	}
-	if v.IsNull() {
-		return "null"
-	}
-	return toStr(v)
-}
-
-func isNullish(v js.Value) bool { return v.IsUndefined() || v.IsNull() }
-
 func (c *Context) array(items []js.Value) *js.Object {
-	arr := make([]any, len(items))
-	for i, v := range items {
-		arr[i] = v
-	}
-	return toValue(c.realm, arr).Object()
+	return c.realm.NewArray(items...)
 }
 
-// nodeList returns a static NodeList-like array of node wrappers.
-func (c *Context) nodeList(nodes []*html.Node) js.Value {
-	items := make([]any, len(nodes))
-	for i, n := range nodes {
-		items[i] = c.wrap(n)
-	}
-	arr := toValue(c.realm, items).Object()
-	if cl := c.classes["NodeList"]; cl != nil {
-		_ = arr.SetPrototype(cl.proto)
-	}
-	return arr.Value()
-}
+// nodeList returns a static NodeList of node wrappers.
+func (c *Context) nodeList(nodes []*html.Node) js.Value { return c.staticNodeList(nodes) }
 
+// htmlCollection returns a static HTMLCollection.
 func (c *Context) htmlCollection(nodes []*html.Node) js.Value {
-	v := c.nodeList(nodes).Object()
-	if cl := c.classes["HTMLCollection"]; cl != nil {
-		_ = v.SetPrototype(cl.proto)
-	}
-	return v.Value()
+	return c.newList("HTMLCollection", false, true, func() []*html.Node { return nodes })
 }
 
 func (c *Context) callable(v js.Value) (callable, bool) {
@@ -623,25 +665,29 @@ func (c *Context) callable(v js.Value) (callable, bool) {
 // Running JavaScript
 
 // guard runs fn as a top-level JavaScript entry point with a timeout and
-// reports uncaught exceptions.
-func (c *Context) guard(fn func() (js.Value, error)) (js.Value, error) {
+// reports uncaught exceptions. The deadline is per page: realms of a page
+// share one runtime.
+func (c *Context) guard(fn func() (js.Value, error)) (v js.Value, err error) {
 	if c.disposed {
 		return js.Undefined, errors.New("context disposed")
 	}
-	if c.depth == 0 {
-		vm := c.realm
-		c.interrupt = time.AfterFunc(c.page.b.opts.ScriptTimeout, func() { vm.Runtime().Interrupt("script timeout") })
+	p := c.page
+	if p.jsDepth == 0 {
+		c.rt.SetDeadline(time.Now().Add(p.b.opts.ScriptTimeout))
 	}
+	p.jsDepth++
 	c.depth++
 	popRealm := c.pushRealm(c)
-	v, err := fn()
+	func() {
+		defer catchThrow(&err) // a Go helper threw outside any native
+		v, err = fn()
+	}()
 	popRealm()
 	c.depth--
-	if c.depth == 0 {
-		c.interrupt.Stop()
-		if !c.disposed {
-			c.realm.Runtime().ClearInterrupt()
-		}
+	p.jsDepth--
+	if p.jsDepth == 0 {
+		c.rt.SetDeadline(time.Time{})
+		c.rt.ClearInterrupt()
 	}
 	return v, err
 }
@@ -701,14 +747,14 @@ func (c *Context) reportValue(val js.Value) {
 	msg := c.FormatValue(val, 0)
 	stack := ""
 	if o, ok := asObj(val); ok {
-		if m := get(o, "message"); !m.IsUndefined() {
+		if m := jsGet(o, "message"); !m.IsUndefined() {
 			name := "Error"
-			if n := get(o, "name"); !n.IsUndefined() {
+			if n := jsGet(o, "name"); !n.IsUndefined() {
 				name = toStr(n)
 			}
 			msg = name + ": " + toStr(m)
 		}
-		if s := get(o, "stack"); !s.IsUndefined() {
+		if s := jsGet(o, "stack"); !s.IsUndefined() {
 			stack = toStr(s)
 		}
 	}
@@ -731,16 +777,16 @@ func (c *Context) reportException(err error) {
 		val := ex.Value()
 		msg := ex.Error()
 		if o, ok := asObj(val); ok {
-			if m := get(o, "message"); !m.IsUndefined() {
+			if m := jsGet(o, "message"); !m.IsUndefined() {
 				name := "Error"
-				if n := get(o, "name"); !n.IsUndefined() {
+				if n := jsGet(o, "name"); !n.IsUndefined() {
 					name = toStr(n)
 				}
 				msg = name + ": " + toStr(m)
 			}
 		}
 		if o, ok := asObj(val); ok {
-			if m := get(o, "message"); !m.IsUndefined() {
+			if m := jsGet(o, "message"); !m.IsUndefined() {
 				if v8 := v8Message(toStr(m)); v8 != toStr(m) {
 					_ = o.Set("message", js.Str(v8))
 					msg = strings.Replace(msg, toStr(m), v8, 1)
@@ -756,12 +802,12 @@ func (c *Context) reportException(err error) {
 		text := err.Error()
 		file, line, col := errorPosition(text)
 		errVal := js.Str(text)
-		if ctor, ok := asObj(get(c.realm.Global(), "SyntaxError")); ok {
+		if ctor, ok := asObj(jsGet(c.realm.Global(), "SyntaxError")); ok {
 			m := strings.TrimPrefix(text, "SyntaxError: ")
 			if i := strings.LastIndex(m, " at "); i > 0 && line > 0 {
 				m = m[:i]
 			}
-			if o, err := construct(ctor.Value(), js.Str(m)); err == nil {
+			if o, err := jsConstruct(ctor.Value(), js.Str(m)); err == nil {
 				errVal = o.Value()
 				text = "SyntaxError: " + m
 			}
@@ -796,7 +842,7 @@ func (c *Context) trackRejection(p *js.Object, op js.RejectionOp) {
 		}
 		msg := "Uncaught (in promise)"
 		if o, ok := asObj(reason); ok {
-			if m := get(o, "message"); !m.IsUndefined() {
+			if m := jsGet(o, "message"); !m.IsUndefined() {
 				msg += " " + toStr(m)
 			}
 		} else if !reason.IsUndefined() {

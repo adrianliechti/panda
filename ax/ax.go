@@ -633,7 +633,7 @@ func (b *Builder) Options(sel *html.Node, max int) []string {
 	var out []string
 	if o, ok := asObj(v); ok {
 		for i := 0; ; i++ {
-			x := get(o, strconv.Itoa(i))
+			x := jsGet(o, strconv.Itoa(i))
 			if x.IsUndefined() {
 				break
 			}
