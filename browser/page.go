@@ -61,7 +61,6 @@ type Page struct {
 	globals        map[*js.Object]*Context   // realms' global objects (jsruntime.go)
 	proxyFrames    map[*js.Object]*frame     // WindowProxy objects of every realm
 	classOwner     map[*js.Class]*Context    // the realm of each host class
-	objProtos      map[*js.Object]*Context   // realms' Object.prototype objects (ownerOf)
 
 	viewportW, viewportH int
 	dialogMu             sync.Mutex

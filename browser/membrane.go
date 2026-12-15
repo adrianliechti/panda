@@ -82,6 +82,13 @@ func (c *Context) pushRealm(r *Context) func() {
 
 // incumbent returns the realm of the script that is calling into c, or c.
 func (c *Context) incumbent() *Context {
+	// The realm of the innermost script on the stack (natives skipped),
+	// else the realm Go code runs on behalf of.
+	if c.rt != nil {
+		if d := ctxOf(c.rt.ScriptRealm()); d != nil {
+			return d
+		}
+	}
 	pf := c.page.pf()
 	if n := len(pf.realms); n > 0 && pf.realms[n-1] != nil {
 		return pf.realms[n-1]
@@ -175,11 +182,21 @@ func (p *Page) ownerOf(o *js.Object) *Context {
 			return d
 		}
 	}
-	for x, i := o, 0; x != nil && i < 100; i++ {
-		if d := p.objProtos[x]; d != nil {
-			return d
+	// The end of the prototype chain is a realm's Object.prototype, whose
+	// constructor is that realm's Object (also for a realm that is gone).
+	end := o
+	for i := 0; i < 100; i++ {
+		x, err := end.Prototype()
+		if err != nil || x == nil {
+			break
 		}
-		x, _ = x.Prototype()
+		end = x
+	}
+	if end == o {
+		return nil
+	}
+	if ctor, ok := asObj(jsGet(end, "constructor")); ok {
+		return ctxOf(ctor.Realm())
 	}
 	return nil
 }

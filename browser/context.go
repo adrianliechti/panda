@@ -65,8 +65,6 @@ type Context struct {
 	hintedURLs              map[string]bool
 	scriptPos               map[*html.Node][2]int
 	moduleSrc               map[string]*scriptFetch     // module URL -> prefetched source
-	objProto                *js.Object                  // Object.prototype (Page.ownerOf)
-	linkingStatic           bool                        // runModule is loading a module script's static graph
 	docDomain               string                      // document.domain after a valid assignment
 	emptyFragment           bool                        // the URL ends with an empty fragment ("#")
 	nextEmptyFragment       bool                        // the fragment navigation in progress is to "#"
@@ -360,6 +358,9 @@ func (c *Context) dispose() {
 	}
 	c.onDispose = nil
 	c.unmapWrappers()
+	if c.realm != nil {
+		c.realm.SetJobsEnabled(false) // HTML: jobs of a realm whose document is gone don't run
+	}
 	c.timers = nil
 	c.timerMap = map[int]*jsTimer{}
 	// A frame's realm stays usable by the realms holding its objects. The
@@ -381,15 +382,7 @@ func (c *Context) install() {
 		c.page.globals = map[*js.Object]*Context{}
 	}
 	c.page.globals[c.realm.Global()] = c
-	if op, ok := asObj(jsGet(c.realm.Global(), "Object")); ok {
-		if proto, ok := asObj(jsGet(op, "prototype")); ok {
-			if c.page.objProtos == nil {
-				c.page.objProtos = map[*js.Object]*Context{}
-			}
-			c.page.objProtos[proto] = c
-			c.objProto = proto
-		}
-	}
+
 	c.window = c.realm.Global()
 
 	c.installEventClasses()
@@ -688,7 +681,11 @@ func defineAccessor(vm *js.Realm, obj *js.Object, name string, get getterFunc, s
 	if get != nil {
 		g = func(call *js.Call) (v js.Value, err error) {
 			defer catchThrow(&err)
-			return get(call.This())
+			v, err = get(call.This())
+			if o := v.Object(); o != nil && err == nil {
+				v = mapWindow(vm, call, o, v)
+			}
+			return v, err
 		}
 	}
 	if set != nil {
@@ -894,6 +891,13 @@ func (c *Context) reportException(err error) {
 		file, line, col := errorPosition(ex.String())
 		c.page.emit(ExceptionEvent{Context: c, Message: msg, Stack: ex.String(), URL: c.url.String(), Value: val})
 		c.dispatchErrorEventAt(msg, val, file, line, col)
+	case isThrowable(err):
+		// An error a host hook returned (a module fetch's TypeError...).
+		var t js.Throwable
+		errors.As(err, &t)
+		val := t.JSValue(c.realm)
+		c.page.emit(ExceptionEvent{Context: c, Message: err.Error(), URL: c.url.String(), Value: val})
+		c.dispatchErrorEventAt(err.Error(), val, "", 0, 0)
 	default:
 		c.page.emit(ExceptionEvent{Context: c, Message: err.Error(), URL: c.url.String()})
 		// A compile error: report a SyntaxError object.
@@ -912,6 +916,11 @@ func (c *Context) reportException(err error) {
 		}
 		c.dispatchErrorEventAt(text, errVal, file, line, col)
 	}
+}
+
+func isThrowable(err error) bool {
+	var t js.Throwable
+	return errors.As(err, &t)
 }
 
 func (c *Context) trackRejection(p *js.Object, op js.RejectionOp) {

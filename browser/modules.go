@@ -45,16 +45,14 @@ func (p *Page) fetchModule(re *js.Realm, specifier, referrer string, done func(n
 		}
 		done(f.url.String(), f.src, nil)
 	}
-	if c.linkingStatic {
-		// The static graph of a module script, prefetched: link it now.
-		select {
-		case <-f.done:
-			finish()
-			return
-		default:
-		}
+	// Prefetched (a module script's static graph): link it now. import()
+	// already runs in a task of its own (importScheduler).
+	select {
+	case <-f.done:
+		finish()
+		return
+	default:
 	}
-	// import(), even of a module map hit, settles in a later task.
 	go func() {
 		<-f.done
 		c.page.post(func() {
@@ -82,6 +80,27 @@ func (c *Context) moduleSource(u *url.URL) *scriptFetch {
 		c.moduleSrc[key] = f
 	}
 	return f
+}
+
+// importScheduler runs an import() from a task of its own: even a module
+// map hit settles in a later task, as in browsers.
+func (p *Page) importScheduler(re *js.Realm, cont func()) {
+	c := ctxOf(re)
+	if c == nil {
+		cont()
+		return
+	}
+	p.post(func() {
+		if c.disposed {
+			// The fetcher rejects it ("inactive browsing context").
+			cont()
+			return
+		}
+		_, _ = c.guard(func() (js.Value, error) {
+			cont()
+			return js.Undefined, nil
+		})
+	})
 }
 
 // importMetaHook implements the engine's import.meta hook: url (preset by

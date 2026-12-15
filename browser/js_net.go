@@ -142,7 +142,7 @@ func (c *Context) installNetwork() {
 	}))
 	_ = n.Set("formData", newFn(vm, "formData", func(call *js.Call) (js.Value, error) {
 		form := c.nodeArg(call.Arg(0))
-		if src, t := c.foreignTarget(call.Arg(0)); form == nil && t != nil && src.native != nil {
+		if src, t := c.foreignTarget(call.Arg(0)); t != nil && src.native != nil {
 			// Another realm's form: its entry list is built there (membrane.go).
 			if v, err := c.foreignCall(src, jsGet(src.native, "formData"), call.Args()); err == nil {
 				return v, nil

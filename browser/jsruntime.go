@@ -33,6 +33,7 @@ func (p *Page) jsRuntime() *js.Runtime {
 	})
 	rt.SetModuleFetcher(p.fetchModule)
 	rt.SetImportMeta(p.importMetaHook)
+	rt.SetImportScheduler(p.importScheduler)
 	p.rt = rt
 	return rt
 }
@@ -89,11 +90,19 @@ func (c *Context) setWrapper(n *html.Node, o *js.Object) {
 	c.wrapped = append(c.wrapped, n)
 }
 
-// unmapWrappers forgets the node wrappers and window objects of this realm.
+// unmapWrappers takes the node wrappers of this realm out of the page's map
+// (the realm is gone): they move to a map of the realm's own, which keeps
+// their identity for code still holding the realm's objects and is freed
+// with the realm. It also forgets the realm's window objects.
 func (c *Context) unmapWrappers() {
+	own := make(map[*html.Node]*js.Object, len(c.wrapped))
 	for _, n := range c.wrapped {
-		delete(c.wrappers, n)
+		if o := c.wrappers[n]; o != nil {
+			own[n] = o
+			delete(c.wrappers, n)
+		}
 	}
+	c.wrappers = own
 	c.wrapped = nil
 	if c.window != nil {
 		delete(c.page.globals, c.window)
@@ -105,9 +114,6 @@ func (c *Context) unmapWrappers() {
 	}
 	for _, cl := range c.classes {
 		delete(c.page.classOwner, cl.js)
-	}
-	if c.objProto != nil {
-		delete(c.page.objProtos, c.objProto)
 	}
 }
 
@@ -139,6 +145,15 @@ func (c *Context) callerWindow(call *js.Call, o *js.Object, v js.Value) js.Value
 		cc = c
 	}
 	return cc.windowFor(f)
+}
+
+// mapWindow is callerWindow for natives that are not class members (newFn,
+// defineAccessor): re is the native's realm.
+func mapWindow(re *js.Realm, call *js.Call, o *js.Object, v js.Value) js.Value {
+	if c := ctxOf(re); c != nil && c.page != nil {
+		return c.callerWindow(call, o, v)
+	}
+	return v
 }
 
 // unwrapProxyThis replaces a WindowProxy receiver by the Window it stands

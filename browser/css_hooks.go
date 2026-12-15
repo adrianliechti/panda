@@ -336,12 +336,10 @@ func (c *Context) cssNatives() *js.Object {
 		return js.Str(cssParseMediaListText(call.String(0)).text()), nil
 	}))
 	_ = p.Set("computed", newFn(vm, "computed", func(call *js.Call) (js.Value, error) {
-		n := c.nodeArg(call.Arg(0))
-		if n == nil {
-			if v, ok := c.forwardGlobalCall(call, "getComputedStyle"); ok { // another realm's element (membrane.go)
-				return v, nil
-			}
+		if v, ok := c.forwardGlobalCall(call, "getComputedStyle"); ok { // another realm's element (membrane.go)
+			return v, nil
 		}
+		n := c.nodeArg(call.Arg(0))
 		if n == nil || n.Type != html.ElementNode {
 			return js.Undefined, js.TypeError("Failed to execute 'getComputedStyle' on 'Window': parameter 1 is not of type 'Element'.")
 		}

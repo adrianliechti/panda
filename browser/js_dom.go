@@ -71,10 +71,9 @@ func (c *Context) thisElement(v js.Value) *html.Node {
 
 func (c *Context) nodeParam(call *js.Call, i int, method, iface string) *html.Node {
 	n := c.nodeArg(call.Arg(i))
-	if n == nil && c.fr != nil {
+	if n != nil && c.fr != nil {
 		if src, fn := c.foreignNode(call.Arg(i)); fn != nil { // another realm's node (membrane.go)
 			c.noteForeignNode(src, fn)
-			n = fn
 		}
 	}
 	if n == nil {

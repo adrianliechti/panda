@@ -60,16 +60,24 @@ func defineDataAtom(o *js.Object, key js.Atom, v js.Value, writable, configurabl
 func defineAccessorProp(o *js.Object, name string, getter, setter js.Value, configurable, enumerable bool) error {
 	return jsport.DefineAccessorProp(o, name, getter, setter, configurable, enumerable)
 }
-func sameObj(v js.Value, o *js.Object) bool               { return jsport.SameObj(v, o) }
-func isNullish(v js.Value) bool                           { return jsport.IsNullish(v) }
-func newFn(re *js.Realm, name string, f js.Func) js.Value { return jsport.NewFn(re, name, f) }
-func newArray(re *js.Realm, vals []js.Value) *js.Object   { return jsport.NewArray(re, vals) }
-func strArray(re *js.Realm, items []string) *js.Object    { return jsport.StrArray(re, items) }
-func toValue(re *js.Realm, x any) js.Value                { return jsport.ToValue(re, x) }
-func sortedKeys[V any](m map[string]V) []string           { return jsport.SortedKeys[V](m) }
-func exportValue(v js.Value) any                          { return jsport.ExportValue(v) }
-func exportStrings(v js.Value) []string                   { return jsport.ExportStrings(v) }
-func asObj(v js.Value) (*js.Object, bool)                 { return jsport.AsObj(v) }
+func sameObj(v js.Value, o *js.Object) bool { return jsport.SameObj(v, o) }
+func isNullish(v js.Value) bool             { return jsport.IsNullish(v) }
+func newFn(re *js.Realm, name string, f js.Func) js.Value {
+	return jsport.NewFn(re, name, func(call *js.Call) (js.Value, error) {
+		v, err := f(call)
+		if o := v.Object(); o != nil && err == nil {
+			v = mapWindow(re, call, o, v)
+		}
+		return v, err
+	})
+}
+func newArray(re *js.Realm, vals []js.Value) *js.Object { return jsport.NewArray(re, vals) }
+func strArray(re *js.Realm, items []string) *js.Object  { return jsport.StrArray(re, items) }
+func toValue(re *js.Realm, x any) js.Value              { return jsport.ToValue(re, x) }
+func sortedKeys[V any](m map[string]V) []string         { return jsport.SortedKeys[V](m) }
+func exportValue(v js.Value) any                        { return jsport.ExportValue(v) }
+func exportStrings(v js.Value) []string                 { return jsport.ExportStrings(v) }
+func asObj(v js.Value) (*js.Object, bool)               { return jsport.AsObj(v) }
 func newTypeError(re *js.Realm, format string, args ...any) *js.Object {
 	return jsport.NewTypeError(re, format, args...)
 }
