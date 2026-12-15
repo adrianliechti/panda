@@ -10,6 +10,7 @@ import (
 type closure struct {
 	realm     *realm
 	code      *funcCode
+	inst      *codeInst
 	cells     []*Cell
 	home      *Object // [[HomeObject]]
 	fieldInit *Object // class constructors: instance field initializer
@@ -47,7 +48,7 @@ func isConstructorCode(fc *funcCode) bool {
 
 // newClosure creates a function object for compiled code (§10.2.3
 // OrdinaryFunctionCreate + MakeConstructor where applicable).
-func (r *Runtime) newClosure(fc *funcCode, cells []*Cell) *Object {
+func (r *Runtime) newClosure(fc *funcCode, inst *codeInst, cells []*Cell) *Object {
 	proto := r.functionProto
 	switch {
 	case fc.isGen && fc.isAsync:
@@ -57,23 +58,56 @@ func (r *Runtime) newClosure(fc *funcCode, cells []*Cell) *Object {
 	case fc.isAsync:
 		proto = r.asyncFunctionProto
 	}
-	o := &Object{shape: r.rootShape, proto: proto, class: classFunction, flags: objExtensible | objCallable,
-		internal: &closure{code: fc, cells: cells, realm: r.realm}}
-	r.addProp(o, atomLength, Number(float64(fc.length)), propConfigurable)
-	r.addProp(o, atomName, strVal(r.codeName(fc)), propConfigurable)
+	// One allocation holds the object, its closure data and room for the
+	// length/name/prototype slots.
+	co := &closureObject{}
+	co.closure = closure{code: fc, inst: inst, cells: cells, realm: r.realm}
+	o := &co.Object
+	*o = Object{proto: proto, class: classFunction, flags: objExtensible | objCallable, internal: &co.closure}
+	co.slotBuf[0] = Number(float64(fc.length))
+	co.slotBuf[1] = strVal(r.codeName(fc))
 	if isConstructorCode(fc) {
 		o.flags |= objConstructor
-		p := r.newObjectProto(r.objectProto, classObject)
-		r.addProp(p, atomConstructor, objVal(o), propHidden)
-		r.addProp(o, atomPrototype, objVal(p), propWritable)
+		// The prototype object is created on first access (see lazy.go).
+		co.slotBuf[2] = Value{k: kindLazy, n: lazyFuncProto}
+		o.shape = r.fnShapeProto()
+		o.slots = co.slotBuf[:3:3]
 	} else if fc.isGen {
 		gp := r.generatorProto
 		if fc.isAsync {
 			gp = r.asyncGeneratorProto
 		}
-		r.addProp(o, atomPrototype, objVal(r.newObjectProto(gp, classObject)), propWritable)
+		co.slotBuf[2] = objVal(r.newObjectProto(gp, classObject))
+		o.shape = r.fnShapeProto()
+		o.slots = co.slotBuf[:3:3]
+	} else {
+		o.shape = r.fnShape()
+		o.slots = co.slotBuf[:2:2]
 	}
 	return o
+}
+
+// closureObject packs a bytecode function object with its closure record.
+type closureObject struct {
+	Object
+	closure closure
+	slotBuf [3]Value
+}
+
+// fnShape is the shape {length, name} of function objects.
+func (r *Runtime) fnShape() *Shape {
+	if r.fnShape2 == nil {
+		r.fnShape2 = r.rootShape.withProp(atomLength, propConfigurable).withProp(atomName, propConfigurable)
+	}
+	return r.fnShape2
+}
+
+// fnShapeProto is the shape {length, name, prototype} of constructors.
+func (r *Runtime) fnShapeProto() *Shape {
+	if r.fnShape3 == nil {
+		r.fnShape3 = r.fnShape().withProp(atomPrototype, propWritable)
+	}
+	return r.fnShape3
 }
 
 func (r *Runtime) codeName(fc *funcCode) *String {
@@ -85,11 +119,21 @@ func (r *Runtime) codeName(fc *funcCode) *String {
 
 // newNativeFunc creates a builtin function object.
 func (r *Runtime) newNativeFunc(name string, length int, fn nativeFn) *Object {
-	o := &Object{shape: r.rootShape, proto: r.functionProto, class: classFunction, flags: objExtensible | objCallable,
-		internal: &nativeFunc{fn: fn, name: name, realm: r.realm}}
-	r.addProp(o, atomLength, Number(float64(length)), propConfigurable)
-	r.addProp(o, atomName, StringValue(name), propConfigurable)
+	no := &nativeObject{}
+	no.fn = nativeFunc{fn: fn, name: name, realm: r.realm}
+	no.slotBuf[0] = Number(float64(length))
+	no.slotBuf[1] = strVal(sharedName(name))
+	o := &no.Object
+	*o = Object{shape: r.fnShape(), slots: no.slotBuf[:2:2], proto: r.functionProto, class: classFunction,
+		flags: objExtensible | objCallable, internal: &no.fn}
 	return o
+}
+
+// nativeObject packs a builtin function object with its data.
+type nativeObject struct {
+	Object
+	fn      nativeFunc
+	slotBuf [2]Value
 }
 
 // newNativeCtor creates a builtin constructor with a prototype object.
@@ -272,7 +316,7 @@ func (r *Runtime) initFunction() {
 // name/length setup of Function.prototype.bind.
 func (r *Runtime) boundFunctionCreate(target *Object, this Value, args []Value) *Object {
 	o := &Object{shape: r.rootShape, proto: r.getPrototypeOf(target), class: classBoundFunction,
-		flags: objExtensible | objCallable | (target.flags & objConstructor),
+		flags:    objExtensible | objCallable | (target.flags & objConstructor),
 		internal: &boundFunc{target: target, this: this, args: args}}
 	l := 0.0
 	if r.hasOwnProperty(target, atomLength) {
@@ -364,7 +408,7 @@ func (r *Runtime) createDynamicFunction(args []Value, kind string, newTarget *Ob
 		panic(r.syntaxErrorFrom(err))
 	}
 	// the program's completion value is the function
-	fn := r.runProgramCode(fc, objVal(r.global))
+	fn := r.runProgramCode(fc, r.globalThis())
 	if newTarget != nil && fn.k == KindObject {
 		var def *Object
 		switch kind {

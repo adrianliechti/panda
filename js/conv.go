@@ -346,7 +346,7 @@ func (r *Runtime) toString(v Value) *String {
 }
 
 func (r *Runtime) numberToString(f float64) *String {
-	if i := int64(f); float64(i) == f && i >= 0 && i < int64(len(r.smallIntStrings)) && !(f == 0 && math.Signbit(f)) {
+	if i := int64(f); float64(i) == f && i >= 0 && i < smallIntCache && !(f == 0 && math.Signbit(f)) {
 		return r.smallIntStrings[i]
 	}
 	return asciiString(parser.NumberToString(f))

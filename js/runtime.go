@@ -3,7 +3,6 @@ package js
 import (
 	"fmt"
 	"math"
-	"math/rand"
 	"runtime/debug"
 	"strings"
 	"sync"
@@ -113,11 +112,14 @@ type Runtime struct {
 
 	atoms     *atomTable
 	rootShape *Shape
+	fnShape2  *Shape
+	checkFn   func() // r.checkInterrupt, allocated once
+	fnShape3  *Shape
 
 	strUndefined, strNull, strTrue, strFalse               *String
 	strObject, strBoolean, strNumber, strString, strSymbol *String
 	strBigint, strFunction                                 *String
-	smallIntStrings                                        [smallIntCache]*String
+	smallIntStrings                                        *[smallIntCache]*String
 	charStrings                                            [256]*String
 	symbolRegistry                                         map[string]*Symbol
 
@@ -129,13 +131,14 @@ type Runtime struct {
 	inJobs      bool
 	interrupted atomic.Bool
 	interruptV  atomic.Value
-	rand        *rand.Rand
+	randState   uint64
 	startTime   time.Time
 	apiDepth    int // nesting of embedder calls into JavaScript
 	protoEpoch  uint32
 
 	// host hooks
 	moduleLoader     ModuleLoader
+	moduleFetcher    ModuleFetcher
 	rejectionTracker func(p *Object, op int)
 	importMeta       func(m *moduleRecord, meta *Object)
 	errorReporter    func(err error)
@@ -151,7 +154,10 @@ type Runtime struct {
 	pendingFin     *pendingFinalizers
 	callPool       [][]Call
 	nativeFrames   [][]frame
-	scriptCache    map[*Script]*funcCode
+	freeFrames     []*frame
+	scriptCache    map[*Script]*codeInst
+	reInputStr     *String
+	reInputU16     []uint16
 	deadlineMu     sync.Mutex
 	deadline       *time.Timer
 }
@@ -161,11 +167,20 @@ type Runtime struct {
 type realm struct {
 	rt        *Runtime
 	global    *Object
+	thisValue *Object // [[GlobalThisValue]] (nil: the global object)
 	globalLex map[Atom]*globalLexBinding
 	globalVar map[Atom]bool
 	modules   map[string]*moduleRecord
-	classes   map[*Class]*classRealm
-	hostData  any
+	// moduleAliases maps (referrer, specifier) to loaded modules;
+	// moduleFetches holds in-flight fetches (api_module.go).
+	moduleAliases map[modKey]*moduleRecord
+	moduleFetches map[modKey]*modFetch
+	classes       map[*Class]*classRealm
+	templates     map[*templateSite]*Object
+	lazyDone      [numLazyGroups]bool
+	protoShape1   *Shape
+	realizing     int
+	hostData      any
 
 	// intrinsics
 	objectProto, functionProto, arrayProto, stringProto, numberProto *Object
@@ -208,25 +223,23 @@ func New() *Runtime {
 		atoms:          newAtomTable(),
 		symbolRegistry: map[string]*Symbol{},
 		maxDepth:       2000,
-		rand:           rand.New(rand.NewSource(time.Now().UnixNano())),
 		startTime:      time.Now(),
 		pendingFin:     &pendingFinalizers{},
 	}
 	r.rootShape = &Shape{rt: r}
-	for i := range r.smallIntStrings {
-		r.smallIntStrings[i] = asciiString(uitoa(uint64(i)))
-	}
-	r.strUndefined = asciiString("undefined")
-	r.strNull = asciiString("null")
-	r.strTrue = asciiString("true")
-	r.strFalse = asciiString("false")
-	r.strObject = asciiString("object")
-	r.strBoolean = asciiString("boolean")
-	r.strNumber = asciiString("number")
-	r.strString = asciiString("string")
-	r.strSymbol = asciiString("symbol")
-	r.strBigint = asciiString("bigint")
-	r.strFunction = asciiString("function")
+	r.checkFn = r.checkInterrupt
+	r.smallIntStrings = &sharedSmallInts
+	r.strUndefined = sharedStrUndefined
+	r.strNull = sharedStrNull
+	r.strTrue = sharedStrTrue
+	r.strFalse = sharedStrFalse
+	r.strObject = sharedStrObject
+	r.strBoolean = sharedStrBoolean
+	r.strNumber = sharedStrNumber
+	r.strString = sharedStrString
+	r.strSymbol = sharedStrSymbol
+	r.strBigint = sharedStrBigint
+	r.strFunction = sharedStrFunction
 	r.main = r.newRealm()
 	r.realm = r.main
 	return r
@@ -540,6 +553,7 @@ type frame struct {
 	fnObj     *Object
 	clo       *closure
 	code      *funcCode
+	inst      *codeInst
 	pc        int
 	regs      []Value
 	cells     []*Cell
@@ -557,6 +571,10 @@ type frame struct {
 	pendingExc   *Exception
 	module       *moduleRecord
 	pushOnResume bool
+	// pooled frames keep their buffers for reuse
+	pooled  bool
+	buf     []Value
+	cellBuf []*Cell
 }
 
 const (
@@ -789,7 +807,7 @@ func (r *Runtime) newFrame(f *Object, c *closure, this Value, args []Value, newT
 	code := c.code
 	n := code.nlocals + code.maxStack
 	buf := make([]Value, n)
-	fr := &frame{fnObj: f, clo: c, code: code, regs: buf[:code.nlocals:code.nlocals], stack: buf[code.nlocals:], this: this, args: args}
+	fr := &frame{fnObj: f, clo: c, code: code, inst: c.inst, regs: buf[:code.nlocals:code.nlocals], stack: buf[code.nlocals:], this: this, args: args}
 	if code.ncells > 0 {
 		fr.cells = make([]*Cell, code.ncells)
 	}
@@ -815,17 +833,73 @@ func (r *Runtime) callClosure(f *Object, c *closure, this Value, args []Value, n
 	if !code.strict && !code.isArrow && this.k != kindUninit {
 		// OrdinaryCallBindThis (§10.2.1.2) for sloppy functions
 		if this.k == KindUndefined || this.k == KindNull {
-			this = objVal(r.global)
+			this = r.globalThis()
 		} else if this.k != KindObject {
 			this = objVal(r.toObject(this))
 		}
 	}
-	fr := r.newFrame(f, c, this, args, newTarget)
 	if code.isGen || code.isAsync {
-		return r.startCoroutine(fr)
+		return r.startCoroutine(r.newFrame(f, c, this, args, newTarget))
 	}
+	fr := r.newPooledFrame(f, c, this, args, newTarget)
 	v, _ := r.exec(fr)
+	r.releaseFrame(fr)
 	return v
+}
+
+// newPooledFrame is newFrame for frames that cannot outlive the call
+// (ordinary functions): frame structs and their register buffers are
+// recycled. A frame abandoned by an exception is simply not recycled.
+func (r *Runtime) newPooledFrame(f *Object, c *closure, this Value, args []Value, newTarget *Object) *frame {
+	var fr *frame
+	if n := len(r.freeFrames); n > 0 {
+		fr = r.freeFrames[n-1]
+		r.freeFrames[n-1] = nil
+		r.freeFrames = r.freeFrames[:n-1]
+	} else {
+		fr = &frame{}
+	}
+	code := c.code
+	need := code.nlocals + code.maxStack
+	buf := fr.buf
+	if cap(buf) < need {
+		buf = make([]Value, need, need+8)
+	} else {
+		buf = buf[:need] // cleared by releaseFrame
+	}
+	var cells []*Cell
+	if code.ncells > 0 {
+		cells = fr.cellBuf
+		if cap(cells) < code.ncells {
+			cells = make([]*Cell, code.ncells)
+		} else {
+			cells = cells[:code.ncells]
+		}
+	}
+	tries := fr.tries[:0]
+	*fr = frame{fnObj: f, clo: c, code: code, inst: c.inst, regs: buf[:code.nlocals:code.nlocals], stack: buf[code.nlocals:],
+		this: this, args: args, cells: cells, buf: buf, cellBuf: cells, tries: tries, pooled: true}
+	np := code.nparams
+	if np > len(args) {
+		np = len(args)
+	}
+	copy(fr.regs, args[:np])
+	if newTarget != nil {
+		fr.newTarget = objVal(newTarget)
+	}
+	return fr
+}
+
+func (r *Runtime) releaseFrame(fr *frame) {
+	if !fr.pooled || len(r.freeFrames) >= 512 {
+		return
+	}
+	clear(fr.buf)
+	clear(fr.cellBuf)
+	fr.fnObj, fr.clo, fr.code, fr.inst = nil, nil, nil, nil
+	fr.this, fr.newTarget, fr.args = Undefined, Undefined, nil
+	fr.regs, fr.stack, fr.cells = nil, nil, nil
+	r.freeFrames = append(r.freeFrames, fr)
 }
 
 // ---------------------------------------------------------------------------
@@ -944,4 +1018,54 @@ func wrapPanic(rec any) any {
 		return rec
 	}
 	return &GoPanic{Value: rec, Stack: debug.Stack()}
+}
+
+// globalThis returns the current realm's [[GlobalThisValue]].
+func (r *Runtime) globalThis() Value {
+	if r.thisValue != nil {
+		return objVal(r.thisValue)
+	}
+	return objVal(r.global)
+}
+
+var (
+	sharedSmallInts = func() (a [smallIntCache]*String) {
+		for i := range a {
+			a[i] = sharedString(uitoa(uint64(i)))
+		}
+		return
+	}()
+	sharedStrUndefined = sharedString("undefined")
+	sharedStrNull      = sharedString("null")
+	sharedStrTrue      = sharedString("true")
+	sharedStrFalse     = sharedString("false")
+	sharedStrObject    = sharedString("object")
+	sharedStrBoolean   = sharedString("boolean")
+	sharedStrNumber    = sharedString("number")
+	sharedStrString    = sharedString("string")
+	sharedStrSymbol    = sharedString("symbol")
+	sharedStrBigint    = sharedString("bigint")
+	sharedStrFunction  = sharedString("function")
+)
+
+// random returns a pseudo-random float64 in [0, 1) (xorshift64*).
+func (r *Runtime) random() float64 {
+	if r.randState == 0 {
+		r.randState = uint64(time.Now().UnixNano()) | 1
+	}
+	x := r.randState
+	x ^= x >> 12
+	x ^= x << 25
+	x ^= x >> 27
+	r.randState = x
+	return float64((x*2685821657736338717)>>11) / (1 << 53)
+}
+
+// sharedName returns a process-wide immutable string for a builtin name.
+func sharedName(name string) *String {
+	a := gatoms.intern(name)
+	if a.isIndex() {
+		return sharedString(name)
+	}
+	return gatoms.entry(a).str
 }

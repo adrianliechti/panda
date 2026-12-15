@@ -28,19 +28,17 @@ func (r *Runtime) initBuiltins() {
 	r.initString()
 	r.initNumber()
 	r.initBoolean()
-	r.initMath()
+	r.registerLazy(lazyMath)
 	r.initBigInt()
 	r.initJSON()
 	r.initGenerators()
 	r.initPromise()
-	r.initMapSet()
-	r.initWeak()
-	r.initReflect()
-	r.initProxy()
-	r.initRegExp()
-	r.initDate()
-	r.initTypedArrays()
-	r.initDisposableStacks()
+	r.registerLazy(lazyCollections)
+	r.registerLazy(lazyReflectProxy)
+	r.registerLazy(lazyRegExp)
+	r.registerLazy(lazyDate)
+	r.registerLazy(lazyTyped)
+	r.registerLazy(lazyDisposable)
 	r.initIteratorHelpers()
 }
 
@@ -763,4 +761,3 @@ func (r *Runtime) isArray(v Value) bool {
 		return false
 	}
 }
-

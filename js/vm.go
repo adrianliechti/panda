@@ -24,6 +24,9 @@ type propCache struct {
 // exec runs fr until it returns (suspended=false) or suspends at a
 // yield/await (suspended=true). Uncaught exceptions propagate as panics.
 func (r *Runtime) exec(fr *frame) (Value, bool) {
+	if ci := fr.inst; ci.caches == nil && fr.code.ncache > 0 {
+		ci.caches = make([]propCache, fr.code.ncache)
+	}
 	r.pushFrame(fr)
 	base := len(r.frames) - 1
 	for {
@@ -309,13 +312,14 @@ func (r *Runtime) runInner(fr *frame) (ret Value, susp bool, exc *Exception) {
 			obj := stack[sp-1]
 			if obj.k == KindObject {
 				o := obj.obj()
-				c := &fr.code.caches[in.b]
+				c := &fr.inst.caches[in.b]
 				if o.shape == c.shape {
 					if c.holder == nil {
-						stack[sp-1] = o.slots[c.idx]
-						continue
-					}
-					if o.proto == c.proto && c.epoch == r.protoEpoch {
+						if v := o.slots[c.idx]; v.k != kindLazy {
+							stack[sp-1] = v
+							continue
+						}
+					} else if o.proto == c.proto && c.epoch == r.protoEpoch {
 						v := c.holder.slots[c.idx]
 						if v.k == kindAccessor {
 							v = r.callGetter(v, obj)
@@ -332,10 +336,10 @@ func (r *Runtime) runInner(fr *frame) (ret Value, susp bool, exc *Exception) {
 			obj := stack[sp-1]
 			if obj.k == KindObject {
 				o := obj.obj()
-				c := &fr.code.caches[in.b]
-				if o.shape == c.shape && c.holder == nil {
+				c := &fr.inst.caches[in.b]
+				if o.shape == c.shape && c.holder == nil && o.slots[c.idx].k != kindLazy {
 					stack[sp] = o.slots[c.idx]
-				} else if o.shape == c.shape && o.proto == c.proto && c.epoch == r.protoEpoch {
+				} else if o.shape == c.shape && c.holder != nil && o.proto == c.proto && c.epoch == r.protoEpoch {
 					v := c.holder.slots[c.idx]
 					if v.k == kindAccessor {
 						v = r.callGetter(v, obj)
@@ -353,7 +357,7 @@ func (r *Runtime) runInner(fr *frame) (ret Value, susp bool, exc *Exception) {
 			obj := stack[sp]
 			if obj.k == KindObject {
 				o := obj.obj()
-				c := &fr.code.caches[in.b]
+				c := &fr.inst.caches[in.b]
 				if o.shape == c.shape {
 					if c.holder == nil && c.next == nil {
 						o.slots[c.idx] = stack[sp+1]
@@ -519,7 +523,7 @@ func (r *Runtime) runInner(fr *frame) (ret Value, susp bool, exc *Exception) {
 			}
 
 		case OpClosure:
-			stack[sp] = objVal(r.makeClosure(code.funcs[in.a], fr))
+			stack[sp] = objVal(r.makeClosure(fr, int(in.a)))
 			sp++
 		case OpClass:
 			var heritage Value
@@ -528,7 +532,7 @@ func (r *Runtime) runInner(fr *frame) (ret Value, susp bool, exc *Exception) {
 				sp--
 				heritage = stack[sp]
 			}
-			ctor, proto := r.createClass(code.funcs[in.a], fr, hasHeritage, heritage)
+			ctor, proto := r.createClass(int(in.a), fr, hasHeritage, heritage)
 			stack[sp] = objVal(ctor)
 			stack[sp+1] = objVal(proto)
 			sp += 2
@@ -1048,7 +1052,7 @@ func (r *Runtime) throwNotConstructor(v Value, nameAtom int32) {
 func (r *Runtime) getFieldCached(o *Object, key Atom, c *propCache) Value {
 	if o.exotic == nil && !o.shape.dict && !key.isIndex() {
 		if i := o.shape.find(key); i >= 0 {
-			if o.shape.entries[i].flags&propAccessor == 0 {
+			if o.shape.entries[i].flags&propAccessor == 0 && o.slots[i].k != kindLazy {
 				c.shape = o.shape
 				c.idx = int32(i)
 				c.holder = nil
@@ -1086,6 +1090,9 @@ func (r *Runtime) protoLookup(o *Object, key Atom) (*Object, int) {
 			return nil, -1
 		}
 		if i := p.shape.find(key); i >= 0 {
+			if p.slots[i].k == kindLazy {
+				return nil, -1
+			}
 			for q := o.proto; ; q = q.proto {
 				q.flags |= objIsProto
 				if q == p {
@@ -1581,6 +1588,9 @@ func (r *Runtime) getGlobal(key Atom, typeofMode bool) Value {
 	if g.exotic == nil {
 		if i := g.shape.find(key); i >= 0 {
 			v := g.slots[i]
+			if v.k == kindLazy {
+				v, _ = r.resolveSlot(g, key, i)
+			}
 			if v.k == kindAccessor {
 				if get := v.accessor().get; get != nil {
 					return r.callObj(get, objVal(g), nil)
@@ -1734,7 +1744,8 @@ func (r *Runtime) withGetValue(o *Object, key Atom, strict bool) Value {
 // closures & classes
 
 // makeClosure instantiates a nested function (OpClosure).
-func (r *Runtime) makeClosure(fc *funcCode, fr *frame) *Object {
+func (r *Runtime) makeClosure(fr *frame, idx int) *Object {
+	fc := fr.code.funcs[idx]
 	var cells []*Cell
 	if len(fc.captures) > 0 {
 		cells = make([]*Cell, len(fc.captures))
@@ -1751,11 +1762,11 @@ func (r *Runtime) makeClosure(fc *funcCode, fr *frame) *Object {
 			}
 		}
 	}
-	return r.newClosure(fc, cells)
+	return r.newClosure(fc, fr.inst.child(fr.code, idx), cells)
 }
 
 // createClass implements the core of §15.7.14 ClassDefinitionEvaluation.
-func (r *Runtime) createClass(fc *funcCode, fr *frame, hasHeritage bool, heritage Value) (*Object, *Object) {
+func (r *Runtime) createClass(idx int, fr *frame, hasHeritage bool, heritage Value) (*Object, *Object) {
 	protoParent := r.objectProto
 	ctorParent := r.functionProto
 	if hasHeritage {
@@ -1777,7 +1788,7 @@ func (r *Runtime) createClass(fc *funcCode, fr *frame, hasHeritage bool, heritag
 		}
 	}
 	proto := r.newObjectProto(protoParent, classObject)
-	ctor := r.makeClosure(fc, fr)
+	ctor := r.makeClosure(fr, idx)
 	ctor.proto = ctorParent
 	ctor.flags |= objConstructor | objClassCtor
 	c := ctor.internal.(*closure)
@@ -1922,8 +1933,8 @@ func (e argumentsExotic) deleteProperty(r *Runtime, o *Object, key Atom) bool {
 // template objects (§13.2.8.4 GetTemplateObject)
 
 func (r *Runtime) getTemplateObject(site *templateSite) *Object {
-	if site.obj != nil && site.r == r {
-		return site.obj
+	if o := r.templates[site]; o != nil {
+		return o
 	}
 	cooked := make([]Value, len(site.cooked))
 	copy(cooked, site.cooked)
@@ -1934,8 +1945,10 @@ func (r *Runtime) getTemplateObject(site *templateSite) *Object {
 	obj := r.newArrayFrom(cooked)
 	r.addProp(obj, atomRaw, objVal(rawObj), 0)
 	r.freezeArray(obj)
-	site.obj = obj
-	site.r = r
+	if r.templates == nil {
+		r.templates = map[*templateSite]*Object{}
+	}
+	r.templates[site] = obj // the realm's [[TemplateMap]]
 	return obj
 }
 

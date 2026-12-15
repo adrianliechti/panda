@@ -15,16 +15,16 @@ type instr struct {
 
 // Opcodes. Stack effects are documented as (inputs -> outputs).
 const (
-	OpNop Op = iota
-	OpPop     // a ->
-	OpDup     // a -> a a
-	OpDup2    // a b -> a b a b
-	OpSwap    // a b -> b a
-	OpRot3L   // a b c -> b c a
-	OpRot3R   // a b c -> c a b
-	OpInsert2 // a b -> b a b
-	OpInsert3 // a b c -> c a b c
-	OpInsert4 // a b c d -> d a b c d
+	OpNop     Op = iota
+	OpPop        // a ->
+	OpDup        // a -> a a
+	OpDup2       // a b -> a b a b
+	OpSwap       // a b -> b a
+	OpRot3L      // a b c -> b c a
+	OpRot3R      // a b c -> c a b
+	OpInsert2    // a b -> b a b
+	OpInsert3    // a b c -> c a b c
+	OpInsert4    // a b c d -> d a b c d
 
 	OpUndef
 	OpNull
@@ -89,18 +89,18 @@ const (
 	OpToPropKey   // key -> key'
 
 	OpObject
-	OpArray         // A=count: v... -> arr
-	OpArrayPush     // arr v -> arr
-	OpArrayHole     // arr -> arr
-	OpArraySpread   // arr iterable -> arr
-	OpDefineField   // A=atom: obj v -> obj
-	OpDefineElem    // obj key v -> obj
-	OpDefineMethod  // A=atom B=flags: obj fn -> obj
-	OpDefineMethodE // B=flags: obj key fn -> obj
-	OpSetProto      // obj proto -> obj
-	OpCopyDataProps // A=nexcluded: target src excl... -> target
-	OpSetFuncName   // B=prefix: key fn -> key fn
-	OpSetHome       // home fn -> fn
+	OpArray            // A=count: v... -> arr
+	OpArrayPush        // arr v -> arr
+	OpArrayHole        // arr -> arr
+	OpArraySpread      // arr iterable -> arr
+	OpDefineField      // A=atom: obj v -> obj
+	OpDefineElem       // obj key v -> obj
+	OpDefineMethod     // A=atom B=flags: obj fn -> obj
+	OpDefineMethodE    // B=flags: obj key fn -> obj
+	OpSetProto         // obj proto -> obj
+	OpCopyDataProps    // A=nexcluded: target src excl... -> target
+	OpSetFuncName      // B=prefix: key fn -> key fn
+	OpSetHome          // home fn -> fn
 	OpSetPrivateMethod // B=kind: fn sym ->
 	OpDefineVarObj     // A=atom: obj ->  (define undefined if absent)
 
@@ -132,24 +132,24 @@ const (
 	OpThrowError
 
 	OpForInStart
-	OpForInNext  // A=loc B=label: -> key | jump
-	OpGetIter    // A=0 sync 1 async: obj -> iter
-	OpIterNext   // A=loc B=label: -> v | jump
-	OpIterNextR  // A=loc: -> result (raw, for await)
-	OpIterResult // B=label: result -> v | jump
-	OpIterStep   // A=loc: -> v
-	OpIterRest   // A=loc: -> arr
-	OpIterClose  // A=loc
-	OpIterCloseQ // A=loc (ignore errors)
+	OpForInNext      // A=loc B=label: -> key | jump
+	OpGetIter        // A=0 sync 1 async: obj -> iter
+	OpIterNext       // A=loc B=label: -> v | jump
+	OpIterNextR      // A=loc: -> result (raw, for await)
+	OpIterResult     // B=label: result -> v | jump
+	OpIterStep       // A=loc: -> v
+	OpIterRest       // A=loc: -> arr
+	OpIterClose      // A=loc
+	OpIterCloseQ     // A=loc (ignore errors)
 	OpAsyncIterClose // A=loc B=label: -> result | jump
 	OpCheckObject
 
 	OpInitialYield
-	OpYield     // v -> received
-	OpResume    // A=return label: received -> received
-	OpAwait     // v -> result
-	OpYieldStar // A=iter loc B=return label C=async: received -> innerResult | (jump B: received)
-	OpYieldRaw  // A=async: v -> received (sync: v is a raw iterator result)
+	OpYield           // v -> received
+	OpResume          // A=return label: received -> received
+	OpAwait           // v -> result
+	OpYieldStar       // A=iter loc B=return label C=async: received -> innerResult | (jump B: received)
+	OpYieldRaw        // A=async: v -> received (sync: v is a raw iterator result)
 	OpYieldStarResult // A=done label B=return label: innerResult -> value
 
 	OpTypeof
@@ -192,8 +192,8 @@ const (
 	OpArguments // A=1 mapped
 	OpRestArgs  // A=start index
 	OpDebugger
-	OpUsing    // A=kind (0 sync, 1 async) B=stack loc: v -> v
-	OpDispose  // A=stack loc: (runs disposal; rethrows)
+	OpUsing   // A=kind (0 sync, 1 async) B=stack loc: v -> v
+	OpDispose // A=stack loc: (runs disposal; rethrows)
 	OpDisposeAsync
 	OpCreateDisposeStack // A=loc
 	OpLast

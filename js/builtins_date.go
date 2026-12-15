@@ -215,7 +215,7 @@ func (r *Runtime) initDate() {
 		o.internal = Number(tv)
 		return objVal(o)
 	}, proto)
-	r.setOwn(r.global, r.atoms.internGo("Date"), objVal(ctor), propHidden)
+	r.defineGlobalBuiltin(r.atoms.internGo("Date"), objVal(ctor))
 	r.defineFunc(ctor, "now", 0, func(r *Runtime, this Value, args []Value) Value {
 		return Number(nowMs())
 	})

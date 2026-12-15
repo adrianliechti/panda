@@ -122,7 +122,11 @@ func (r *Runtime) inspect(b *strings.Builder, v Value, depth int, seen map[*Obje
 			b.WriteString("[Getter/Setter]")
 			continue
 		}
-		r.inspect(b, o.slots[i], depth+1, seen)
+		v := o.slots[i]
+		if v.k == kindLazy {
+			v = r.get(o, e.key, objVal(o))
+		}
+		r.inspect(b, v, depth+1, seen)
 	}
 	if !first {
 		b.WriteString(" ")

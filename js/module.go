@@ -74,7 +74,7 @@ func (r *Runtime) parseModule(name, src string) (*moduleRecord, error) {
 
 // loadModule returns the (possibly cached) module for specifier.
 func (r *Runtime) loadModule(specifier, referrer string) *moduleRecord {
-	if m, ok := r.modules[specifier]; ok {
+	if m := r.realm.lookupModule(referrer, specifier); m != nil {
 		return m
 	}
 	if r.moduleLoader == nil {
@@ -87,8 +87,11 @@ func (r *Runtime) loadModule(specifier, referrer string) *moduleRecord {
 		}
 		panic(r.newTypeError("cannot load module '%s': %s", specifier, err.Error()))
 	}
+	if r.moduleAliases == nil {
+		r.moduleAliases = map[modKey]*moduleRecord{}
+	}
 	if m, ok := r.modules[name]; ok {
-		r.modules[specifier] = m
+		r.moduleAliases[modKey{referrer, specifier}] = m
 		return m
 	}
 	m, err := r.parseModule(name, src)
@@ -96,6 +99,7 @@ func (r *Runtime) loadModule(specifier, referrer string) *moduleRecord {
 		panic(err.(*Exception))
 	}
 	r.modules[name] = m
+	r.moduleAliases[modKey{referrer, specifier}] = m
 	return m
 }
 
@@ -246,7 +250,7 @@ func (r *Runtime) evaluateModule(m *moduleRecord) *promiseCapability {
 		}
 	}
 	run := func() Value {
-		fnObj := r.newClosure(m.code, m.cells)
+		fnObj := r.newClosure(m.code, newCodeInst(m.code), m.cells)
 		c := fnObj.internal.(*closure)
 		fr := r.newFrame(fnObj, c, Undefined, nil, nil)
 		fr.module = m
@@ -339,32 +343,7 @@ func (r *Runtime) dynamicImport(fr *frame, specifier, options Value) Value {
 	}
 	exc := r.tryCall(func() {
 		spec := r.toString(specifier).String()
-		r.enqueueJob(func() {
-			var m *moduleRecord
-			if exc := r.tryCall(func() {
-				m = r.loadModule(spec, referrer)
-				r.linkModule(m)
-			}); exc != nil {
-				cap.doReject(r, exc.val)
-				return
-			}
-			var p *promiseCapability
-			if exc := r.tryCall(func() { p = r.evaluateModule(m) }); exc != nil {
-				cap.doReject(r, exc.val)
-				return
-			}
-			if p == nil {
-				cap.doResolve(r, objVal(r.moduleNamespace(m)))
-				return
-			}
-			r.performPromiseThenNative(p.native, func(Value) Value {
-				cap.doResolve(r, objVal(r.moduleNamespace(m)))
-				return Undefined
-			}, func(v Value) Value {
-				cap.doReject(r, v)
-				return Undefined
-			})
-		})
+		r.enqueueJob(func() { r.importAsync(spec, referrer, cap) })
 	})
 	if exc != nil {
 		cap.doReject(r, exc.val)

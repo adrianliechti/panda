@@ -2,21 +2,25 @@ package js
 
 import (
 	"math"
+	"sync"
 
 	"panda/js/parser"
 )
 
 // sourceInfo is shared by all functions compiled from one source text.
 type sourceInfo struct {
-	file    string
-	src     string
-	lines   []int
+	mu    sync.Mutex // guards lines (shared compiled code)
+	file  string
+	src   string
+	lines []int
 	// lineOffset/colOffset adjust positions (e.g. for Function constructor)
 	lineOffset int
 }
 
 func (si *sourceInfo) position(off int) (int, int) {
+	si.mu.Lock()
 	l, c := parserPosition(si.src, &si.lines, off)
+	si.mu.Unlock()
 	return l + si.lineOffset, c
 }
 
@@ -64,32 +68,32 @@ type globalDecl struct {
 
 // funcCode is a compiled function template (QuickJS "function bytecode").
 type funcCode struct {
-	name       string
-	code       []instr
-	pos        []int32
-	consts     []Value
-	funcs      []*funcCode
-	length     int // the "length" property
-	nparams    int // parameter registers
-	nlocals    int
-	ncells     int
-	maxStack   int
-	captures   []capture
-	kind       parser.FuncKind
-	strict     bool
-	isArrow    bool
-	isAsync    bool
-	isGen      bool
-	isProgram  bool
-	isModule   bool
-	usesThis   bool
-	mappedArgs bool
-	source     *sourceInfo
-	start, end int
-	funcPos    int
-	evalScopes []*evalScope
+	name        string
+	code        []instr
+	pos         []int32
+	consts      []Value
+	funcs       []*funcCode
+	length      int // the "length" property
+	nparams     int // parameter registers
+	nlocals     int
+	ncells      int
+	maxStack    int
+	captures    []capture
+	kind        parser.FuncKind
+	strict      bool
+	isArrow     bool
+	isAsync     bool
+	isGen       bool
+	isProgram   bool
+	isModule    bool
+	usesThis    bool
+	mappedArgs  bool
+	source      *sourceInfo
+	start, end  int
+	funcPos     int
+	evalScopes  []*evalScope
 	globalDecls []*globalDecl
-	ncache     int
+	ncache      int
 	// hasSimpleParams / class info
 	isClassCtor bool
 	isDerived   bool
@@ -98,11 +102,36 @@ type funcCode struct {
 	needsHome bool
 	// sourceText override (e.g. for default class constructors)
 	srcText string
-	// caches holds the inline property caches (one per OpGetField site)
-	caches []propCache
 	// paramCells maps parameter index -> cell index for mapped arguments
 	paramCells []int
 	nameStr    *String
+}
+
+// codeInst holds the per-runtime state of a funcCode: its inline caches and
+// the instances of nested functions. Compiled code itself is immutable once
+// built and may be shared by several runtimes (see Compile).
+type codeInst struct {
+	caches   []propCache
+	children []*codeInst
+}
+
+// newCodeInst creates an instance; its caches are allocated when the code
+// first runs (see exec), since many functions are created but never called.
+func newCodeInst(fc *funcCode) *codeInst {
+	return &codeInst{}
+}
+
+// child returns the instance of the nested function fc.funcs[i].
+func (ci *codeInst) child(fc *funcCode, i int) *codeInst {
+	if ci.children == nil {
+		ci.children = make([]*codeInst, len(fc.funcs))
+	}
+	c := ci.children[i]
+	if c == nil {
+		c = newCodeInst(fc.funcs[i])
+		ci.children[i] = c
+	}
+	return c
 }
 
 func (fc *funcCode) sourceText() string {
@@ -477,7 +506,55 @@ func (fs *funcState) emitNumber(f float64) {
 }
 
 func (fs *funcState) atom(name string) int32 {
+	if fs.c.r == nil {
+		return int32(gatoms.intern(name))
+	}
 	return int32(fs.c.r.atoms.internGo(name))
+}
+
+// markShared prepares code compiled without a runtime for sharing: every
+// string reachable from it is flagged shared (so no runtime caches a local
+// atom in it) and short string constants get their global atom.
+func markShared(fc *funcCode) {
+	markStr := func(s *String) {
+		if s == nil || s.shared {
+			return
+		}
+		s.flatten()
+		if s.u == nil && s.n <= 32 && s.atom == 0 {
+			if a := gatoms.intern(s.a); !a.isIndex() {
+				s.atom = a
+			}
+		}
+		s.shared = true
+	}
+	for i, v := range fc.consts {
+		switch v.k {
+		case KindString:
+			markStr(v.str())
+		case kindInternal:
+			if site := (*templateSite)(v.p); site != nil {
+				for _, x := range site.cooked {
+					if x.k == KindString {
+						markStr(x.str())
+					}
+				}
+				for _, x := range site.raw {
+					if x.k == KindString {
+						markStr(x.str())
+					}
+				}
+			}
+		}
+		_ = i
+	}
+	if fc.nameStr == nil {
+		fc.nameStr = NewString(fc.name)
+	}
+	markStr(fc.nameStr)
+	for _, f := range fc.funcs {
+		markShared(f)
+	}
 }
 
 func (fs *funcState) newReg() int {
@@ -912,7 +989,6 @@ func (fs *funcState) finish(fc *funcCode) {
 	fc.maxStack = fs.maxDepth + 4
 	fc.captures = fs.captures
 	fc.ncache = fs.ncache
-	fc.caches = make([]propCache, fs.ncache)
 }
 
 // programPrologue initializes top-level bindings of a program.

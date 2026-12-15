@@ -165,6 +165,9 @@ func (c *Call) NewInstance(host any) *Object {
 func This[T any](c *Call, cls *Class) (T, error) {
 	if c.this.k == KindObject {
 		o := c.this.obj()
+		if o.hclass != nil && !o.hclass.is(cls) {
+			o = forwarded(o)
+		}
 		if o.hclass != nil && o.hclass.is(cls) {
 			if t, ok := o.internal.(T); ok {
 				return t, nil
@@ -180,6 +183,9 @@ func This[T any](c *Call, cls *Class) (T, error) {
 func HostOf[T any](v Value, cls *Class) (T, bool) {
 	if v.k == KindObject {
 		o := v.obj()
+		if o.hclass != nil && cls != nil && !o.hclass.is(cls) {
+			o = forwarded(o)
+		}
 		if o.hclass != nil && (cls == nil || o.hclass.is(cls)) {
 			t, ok := o.internal.(T)
 			return t, ok
@@ -187,6 +193,17 @@ func HostOf[T any](v Value, cls *Class) (T, bool) {
 	}
 	var zero T
 	return zero, false
+}
+
+// forwarded returns the target of a forwarding host object (WindowProxy),
+// or o itself.
+func forwarded(o *Object) *Object {
+	if x := o.hclass.exotic; x != nil && x.x.Forward != nil {
+		if t := x.x.Forward(o); t != nil {
+			return t
+		}
+	}
+	return o
 }
 
 // callHost invokes a host function.
@@ -249,6 +266,8 @@ type Accessor struct {
 	Set    Func // nil: read-only
 	// Flags defaults to enumerable|configurable (WebIDL).
 	Flags PropFlags
+
+	getName, setName string // "get Name" / "set Name", set by NewClass
 }
 
 // Constant is a constant defined on both the constructor and the prototype
@@ -322,6 +341,8 @@ type Class struct {
 // NewClass compiles a class specification. Classes are typically created
 // once per process (in an init function) and shared by all runtimes.
 func NewClass(spec ClassSpec) *Class {
+	spec.Accessors = prepareAccessors(spec.Accessors)
+	spec.StaticAccessors = prepareAccessors(spec.StaticAccessors)
 	c := &Class{spec: spec}
 	if spec.Parent != nil {
 		c.depth = spec.Parent.depth + 1
@@ -372,7 +393,7 @@ func (r *Runtime) classRealm(cls *Class) *classRealm {
 	}
 	proto := r.newObjectProto(protoParent, classObject)
 	ctor := &Object{shape: r.rootShape, proto: ctorParent, class: classFunction,
-		flags: objExtensible | objCallable | objConstructor,
+		flags:    objExtensible | objCallable | objConstructor,
 		internal: &nativeFunc{name: spec.Name, realm: r.realm, host: spec.Call, hctor: spec.Construct, hcls: cls}}
 	if spec.Call == nil {
 		name := spec.Name
@@ -416,7 +437,7 @@ func (r *Runtime) defineHostMembers(o *Object, methods []Method, accessors []Acc
 		key := m.Symbol
 		name := m.Name
 		if key == 0 {
-			key = r.atoms.internGo(name)
+			key = r.atoms.internShared(name)
 		} else if name == "" {
 			name = r.symbolFunctionName(key)
 		}
@@ -431,16 +452,16 @@ func (r *Runtime) defineHostMembers(o *Object, methods []Method, accessors []Acc
 		key := a.Symbol
 		name := a.Name
 		if key == 0 {
-			key = r.atoms.internGo(name)
+			key = r.atoms.internShared(name)
 		} else if name == "" {
 			name = r.symbolFunctionName(key)
 		}
 		var g, s *Object
 		if a.Get != nil {
-			g = r.newHostFunc("get "+name, 0, a.Get)
+			g = r.newHostFunc(accessorName(&a.getName, "get ", name, a.Symbol), 0, a.Get)
 		}
 		if a.Set != nil {
-			s = r.newHostFunc("set "+name, 1, a.Set)
+			s = r.newHostFunc(accessorName(&a.setName, "set ", name, a.Symbol), 1, a.Set)
 		}
 		flags := a.Flags
 		if flags == 0 {
@@ -462,11 +483,37 @@ func (r *Runtime) symbolFunctionName(key Atom) string {
 
 // newHostFunc creates a function object for a host function.
 func (r *Runtime) newHostFunc(name string, length int, fn Func) *Object {
-	o := &Object{shape: r.rootShape, proto: r.functionProto, class: classFunction, flags: objExtensible | objCallable,
-		internal: &nativeFunc{name: name, realm: r.realm, host: fn}}
-	r.addProp(o, atomLength, Int(int64(length)), propConfigurable)
-	r.addProp(o, atomName, StringValue(name), propConfigurable)
+	no := &nativeObject{}
+	no.fn = nativeFunc{name: name, realm: r.realm, host: fn}
+	no.slotBuf[0] = Int(int64(length))
+	no.slotBuf[1] = strVal(sharedName(name))
+	o := &no.Object
+	*o = Object{shape: r.fnShape(), slots: no.slotBuf[:2:2], proto: r.functionProto, class: classFunction,
+		flags: objExtensible | objCallable, internal: &no.fn}
 	return o
+}
+
+// prepareAccessors copies accessor specs, precomputing the getter and
+// setter function names of string-keyed accessors.
+func prepareAccessors(as []Accessor) []Accessor {
+	if len(as) == 0 {
+		return nil
+	}
+	out := append([]Accessor(nil), as...)
+	for i := range out {
+		if a := &out[i]; a.Symbol == 0 {
+			a.getName, a.setName = "get "+a.Name, "set "+a.Name
+		}
+	}
+	return out
+}
+
+// accessorName returns "get name" / "set name".
+func accessorName(cached *string, prefix, name string, sym Atom) string {
+	if sym == 0 && *cached != "" {
+		return *cached
+	}
+	return prefix + name
 }
 
 // newHostObject creates an instance of a host class.

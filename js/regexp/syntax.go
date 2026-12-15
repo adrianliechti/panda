@@ -97,16 +97,16 @@ type node struct {
 }
 
 type parser struct {
-	src        []rune // pattern as code points (unicode mode) or code units
-	pos        int
-	unicode    bool // u or v
-	vmode      bool
-	ngroups    int
-	names      []string // group index (1-based) -> name
-	hasNamed   bool
-	totalCaps  int
-	backNames  []*node
-	nameAlts   map[string][]int
+	src       []rune // pattern as code points (unicode mode) or code units
+	pos       int
+	unicode   bool // u or v
+	vmode     bool
+	ngroups   int
+	names     []string // group index (1-based) -> name
+	hasNamed  bool
+	totalCaps int
+	backNames []*node
+	nameAlts  map[string][]int
 }
 
 func (p *parser) errorf(format string, args ...any) {

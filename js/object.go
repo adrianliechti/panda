@@ -206,7 +206,11 @@ func (r *Runtime) addProp(o *Object, key Atom, v Value, flags propFlags) {
 		}
 		o.shape = s
 	} else {
-		o.shape = s.withProp(key, flags)
+		s = s.withProp(key, flags)
+		o.shape = s
+	}
+	if n := len(o.slots); n == cap(o.slots) {
+		o.slots = growSlots(o.slots, s)
 	}
 	o.slots = append(o.slots, v)
 	if o.flags&objIsProto != 0 {
@@ -388,6 +392,11 @@ func (r *Runtime) ordinaryGetOwnProperty(o *Object, key Atom) (PropertyDescripto
 		return dataDesc(Number(float64(arrayLen(o))), f), true
 	}
 	if i := o.shape.find(key); i >= 0 {
+		if o.slots[i].k == kindLazy {
+			if _, i = r.resolveSlot(o, key, i); i < 0 {
+				return PropertyDescriptor{}, false
+			}
+		}
 		return slotDesc(o.slots[i], o.shape.entries[i].flags), true
 	}
 	return PropertyDescriptor{}, false
@@ -464,6 +473,11 @@ func (r *Runtime) getOwnPropertyForDefine(o *Object, key Atom) (PropertyDescript
 		return PropertyDescriptor{}, false
 	}
 	if i := o.shape.find(key); i >= 0 {
+		if o.slots[i].k == kindLazy {
+			if _, i = r.resolveSlot(o, key, i); i < 0 {
+				return PropertyDescriptor{}, false
+			}
+		}
 		return slotDesc(o.slots[i], o.shape.entries[i].flags), true
 	}
 	return PropertyDescriptor{}, false
@@ -868,6 +882,11 @@ func (r *Runtime) get(o *Object, key Atom, receiver Value) Value {
 		}
 		if i := obj.shape.find(key); i >= 0 {
 			v := obj.slots[i]
+			if v.k == kindLazy {
+				if v, i = r.resolveSlot(obj, key, i); i < 0 {
+					continue
+				}
+			}
 			if v.k == kindAccessor {
 				g := v.accessor().get
 				if g == nil {
@@ -1164,7 +1183,7 @@ func (r *Runtime) ordinaryOwnPropertyKeys(o *Object) []Atom {
 		if e.key.isIndex() {
 			continue
 		}
-		ent := &r.atoms.entries[e.key]
+		ent := r.atoms.entry(e.key)
 		if ent.sym != nil || ent.hasIndex {
 			continue
 		}
@@ -1174,7 +1193,7 @@ func (r *Runtime) ordinaryOwnPropertyKeys(o *Object) []Atom {
 		if e.key.isIndex() {
 			continue
 		}
-		if s := r.atoms.entries[e.key].sym; s != nil && !s.private {
+		if s := r.atoms.entry(e.key).sym; s != nil && !s.private {
 			keys = append(keys, e.key)
 		}
 	}
@@ -1198,4 +1217,27 @@ func uitoa(u uint64) string {
 // isIntegralNumber reports whether f is an integer.
 func isIntegralNumber(f float64) bool {
 	return f == math.Trunc(f) && !math.IsInf(f, 0)
+}
+
+// growSlots enlarges a full slot array. The expected final size is predicted
+// from the transition chain after s (objects built the same way follow it),
+// so objects of a known layout get their slots in one allocation.
+func growSlots(slots []Value, s *Shape) []Value {
+	n := len(slots)
+	want := n + 1
+	if !s.dict {
+		// follow the chain only while it is unambiguous
+		for t := s; t.trans1 != nil && t.trans == nil && want < shapeMaxShared; t = t.trans1 {
+			want++
+		}
+	}
+	if want < 2*n {
+		want = 2 * n
+	}
+	if want < 2 {
+		want = 2
+	}
+	ns := make([]Value, n, want)
+	copy(ns, slots)
+	return ns
 }

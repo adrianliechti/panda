@@ -9,9 +9,6 @@ type Regexp struct {
 	names   []string
 	flags   Flags
 	first   int // literal first code unit, or -1
-	// Check, if set, is called periodically during matching (used for
-	// interrupts); it may panic to abort.
-	Check func()
 }
 
 // NumGroups returns the number of capturing groups.
@@ -90,9 +87,12 @@ func literalFirst(n *node) int {
 
 // Match runs the matcher starting at index start (trying successive
 // positions unless sticky). It returns the capture array (2*(n+1) ints,
-// -1 for unmatched) or nil.
-func (re *Regexp) Match(input []uint16, start int, sticky bool) []int {
-	s := &state{in: input, caps: make([]int, 2*(re.ngroups+1)), check: re.Check, unicode: re.flags.Unicode || re.flags.UnicodeSets}
+// -1 for unmatched) or nil. check, if non-nil, is called periodically
+// during matching (used for interrupts); it may panic to abort.
+//
+// A compiled Regexp is immutable and may be used concurrently.
+func (re *Regexp) Match(input []uint16, start int, sticky bool, check func()) []int {
+	s := &state{in: input, caps: make([]int, 2*(re.ngroups+1)), check: check, unicode: re.flags.Unicode || re.flags.UnicodeSets}
 	for i := start; i <= len(input); {
 		if re.first >= 0 && !sticky {
 			// skip to the next occurrence of the literal first unit

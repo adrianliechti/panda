@@ -2,6 +2,8 @@ package js
 
 import (
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"panda/js/regexp"
 )
@@ -14,7 +16,38 @@ type regexpData struct {
 	flags  string
 }
 
+// regexpCache holds compiled regular expressions shared by all runtimes
+// (a compiled regexp.Regexp is immutable).
+var (
+	regexpCache      sync.Map // regexpCacheKey -> *regexp.Regexp
+	regexpCacheCount atomic.Int32
+)
+
+const regexpCacheMax = 4096
+
+type regexpCacheKey struct {
+	pattern string // ASCII pattern, or UTF-16 units as little-endian bytes
+	wide    bool
+	flags   string
+}
+
+func makeRegexpCacheKey(pattern *String, flags string) regexpCacheKey {
+	pattern.flatten()
+	if pattern.u == nil {
+		return regexpCacheKey{pattern: pattern.a, flags: flags}
+	}
+	b := make([]byte, 2*len(pattern.u))
+	for i, c := range pattern.u {
+		b[2*i], b[2*i+1] = byte(c), byte(c>>8)
+	}
+	return regexpCacheKey{pattern: string(b), wide: true, flags: flags}
+}
+
 func (r *Runtime) compileRegExp(pattern *String, flags string) *regexp.Regexp {
+	key := makeRegexpCacheKey(pattern, flags)
+	if re, ok := regexpCache.Load(key); ok {
+		return re.(*regexp.Regexp)
+	}
 	re, err := regexp.Compile(pattern.U16(), flags)
 	if err != nil {
 		msg := err.Error()
@@ -26,7 +59,11 @@ func (r *Runtime) compileRegExp(pattern *String, flags string) *regexp.Regexp {
 		}
 		panic(r.newSyntaxError("%s", msg))
 	}
-	re.Check = r.checkInterrupt
+	if regexpCacheCount.Load() < regexpCacheMax {
+		if _, loaded := regexpCache.LoadOrStore(key, re); !loaded {
+			regexpCacheCount.Add(1)
+		}
+	}
 	return re
 }
 
@@ -56,10 +93,12 @@ func (r *Runtime) regexpInitialize(o *Object, pattern, flags Value) *Object {
 
 // regexpCreate implements §22.2.3.3 RegExpCreate.
 func (r *Runtime) regexpCreate(p, f Value) *Object {
+	r.need(lazyRegExp)
 	return r.regexpInitialize(r.regexpAlloc(r.regexpCtor), p, f)
 }
 
 func (r *Runtime) newRegExpFromLiteral(pattern, flags *String) *Object {
+	r.need(lazyRegExp)
 	o := r.newObjectProto(r.regexpProto, classRegExp)
 	r.addProp(o, atomLastIndex, Number(0), propWritable)
 	re := r.compileRegExp(pattern, flags.String())
@@ -85,7 +124,7 @@ func (r *Runtime) initRegExp() {
 		return r.regexpConstruct(args, nt)
 	}, proto)
 	r.regexpCtor = ctor
-	r.setOwn(r.global, r.atoms.internGo("RegExp"), objVal(ctor), propHidden)
+	r.defineGlobalBuiltin(r.atoms.internGo("RegExp"), objVal(ctor))
 	r.defineSpecies(ctor)
 	r.defineFunc(ctor, "escape", 1, func(r *Runtime, this Value, args []Value) Value {
 		v := arg(args, 0)
@@ -398,8 +437,8 @@ func (r *Runtime) regexpBuiltinExec(rx *Object, s *String) Value {
 		}
 		return Null
 	}
-	in := s.U16()
-	caps := d.re.Match(in, int(li), sticky)
+	in := r.regexpInput(s)
+	caps := d.re.Match(in, int(li), sticky, r.checkFn)
 	if caps == nil {
 		if global || sticky {
 			r.setLastIndex(rx, 0)
@@ -712,3 +751,15 @@ func hex2(v int) string {
 }
 
 func hex4(v int) string { return hex2(v>>8) + hex2(v&0xff) }
+
+// regexpInput returns the UTF-16 code units of s for matching. The last
+// conversion is cached so that global / sticky loops over one string do not
+// convert it again on every exec.
+func (r *Runtime) regexpInput(s *String) []uint16 {
+	if s == r.reInputStr {
+		return r.reInputU16
+	}
+	u := s.U16()
+	r.reInputStr, r.reInputU16 = s, u
+	return u
+}

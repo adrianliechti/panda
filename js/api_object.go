@@ -21,7 +21,7 @@ func (o *Object) Get(name string) (Value, error) {
 // GetAtom returns o[key].
 func (o *Object) GetAtom(key Atom) (v Value, err error) {
 	if o.exotic == nil && !o.shape.dict {
-		if i := o.shape.find(key); i >= 0 && o.shape.entries[i].flags&propAccessor == 0 {
+		if i := o.shape.find(key); i >= 0 && o.shape.entries[i].flags&propAccessor == 0 && o.slots[i].k != kindLazy {
 			return o.slots[i], nil
 		}
 	}
