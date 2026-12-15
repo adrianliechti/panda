@@ -29,6 +29,7 @@ type transKey struct {
 // by the same sequence of property additions ("hidden classes"). An object
 // in dictionary mode owns an unshared shape that is mutated in place.
 type Shape struct {
+	rt      *Runtime
 	entries []shapeEntry
 	index   map[Atom]int32
 	trans   map[transKey]*Shape
@@ -82,7 +83,7 @@ func (s *Shape) withProp(key Atom, flags propFlags) *Shape {
 	} else {
 		s.trans = make(map[transKey]*Shape, 2)
 	}
-	n := &Shape{entries: make([]shapeEntry, len(s.entries)+1), hasIndex: s.hasIndex || key.isIndex()}
+	n := &Shape{rt: s.rt, entries: make([]shapeEntry, len(s.entries)+1), hasIndex: s.hasIndex || key.isIndex()}
 	copy(n.entries, s.entries)
 	n.entries[len(s.entries)] = shapeEntry{key, flags}
 	s.trans[tk] = n
@@ -91,7 +92,7 @@ func (s *Shape) withProp(key Atom, flags propFlags) *Shape {
 
 // cloneDict returns an unshared dictionary copy of s.
 func (s *Shape) cloneDict() *Shape {
-	n := &Shape{entries: make([]shapeEntry, len(s.entries), len(s.entries)+4), dict: true, hasIndex: s.hasIndex}
+	n := &Shape{rt: s.rt, entries: make([]shapeEntry, len(s.entries), len(s.entries)+4), dict: true, hasIndex: s.hasIndex}
 	copy(n.entries, s.entries)
 	if len(n.entries) > shapeLinearMax {
 		n.buildIndex()

@@ -117,7 +117,10 @@ func (c *Context) installWindow() {
 			args = append(args, call.Arguments[2:]...)
 		}
 		if _, ok := goja.AssertFunction(fn); !ok {
-			fn = vm.ToValue(fn.ToString().String()) // ToString throws for a Symbol
+			if _, isSym := fn.(*goja.Symbol); isSym {
+				c.throwType("Failed to execute 'setTimeout' on 'Window': Cannot convert a Symbol value to a string")
+			}
+			fn = vm.ToValue(fn.String())
 		}
 		return fn, time.Duration(ms * float64(time.Millisecond)), args
 	}
@@ -343,7 +346,7 @@ func (c *Context) installLocation() {
 		}
 		_ = loc.DefineAccessorProperty(name, vm.ToValue(func(goja.FunctionCall) goja.Value { return vm.ToValue(get()) }), s, goja.FLAG_FALSE, goja.FLAG_TRUE)
 	}
-	def("href", func() string { return c.url.String() }, func(v string) { navigateTo(v, false) })
+	def("href", c.href, func(v string) { navigateTo(v, false) })
 	def("origin", func() string { return urlOrigin(c.url) }, nil)
 	for _, part := range []string{"protocol", "host", "hostname", "port", "pathname", "search", "username", "password"} {
 		part := part
@@ -363,7 +366,18 @@ func (c *Context) installLocation() {
 		v = strings.TrimPrefix(v, "#")
 		u.Fragment = v
 		u.RawFragment = ""
-		if v == "" && c.url.Fragment == "" {
+		if v == c.url.Fragment {
+			return // an unchanged fragment is no navigation at all
+		}
+		if v == "" {
+			// An empty fragment ("#") is still a fragment navigation; Go's
+			// URL type can't hold it, so the context remembers it.
+			c.nextEmptyFragment = true
+			if f := c.bctx(); f != nil && (f.parent != nil || f.popup) {
+				c.frameFragmentNavigate(&u)
+			} else {
+				c.fragmentNavigate(&u, -1)
+			}
 			return
 		}
 		c.requestNavigation(&navRequest{url: &u, method: http.MethodGet, histIndex: -1})
@@ -437,6 +451,9 @@ func (c *Context) installHistory() {
 				c.throwDOM("SecurityError", "Failed to execute 'pushState' on 'History': A history state object with URL '"+u.String()+"' cannot be created in a document with origin '"+c.origin()+"' and URL '"+c.url.String()+"'.")
 			}
 			nu = *u
+		}
+		if !isNullish(call.Argument(2)) {
+			c.emptyFragment = false
 		}
 		c.url = &nu
 		c.historyState = state

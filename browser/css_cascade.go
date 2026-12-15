@@ -334,6 +334,11 @@ type cssScope struct {
 	keyframes  []*cssRule
 	properties []*cssRule
 	animIdx    []int // entries whose block declares animations (css_anim.go)
+	// the sheets it was compiled from, and whether each applied, to reuse
+	// it after DOM mutations that leave them alone
+	sheets   []*cssSheet
+	active   []bool
+	mutation int
 }
 
 func (c *Context) cssValidateCache() *cssState {
@@ -347,7 +352,8 @@ func (c *Context) cssValidateCache() *cssState {
 	key.designMode = c.designMode
 	if st.scopes == nil || key != st.cacheKey {
 		// scopes only depend on the tree and the sheets
-		if st.scopes == nil || key.mutation != st.cacheKey.mutation || key.css != st.cacheKey.css || key.vw != st.cacheKey.vw || key.vh != st.cacheKey.vh {
+		// (a DOM mutation is checked per scope: cssScopeFor)
+		if st.scopes == nil || key.css != st.cacheKey.css || key.vw != st.cacheKey.vw || key.vh != st.cacheKey.vh {
 			st.scopes = map[*html.Node]*cssScope{}
 		}
 		st.styles = map[cssStyleKey]*cssElemStyle{}
@@ -428,10 +434,31 @@ func (c *Context) cssUAScope() *cssScope {
 
 func (c *Context) cssScopeFor(root *html.Node) *cssScope {
 	st := c.cssValidateCache()
-	if sc := st.scopes[root]; sc != nil {
+	sc := st.scopes[root]
+	if sc != nil && sc.mutation == c.mutationVersion {
 		return sc
 	}
-	sc := cssCompileScope(c, root, c.cssAllSheets(root), false)
+	sheets := c.cssAllSheets(root)
+	if sc != nil && len(sc.sheets) == len(sheets) {
+		same := true
+		for i, s := range sheets {
+			if s != sc.sheets[i] || sc.active[i] != (!s.disabled && c.cssMediaMatches(s.media)) {
+				same = false
+				break
+			}
+		}
+		if same {
+			sc.mutation = c.mutationVersion
+			return sc
+		}
+	}
+	sc = cssCompileScope(c, root, sheets, false)
+	sc.sheets = sheets
+	sc.active = make([]bool, len(sheets))
+	for i, s := range sheets {
+		sc.active[i] = !s.disabled && c.cssMediaMatches(s.media)
+	}
+	sc.mutation = c.mutationVersion
 	st.scopes[root] = sc
 	return sc
 }

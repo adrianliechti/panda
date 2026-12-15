@@ -6,6 +6,7 @@ import (
 	"math/rand"
 	"runtime/debug"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unsafe"
@@ -151,6 +152,8 @@ type Runtime struct {
 	callPool       [][]Call
 	nativeFrames   [][]frame
 	scriptCache    map[*Script]*funcCode
+	deadlineMu     sync.Mutex
+	deadline       *time.Timer
 }
 
 // realm holds the per-realm state (ECMA-262 §9.3 Realm Records): the
@@ -209,7 +212,7 @@ func New() *Runtime {
 		startTime:      time.Now(),
 		pendingFin:     &pendingFinalizers{},
 	}
-	r.rootShape = &Shape{}
+	r.rootShape = &Shape{rt: r}
 	for i := range r.smallIntStrings {
 		r.smallIntStrings[i] = asciiString(uitoa(uint64(i)))
 	}
@@ -836,6 +839,18 @@ func (r *Runtime) enqueueJob(job func()) {
 // RunJobs runs pending microtasks until the queue is empty. Exceptions
 // thrown by jobs are returned (the remaining jobs keep running).
 func (r *Runtime) RunJobs() (err error) {
+	return r.runJobs(func(e error) {
+		if r.errorReporter != nil {
+			r.errorReporter(e)
+		} else if err == nil {
+			err = e
+		}
+	})
+}
+
+// runJobs drains the job queue, passing exceptions to report. An interrupt
+// stops the loop and is returned.
+func (r *Runtime) runJobs(report func(error)) (err error) {
 	if r.inJobs {
 		return nil
 	}
@@ -846,18 +861,19 @@ func (r *Runtime) RunJobs() (err error) {
 		job := r.jobs[0]
 		r.jobs[0] = nil
 		r.jobs = r.jobs[1:]
-		if e := r.try(job); e != nil {
+		prev := r.realm
+		e := r.try(job)
+		r.realm = prev
+		if e != nil {
 			if _, ok := e.(*InterruptedError); ok {
 				return e
 			}
-			if err == nil {
-				err = e
-			}
+			report(e)
 		}
 	}
 	r.jobs = nil
 	r.keptAlive = nil
-	return err
+	return nil
 }
 
 // HasPendingJobs reports whether microtasks are queued.

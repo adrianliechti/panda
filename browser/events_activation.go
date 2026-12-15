@@ -50,6 +50,8 @@ func (c *Context) legacyPreActivation(act *html.Node) (restore func(), changed b
 			c.setChecked(act, prev)
 			if prevIndet {
 				c.indeterminate[act] = true
+			} else {
+				delete(c.indeterminate, act)
 			}
 		}, true
 	}

@@ -256,23 +256,36 @@
       s = String(s);
       switch (type) {
         case 'text/html': return N.parseHTMLDocument(s);
-        case 'text/xml': case 'application/xml': case 'application/xhtml+xml': case 'image/svg+xml': return N.parseXMLDocument(s);
+        case 'text/xml': case 'application/xml': case 'application/xhtml+xml': case 'image/svg+xml': return N.parseXMLDocument(s, type);
       }
       throw new TypeError(`Failed to execute 'parseFromString' on 'DOMParser': The provided value '${type}' is not a valid enum value of type DOMParserSupportedType.`);
     }
   }
   defineGlobal('DOMParser', DOMParser);
-  class XMLSerializer { serializeToString(n) { return N.serialize(n); } }
+  class XMLSerializer {
+    serializeToString(n) {
+      if (arguments.length < 1) throw new TypeError("Failed to execute 'serializeToString' on 'XMLSerializer': 1 argument required, but only 0 present.");
+      if (n instanceof Attr) return ''; // an Attr serializes to the empty string
+      return N.serialize(n);
+    }
+  }
   defineGlobal('XMLSerializer', XMLSerializer);
   define(DOMImplementation.prototype, 'createHTMLDocument', function (title) {
     const d = N.parseHTMLDocument('<!DOCTYPE html><html><head></head><body></body></html>');
     if (title !== undefined) { const t = d.createElement('title'); t.textContent = String(title); d.head.appendChild(t); }
     return d;
   });
-  define(DOMImplementation.prototype, 'createDocument', function (ns, qname, doctype) {
-    const d = N.createDocument(true);
+  define(DOMImplementation.prototype, 'createDocument', function (ns, qname, doctype = null) {
+    if (arguments.length < 2) throw new TypeError(`Failed to execute 'createDocument' on 'DOMImplementation': 2 arguments required, but only ${arguments.length} present.`);
+    ns = ns == null ? null : String(ns);
+    qname = qname === null ? '' : String(qname);
+    // The content type follows the namespace (DOM "createDocument" step 7).
+    const type = ns === 'http://www.w3.org/1999/xhtml' ? 'application/xhtml+xml'
+      : ns === 'http://www.w3.org/2000/svg' ? 'image/svg+xml' : 'application/xml';
+    const d = N.createDocument(true, type);
+    const el = qname !== '' ? d.createElementNS(ns, qname) : null;
     if (doctype) d.appendChild(doctype);
-    if (qname) d.appendChild(d.createElementNS(ns, qname));
+    if (el) d.appendChild(el);
     return d;
   });
   define(DOMImplementation.prototype, 'hasFeature', function () { return true; });

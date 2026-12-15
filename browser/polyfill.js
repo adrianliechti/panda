@@ -79,6 +79,9 @@
   const transferSym = Symbol('panda.transfer');
   const detachedSym = Symbol('panda.detached');
   N.cloneSym = cloneSym; N.transferSym = transferSym; N.detachedSym = detachedSym;
+  // Crossing realms (worker.js): [N.realmCloneSym]() returns { type, data }
+  // (data structured-cloneable); N.realmDecoders[type](data) rebuilds it.
+  N.realmCloneSym = Symbol('panda.realmClone'); N.realmDecoders = {};
   const exceptionCodes = {
     IndexSizeError: 1, HierarchyRequestError: 3, WrongDocumentError: 4, InvalidCharacterError: 5,
     NoModificationAllowedError: 7, NotFoundError: 8, NotSupportedError: 9, InUseAttributeError: 10,
@@ -1086,35 +1089,7 @@
   defineGlobal('BroadcastChannel', BroadcastChannel);
   // Worker: worker.js.
 
-  // ---------------------------------------------------------------- crypto
-  const subtle = {
-    digest(alg, data) {
-      const name = typeof alg === 'string' ? alg : alg.name;
-      const out = N.digest(name, data);
-      if (!out) return Promise.reject(new DOMException('Algorithm: Unrecognized name', 'NotSupportedError'));
-      return Promise.resolve(out);
-    },
-  };
-  for (const m of ['encrypt', 'decrypt', 'sign', 'verify', 'generateKey', 'deriveKey', 'deriveBits', 'importKey', 'exportKey', 'wrapKey', 'unwrapKey']) {
-    subtle[m] = () => Promise.reject(new DOMException('Operation is not supported', 'NotSupportedError'));
-  }
-  const crypto = {
-    getRandomValues(arr) {
-      if (!ArrayBuffer.isView(arr) || arr instanceof Float32Array || arr instanceof Float64Array) throw new DOMException("Failed to execute 'getRandomValues' on 'Crypto': The provided ArrayBufferView is of type 'Float32Array', which is not an integer array type.", 'TypeMismatchError');
-      if (arr.byteLength > 65536) throw new DOMException(`Failed to execute 'getRandomValues' on 'Crypto': The ArrayBufferView's byte length (${arr.byteLength}) exceeds the number of bytes of entropy available via this API (65536).`, 'QuotaExceededError');
-      new Uint8Array(arr.buffer, arr.byteOffset, arr.byteLength).set(new Uint8Array(N.randomBytes(arr.byteLength)));
-      return arr;
-    },
-    randomUUID() {
-      const b = new Uint8Array(N.randomBytes(16));
-      b[6] = (b[6] & 0x0f) | 0x40; b[8] = (b[8] & 0x3f) | 0x80;
-      const h = Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
-      return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
-    },
-    subtle,
-  };
-  defineGlobal('crypto', crypto);
-  defineGlobal('Crypto', function Crypto() { throw new TypeError('Illegal constructor'); });
+  // crypto, Crypto, SubtleCrypto, CryptoKey: webcrypto.js
 
   // ---------------------------------------------------------------- navigator extras
   {
@@ -1249,7 +1224,6 @@
   defineGlobal('FontFace', class FontFace { constructor(f, s) { this.family = f; this.source = s; this.status = 'loaded'; } load() { return Promise.resolve(this); } });
   if (!G.Touch) defineGlobal('Touch', class Touch { constructor(i = {}) { Object.assign(this, i); } });
   if (!G.ElementInternals) defineGlobal('ElementInternals', class ElementInternals {});
-  defineGlobal('SubtleCrypto', class SubtleCrypto {});
   if (!G.CustomStateSet) defineGlobal('CustomStateSet', Set);
   if (typeof G.Event === 'function') {
     for (const k of ['NONE', 'CAPTURING_PHASE', 'AT_TARGET', 'BUBBLING_PHASE']) void k;

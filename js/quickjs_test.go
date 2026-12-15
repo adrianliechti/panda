@@ -163,6 +163,7 @@ func runQuickJSFile(t *testing.T, path string, res *qjsResult) {
 	isModule := moduleRE.MatchString(src)
 	r := newTestRuntime(filepath.Dir(path))
 	r.SetMaxCallStackSize(1000)
+	r.SetAutoRunJobs(false)
 	err = guardedRun(r, 60*time.Second, func() error {
 		var err error
 		if isModule {

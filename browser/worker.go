@@ -29,11 +29,18 @@ type workerState struct {
 	loaderID string
 	module   bool
 	name     string
+	shared   bool          // a SharedWorker: inbox holds connections
+	owners   []sharedOwner // a SharedWorker's connected objects
 
 	terminated bool  // terminate(), owner gone or close() took effect
 	ready      bool  // the script ran: messages to the worker flow
 	inbox      []any // messages for the worker, oldest first
 	outbox     []func()
+}
+
+type sharedOwner struct {
+	ctx *Context
+	obj *goja.Object
 }
 
 // portBridge links two MessagePorts entangled across realms; ends[i] is the
@@ -178,34 +185,38 @@ func (c *Context) installWorkerNatives(n *goja.Object) {
 	// (fetch url), null (a revoked blob URL: load failure) or the
 	// {bytes, type} of a blob URL resolved at construction.
 	_ = n.Set("workerNew", func(call goja.FunctionCall) goja.Value {
-		obj, _ := call.Argument(0).(*goja.Object)
-		u, err := url.Parse(call.Argument(1).String())
-		if obj == nil || err != nil {
-			c.throwType("Failed to construct 'Worker': invalid arguments.")
-		}
-		workerReg.Lock()
-		workerReg.seq++
-		ws := &workerState{id: workerReg.seq, page: c.page, owner: c, obj: obj, url: u, loaderID: newLoaderID(),
-			module: call.Argument(2).String() == "module", name: call.Argument(3).String()}
-		workerReg.list = append(workerReg.list, ws)
-		workerReg.Unlock()
+		ws := c.newWorker(call, false)
 		c.onDispose = append(c.onDispose, ws.terminate)
-		blob := call.Argument(4)
-		switch {
-		case goja.IsNull(blob):
-			c.page.post(func() { ws.loadFailed() })
-		case !goja.IsUndefined(blob):
-			src := ""
-			if o, ok := blob.(*goja.Object); ok {
-				if b, ok := exportNeutral(o.Get("bytes")).([]byte); ok {
-					src = string(b)
-				}
-			}
-			c.page.post(func() { ws.start(src, u) })
-		default:
-			ws.fetch()
-		}
+		ws.begin(call.Argument(4))
 		return vm.ToValue(ws.id)
+	})
+	// N.sharedWorkerConnect(obj, url, type, name, blob, port): connects a
+	// SharedWorker object to the page's worker for (url, name), creating
+	// it if needed; port is the serialized worker side of its port.
+	_ = n.Set("sharedWorkerConnect", func(call goja.FunctionCall) goja.Value {
+		obj, _ := call.Argument(0).(*goja.Object)
+		u, name := call.Argument(1).String(), call.Argument(3).String()
+		var ws *workerState
+		workerReg.Lock()
+		for _, x := range workerReg.list {
+			if x.shared && x.page == c.page && !x.terminated && x.url.String() == u && x.name == name && x.owner.origin() == c.origin() {
+				ws = x
+			}
+		}
+		workerReg.Unlock()
+		fresh := ws == nil
+		if fresh {
+			ws = c.newWorker(call, true)
+		}
+		ws.owners = append(ws.owners, sharedOwner{c, obj})
+		c.onDispose = append(c.onDispose, func() { ws.dropOwner(c) })
+		ws.inbox = append(ws.inbox, exportNeutral(call.Argument(5)))
+		if fresh {
+			ws.begin(call.Argument(4))
+		} else if ws.ready {
+			c.page.post(ws.deliverOne)
+		}
+		return goja.Undefined()
 	})
 	_ = n.Set("workerPost", func(call goja.FunctionCall) goja.Value {
 		ws := workerByID(call.Argument(0).ToInteger())
@@ -273,6 +284,7 @@ func (c *Context) installWorkerNatives(n *goja.Object) {
 		_ = o.Set("url", c.url.String())
 		_ = o.Set("name", ws.name)
 		_ = o.Set("type", map[bool]string{true: "module", false: "classic"}[ws.module])
+		_ = o.Set("shared", ws.shared)
 		_ = o.Set("origin", c.origin())
 		return o
 	})
@@ -309,6 +321,8 @@ func (c *Context) installWorkerNatives(n *goja.Object) {
 	_ = n.Set("workerClose", func(goja.FunctionCall) goja.Value {
 		ws.inbox = nil
 		ws.ready = false
+		c.timers = nil // closing: no more tasks run here
+		c.timerMap = map[int]*jsTimer{}
 		c.page.post(ws.terminate)
 		return goja.Undefined()
 	})
@@ -365,6 +379,60 @@ func (c *Context) installWorkerNatives(n *goja.Object) {
 // ---------------------------------------------------------------------------
 // Lifecycle
 
+// newWorker registers a worker created by c from the arguments
+// (obj, url, type, name) of N.workerNew or N.sharedWorkerConnect.
+func (c *Context) newWorker(call goja.FunctionCall, shared bool) *workerState {
+	obj, _ := call.Argument(0).(*goja.Object)
+	u, err := url.Parse(call.Argument(1).String())
+	if obj == nil || err != nil {
+		c.throwType("Failed to construct 'Worker': invalid arguments.")
+	}
+	workerReg.Lock()
+	defer workerReg.Unlock()
+	workerReg.seq++
+	ws := &workerState{id: workerReg.seq, page: c.page, owner: c, obj: obj, url: u, loaderID: newLoaderID(),
+		module: call.Argument(2).String() == "module", name: call.Argument(3).String(), shared: shared}
+	workerReg.list = append(workerReg.list, ws)
+	return ws
+}
+
+// begin loads the worker's script: blob is undefined (fetch the URL), null
+// (a revoked blob URL: load failure) or the {bytes, type} of a blob URL
+// resolved at construction.
+func (ws *workerState) begin(blob goja.Value) {
+	switch {
+	case goja.IsNull(blob):
+		ws.page.post(ws.loadFailed)
+	case !goja.IsUndefined(blob):
+		src := ""
+		if o, ok := blob.(*goja.Object); ok {
+			if b, ok := exportNeutral(o.Get("bytes")).([]byte); ok {
+				src = string(b)
+			}
+		}
+		ws.page.post(func() { ws.start(src, ws.url) })
+	default:
+		ws.fetch()
+	}
+}
+
+// dropOwner forgets a discarded realm using a shared worker; the worker
+// ends with its last owner.
+func (ws *workerState) dropOwner(c *Context) {
+	kept := ws.owners[:0]
+	for _, o := range ws.owners {
+		if o.ctx != c {
+			kept = append(kept, o)
+		}
+	}
+	ws.owners = kept
+	if len(kept) == 0 {
+		ws.terminate()
+	} else if ws.owner == c {
+		ws.owner, ws.obj = kept[0].ctx, kept[0].obj
+	}
+}
+
 // fetch fetches the worker's script.
 func (ws *workerState) fetch() {
 	p := ws.page
@@ -390,7 +458,15 @@ func (ws *workerState) loadFailed() {
 	if ws.terminated || ws.owner.disposed {
 		return
 	}
-	ws.owner.dispatchSimple(ws.obj, "error", false, true)
+	if ws.shared {
+		for _, o := range ws.owners {
+			if !o.ctx.disposed {
+				o.ctx.dispatchSimple(o.obj, "error", false, true)
+			}
+		}
+	} else {
+		ws.owner.dispatchSimple(ws.obj, "error", false, true)
+	}
 	ws.terminate()
 }
 
@@ -439,7 +515,11 @@ func (ws *workerState) deliverOne() {
 	data := ws.inbox[0]
 	ws.inbox = ws.inbox[1:]
 	c := ws.ctx
-	if fn, ok := goja.AssertFunction(c.native.Get("globalMessage")); ok {
+	deliver := "globalMessage"
+	if ws.shared {
+		deliver = "globalConnect"
+	}
+	if fn, ok := goja.AssertFunction(c.native.Get(deliver)); ok {
 		_, _ = c.Call(fn, goja.Undefined(), importNeutral(c.vm, data))
 	}
 }
@@ -460,7 +540,7 @@ func (ws *workerState) toOwner(f func()) {
 // uncaughtError forwards an exception not handled in the worker to the
 // Worker object, as a cancelable ErrorEvent (its error is null).
 func (ws *workerState) uncaughtError(msg, file string, line, col int) {
-	if ws.terminated {
+	if ws.terminated || ws.shared {
 		return
 	}
 	ws.toOwner(func() {

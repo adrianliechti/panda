@@ -493,6 +493,9 @@ func (c *Context) installDOMClasses() {
 		case 7:
 			return vm.ToValue(c.piTarget[n])
 		}
+		if n.Type == html.ElementNode && n.Namespace == "" && !c.isHTMLDoc(n) {
+			return vm.ToValue(n.Data) // HTML elements in XML documents keep their case
+		}
 		return vm.ToValue(nodeName(n))
 	})
 	node.accessor("nodeValue", func(this goja.Value) goja.Value {
@@ -957,15 +960,17 @@ func (c *Context) installDOMClasses() {
 			return c.liveCollection(getElementsByTagName(c.thisNode(call.This), argString(call, 0)))
 		})
 		cl.method("getElementsByTagNameNS", func(call goja.FunctionCall) goja.Value {
-			ns := nsFromURI(call.Argument(0).String())
-			if goja.IsNull(call.Argument(0)) {
-				ns = "\x00none"
+			nsArg0 := call.Argument(0)
+			anyNS := !isNullish(nsArg0) && nsArg0.String() == "*"
+			ns := "\x00none" // null or "" is the null namespace
+			if !isNullish(nsArg0) && nsArg0.String() != "" {
+				ns = nsFromURI(nsArg0.String())
 			}
 			local := argString(call, 1)
 			root := c.thisNode(call.This)
 			return c.liveCollection(func() []*html.Node {
 				return findAll(root, func(n *html.Node) bool {
-					return (call.Argument(0).String() == "*" || n.Namespace == ns) && (local == "*" || n.Data == local)
+					return (anyNS || n.Namespace == ns) && (local == "*" || elementLocalName(n) == local)
 				})
 			})
 		})
@@ -1102,13 +1107,13 @@ func (c *Context) equalNodes(a, b *html.Node) bool {
 func (c *Context) normalize(n *html.Node) {
 	for ch := n.FirstChild; ch != nil; {
 		next := ch.NextSibling
-		if ch.Type == html.TextNode {
+		if ch.Type == html.TextNode && !c.cdata[ch] { // exclusive Text nodes only
 			if ch.Data == "" {
 				c.removeNode(ch)
 				ch = next
 				continue
 			}
-			for next != nil && next.Type == html.TextNode {
+			for next != nil && next.Type == html.TextNode && !c.cdata[next] {
 				after := next.NextSibling
 				c.setData(ch, ch.Data+next.Data)
 				c.removeNode(next)
@@ -1269,7 +1274,7 @@ func (c *Context) installElement(elem *class) {
 	// Attributes
 	elem.method("getAttribute", func(call goja.FunctionCall) goja.Value {
 		n := c.thisElement(call.This)
-		v, ok := getAttr(n, c.attrName(n, argString(call, 0)))
+		v, ok := getAttrQName(n, c.attrName(n, argString(call, 0)))
 		return c.strOrNull(v, ok)
 	})
 	elem.method("getAttributeNS", func(call goja.FunctionCall) goja.Value {
@@ -1277,7 +1282,7 @@ func (c *Context) installElement(elem *class) {
 		ns := nsAttr(call.Argument(0))
 		local := argString(call, 1)
 		for _, a := range n.Attr {
-			if a.Key == local && a.Namespace == ns {
+			if attrMatchesNS(a, ns, local) {
 				return vm.ToValue(a.Val)
 			}
 		}
@@ -1305,13 +1310,17 @@ func (c *Context) installElement(elem *class) {
 			return goja.Undefined()
 		}
 		for i, a := range n.Attr {
-			if a.Key == local && a.Namespace == ns {
+			if attrMatchesNS(a, ns, local) {
 				n.Attr[i].Val = val
 				c.queueMutation(mutationRecord{typ: "attributes", target: n, attrName: local})
 				return goja.Undefined()
 			}
 		}
-		n.Attr = append(n.Attr, html.Attribute{Namespace: ns, Key: local, Val: val})
+		key := local
+		if ns != "xlink" && ns != "xml" && ns != "xmlns" {
+			key = qname // other namespaces keep the prefix in Key (attrLocalName)
+		}
+		n.Attr = append(n.Attr, html.Attribute{Namespace: ns, Key: key, Val: val})
 		c.queueMutation(mutationRecord{typ: "attributes", target: n, attrName: local})
 		return goja.Undefined()
 	})
@@ -1329,7 +1338,7 @@ func (c *Context) installElement(elem *class) {
 			return goja.Undefined()
 		}
 		for i, a := range n.Attr {
-			if a.Key == local && a.Namespace == ns {
+			if attrMatchesNS(a, ns, local) {
 				n.Attr = append(n.Attr[:i:i], n.Attr[i+1:]...)
 				c.queueMutation(mutationRecord{typ: "attributes", target: n, attrName: local})
 				break
@@ -1339,14 +1348,15 @@ func (c *Context) installElement(elem *class) {
 	})
 	elem.method("hasAttribute", func(call goja.FunctionCall) goja.Value {
 		n := c.thisElement(call.This)
-		return vm.ToValue(hasAttr(n, c.attrName(n, argString(call, 0))))
+		_, ok := getAttrQName(n, c.attrName(n, argString(call, 0)))
+		return vm.ToValue(ok)
 	})
 	elem.method("hasAttributeNS", func(call goja.FunctionCall) goja.Value {
 		n := c.thisElement(call.This)
 		ns := nsAttr(call.Argument(0))
 		local := argString(call, 1)
 		for _, a := range n.Attr {
-			if a.Key == local && a.Namespace == ns {
+			if attrMatchesNS(a, ns, local) {
 				return vm.ToValue(true)
 			}
 		}
@@ -1529,6 +1539,9 @@ func nsAttr(v goja.Value) string {
 func qualifiedAttrName(a html.Attribute) string {
 	switch a.Namespace {
 	case "xlink", "xml", "xmlns":
+		if a.Namespace == "xmlns" && a.Key == "xmlns" {
+			return "xmlns"
+		}
 		return a.Namespace + ":" + a.Key
 	}
 	return a.Key
@@ -1905,6 +1918,9 @@ func (c *Context) installDocument(document *class) {
 		document.getter(name, func(this goja.Value) goja.Value { return vm.ToValue("UTF-8") })
 	}
 	document.getter("contentType", func(this goja.Value) goja.Value {
+		if t := c.docContentTypes[docOf(this)]; t != "" {
+			return vm.ToValue(t)
+		}
 		if c.xmlDocs[docOf(this)] {
 			return vm.ToValue("application/xml")
 		}
@@ -1945,7 +1961,12 @@ func (c *Context) installDocument(document *class) {
 	document.getter("fullscreenEnabled", func(this goja.Value) goja.Value { return vm.ToValue(false) })
 	document.getter("pointerLockElement", func(this goja.Value) goja.Value { return goja.Null() })
 	document.getter("scrollingElement", func(this goja.Value) goja.Value { return c.wrap(documentElement(docOf(this))) })
-	document.getter("currentScript", func(this goja.Value) goja.Value { return c.wrap(c.currentScript) })
+	document.getter("currentScript", func(this goja.Value) goja.Value {
+		if c.currentScript == nil || docOf(this) != c.doc { // only the running script's document has one
+			return goja.Null()
+		}
+		return c.wrap(c.currentScript)
+	})
 	document.accessor("designMode", func(this goja.Value) goja.Value { return vm.ToValue(c.designMode) },
 		func(this goja.Value, v goja.Value) {
 			if s := strings.ToLower(v.String()); s == "on" || s == "off" {

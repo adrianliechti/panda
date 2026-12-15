@@ -49,9 +49,18 @@ func init() {
 	}
 }
 
+// svgTagClass maps SVG element local names (case-sensitive) to their
+// interfaces (svg.go defines the classes).
 var svgTagClass = map[string]string{
 	"g": "SVGGElement", "path": "SVGPathElement", "rect": "SVGRectElement", "circle": "SVGCircleElement",
 	"text": "SVGTextElement", "use": "SVGUseElement", "image": "SVGImageElement", "title": "SVGTitleElement",
+	"ellipse": "SVGEllipseElement", "line": "SVGLineElement", "polyline": "SVGPolylineElement",
+	"polygon": "SVGPolygonElement", "a": "SVGAElement", "defs": "SVGDefsElement", "symbol": "SVGSymbolElement",
+	"switch": "SVGSwitchElement", "foreignObject": "SVGForeignObjectElement", "view": "SVGViewElement",
+	"desc": "SVGDescElement", "metadata": "SVGMetadataElement", "linearGradient": "SVGLinearGradientElement",
+	"radialGradient": "SVGRadialGradientElement", "clipPath": "SVGClipPathElement", "mask": "SVGMaskElement",
+	"marker": "SVGMarkerElement", "pattern": "SVGPatternElement", "stop": "SVGStopElement",
+	"tspan": "SVGTSpanElement", "textPath": "SVGTextPathElement",
 }
 
 // ---------------------------------------------------------------------------
@@ -350,10 +359,7 @@ func (c *Context) installHTMLClasses() {
 		v, _ := vm.RunString(`({x:0, y:0, matrixTransform(){ return this }})`)
 		return v
 	})
-	for _, name := range []string{"SVGGElement", "SVGPathElement", "SVGRectElement", "SVGCircleElement", "SVGTextElement", "SVGUseElement", "SVGImageElement"} {
-		c.defineClass(name, gfx, nil)
-	}
-	c.defineClass("SVGTitleElement", svg, nil)
+	c.installSVGClasses(svg, gfx) // svg.go
 	c.defineHandlerProps(c.classes["Document"].proto, append(globalEventHandlers, "readystatechange", "visibilitychange", "fullscreenchange", "fullscreenerror", "pointerlockchange", "pointerlockerror"))
 
 	// Specific HTML elements

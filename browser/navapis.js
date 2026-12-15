@@ -307,4 +307,15 @@
     const geolocation = new Geolocation(KEY);
     accessor('geolocation', function () { return geolocation; });
   }
+
+  // ---------------------------------------------------------------- Service Worker interfaces
+  // Service workers are not supported: navigator.serviceWorker is absent
+  // (feature checks use `'serviceWorker' in navigator`), but the interfaces
+  // are exposed, as in browsers with service workers turned off.
+  for (const name of ['ServiceWorker', 'ServiceWorkerContainer', 'ServiceWorkerRegistration']) {
+    if (name in G) continue;
+    const cls = { [name]: class extends EventTarget { constructor() { illegal(); super(); } } }[name];
+    tag(cls, name);
+    defineGlobal(name, cls);
+  }
 })

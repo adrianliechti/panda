@@ -6,9 +6,19 @@ import (
 )
 
 // propCache is a monomorphic inline cache for named property loads.
+// propCache is an inline cache for named property access. A hit requires
+// the receiver's shape to match; for properties found on the prototype
+// chain (holder != nil) the receiver's [[Prototype]] and the runtime's
+// prototype epoch must match as well (any change to an object on a cached
+// chain bumps the epoch, see protoChanged).
 type propCache struct {
-	shape *Shape
+	shape  *Shape
+	holder *Object
+	proto  *Object
+	// next is the shape after adding the property (put caches)
+	next  *Shape
 	idx   int32
+	epoch uint32
 }
 
 // exec runs fr until it returns (suspended=false) or suspends at a
@@ -301,8 +311,18 @@ func (r *Runtime) runInner(fr *frame) (ret Value, susp bool, exc *Exception) {
 				o := obj.obj()
 				c := &fr.code.caches[in.b]
 				if o.shape == c.shape {
-					stack[sp-1] = o.slots[c.idx]
-					continue
+					if c.holder == nil {
+						stack[sp-1] = o.slots[c.idx]
+						continue
+					}
+					if o.proto == c.proto && c.epoch == r.protoEpoch {
+						v := c.holder.slots[c.idx]
+						if v.k == kindAccessor {
+							v = r.callGetter(v, obj)
+						}
+						stack[sp-1] = v
+						continue
+					}
 				}
 				stack[sp-1] = r.getFieldCached(o, Atom(in.a), c)
 			} else {
@@ -313,8 +333,14 @@ func (r *Runtime) runInner(fr *frame) (ret Value, susp bool, exc *Exception) {
 			if obj.k == KindObject {
 				o := obj.obj()
 				c := &fr.code.caches[in.b]
-				if o.shape == c.shape {
+				if o.shape == c.shape && c.holder == nil {
 					stack[sp] = o.slots[c.idx]
+				} else if o.shape == c.shape && o.proto == c.proto && c.epoch == r.protoEpoch {
+					v := c.holder.slots[c.idx]
+					if v.k == kindAccessor {
+						v = r.callGetter(v, obj)
+					}
+					stack[sp] = v
 				} else {
 					stack[sp] = r.getFieldCached(o, Atom(in.a), c)
 				}
@@ -324,7 +350,35 @@ func (r *Runtime) runInner(fr *frame) (ret Value, susp bool, exc *Exception) {
 			sp++
 		case OpPutField:
 			sp -= 2
-			r.putField(stack[sp], Atom(in.a), stack[sp+1], strict)
+			obj := stack[sp]
+			if obj.k == KindObject {
+				o := obj.obj()
+				c := &fr.code.caches[in.b]
+				if o.shape == c.shape {
+					if c.holder == nil && c.next == nil {
+						o.slots[c.idx] = stack[sp+1]
+						continue
+					}
+					if o.proto == c.proto && c.epoch == r.protoEpoch {
+						if c.next != nil {
+							if o.flags&objExtensible != 0 {
+								o.shape = c.next
+								o.slots = append(o.slots, stack[sp+1])
+								if o.flags&objIsProto != 0 {
+									r.protoEpoch++
+								}
+								continue
+							}
+						} else if v := c.holder.slots[c.idx]; v.k == kindAccessor && v.accessor().set != nil {
+							r.callObj(v.accessor().set, obj, []Value{stack[sp+1]})
+							continue
+						}
+					}
+				}
+				r.putFieldCached(o, Atom(in.a), stack[sp+1], strict, c)
+				continue
+			}
+			r.putField(obj, Atom(in.a), stack[sp+1], strict)
 		case OpGetElem:
 			sp--
 			stack[sp-1] = r.getElem(stack[sp-1], stack[sp])
@@ -992,14 +1046,143 @@ func (r *Runtime) throwNotConstructor(v Value, nameAtom int32) {
 // property access helpers
 
 func (r *Runtime) getFieldCached(o *Object, key Atom, c *propCache) Value {
-	if o.exotic == nil && !o.shape.dict {
-		if i := o.shape.find(key); i >= 0 && o.shape.entries[i].flags&propAccessor == 0 {
+	if o.exotic == nil && !o.shape.dict && !key.isIndex() {
+		if i := o.shape.find(key); i >= 0 {
+			if o.shape.entries[i].flags&propAccessor == 0 {
+				c.shape = o.shape
+				c.idx = int32(i)
+				c.holder = nil
+				c.next = nil
+				return o.slots[i]
+			}
+		} else if p, i := r.protoLookup(o, key); p != nil {
 			c.shape = o.shape
+			c.holder = p
+			c.proto = o.proto
 			c.idx = int32(i)
-			return o.slots[i]
+			c.epoch = r.protoEpoch
+			c.next = nil
+			v := p.slots[i]
+			if v.k == kindAccessor {
+				return r.callGetter(v, objVal(o))
+			}
+			return v
 		}
 	}
 	return r.get(o, key, objVal(o))
+}
+
+// protoLookup finds key on the prototype chain of o (which must not have it
+// as an own property) for caching. It returns nil when the chain contains
+// exotic objects or synthesized properties. Objects on the walked chain are
+// marked so that later changes to them invalidate caches.
+func (r *Runtime) protoLookup(o *Object, key Atom) (*Object, int) {
+	if o.class == classArray && key == atomLength {
+		return nil, -1
+	}
+	depth := 0
+	for p := o.proto; p != nil && depth < 16; p = p.proto {
+		if p.exotic != nil || (p.class == classArray && key == atomLength) {
+			return nil, -1
+		}
+		if i := p.shape.find(key); i >= 0 {
+			for q := o.proto; ; q = q.proto {
+				q.flags |= objIsProto
+				if q == p {
+					break
+				}
+			}
+			return p, i
+		}
+		depth++
+	}
+	return nil, -1
+}
+
+func (r *Runtime) callGetter(v Value, receiver Value) Value {
+	g := v.accessor().get
+	if g == nil {
+		return Undefined
+	}
+	return r.callObj(g, receiver, nil)
+}
+
+// putFieldCached performs o.key = v and fills the inline cache.
+func (r *Runtime) putFieldCached(o *Object, key Atom, v Value, strict bool, c *propCache) {
+	if o.exotic == nil && !o.shape.dict && !key.isIndex() && !(o.class == classArray && key == atomLength) {
+		s := o.shape
+		if i := s.find(key); i >= 0 {
+			if s.entries[i].flags&(propAccessor|propWritable) == propWritable {
+				o.slots[i] = v
+				c.shape = s
+				c.idx = int32(i)
+				c.holder = nil
+				c.next = nil
+				return
+			}
+		} else if o.flags&objExtensible != 0 {
+			p, i := r.protoLookup(o, key)
+			switch {
+			case p != nil && p.slots[i].k == kindAccessor:
+				if set := p.slots[i].accessor().set; set != nil {
+					c.shape = s
+					c.holder = p
+					c.proto = o.proto
+					c.idx = int32(i)
+					c.epoch = r.protoEpoch
+					c.next = nil
+					r.callObj(set, objVal(o), []Value{v})
+					return
+				}
+			case p != nil && p.shape.entries[i].flags&propWritable == 0:
+				// read-only inherited property: slow path
+			case p != nil || r.chainIsPlain(o):
+				if len(s.entries) < shapeMaxShared {
+					r.addProp(o, key, v, propDefault)
+					if !o.shape.dict {
+						if p == nil {
+							r.markChain(o)
+						}
+						c.shape = s
+						c.next = o.shape
+						c.proto = o.proto
+						c.epoch = r.protoEpoch
+						c.holder = nil
+					}
+					return
+				}
+			}
+		}
+	}
+	if !r.set(o, key, v, objVal(o)) && strict {
+		r.throwReadOnly(o, key)
+	}
+}
+
+// chainIsPlain reports whether the prototype chain of o has no exotic
+// objects (so a missing property can be added without consulting traps).
+func (r *Runtime) chainIsPlain(o *Object) bool {
+	for p := o.proto; p != nil; p = p.proto {
+		if p.exotic != nil {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *Runtime) markChain(o *Object) {
+	for p := o.proto; p != nil; p = p.proto {
+		p.flags |= objIsProto
+	}
+}
+
+// protoChanged must be called after a change to an object's own property
+// layout or [[Prototype]]; it invalidates prototype-chain caches when the
+// object is part of a cached chain.
+func (r *Runtime) protoChanged(o *Object) {
+	if o.flags&objIsProto != 0 {
+		r.protoEpoch++
+	}
 }
 
 // getElem implements obj[key].

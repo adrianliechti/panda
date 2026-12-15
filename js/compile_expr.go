@@ -878,7 +878,7 @@ func (fs *funcState) emitRefPut(t *parser.MemberExpr, needValue bool) {
 		if needValue {
 			fs.op(OpInsert2)
 		}
-		fs.emit(OpPutField, fs.atomKey(t.Name), 0)
+		fs.emit(OpPutField, fs.atomKey(t.Name), fs.newCache())
 	}
 }
 

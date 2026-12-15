@@ -445,16 +445,19 @@ func (c *Context) openAuxiliary(req *navRequest, name string, noopener bool) *fr
 
 // frameFragmentNavigate is a same-document navigation inside a frame.
 func (c *Context) frameFragmentNavigate(u *url.URL) {
-	old := c.url.String()
+	old := c.href()
+	c.emptyFragment = c.nextEmptyFragment
+	c.nextEmptyFragment = false
 	nu := *u
 	c.url = &nu
 	c.historyState = goja.Null()
+	c.target = nil
 	if id := nu.Fragment; id != "" {
 		if t := findFirst(c.doc, func(n *html.Node) bool { return attr(n, "id") == id || (isTag(n, "a") && attr(n, "name") == id) }); t != nil {
 			c.target = t
 		}
 	}
-	newURL := nu.String()
+	newURL := c.href()
 	c.addTimer(c.vm.ToValue(func(goja.FunctionCall) goja.Value {
 		ev := c.newEventObject("HashChangeEvent", "hashchange", false, false)
 		c.setEventField(ev, "oldURL", old)

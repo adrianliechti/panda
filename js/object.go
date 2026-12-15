@@ -56,6 +56,7 @@ const (
 	objLengthReadonly // array length is not writable
 	objClassCtor      // class constructor: [[Call]] throws
 	objIsHTMLDDA
+	objIsProto // on a cached prototype chain (see protoChanged)
 )
 
 // Object is a JavaScript object.
@@ -208,6 +209,9 @@ func (r *Runtime) addProp(o *Object, key Atom, v Value, flags propFlags) {
 		o.shape = s.withProp(key, flags)
 	}
 	o.slots = append(o.slots, v)
+	if o.flags&objIsProto != 0 {
+		r.protoEpoch++
+	}
 }
 
 // setOwn defines or overwrites an own data property with the given flags
@@ -231,6 +235,7 @@ func (r *Runtime) setOwn(o *Object, key Atom, v Value, flags propFlags) {
 		if o.shape.entries[i].flags != flags {
 			r.makeDict(o)
 			o.shape.entries[i].flags = flags
+			r.protoChanged(o)
 		}
 		o.slots[i] = v
 		return
@@ -251,6 +256,7 @@ func (r *Runtime) makeDict(o *Object) {
 // removeSlot deletes the own property at shape index i.
 func (r *Runtime) removeSlot(o *Object, i int) {
 	r.makeDict(o)
+	r.protoChanged(o)
 	s := o.shape
 	copy(s.entries[i:], s.entries[i+1:])
 	s.entries = s.entries[:len(s.entries)-1]
@@ -325,6 +331,7 @@ func (r *Runtime) ordinarySetPrototypeOf(o *Object, v *Object) bool {
 		p = p.proto
 	}
 	o.proto = v
+	r.protoChanged(o)
 	return true
 }
 
@@ -628,6 +635,7 @@ func (r *Runtime) putOwnSlot(o *Object, key Atom, v Value, flags propFlags) {
 		if o.shape.entries[i].flags != flags {
 			r.makeDict(o)
 			o.shape.entries[i].flags = flags
+			r.protoChanged(o)
 		}
 		o.slots[i] = v
 		return

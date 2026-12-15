@@ -112,15 +112,10 @@ func (r *Runtime) compileScript(name, src string, strict bool) (*funcCode, error
 	return fc, nil
 }
 
-// RunScript compiles and runs a script, returning its completion value.
-// Pending jobs are not run (see RunJobs).
+// RunScript compiles and runs a script in the main realm, returning its
+// completion value.
 func (r *Runtime) RunScript(name, src string) (v Value, err error) {
-	fc, err := r.compileScript(name, src, false)
-	if err != nil {
-		return Undefined, err
-	}
-	err = r.try(func() { v = r.runProgramCode(fc, objVal(r.global)) })
-	return v, err
+	return r.Realm().RunScript(name, src)
 }
 
 // Eval runs src as a script and then drains the job queue.

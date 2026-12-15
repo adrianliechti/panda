@@ -21,8 +21,8 @@ func (c *Context) htmlMutation(rec *mutationRecord) {
 		// Inserting only disabled, unselected options leaves an empty
 		// selection alone (as Blink does); any other change of the list of
 		// options asks for a reset.
-		if c.insertsSelectableOption(rec.added) || hasOption(rec.removed) {
-			if sel := c.selectContaining(t); sel != nil {
+		if sel := c.selectContaining(t); sel != nil { // before the subtree walks below
+			if c.insertsSelectableOption(rec.added) || hasOption(rec.removed) {
 				if !hasAttr(sel, "multiple") && c.hstate().selInit[sel] {
 					// An inserted selected option deselects the others.
 					var last *html.Node

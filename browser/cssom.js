@@ -148,7 +148,10 @@
     get ready() { return this.#ready; }
     add(face) {
       // A FontFace of another realm (a frame's) counts too
-      if (!(face instanceof FontFace) && Object.prototype.toString.call(face) !== '[object FontFace]') {
+      const foreign = face !== null && typeof face === 'object' && !(face instanceof FontFace) &&
+        typeof face.constructor === 'function' && face.constructor.name === 'FontFace' &&
+        typeof face.family === 'string' && typeof face.load === 'function';
+      if (!(face instanceof FontFace) && !foreign) {
         throw new TypeError("Failed to execute 'add' on 'FontFaceSet': parameter 1 is not of type 'FontFace'.");
       }
       this.#faces.add(face);

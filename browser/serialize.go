@@ -254,7 +254,14 @@ func (c *Context) parseFragment(markup string, ctxNode *html.Node) []*html.Node 
 			}
 		})
 	}
-	if len(c.customElements) > 0 && !c.inertNode(origCtx) {
+	for _, n := range created {
+		// The parser takes an element's "is" value from its attribute.
+		if is, ok := getAttr(n, "is"); ok && n.Namespace == "" {
+			c.ceInit()
+			c.ce.isValues[n] = is
+		}
+	}
+	if !c.inertNode(origCtx) {
 		c.elementsCreatedAsync(created)
 	}
 	return nodes

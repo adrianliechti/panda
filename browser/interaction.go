@@ -574,7 +574,9 @@ func (c *Context) moveFocus(backward bool) {
 // Same-document navigation
 
 func (c *Context) fragmentNavigate(u *url.URL, histIndex int) {
-	old := c.url.String()
+	old := c.href()
+	c.emptyFragment = c.nextEmptyFragment
+	c.nextEmptyFragment = false
 	nu := *u
 	c.url = &nu
 	p := c.page
@@ -586,16 +588,18 @@ func (c *Context) fragmentNavigate(u *url.URL, histIndex int) {
 	}
 	c.historyState = goja.Null()
 	p.emit(NavigatedEvent{URL: nu.String(), LoaderID: c.loaderID, Context: c, SameDocument: true})
+	c.target = nil // the indicated part follows the new fragment
 	if id := nu.Fragment; id != "" {
 		if t := findFirst(c.doc, func(n *html.Node) bool { return attr(n, "id") == id || (isTag(n, "a") && attr(n, "name") == id) }); t != nil {
 			c.target = t
 		}
 	}
 	// popstate now, hashchange in a queued task (js_events.go).
-	c.fireHistoryEvents(goja.Null(), old, nu.String(), old != nu.String())
+	c.fireHistoryEvents(goja.Null(), old, c.href(), old != c.href())
 }
 
 func (c *Context) popState(u *url.URL, state goja.Value) {
+	c.emptyFragment = false
 	old := c.url
 	nu := *u
 	c.url = &nu
@@ -609,3 +613,12 @@ func (c *Context) popState(u *url.URL, state goja.Value) {
 
 // Focus moves focus to n (if it is focusable), firing focus events.
 func (c *Context) Focus(n *html.Node) { c.focus(n) }
+
+// href is the document's URL as Location.href shows it (an empty fragment
+// keeps its "#").
+func (c *Context) href() string {
+	if c.emptyFragment && c.url.Fragment == "" {
+		return c.url.String() + "#"
+	}
+	return c.url.String()
+}

@@ -89,23 +89,22 @@ func (c *Context) cssAnimUpdate() {
 	var visit func(root *html.Node)
 	visit = func(root *html.Node) {
 		sc := c.cssScopeFor(root)
-		var m *selMatcher
 		for n := root.FirstChild; n != nil; {
 			if n.Type == html.ElementNode {
 				if sr := c.shadowRoots[n]; sr != nil {
 					visit(sr)
 				}
-				if a.anims[n] != nil || len(sc.animIdx) > 0 || c.cssInlineBlock(n) != nil {
-					if m == nil || len(a.anims[n]) == 0 {
-						m = c.newSelMatcher(n, c.doc)
-						if h := c.shadowHosts[root]; h != nil {
-							m.host, m.hostRoot = h, root
-						}
+				candidate := a.anims[n] != nil
+				if !candidate && (len(sc.animIdx) > 0 || c.cssInlineBlock(n) != nil) {
+					m := c.newSelMatcher(n, c.doc)
+					if h := c.shadowHosts[root]; h != nil {
+						m.host, m.hostRoot = h, root
 					}
-					if a.anims[n] != nil || c.cssAnimCandidate(n, sc, m) {
-						found[n] = true
-						c.cssAnimElement(n, root)
-					}
+					candidate = c.cssAnimCandidate(n, sc, m)
+				}
+				if candidate {
+					found[n] = true
+					c.cssAnimElement(n, root)
 				}
 			}
 			// tree order, skipping template contents

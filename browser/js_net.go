@@ -77,6 +77,7 @@ func (c *Context) installNetwork() {
 	c.installURLNatives(n)
 	c.installPerfNatives(n)
 	c.installNavNatives(n)
+	c.installWebCrypto(n)
 	c.installCanvasNatives(n)
 	_ = n.Set("documentURL", func(goja.FunctionCall) goja.Value { return vm.ToValue(c.baseURL().String()) })
 	_ = n.Set("utf8Encode", func(call goja.FunctionCall) goja.Value {
@@ -164,16 +165,19 @@ func (c *Context) installNetwork() {
 		return c.wrap(d)
 	})
 	_ = n.Set("parseXMLDocument", func(call goja.FunctionCall) goja.Value {
-		d := c.parseXML(argString(call, 0))
-		if d == nil {
-			return goja.Null()
+		typ := ""
+		if t := call.Argument(1); !isNullish(t) {
+			typ = t.String()
 		}
-		return c.wrap(d)
+		return c.wrap(c.parseXMLDocument(argString(call, 0), typ))
 	})
 	_ = n.Set("createDocument", func(call goja.FunctionCall) goja.Value {
 		d := &html.Node{Type: html.DocumentNode}
 		if call.Argument(0).ToBoolean() {
 			c.xmlDocs[d] = true
+			if t := call.Argument(1); !isNullish(t) {
+				c.setDocContentType(d, t.String())
+			}
 		}
 		return c.wrap(d)
 	})
@@ -182,10 +186,11 @@ func (c *Context) installNetwork() {
 		if nd == nil {
 			c.throwType("Failed to execute 'serializeToString' on 'XMLSerializer': parameter 1 is not of type 'Node'.")
 		}
-		if nd.Type == html.DocumentNode {
-			return vm.ToValue(c.InnerHTML(nd))
+		out, err := c.xmlSerialize(nd, false)
+		if err != nil {
+			c.throwDOM("InvalidStateError", err.Error())
 		}
-		return vm.ToValue(c.OuterHTML(nd))
+		return vm.ToValue(out)
 	})
 	_ = n.Set("setHelpers", func(call goja.FunctionCall) goja.Value {
 		o := call.Argument(0).ToObject(vm)
@@ -331,23 +336,7 @@ func sortStrings(s []string) {
 	}
 }
 
-// parseXML builds a document from XML using the HTML parser's tree model.
-// This is a minimal implementation good enough for DOMParser on simple XML.
-func (c *Context) parseXML(src string) *html.Node {
-	d := &html.Node{Type: html.DocumentNode}
-	c.xmlDocs[d] = true
-	dec := newXMLBuilder(d)
-	if err := dec.parse(src); err != nil {
-		root := &html.Node{Type: html.ElementNode, Data: "parsererror", Namespace: "\x00none"}
-		root.AppendChild(newText(err.Error()))
-		for ch := d.FirstChild; ch != nil; {
-			next := ch.NextSibling
-			d.RemoveChild(ch)
-			ch = next
-		}
-		d.AppendChild(root)
-	}
-	return d
-}
+// parseXML parses an XML document (xml.go).
+func (c *Context) parseXML(src string) *html.Node { return c.parseXMLDocument(src, "") }
 
 var _ = mime.ParseMediaType

@@ -72,6 +72,10 @@
     };
     const record = (v) => {
       if (MessagePort_ && v instanceof MessagePort_) return portRecord(v);
+      if (N.realmCloneSym && typeof v[N.realmCloneSym] === 'function') {
+        const h = v[N.realmCloneSym]();
+        return ['H', String(h.type), enc(h.data)];
+      }
       if (Array.isArray(v)) { const keys = Object.keys(v); return ['A', v.length, keys, keys.map((k) => enc(v[k]))]; }
       if (v instanceof Date) return ['D', v.getTime()];
       if (v instanceof RegExp) return ['R', v.source, v.flags];
@@ -152,6 +156,11 @@
         case 'W': return (made[i] = Object(dec(rec[1])));
         case 'G': if (typeof G[rec[1]] === 'function') return (made[i] = G[rec[1]][geometry[rec[1]]](rec[2])); break;
         case 'P': return (made[i] = makePort(rec[1], rec[2]));
+        case 'H': {
+          const f = N.realmDecoders && N.realmDecoders[rec[1]];
+          if (typeof f === 'function') return (made[i] = f(dec(rec[2])));
+          break;
+        }
       }
       throw new DOMException_('Unable to deserialize cloned data.', 'DataCloneError');
     };
@@ -185,6 +194,12 @@
   };
   N.workerMessage = (obj, data) => fire(obj, data);
   N.globalMessage = (data) => fire(G, data);
+  // A SharedWorker connection: a connect event carrying its port.
+  N.globalConnect = (data) => {
+    const m = decode(data);
+    const port = m.ports[0];
+    N.dispatchTrusted(G, new MessageEvent_('connect', { data: '', ports: [port], source: port }));
+  };
 
   // A blob URL of this realm, for a worker's script or importScripts().
   N.blobLookup = (u) => {
@@ -201,30 +216,35 @@
     return id;
   };
   const ownOrigin = () => { try { return new URL(N.documentURL()).origin; } catch (e) { return 'null'; } };
+  // The constructor arguments of Worker and SharedWorker.
+  const workerArgs = (what, scriptURL, options) => {
+    const base = doc ? doc.baseURI : N.documentURL();
+    let u;
+    try { u = new URL(String(scriptURL), base); } catch (e) {
+      throw new DOMException_(`Failed to construct '${what}': The URL '${scriptURL}' is invalid.`, 'SyntaxError');
+    }
+    if (options !== undefined && options !== null && typeof options !== 'object' && typeof options !== 'function') {
+      throw new TypeError(`Failed to construct '${what}': The provided value is not of type 'WorkerOptions'.`);
+    }
+    const o = options || {};
+    const type = o.type === undefined ? 'classic' : String(o.type);
+    if (type !== 'classic' && type !== 'module') {
+      throw new TypeError(`Failed to construct '${what}': The provided value '${type}' is not a valid enum value of type WorkerType.`);
+    }
+    const name = o.name === undefined ? '' : String(o.name);
+    if (u.protocol !== 'data:' && u.protocol !== 'blob:' && u.origin !== ownOrigin()) {
+      throw new DOMException_(`Failed to construct '${what}': Script at '${u.href}' cannot be accessed from origin '${ownOrigin()}'.`, 'SecurityError');
+    }
+    // A blob URL resolves now: revoking it right after is fine.
+    const blob = u.protocol === 'blob:' ? N.blobLookup(u.href) : undefined;
+    return { href: u.href, type, name, blob };
+  };
   class Worker extends EventTarget {
     constructor(scriptURL, options = undefined) {
       if (arguments.length < 1) throw new TypeError("Failed to construct 'Worker': 1 argument required, but only 0 present.");
       super();
-      const base = doc ? doc.baseURI : N.documentURL();
-      let u;
-      try { u = new URL(String(scriptURL), base); } catch (e) {
-        throw new DOMException_(`Failed to construct 'Worker': The URL '${scriptURL}' is invalid.`, 'SyntaxError');
-      }
-      if (options !== undefined && options !== null && typeof options !== 'object' && typeof options !== 'function') {
-        throw new TypeError("Failed to construct 'Worker': The provided value is not of type 'WorkerOptions'.");
-      }
-      const o = options || {};
-      const type = o.type === undefined ? 'classic' : String(o.type);
-      if (type !== 'classic' && type !== 'module') {
-        throw new TypeError(`Failed to construct 'Worker': The provided value '${type}' is not a valid enum value of type WorkerType.`);
-      }
-      const name = o.name === undefined ? '' : String(o.name);
-      if (u.protocol !== 'data:' && u.protocol !== 'blob:' && u.origin !== ownOrigin()) {
-        throw new DOMException_(`Failed to construct 'Worker': Script at '${u.href}' cannot be accessed from origin '${ownOrigin()}'.`, 'SecurityError');
-      }
-      // A blob URL resolves now: revoking it right after is fine.
-      const blob = u.protocol === 'blob:' ? N.blobLookup(u.href) : undefined;
-      workerIds.set(this, N.workerNew(this, u.href, type, name, blob));
+      const a = workerArgs('Worker', scriptURL, options);
+      workerIds.set(this, N.workerNew(this, a.href, a.type, a.name, a.blob));
     }
     postMessage(message, transfer = undefined) {
       const id = idOf(this);
@@ -238,6 +258,29 @@
   N.defineEventHandler(Worker.prototype, 'error');
   tag(Worker, 'Worker');
   define(G, 'Worker', Worker);
+
+  // SharedWorker: one worker per (url, name) of the page; each object
+  // talks to it through its own MessagePort.
+  const sharedPorts = new WeakMap();
+  class SharedWorker extends EventTarget {
+    constructor(scriptURL, options = undefined) {
+      if (arguments.length < 1) throw new TypeError("Failed to construct 'SharedWorker': 1 argument required, but only 0 present.");
+      super();
+      const a = workerArgs('SharedWorker', scriptURL, typeof options === 'string' ? { name: options } : options);
+      const ch = new G.MessageChannel();
+      const { transferred } = serialize(ch.port2, [ch.port2]);
+      sharedPorts.set(this, ch.port1);
+      N.sharedWorkerConnect(this, a.href, a.type, a.name, a.blob, encodeCloned(transferred[0], transferred));
+    }
+    get port() {
+      const p = sharedPorts.get(this);
+      if (!p) throw new TypeError('Illegal invocation');
+      return p;
+    }
+  }
+  N.defineEventHandler(SharedWorker.prototype, 'error');
+  tag(SharedWorker, 'SharedWorker');
+  define(G, 'SharedWorker', SharedWorker);
   // The timer handler is a required argument.
   for (const k of ['setTimeout', 'setInterval']) {
     if (typeof G[k] === 'function') try { Object.defineProperty(G[k], 'length', { value: 1, configurable: true }); } catch (e) { /* keep */ }
@@ -255,9 +298,15 @@
   class DedicatedWorkerGlobalScope extends WorkerGlobalScope {
     constructor() { throw new TypeError('Illegal constructor'); }
   }
+  class SharedWorkerGlobalScope extends WorkerGlobalScope {
+    constructor() { throw new TypeError('Illegal constructor'); }
+  }
   tag(WorkerGlobalScope, 'WorkerGlobalScope');
   tag(DedicatedWorkerGlobalScope, 'DedicatedWorkerGlobalScope');
-  const WGS = WorkerGlobalScope.prototype, DWGS = DedicatedWorkerGlobalScope.prototype;
+  tag(SharedWorkerGlobalScope, 'SharedWorkerGlobalScope');
+  const WGS = WorkerGlobalScope.prototype;
+  // DWGS: the global's own interface (dedicated or shared).
+  const DWGS = info.shared ? SharedWorkerGlobalScope.prototype : DedicatedWorkerGlobalScope.prototype;
 
   // Members a window has and a worker doesn't.
   const windowOnly = new Set(('window top parent frames document frameElement opener closed length innerWidth innerHeight ' +
@@ -293,7 +342,7 @@
     }
   }
   N.defineHandlerProps(WGS, ['error', 'languagechange', 'offline', 'online', 'rejectionhandled', 'unhandledrejection']);
-  N.defineHandlerProps(DWGS, ['message', 'messageerror']);
+  N.defineHandlerProps(DWGS, info.shared ? ['connect'] : ['message', 'messageerror']);
   Object.setPrototypeOf(G, DWGS);
 
   // WorkerNavigator: the navigator object, with the members workers have.
@@ -366,7 +415,7 @@
     writable: true, configurable: true, enumerable: true,
   });
   Object.defineProperty(DWGS, 'name', { get() { return info.name; }, enumerable: true, configurable: true });
-  Object.defineProperty(DWGS, 'postMessage', {
+  if (!info.shared) Object.defineProperty(DWGS, 'postMessage', {
     value: function postMessage(message, transfer = undefined) {
       if (arguments.length < 1) throw new TypeError("Failed to execute 'postMessage' on 'DedicatedWorkerGlobalScope': 1 argument required, but only 0 present.");
       N.workerGlobalPost(encodeMessage(message, transferArg(transfer)));
@@ -404,7 +453,8 @@
   }
 
   define(G, 'WorkerGlobalScope', WorkerGlobalScope);
-  define(G, 'DedicatedWorkerGlobalScope', DedicatedWorkerGlobalScope);
+  if (info.shared) define(G, 'SharedWorkerGlobalScope', SharedWorkerGlobalScope);
+  else define(G, 'DedicatedWorkerGlobalScope', DedicatedWorkerGlobalScope);
   define(G, 'WorkerNavigator', WorkerNavigator);
   define(G, 'WorkerLocation', WorkerLocation);
 })

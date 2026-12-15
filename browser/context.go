@@ -65,6 +65,8 @@ type Context struct {
 	scriptPos              map[*html.Node][2]int
 	moduleSrc              map[string]*scriptFetch // module URL -> prefetched source
 	docDomain              string                  // document.domain after a valid assignment
+	emptyFragment          bool                    // the URL ends with an empty fragment ("#")
+	nextEmptyFragment      bool                    // the fragment navigation in progress is to "#"
 	docBuiltins            map[string]bool         // names on HTMLDocument.prototype's chain (doc_named.go)
 	importsInFlight        map[string]goja.Value   // module URL -> pending import() promise
 	validityObjs           map[*html.Node]*goja.Object
@@ -82,6 +84,7 @@ type Context struct {
 	piTarget               map[*html.Node]string
 	nodeDocs               map[*html.Node]*html.Node
 	xmlDocs                map[*html.Node]bool
+	docContentTypes        map[*html.Node]string // XML document -> content type (xml.go)
 	attrOwners             map[*goja.Object]*html.Node
 	attrNamesOf            map[*goja.Object]string
 	attrValues             map[*goja.Object]string
@@ -389,7 +392,7 @@ func (c *Context) defineClass(name string, parent *class, construct func(call go
 		_ = proto.SetPrototype(parent.proto)
 		_ = ctor.SetPrototype(parent.ctor)
 	}
-	_ = proto.DefineDataPropertySymbol(goja.SymToStringTag, vm.ToValue(name), goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_TRUE)
+	_ = proto.DefineDataPropertySymbol(goja.SymToStringTag, vm.ToValue(name), goja.FLAG_FALSE, goja.FLAG_TRUE, goja.FLAG_FALSE)
 	_ = c.window.DefineDataProperty(name, ctor, goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_FALSE)
 	cl := &class{name: name, ctor: ctor, proto: proto, parent: parent, c: c}
 	c.classes[name] = cl

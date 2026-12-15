@@ -686,7 +686,7 @@ func (h *hostExotic) ownKeys(r *Runtime, o *Object) []Atom {
 		// order: indices, own string keys, named properties, symbols
 		var syms []Atom
 		for _, k := range ord {
-			if k.isSymbol() {
+			if r.atoms.isSymbol(k) {
 				syms = append(syms, k)
 			} else {
 				keys = append(keys, k)

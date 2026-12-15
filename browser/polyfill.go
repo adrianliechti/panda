@@ -12,6 +12,8 @@ import (
 var (
 	//go:embed polyfill.js
 	polyfillSource string
+	//go:embed webcrypto.js
+	webcryptoSource string
 	//go:embed idb.js
 	idbSource string
 	//go:embed urlpattern.js
@@ -59,6 +61,7 @@ var polyfillPrograms = func() []polyfillFile {
 	var out []polyfillFile
 	for _, f := range []struct{ name, src string }{
 		{"polyfill.js", polyfillSource},
+		{"webcrypto.js", webcryptoSource},
 		{"idb.js", idbSource},
 		{"urlpattern.js", urlpatternSource},
 		{"streams.js", streamsSource},
@@ -76,6 +79,7 @@ var polyfillPrograms = func() []polyfillFile {
 		{"webapis.js", webapisSource},
 		{"dom.js", domPolyfillSource},
 		{"cssom.js", cssomPolyfillSource},
+		{"svg.js", svgSource}, // SVG DOM (svg.go)
 		{"worker.js", workerSource}, // last: reshapes a worker realm's global
 	} {
 		p, err := goja.Compile("panda:"+f.name, f.src, true)
