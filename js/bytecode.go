@@ -196,6 +196,7 @@ const (
 	OpDispose // A=stack loc: (runs disposal; rethrows)
 	OpDisposeAsync
 	OpCreateDisposeStack // A=loc
+	OpObjectLit          // A=n B=literal key list C=cache: v1..vn -> obj
 	OpLast
 )
 
@@ -221,6 +222,7 @@ var opNames = [...]string{
 	"eq", "ne", "strict_eq", "strict_ne", "lt", "le", "gt", "ge", "instanceof", "in",
 	"to_string", "template_object", "regexp", "import_meta", "import_call", "require_object_coercible", "to_object",
 	"arguments", "rest_args", "debugger", "using", "dispose", "dispose_async", "create_dispose_stack",
+	"object_lit",
 }
 
 func (o Op) String() string {

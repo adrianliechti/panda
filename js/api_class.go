@@ -40,8 +40,21 @@ func (c *Call) SetThis(v Value) { c.this = v }
 // Realm and CurrentRealm return the native's own realm instead. It is nil
 // when no script is on the stack (called from Go, or from a job).
 func (c *Call) CallerRealm() *Realm {
-	fs := c.r.frames
-	for i := min(c.depth, len(fs)) - 2; i >= 0; i-- {
+	return c.r.scriptRealmBelow(min(c.depth, len(c.r.frames)) - 1)
+}
+
+// ScriptRealm returns the realm of the innermost script (non-native) frame
+// on the stack, or nil when no script is running. It is the CallerRealm walk
+// for Go code without a *Call at hand (the HTML incumbent realm).
+func (r *Runtime) ScriptRealm() *Realm {
+	return r.scriptRealmBelow(len(r.frames))
+}
+
+// scriptRealmBelow returns the realm of the nearest script frame below
+// index top of the frame stack.
+func (r *Runtime) scriptRealmBelow(top int) *Realm {
+	fs := r.frames
+	for i := top - 1; i >= 0; i-- {
 		fr := fs[i]
 		if fr.code == nil {
 			continue // native frame
@@ -237,7 +250,7 @@ func forwarded(o *Object) *Object {
 
 // callHost invokes a host function.
 func (r *Runtime) callHost(f *Object, nf *nativeFunc, fn Func, this Value, args []Value, newTarget *Object) Value {
-	r.pushNativeFrame(f)
+	r.pushNativeFrame(f, this, newTarget)
 	n := len(r.frames)
 	blk := n >> 5
 	for blk >= len(r.callPool) {
@@ -356,6 +369,15 @@ type ClassSpec struct {
 	Construct Func
 	// Call implements X(...) without new. Nil: TypeError.
 	Call Func
+	// CallInstance makes instances callable (a WebIDL legacy caller, such
+	// as document.all(0)): c.This() is the receiver of the call and
+	// c.Callee() the instance. Inherited by subclasses.
+	CallInstance Func
+	// HTMLDDA gives instances the [[IsHTMLDDA]] slot (Annex B.3.6, for
+	// document.all): typeof is "undefined", ToBoolean is false and == null
+	// / == undefined are true, while properties and CallInstance still
+	// work. Inherited by subclasses.
+	HTMLDDA bool
 
 	Methods         []Method
 	Accessors       []Accessor
@@ -378,6 +400,8 @@ type Class struct {
 	depth     int
 	ancestors []*Class // ancestors[d] is the ancestor at depth d (self last)
 	exotic    *hostExotic
+	instCall  Func     // CallInstance, own or inherited
+	instFlags objFlags // objCallable / objIsHTMLDDA for instances
 }
 
 // NewClass compiles a class specification. Classes are typically created
@@ -389,8 +413,16 @@ func NewClass(spec ClassSpec) *Class {
 	if spec.Parent != nil {
 		c.depth = spec.Parent.depth + 1
 		c.ancestors = append(append([]*Class(nil), spec.Parent.ancestors...), c)
+		c.instCall, c.instFlags = spec.Parent.instCall, spec.Parent.instFlags
 	} else {
 		c.ancestors = []*Class{c}
+	}
+	if spec.CallInstance != nil {
+		c.instCall = spec.CallInstance
+		c.instFlags |= objCallable
+	}
+	if spec.HTMLDDA {
+		c.instFlags |= objIsHTMLDDA
 	}
 	if spec.Exotic != nil {
 		c.exotic = &hostExotic{x: spec.Exotic}
@@ -560,7 +592,7 @@ func accessorName(cached *string, prefix, name string, sym Atom) string {
 
 // newHostObject creates an instance of a host class.
 func (r *Runtime) newHostObject(cls *Class, proto *Object, host any) *Object {
-	o := &Object{shape: r.rootShape, proto: proto, class: classHost, flags: objExtensible, internal: host, hclass: cls}
+	o := &Object{shape: r.rootShape, proto: proto, class: classHost, flags: objExtensible | cls.instFlags, internal: host, hclass: cls}
 	if cls.exotic != nil {
 		o.exotic = cls.exotic
 	}
@@ -612,6 +644,15 @@ func (h *hostExotic) namedVisible(r *Runtime, o *Object, key Atom) (Value, bool)
 		}
 	}
 	return v, true
+}
+
+// namedVisibleKey is the prototype-chain part of the named property
+// visibility algorithm for a supported name.
+func (h *hostExotic) namedVisibleKey(r *Runtime, o *Object, key Atom) bool {
+	if h.x.OverrideBuiltins || o.proto == nil {
+		return true
+	}
+	return !r.hasProperty(o.proto, key)
 }
 
 func (h *hostExotic) fwd(o *Object) *Object {
@@ -778,7 +819,19 @@ func (h *hostExotic) ownKeys(r *Runtime, o *Object) []Atom {
 	}
 	ord := r.ordinaryOwnPropertyKeys(o)
 	if h.x.Names != nil {
-		// order: indices, own string keys, named properties, symbols
+		// WebIDL legacy platform object [[OwnPropertyKeys]]: indices,
+		// visible supported names (in their order), own string keys,
+		// own symbols
+		for _, n := range h.x.Names(o) {
+			a := r.atoms.internGo(n)
+			if h.x.Len != nil && a.isIndex() {
+				continue // indexed properties take precedence
+			}
+			if o.shape.find(a) >= 0 || !h.namedVisibleKey(r, o, a) {
+				continue
+			}
+			keys = append(keys, a)
+		}
 		var syms []Atom
 		for _, k := range ord {
 			if r.atoms.isSymbol(k) {
@@ -786,13 +839,6 @@ func (h *hostExotic) ownKeys(r *Runtime, o *Object) []Atom {
 			} else {
 				keys = append(keys, k)
 			}
-		}
-		for _, n := range h.x.Names(o) {
-			a := r.atoms.internGo(n)
-			if a.isIndex() || o.shape.find(a) >= 0 {
-				continue
-			}
-			keys = append(keys, a)
 		}
 		return append(keys, syms...)
 	}

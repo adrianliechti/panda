@@ -174,7 +174,7 @@ func pandaPageStartup(scripts []*js.Script) error {
 }
 
 // TestPageStartup checks that panda runs all polyfills against the stub
-// environment (goja_test.go checks goja).
+// environment.
 func TestPageStartup(t *testing.T) {
 	if err := pandaPageStartup(pandaScripts(t)); err != nil {
 		t.Errorf("panda: %v", err)

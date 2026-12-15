@@ -210,6 +210,19 @@ func (re *Realm) NewArrayBuffer(data []byte) *Object {
 	return o
 }
 
+// NewSharedArrayBuffer creates a SharedArrayBuffer over data (no copy).
+// Passing the Bytes of a SharedArrayBuffer of another runtime shares the
+// memory between them (postMessage to a worker); Atomics then synchronize
+// across goroutines.
+func (re *Realm) NewSharedArrayBuffer(data []byte) *Object {
+	if !re.lazyDone[lazyTyped] {
+		re.rt.realizeLazy(re.in(), lazyTyped)
+	}
+	o := &Object{shape: re.rt.rootShape, proto: re.sharedArrayBufferProto, class: classSharedArrayBuffer, flags: objExtensible}
+	o.internal = &arrayBuffer{data: data, shared: true}
+	return o
+}
+
 // NewUint8Array creates a Uint8Array over a new ArrayBuffer backed by data
 // (no copy).
 func (re *Realm) NewUint8Array(data []byte) *Object {
@@ -315,6 +328,9 @@ const (
 func (re *Realm) EnqueueJob(fn func() error) {
 	r := re.rt
 	r.enqueueJobIn(re.in(), func() {
+		if re.callbacksDisabled {
+			return
+		}
 		if err := fn(); err != nil {
 			r.throwGoError(err)
 		}

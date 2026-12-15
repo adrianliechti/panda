@@ -15,3 +15,7 @@
 
 # Claude Code (agent worktrees, local settings)
 /.claude/
+/pjs
+/panda
+/cdp
+/mcp

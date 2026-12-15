@@ -1,0 +1,178 @@
+# panda/js
+
+A pure-Go (no cgo) JavaScript engine for the panda headless browser. Its
+design follows [QuickJS-ng](https://github.com/quickjs-ng/quickjs) (MIT):
+source → AST → stack-machine bytecode → interpreter. ECMA-262 is the
+normative reference; functions implementing abstract operations are named
+after them and cite the section. Only the standard library is used.
+
+The embedding API is our own, designed for a browser host (DOM classes with
+thousands of natives, wrappers mapping back to Go objects, several realms per
+page, an HTML event loop, ES modules). It is documented in [doc.go](doc.go)
+(`go doc panda/js`).
+
+## Layout
+
+| Path | Contents |
+|---|---|
+| `parser/` | lexer, recursive-descent parser, AST, number literals |
+| `regexp/` | regular expressions: parser (`syntax.go`), compiler and backtracking VM (`vm.go`), prefilters and `Machine` (`match.go`), Unicode sets (`charset.go`) |
+| `compile*.go`, `scope.go`, `bytecode.go` | AST → bytecode, scope analysis, closure capture, opcode definitions and disassembler |
+| `vm.go` | interpreter loop, inline caches, calls |
+| `runtime.go` | `Runtime`, realms, frames and frame pooling, jobs, stack traces |
+| `value.go`, `string.go`, `atom.go`, `conv.go` | 24-byte `Value`, ASCII/UTF-16 strings with ropes, global and per-runtime atoms, conversions |
+| `object.go`, `shape.go` | objects, hidden classes (shapes), dense arrays, property operations |
+| `function.go`, `generator.go`, `promise.go`, `module.go`, `eval.go`, `iter.go`, `dispose.go` | functions, generators/async, promises, modules, eval, iteration, `using` |
+| `builtins*.go` | the standard library |
+| `lazy.go` | lazily realized builtin groups per realm |
+| `api*.go`, `host.go`, `doc.go` | embedding API (values, objects, host classes, exotic objects, realms, modules, errors, console) |
+| `bench/` | benchmarks: binding-heavy workloads, startup, browser page startup |
+| `testdata/quickjs/` | QuickJS-ng test files (MIT, see LICENSE there) |
+| `../cmd/pjs` | small CLI: `go run ./cmd/pjs [-m] [-d] file.js` (no file: REPL) |
+
+## Language and library
+
+- ES2023+ syntax: classes with private and static members and static blocks,
+  destructuring, spread, generators, async functions and generators,
+  `for await`, optional chaining, `??=`, BigInt, labelled statements, getters
+  and setters, tagged templates, `using` / `await using`, top-level await.
+- Modules: static and dynamic `import`, `import.meta`, cyclic graphs, TLA,
+  synchronous or asynchronous host fetchers.
+- Builtins: Object, Function, Array (including change-array-by-copy), String
+  (including `isWellFormed`/`toWellFormed`), Number, Math, BigInt, Symbol,
+  Boolean, Date, RegExp, JSON, Map/Set (with set methods), WeakMap/WeakSet,
+  WeakRef, FinalizationRegistry, Promise (`withResolvers`, `try`), Proxy and
+  Reflect, ArrayBuffer (resizable, transfer), SharedArrayBuffer and Atomics
+  (wait/notify across worker goroutines; `wait` throws unless the runtime
+  may block, as on a browser main thread), typed arrays,
+  DataView, iterator helpers, `Array.fromAsync`, Error types (including
+  AggregateError and SuppressedError, `cause`), DisposableStack,
+  AsyncDisposableStack, globalThis, URI functions, `structuredClone`-ready
+  hooks, `queueMicrotask`, `atob`/`btoa`, DOMException.
+- RegExp: all flags including `d`, `s`, `u`, `v` (set notation and string
+  properties), `y`; named groups (duplicates in different alternatives),
+  lookbehind, modifiers `(?i:...)`, Unicode property escapes, Annex B syntax.
+- Errors follow V8:
+  - `stack` is formatted as `"TypeError: msg\n    at fn (url:line:col)"`.
+    Method frames read `Type.method`, constructor frames `new C`, top-level
+    code and anonymous functions show just the location, builtins show
+    `(<anonymous>)`, and embedder (Web API) frames are omitted.
+  - Messages use Chrome's wording: "Cannot read properties of undefined
+    (reading 'x')", "o.f is not a function" (the callee as V8's
+    CallPrinter renders it), "x is not iterable".
+  - `Error.captureStackTrace`, `Error.prepareStackTrace` (CallSite objects)
+    and `Error.stackTraceLimit` are supported.
+  - Error constructors omit their own frames.
+- Not implemented: `Intl` (`toLocale*String` use a fixed en-US format),
+  `Atomics.waitAsync`, tail calls, `Function.prototype.caller`,
+  WebAssembly.
+
+## Engine design
+
+- **Values** are 24-byte structs, passed by value; numbers, booleans,
+  undefined and null never allocate. Strings are ASCII Go strings or UTF-16
+  slices, concatenation builds ropes, flattened on demand.
+- **Shapes** (hidden classes) with transition trees; precomputed shapes for
+  functions; slot arrays sized from the transition chain.
+- **Inline caches** per instruction for property loads and stores, global
+  lookups and prototype hits, invalidated by a prototype epoch.
+- **Shareable bytecode**: `js.Compile` produces an immutable `*Script` that
+  any number of runtimes, also concurrently, can run; per-runtime caches are
+  allocated on first execution.
+- **Lazy builtins**: Math, collections, Reflect/Proxy, RegExp, Date, typed
+  arrays and disposables are created per realm on first access, so a new
+  realm costs about 90 µs and 1.6k allocations.
+- **Calls** of ordinary functions reuse pooled frames and register buffers;
+  native calls reuse pooled `Call` records.
+- **Object literals** with static keys are created by one instruction with
+  the final shape cached per instruction, in a single allocation (object
+  and slots): about 140 ns and 176 bytes for `{i, s}`. An object is 120
+  bytes; arrays keep elements densely.
+- **RegExp**: compiled to a flat program for a backtracking VM with an
+  explicit stack (no recursion, no closures, no allocation per exec).
+  Literal merging, auto-possessive quantifiers, literal-prefix,
+  first-character, required-literal and anchoring prefilters. Compiled
+  patterns are cached process-wide. Engine fast paths for `exec`, `test`,
+  `match`, `replace` and `split` apply while RegExp.prototype and the
+  instance are unmodified (checked by shape snapshots), so spec-observable
+  behaviour is unchanged.
+- **Realms**: every function records its realm; jobs run in their handler's
+  realm (HostEnqueuePromiseJob); natives can query the caller's realm.
+
+## Conformance
+
+The QuickJS-ng test files in `testdata/quickjs` run as subtests of
+`TestQuickJS`:
+
+    cd /Users/adrian/Projects/panda && CGO_ENABLED=0 go test ./js/ -run TestQuickJS -v
+
+| File | Pass | Fail |
+|---|---|---|
+| array-sort-identical-values.js | 0 | 1 |
+| function_source.js | 1 | 0 |
+| map-key-hash.js | 1 | 0 |
+| new-super.js | 1 | 0 |
+| null_or_undefined.js | 0 | 1 |
+| test_base64.js | 1 | 0 |
+| test_bigint.js | 4 | 0 |
+| test_builtin.js | 26 | 4 |
+| test_closure.js | 7 | 0 |
+| test_domexception.js | 4 | 0 |
+| test_language.js | 27 | 1 |
+| test_loop.js | 17 | 0 |
+| test_queue_microtask.js | 4 | 0 |
+| **Total** | **93** | **7** |
+
+Four failures are deliberate, because panda follows V8 (what pages see in
+Chrome) where QuickJS has its own conventions:
+
+- `null_or_undefined.js` expects QuickJS's wording "cannot read property
+  'x' of null". panda says "Cannot read properties of null (reading 'x')".
+- `test_builtin.js` / `test_exception_source_pos`,
+  `test_exception_prepare_stack` and `test_exception_stack_size_limit`
+  expect the position of `throw new Error()` at `Error`. V8, and panda,
+  report the `new` token.
+
+The other three:
+
+- `array-sort-identical-values.js`: expects QuickJS's order for a
+  comparator that always returns 0.5. That order is implementation-defined.
+  panda keeps the input order, as V8's binary insertion sort would.
+- `test_builtin.js` / `test_typed_array`: expects a TypeError when a species
+  getter shrinks a resizable ArrayBuffer during `slice`. ES2024 allows the
+  shrink and copies only what is left, and panda follows ES2024.
+- `test_language.js` / `test_argument_scope`: a sloppy `eval("var x")` in a
+  parameter default should declare `x` in a parameter scope separate from
+  the body's `var x`.
+
+Other tests: `go test ./js/...` also runs API tests, the RegExp golden test
+(captures compared with the previous matcher over ~90 patterns and all
+inputs, start positions and sticky modes), the RegExp fast-path tests, the
+parser tests and the browser polyfill page-startup test.
+
+## Performance
+
+`CGO_ENABLED=0 go test ./js/bench -bench . -benchmem`. The numbers below
+are ns/op on an Apple M-series machine, from the last side-by-side run with
+goja (since removed from the module; see the git history of
+js/bench/goja_test.go to rerun it).
+
+| Workload | panda | goja |
+|---|---|---|
+| getter loop (native accessor) | 42 | 88 |
+| method with string argument | 78 | 130 |
+| create wrapper object | 224 | 399 |
+| appendChild | 59 | 106 |
+| expando get | 30 | 69 |
+| fib(20) | 133k | 139k |
+| object allocation | 160 | 321 |
+| array push + sum | 59 | 229 |
+| JSON round trip | 1284 | 1676 |
+| RegExp exec (email-like) | 203 | 377 |
+| RegExp literal in a long string | 191 | 2155 |
+| RegExp trim `/^\s+\|\s+$/g` | 322 | 881 |
+| `split(/,\s*/)` | 759 | 1692 |
+| `replace` with a callback | 2694 | 4182 |
+| RegExp URL pattern | 374 | 943 |
+| new runtime + 600 host members | 177 µs | 172 µs |
+| page startup (all browser polyfills) | 2.19 ms | 2.29 ms |

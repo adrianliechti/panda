@@ -304,3 +304,26 @@ func (o *Object) Realm() *Realm {
 	}
 	return nil
 }
+
+// SetJobsEnabled enables or disables the realm's jobs. While disabled, jobs
+// whose realm is re (promise reactions of its functions, its awaits and
+// module evaluations, Realm.EnqueueJob) are dropped when they would run,
+// including jobs queued before the call: HTML's "check if we can run
+// script" for a discarded document.
+func (re *Realm) SetJobsEnabled(on bool) { re.jobsDisabled = !on }
+
+// SetCallbacksEnabled enables or disables calling back into the realm's
+// script: while disabled, a promise reaction job or queueMicrotask callback
+// whose handler is an ECMAScript function of re (bound functions: their
+// target) is dropped, as are re.EnqueueJob jobs. Builtin and host
+// functions, thenable jobs, await continuations and module evaluation of re
+// still run, so APIs of a navigated-away document called by another realm
+// keep settling their promises (what browsers do).
+func (re *Realm) SetCallbacksEnabled(on bool) { re.callbacksDisabled = !on }
+
+// SetImportScheduler makes import() continue in a later task: instead of
+// starting the module load in a microtask, the engine calls s with the
+// importing realm and a continuation, which the host calls from a task of
+// its event loop. The continuation loads (or finds in the module map),
+// evaluates and settles the import promise, then runs the microtasks.
+func (r *Runtime) SetImportScheduler(s func(re *Realm, cont func())) { r.importScheduler = s }

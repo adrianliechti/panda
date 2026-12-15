@@ -365,6 +365,7 @@ func (r *Runtime) getMaxByteLengthOption(opts Value) int64 {
 }
 
 func (r *Runtime) initTypedArrays() {
+	defer r.initAtomics()
 	// ArrayBuffer
 	abp := r.newObjectProto(r.objectProto, classObject)
 	r.arrayBufferProto = abp

@@ -32,6 +32,7 @@ type moduleRecord struct {
 	err       *Exception
 	requested map[string]*moduleRecord
 	namespace *Object
+	nsCell    *Cell
 	meta      *Object
 	// synthetic (host) module exports
 	synthetic map[string]*Cell
@@ -165,7 +166,7 @@ func (r *Runtime) resolveExport(m *moduleRecord, name string, set map[resolveKey
 			r.linkModule(dep)
 		}
 		if e.importName == "*" {
-			return &Cell{v: objVal(r.moduleNamespace(dep))}
+			return r.namespaceCell(dep)
 		}
 		return r.resolveExport(dep, e.importName, set)
 	}
@@ -334,6 +335,16 @@ func (r *Runtime) RunModule(name, src string) (ns Value, err error) {
 	return ns, err
 }
 
+// moduleBySource finds the realm's module record compiled from src.
+func (re *realm) moduleBySource(src *sourceInfo) *moduleRecord {
+	for _, m := range re.modules {
+		if m.code != nil && m.code.source == src {
+			return m
+		}
+	}
+	return nil
+}
+
 // dynamicImport implements import() (§13.3.10.1).
 func (r *Runtime) dynamicImport(fr *frame, specifier, options Value) Value {
 	cap := r.newNativeCapability()
@@ -343,6 +354,13 @@ func (r *Runtime) dynamicImport(fr *frame, specifier, options Value) Value {
 	}
 	exc := r.tryCall(func() {
 		spec := r.toString(specifier).String()
+		if s := r.importScheduler; s != nil {
+			re := r.realm
+			s((*Realm)(re), func() {
+				r.enter(re, func() { r.importAsync(spec, referrer, cap) })
+			})
+			return
+		}
 		r.enqueueJob(func() { r.importAsync(spec, referrer, cap) })
 	})
 	if exc != nil {
@@ -351,23 +369,19 @@ func (r *Runtime) dynamicImport(fr *frame, specifier, options Value) Value {
 	return cap.promise
 }
 
+// importMetaFor returns import.meta for the running function's
+// [[ScriptOrModule]]: the module whose source contains the function's code
+// (not the module of the caller), found in the function's realm.
 func (r *Runtime) importMetaFor(fr *frame) Value {
-	var m *moduleRecord
-	for i := len(r.frames) - 1; i >= 0; i-- {
-		if r.frames[i].module != nil {
-			m = r.frames[i].module
-			break
+	m := fr.module // a module's own top-level code
+	if m == nil && fr.code != nil && fr.code.source != nil {
+		re := r.realm
+		if fr.clo != nil && fr.clo.realm != nil {
+			re = fr.clo.realm
 		}
-		if r.frames[i].code != nil && r.frames[i].code.isModule {
-			break
-		}
-	}
-	if m == nil {
-		for _, mm := range r.modules {
-			if mm.code != nil && fr.code.source != nil && mm.code.source == fr.code.source {
-				m = mm
-				break
-			}
+		m = re.moduleBySource(fr.code.source)
+		if m == nil && re != r.realm {
+			m = r.realm.moduleBySource(fr.code.source)
 		}
 	}
 	if m == nil {
@@ -402,6 +416,9 @@ func (r *Runtime) moduleNamespace(m *moduleRecord) *Object {
 	names := r.exportedNames(m, map[*moduleRecord]bool{})
 	sort.Slice(names, func(i, j int) bool { return utf16Less(names[i], names[j]) })
 	nd := &nsData{m: m, cells: map[Atom]*Cell{}}
+	o := &Object{shape: r.rootShape, class: classModuleNS, internal: nd, exotic: nsExotic{}}
+	r.addProp(o, symToStringTag, StringValue("Module"), 0)
+	m.namespace = o // before resolving: export * as ns from itself
 	for _, n := range names {
 		c := r.resolveExport(m, n, nil)
 		if c == nil {
@@ -412,10 +429,17 @@ func (r *Runtime) moduleNamespace(m *moduleRecord) *Object {
 		nd.atoms = append(nd.atoms, a)
 		nd.cells[a] = c
 	}
-	o := &Object{shape: r.rootShape, class: classModuleNS, internal: nd, exotic: nsExotic{}}
-	r.addProp(o, symToStringTag, StringValue("Module"), 0)
-	m.namespace = o
 	return o
+}
+
+// namespaceCell is the binding of `export * as ns from m`: one cell per
+// module, so that star exports reaching it twice are not ambiguous.
+func (r *Runtime) namespaceCell(m *moduleRecord) *Cell {
+	if m.nsCell == nil {
+		m.nsCell = &Cell{}
+		m.nsCell.v = objVal(r.moduleNamespace(m))
+	}
+	return m.nsCell
 }
 
 func utf16Less(a, b string) bool {

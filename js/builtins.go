@@ -74,7 +74,11 @@ func (r *Runtime) initGlobals() {
 		if !cb.isCallable() {
 			panic(r.newTypeError("queueMicrotask: callback is not a function"))
 		}
-		r.enqueueJob(func() { r.call(cb, Undefined) })
+		r.enqueueJob(func() {
+			if !callbacksDisabled(cb.obj()) {
+				r.call(cb, Undefined)
+			}
+		})
 		return Undefined
 	})
 	r.initURIFunctions()

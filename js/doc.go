@@ -113,6 +113,14 @@
 //
 // # Host classes
 //
+// ClassSpec.CallInstance makes instances callable (a WebIDL legacy caller)
+// and ClassSpec.HTMLDDA gives them the [[IsHTMLDDA]] slot (document.all:
+// typeof "undefined", falsy, == null). Exotic hooks implement WebIDL
+// legacy platform objects: indexed and named getters and setters
+// (NotHandled declines), named property visibility with or without
+// OverrideBuiltins, unenumerable named properties unless NamedEnumerable,
+// and [[OwnPropertyKeys]] in WebIDL order.
+//
 // Host classes are declared once per process as a ClassSpec and compiled
 // into a *Class by NewClass. A realm turns them into constructors and
 // prototypes lazily, on first use. Instances carry a host slot (any) that
@@ -199,6 +207,40 @@
 //	state, result := p.PromiseState() // Pending/Fulfilled/Rejected
 //	rt.EnqueueJob(func() error { ... }) // microtask from Go
 //	rt.SetPromiseRejectionTracker(func(p *js.Object, op js.RejectionOp) { ... })
+//
+// Every job runs in a realm: a promise reaction in its handler's realm, an
+// await continuation or module evaluation in its function's realm,
+// re.EnqueueJob(fn) in re. re.SetJobsEnabled(false) drops the realm's jobs,
+// queued ones included, when its document is discarded. rt.ScriptRealm()
+// is the realm of the innermost running script (HTML's incumbent realm);
+// inside a native, c.CallerRealm() is the same for the native's caller.
+//
+// rt.SetImportScheduler(func(re *js.Realm, cont func())) makes import()
+// continue from a host task (cont) instead of a microtask.
+//
+// # Workers and shared memory
+//
+// re.NewSharedArrayBuffer(b) wraps shared memory, for example the Bytes of
+// a SharedArrayBuffer of another runtime (postMessage to a worker); Atomics
+// operations on it are atomic across goroutines. Atomics.wait blocks only
+// in runtimes with rt.SetCanBlock(true) (workers); elsewhere it throws, as
+// on a browser main thread. A blocked wait can be interrupted.
+//
+// # Type queries
+//
+// Objects answer cheaply, without exporting: IsFunction, IsCallable,
+// IsConstructor, IsArray, IsPromise (PromiseState), IsArrayBuffer,
+// IsSharedArrayBuffer, IsTypedArray (TypedArrayName), IsDataView,
+// IsArrayBufferView, IsDetached, Buffer and Bytes (the viewed bytes,
+// aliased).
+//
+// # Errors
+//
+// Error stacks and messages follow V8, which pages and error reporters
+// expect: e.stack is "TypeError: msg\n    at f (url:line:col)\n    at
+// url:line:col"; messages read "Cannot read properties of null (reading
+// 'x')", "o.f is not a function", "obj is not iterable". Host natives do not
+// appear in stacks (as Web API frames do not in Chrome).
 //
 // # Interrupts and limits
 //

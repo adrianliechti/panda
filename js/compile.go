@@ -86,6 +86,7 @@ type funcCode struct {
 	isGen       bool
 	isProgram   bool
 	isModule    bool
+	isEvalCode  bool // direct or indirect eval code
 	usesThis    bool
 	mappedArgs  bool
 	source      *sourceInfo
@@ -94,6 +95,7 @@ type funcCode struct {
 	evalScopes  []*evalScope
 	globalDecls []*globalDecl
 	ncache      int
+	litKeys     [][]Atom // property keys of OpObjectLit literals
 	// hasSimpleParams / class info
 	isClassCtor bool
 	isDerived   bool
@@ -221,6 +223,7 @@ type funcState struct {
 	ctrl       *ctrlEntry
 	curPos     int
 	ncache     int
+	litKeys    [][]Atom
 	chainL     *label
 	// completionReg receives expression statement values in programs (-1)
 	completionReg int
@@ -354,6 +357,8 @@ func (fs *funcState) emit3(op Op, a, b, c int32) int {
 			fs.adjust(-int(a) - 1)
 		case OpNew:
 			fs.adjust(-int(a))
+		case OpObjectLit:
+			fs.adjust(1 - int(a))
 		case OpSuperCall:
 			fs.adjust(-int(a) - 1)
 		case OpCopyDataProps:
@@ -934,6 +939,7 @@ func (c *compiler) compileProgram(kind int, ev *evalContext) (fc *funcCode, err 
 	fc = fs.newCode()
 	fc.isProgram = true
 	fc.isModule = fs.module
+	fc.isEvalCode = fs.isEval
 	fc.isAsync = fs.isAsync
 	if len(gd.vars)+len(gd.funcs)+len(gd.lexical) > 0 {
 		fc.globalDecls = append(fc.globalDecls, gd)
@@ -989,6 +995,7 @@ func (fs *funcState) finish(fc *funcCode) {
 	fc.maxStack = fs.maxDepth + 4
 	fc.captures = fs.captures
 	fc.ncache = fs.ncache
+	fc.litKeys = fs.litKeys
 }
 
 // programPrologue initializes top-level bindings of a program.
@@ -1753,7 +1760,7 @@ func (fs *funcState) emitForOf(n *parser.ForOfStmt, sc *scope, labels []string) 
 	if n.Await {
 		async = 1
 	}
-	fs.emit(OpGetIter, async, 0)
+	fs.emit(OpGetIter, async, fs.calleeAtom(n.Right))
 	iter := fs.newReg()
 	fs.emit(OpPutLoc, int32(iter), 0)
 	e := fs.loopEntry(labels)

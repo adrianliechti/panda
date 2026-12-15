@@ -290,15 +290,20 @@ func (r *Runtime) initCallSite() {
 		return Int(int64(c))
 	})
 	get("isNative", func(cs *callSiteInfo) Value { return Bool(cs.native) })
-	get("isToplevel", func(cs *callSiteInfo) Value { return Bool(cs.code != nil && cs.code.isProgram) })
-	get("isEval", func(cs *callSiteInfo) Value {
-		return Bool(cs.code != nil && cs.code.isProgram && cs.fileName() == "<input>")
+	get("isToplevel", func(cs *callSiteInfo) Value {
+		return Bool(cs.code != nil && cs.code.isProgram || !cs.isCtor && r.isTopLevelReceiver(cs.this))
 	})
-	get("isConstructor", func(cs *callSiteInfo) Value { return False })
+	get("isEval", func(cs *callSiteInfo) Value { return Bool(cs.code != nil && cs.code.isEvalCode) })
+	get("isConstructor", func(cs *callSiteInfo) Value { return Bool(cs.isCtor) })
 	get("isAsync", func(cs *callSiteInfo) Value { return Bool(cs.code != nil && cs.code.isAsync) })
 	get("isPromiseAll", func(cs *callSiteInfo) Value { return False })
 	get("getThis", func(cs *callSiteInfo) Value { return Undefined })
-	get("getTypeName", func(cs *callSiteInfo) Value { return Null })
+	get("getTypeName", func(cs *callSiteInfo) Value {
+		if cs.code != nil && cs.code.isProgram || r.isTopLevelReceiver(cs.this) {
+			return Null
+		}
+		return StringValue(r.receiverTypeName(cs.this))
+	})
 	get("getMethodName", func(cs *callSiteInfo) Value { return Null })
 	get("getEvalOrigin", func(cs *callSiteInfo) Value { return Undefined })
 	get("getPromiseIndex", func(cs *callSiteInfo) Value { return Null })

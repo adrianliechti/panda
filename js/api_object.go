@@ -239,6 +239,95 @@ func (o *Object) IsConstructor() bool { return o.flags&objConstructor != 0 }
 // IsArray reports whether o is an Array exotic object.
 func (o *Object) IsArray() bool { return o.class == classArray }
 
+// IsFunction reports whether typeof o is "function" (callable, and not an
+// [[IsHTMLDDA]] object such as document.all).
+func (o *Object) IsFunction() bool {
+	return o.flags&objCallable != 0 && o.flags&objIsHTMLDDA == 0
+}
+
+// IsArrayBuffer reports whether o is an ArrayBuffer (not a
+// SharedArrayBuffer).
+func (o *Object) IsArrayBuffer() bool {
+	ab, ok := o.internal.(*arrayBuffer)
+	return ok && !ab.shared
+}
+
+// IsSharedArrayBuffer reports whether o is a SharedArrayBuffer.
+func (o *Object) IsSharedArrayBuffer() bool {
+	ab, ok := o.internal.(*arrayBuffer)
+	return ok && ab.shared
+}
+
+// IsDetached reports whether o is a detached ArrayBuffer, or a view on one.
+func (o *Object) IsDetached() bool {
+	switch d := o.internal.(type) {
+	case *arrayBuffer:
+		return d.detached
+	case *typedArray:
+		return d.ab().detached
+	case *dataView:
+		return d.ab().detached
+	}
+	return false
+}
+
+// Detach detaches an ArrayBuffer (DetachArrayBuffer, §25.1.3.5): its views
+// become out of bounds and its bytes are released. It is used for
+// transfers (postMessage). SharedArrayBuffers and other objects give a
+// TypeError.
+func (o *Object) Detach() error {
+	ab, ok := o.internal.(*arrayBuffer)
+	if !ok || ab.shared {
+		return TypeError("not a detachable ArrayBuffer")
+	}
+	ab.data = nil
+	ab.detached = true
+	return nil
+}
+
+// IsTypedArray reports whether o is a typed array.
+func (o *Object) IsTypedArray() bool {
+	_, ok := o.internal.(*typedArray)
+	return ok
+}
+
+// TypedArrayName returns the constructor name of a typed array
+// ("Uint8Array", "Float64Array", ...), or "" for other objects.
+func (o *Object) TypedArrayName() string {
+	if ta, ok := o.internal.(*typedArray); ok {
+		return taNames[ta.kind]
+	}
+	return ""
+}
+
+// IsDataView reports whether o is a DataView.
+func (o *Object) IsDataView() bool {
+	_, ok := o.internal.(*dataView)
+	return ok
+}
+
+// IsArrayBufferView reports whether o is a typed array or a DataView (the
+// WebIDL ArrayBufferView). Bytes returns the viewed bytes.
+func (o *Object) IsArrayBufferView() bool {
+	switch o.internal.(type) {
+	case *typedArray, *dataView:
+		return true
+	}
+	return false
+}
+
+// Buffer returns the ArrayBuffer or SharedArrayBuffer of a typed array or
+// DataView, or nil.
+func (o *Object) Buffer() *Object {
+	switch d := o.internal.(type) {
+	case *typedArray:
+		return d.buf
+	case *dataView:
+		return d.buf
+	}
+	return nil
+}
+
 // Class returns the host class of a host object, or nil.
 func (o *Object) Class() *Class { return o.hclass }
 
