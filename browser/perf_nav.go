@@ -4,7 +4,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/dop251/goja"
+	"panda/js"
 )
 
 // Navigation Timing: the fetch timing of a document's navigation, and the
@@ -37,11 +37,11 @@ func (c *Context) takeNavTiming(p *Page) {
 }
 
 // installNavTimingNatives provides N.navigationTiming() for perf.js.
-func (c *Context) installNavTimingNatives(n *goja.Object) {
-	_ = n.Set("navigationTiming", func(goja.FunctionCall) goja.Value {
+func (c *Context) installNavTimingNatives(n *js.Object) {
+	_ = n.Set("navigationTiming", newFn(c.realm, "navigationTiming", func(*js.Call) (js.Value, error) {
 		t := c.navTiming
 		if t == nil {
-			return goja.Null()
+			return js.Null, nil
 		}
 		rel := func(x time.Time) float64 {
 			if x.IsZero() {
@@ -53,18 +53,18 @@ func (c *Context) installNavTimingNatives(n *goja.Object) {
 			}
 			return d
 		}
-		o := c.vm.NewObject()
+		o := c.realm.NewObject()
 		fetchStart := 0.0
 		if t.redirects > 0 {
-			_ = o.Set("redirectCount", t.redirects)
-			_ = o.Set("redirectStart", rel(t.start))
-			_ = o.Set("redirectEnd", rel(t.redirectEnd))
+			_ = o.Set("redirectCount", js.Int(int64(t.redirects)))
+			_ = o.Set("redirectStart", js.Number(rel(t.start)))
+			_ = o.Set("redirectEnd", js.Number(rel(t.redirectEnd)))
 			fetchStart = rel(t.redirectEnd)
 		}
-		_ = o.Set("fetchStart", fetchStart)
-		_ = o.Set("responseEnd", rel(t.responseEnd))
-		return o
-	})
+		_ = o.Set("fetchStart", js.Number(fetchStart))
+		_ = o.Set("responseEnd", js.Number(rel(t.responseEnd)))
+		return o.Value(), nil
+	}))
 }
 
 // navTimingMark calls the perf.js hook N[name] (e.g. loadEventEnded, right
@@ -73,8 +73,8 @@ func (c *Context) navTimingMark(name string) {
 	if c.disposed || c.native == nil {
 		return
 	}
-	if fn, ok := goja.AssertFunction(c.native.Get(name)); ok {
-		if _, err := fn(goja.Undefined()); err != nil {
+	if fn, ok := assertFunction(jsGet(c.native, name)); ok {
+		if _, err := fn(js.Undefined); err != nil {
 			c.reportException(err)
 		}
 	}

@@ -4,8 +4,8 @@ package browser
 // HTMLTableRowElement and HTMLTableCellElement.
 
 import (
-	"github.com/dop251/goja"
 	"golang.org/x/net/html"
+	"panda/js"
 )
 
 // tableRows returns a table's rows collection: thead rows, then rows that
@@ -42,11 +42,11 @@ func indexOfNode(list []*html.Node, n *html.Node) int {
 
 // sameObject returns the object cached for n under key, creating it once
 // ([SameObject] attributes).
-func (c *Context) sameObject(n *html.Node, key string, create func() goja.Value) goja.Value {
+func (c *Context) sameObject(n *html.Node, key string, create func() js.Value) js.Value {
 	hs := c.hstate()
 	m := hs.sameObj[n]
 	if m == nil {
-		m = map[string]goja.Value{}
+		m = map[string]js.Value{}
 		hs.sameObj[n] = m
 	}
 	if v, ok := m[key]; ok {
@@ -58,15 +58,14 @@ func (c *Context) sameObject(n *html.Node, key string, create func() goja.Value)
 }
 
 // optIndex converts an optional long index argument (default -1).
-func optIndex(v goja.Value) int64 {
-	if goja.IsUndefined(v) {
+func optIndex(v js.Value) int64 {
+	if v.IsUndefined() {
 		return -1
 	}
 	return int64(toInt32(v))
 }
 
 func (c *Context) installHTMLTables(sub func(string) *class) {
-	vm := c.vm
 	table := sub("HTMLTableElement")
 	section := sub("HTMLTableSectionElement")
 	tr := sub("HTMLTableRowElement")
@@ -74,8 +73,8 @@ func (c *Context) installHTMLTables(sub func(string) *class) {
 	indexError := func(what string) {
 		c.throwDOM("IndexSizeError", "The index provided is outside the range of "+what+".")
 	}
-	elementArg := func(v goja.Value, iface string) *html.Node {
-		if goja.IsNull(v) || goja.IsUndefined(v) {
+	elementArg := func(v js.Value, iface string) *html.Node {
+		if v.IsNull() || v.IsUndefined() {
 			return nil
 		}
 		n := c.nodeArg(v)
@@ -85,9 +84,9 @@ func (c *Context) installHTMLTables(sub func(string) *class) {
 		return n
 	}
 
-	table.accessor("caption", func(this goja.Value) goja.Value {
-		return c.wrap(childTag(c.thisElement(this), "caption"))
-	}, func(this goja.Value, v goja.Value) {
+	table.accessor("caption", func(this js.Value) (js.Value, error) {
+		return c.wrap(childTag(c.thisElement(this), "caption")), nil
+	}, func(this js.Value, v js.Value) error {
 		t := c.thisElement(this)
 		n := elementArg(v, "HTMLTableCaptionElement")
 		if old := childTag(t, "caption"); old != nil {
@@ -96,21 +95,22 @@ func (c *Context) installHTMLTables(sub func(string) *class) {
 		if n != nil {
 			c.insertBefore(t, n, t.FirstChild)
 		}
+		return nil
 	})
-	table.method("createCaption", func(call goja.FunctionCall) goja.Value {
-		t := c.thisElement(call.This)
+	table.method("createCaption", func(call *js.Call) (js.Value, error) {
+		t := c.thisElement(call.This())
 		if ex := childTag(t, "caption"); ex != nil {
-			return c.wrap(ex)
+			return c.wrap(ex), nil
 		}
 		n := newElement("caption", "")
 		c.insertBefore(t, n, t.FirstChild)
-		return c.wrap(n)
+		return c.wrap(n), nil
 	})
-	table.method("deleteCaption", func(call goja.FunctionCall) goja.Value {
-		if ex := childTag(c.thisElement(call.This), "caption"); ex != nil {
+	table.method("deleteCaption", func(call *js.Call) (js.Value, error) {
+		if ex := childTag(c.thisElement(call.This()), "caption"); ex != nil {
 			c.removeNode(ex)
 		}
-		return goja.Undefined()
+		return js.Undefined, nil
 	})
 	// A thead goes before the first child element that is neither a
 	// caption nor a colgroup.
@@ -130,30 +130,31 @@ func (c *Context) installHTMLTables(sub func(string) *class) {
 		if sec == "tfoot" {
 			prop, create, del = "tFoot", "createTFoot", "deleteTFoot"
 		}
-		table.accessor(prop, func(this goja.Value) goja.Value {
-			return c.wrap(childTag(c.thisElement(this), sec))
-		}, func(this goja.Value, v goja.Value) {
+		table.accessor(prop, func(this js.Value) (js.Value, error) {
+			return c.wrap(childTag(c.thisElement(this), sec)), nil
+		}, func(this js.Value, v js.Value) error {
 			t := c.thisElement(this)
 			n := elementArg(v, "HTMLTableSectionElement")
 			if n != nil && !isTag(n, sec) {
-				c.throwDOM("HierarchyRequestError", "Failed to set the '"+prop+"' property on 'HTMLTableElement': Not a <"+sec+"> element.")
+				return js.DOMException("HierarchyRequestError", "Failed to set the '"+prop+"' property on 'HTMLTableElement': Not a <"+sec+"> element.")
 			}
 			if old := childTag(t, sec); old != nil {
 				c.removeNode(old)
 			}
 			if n == nil {
-				return
+				return nil
 			}
 			if sec == "thead" {
 				insertHead(t, n)
 			} else {
 				c.appendChild(t, n)
 			}
+			return nil
 		})
-		table.method(create, func(call goja.FunctionCall) goja.Value {
-			t := c.thisElement(call.This)
+		table.method(create, func(call *js.Call) (js.Value, error) {
+			t := c.thisElement(call.This())
 			if ex := childTag(t, sec); ex != nil {
-				return c.wrap(ex)
+				return c.wrap(ex), nil
 			}
 			n := newElement(sec, "")
 			if sec == "thead" {
@@ -161,40 +162,40 @@ func (c *Context) installHTMLTables(sub func(string) *class) {
 			} else {
 				c.appendChild(t, n)
 			}
-			return c.wrap(n)
+			return c.wrap(n), nil
 		})
-		table.method(del, func(call goja.FunctionCall) goja.Value {
-			if ex := childTag(c.thisElement(call.This), sec); ex != nil {
+		table.method(del, func(call *js.Call) (js.Value, error) {
+			if ex := childTag(c.thisElement(call.This()), sec); ex != nil {
 				c.removeNode(ex)
 			}
-			return goja.Undefined()
+			return js.Undefined, nil
 		})
 	}
-	table.getter("tBodies", func(this goja.Value) goja.Value {
+	table.getter("tBodies", func(this js.Value) (js.Value, error) {
 		t := c.thisElement(this)
-		return c.sameObject(t, "tBodies", func() goja.Value {
+		return c.sameObject(t, "tBodies", func() js.Value {
 			return c.liveCollection(func() []*html.Node { return elementChildrenTag(t, "tbody") })
-		})
+		}), nil
 	})
-	table.method("createTBody", func(call goja.FunctionCall) goja.Value {
-		t := c.thisElement(call.This)
+	table.method("createTBody", func(call *js.Call) (js.Value, error) {
+		t := c.thisElement(call.This())
 		n := newElement("tbody", "")
 		var ref *html.Node
 		if bodies := elementChildrenTag(t, "tbody"); len(bodies) > 0 {
 			ref = bodies[len(bodies)-1].NextSibling
 		}
 		c.insertBefore(t, n, ref)
-		return c.wrap(n)
+		return c.wrap(n), nil
 	})
-	table.getter("rows", func(this goja.Value) goja.Value {
+	table.getter("rows", func(this js.Value) (js.Value, error) {
 		t := c.thisElement(this)
-		return c.sameObject(t, "rows", func() goja.Value {
+		return c.sameObject(t, "rows", func() js.Value {
 			return c.liveCollection(func() []*html.Node { return tableRows(t) })
-		})
+		}), nil
 	})
-	table.method("insertRow", func(call goja.FunctionCall) goja.Value {
-		t := c.thisElement(call.This)
-		idx := optIndex(call.Argument(0))
+	table.method("insertRow", func(call *js.Call) (js.Value, error) {
+		t := c.thisElement(call.This())
+		idx := optIndex(call.Arg(0))
 		rows := tableRows(t)
 		if idx < -1 || idx > int64(len(rows)) {
 			indexError("rows")
@@ -214,7 +215,7 @@ func (c *Context) installHTMLTables(sub func(string) *class) {
 		default:
 			c.insertBefore(rows[idx].Parent, row, rows[idx])
 		}
-		return c.wrap(row)
+		return c.wrap(row), nil
 	})
 	deleteFrom := func(list []*html.Node, idx int64, what string) {
 		if idx == -1 {
@@ -228,12 +229,12 @@ func (c *Context) installHTMLTables(sub func(string) *class) {
 		}
 		c.removeNode(list[idx])
 	}
-	table.method("deleteRow", func(call goja.FunctionCall) goja.Value {
-		deleteFrom(tableRows(c.thisElement(call.This)), int64(toInt32(call.Argument(0))), "rows")
-		return goja.Undefined()
+	table.method("deleteRow", func(call *js.Call) (js.Value, error) {
+		deleteFrom(tableRows(c.thisElement(call.This())), int64(toInt32(call.Arg(0))), "rows")
+		return js.Undefined, nil
 	})
 
-	insertInto := func(parent *html.Node, list []*html.Node, idx int64, tag, what string) goja.Value {
+	insertInto := func(parent *html.Node, list []*html.Node, idx int64, tag, what string) js.Value {
 		if idx < -1 || idx > int64(len(list)) {
 			indexError(what)
 		}
@@ -245,63 +246,63 @@ func (c *Context) installHTMLTables(sub func(string) *class) {
 		}
 		return c.wrap(n)
 	}
-	section.getter("rows", func(this goja.Value) goja.Value {
+	section.getter("rows", func(this js.Value) (js.Value, error) {
 		s := c.thisElement(this)
-		return c.sameObject(s, "rows", func() goja.Value {
+		return c.sameObject(s, "rows", func() js.Value {
 			return c.liveCollection(func() []*html.Node { return elementChildrenTag(s, "tr") })
-		})
+		}), nil
 	})
-	section.method("insertRow", func(call goja.FunctionCall) goja.Value {
-		s := c.thisElement(call.This)
-		return insertInto(s, elementChildrenTag(s, "tr"), optIndex(call.Argument(0)), "tr", "rows")
+	section.method("insertRow", func(call *js.Call) (js.Value, error) {
+		s := c.thisElement(call.This())
+		return insertInto(s, elementChildrenTag(s, "tr"), optIndex(call.Arg(0)), "tr", "rows"), nil
 	})
-	section.method("deleteRow", func(call goja.FunctionCall) goja.Value {
-		s := c.thisElement(call.This)
-		deleteFrom(elementChildrenTag(s, "tr"), int64(toInt32(call.Argument(0))), "rows")
-		return goja.Undefined()
+	section.method("deleteRow", func(call *js.Call) (js.Value, error) {
+		s := c.thisElement(call.This())
+		deleteFrom(elementChildrenTag(s, "tr"), int64(toInt32(call.Arg(0))), "rows")
+		return js.Undefined, nil
 	})
 
-	tr.getter("cells", func(this goja.Value) goja.Value {
+	tr.getter("cells", func(this js.Value) (js.Value, error) {
 		r := c.thisElement(this)
-		return c.sameObject(r, "cells", func() goja.Value {
+		return c.sameObject(r, "cells", func() js.Value {
 			return c.liveCollection(func() []*html.Node { return rowCells(r) })
-		})
+		}), nil
 	})
-	tr.getter("rowIndex", func(this goja.Value) goja.Value {
+	tr.getter("rowIndex", func(this js.Value) (js.Value, error) {
 		r := c.thisElement(this)
 		t := r.Parent
 		if isTag(t, "thead", "tbody", "tfoot") {
 			t = t.Parent
 		}
 		if !isTag(t, "table") {
-			return vm.ToValue(-1)
+			return js.Int(-1), nil
 		}
-		return vm.ToValue(indexOfNode(tableRows(t), r))
+		return js.Int(int64(indexOfNode(tableRows(t), r))), nil
 	})
-	tr.getter("sectionRowIndex", func(this goja.Value) goja.Value {
+	tr.getter("sectionRowIndex", func(this js.Value) (js.Value, error) {
 		r := c.thisElement(this)
 		switch p := r.Parent; {
 		case isTag(p, "table"):
-			return vm.ToValue(indexOfNode(tableRows(p), r))
+			return js.Int(int64(indexOfNode(tableRows(p), r))), nil
 		case isTag(p, "thead", "tbody", "tfoot"):
-			return vm.ToValue(indexOfNode(elementChildrenTag(p, "tr"), r))
+			return js.Int(int64(indexOfNode(elementChildrenTag(p, "tr"), r))), nil
 		}
-		return vm.ToValue(-1)
+		return js.Int(-1), nil
 	})
-	tr.method("insertCell", func(call goja.FunctionCall) goja.Value {
-		r := c.thisElement(call.This)
-		return insertInto(r, rowCells(r), optIndex(call.Argument(0)), "td", "cells")
+	tr.method("insertCell", func(call *js.Call) (js.Value, error) {
+		r := c.thisElement(call.This())
+		return insertInto(r, rowCells(r), optIndex(call.Arg(0)), "td", "cells"), nil
 	})
-	tr.method("deleteCell", func(call goja.FunctionCall) goja.Value {
-		r := c.thisElement(call.This)
-		deleteFrom(rowCells(r), int64(toInt32(call.Argument(0))), "cells")
-		return goja.Undefined()
+	tr.method("deleteCell", func(call *js.Call) (js.Value, error) {
+		r := c.thisElement(call.This())
+		deleteFrom(rowCells(r), int64(toInt32(call.Arg(0))), "cells")
+		return js.Undefined, nil
 	})
-	td.getter("cellIndex", func(this goja.Value) goja.Value {
+	td.getter("cellIndex", func(this js.Value) (js.Value, error) {
 		cell := c.thisElement(this)
 		if !isTag(cell.Parent, "tr") {
-			return vm.ToValue(-1)
+			return js.Int(-1), nil
 		}
-		return vm.ToValue(indexOfNode(rowCells(cell.Parent), cell))
+		return js.Int(int64(indexOfNode(rowCells(cell.Parent), cell))), nil
 	})
 }

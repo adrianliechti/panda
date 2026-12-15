@@ -10,8 +10,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/dop251/goja"
 	"golang.org/x/net/html"
+	"panda/js"
 )
 
 type cssAnimation struct {
@@ -238,10 +238,10 @@ func (c *Context) cssAnimStart(n *html.Node, an *cssAnimation) {
 }
 
 func (c *Context) cssAnimTimer(an *cssAnimation, secs float64, fn func()) {
-	f := c.vm.ToValue(func(goja.FunctionCall) goja.Value {
+	f := newFn(c.realm, "", func(*js.Call) (js.Value, error) {
 		an.timer = 0
 		fn()
-		return goja.Undefined()
+		return js.Undefined, nil
 	})
 	an.timer = c.addTimer(f, time.Duration(secs*float64(time.Second)), false, nil)
 }
@@ -254,7 +254,7 @@ func (c *Context) cssAnimEvent(n *html.Node, typ, name string, elapsed float64) 
 	c.setEventField(ev, "animationName", name)
 	c.setEventField(ev, "elapsedTime", elapsed)
 	c.setEventField(ev, "pseudoElement", "")
-	if t, ok := c.wrap(n).(*goja.Object); ok {
+	if t, ok := asObj(c.wrap(n)); ok {
 		c.dispatch(t, ev)
 	}
 }

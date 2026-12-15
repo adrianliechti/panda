@@ -8,8 +8,8 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/dop251/goja"
 	"golang.org/x/net/html"
+	"panda/js"
 )
 
 type cssRuleKind uint8
@@ -59,8 +59,8 @@ type cssSheet struct {
 	quirks      bool // owned by a quirks mode document
 	alternate   bool
 	// adopters are the documents/shadow roots whose adoptedStyleSheets hold it
-	obj      *goja.Object
-	rulesObj *goja.Object
+	obj      *js.Object
+	rulesObj *js.Object
 	// the <style> text the sheet was parsed from
 	srcText  string
 	srcMedia string
@@ -103,9 +103,9 @@ type cssRule struct {
 	resolved    []*cssComplexSel
 	resolvedFor *cssSelectorList
 
-	obj            *goja.Object
-	rulesObj       *goja.Object
-	styleObj       *goja.Object
+	obj            *js.Object
+	rulesObj       *js.Object
+	styleObj       *js.Object
 	keyframesNames bool
 }
 

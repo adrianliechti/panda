@@ -9,8 +9,8 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/dop251/goja"
 	"golang.org/x/net/html"
+	"panda/js"
 )
 
 var htmlTagClass = map[string]string{
@@ -67,83 +67,89 @@ var svgTagClass = map[string]string{
 // Attribute reflection helpers
 
 func (c *Context) reflectString(cl *class, prop, attrName string) {
-	cl.accessor(prop, func(this goja.Value) goja.Value {
-		return c.vm.ToValue(attr(c.thisElement(this), attrName))
-	}, func(this goja.Value, v goja.Value) {
-		c.setAttribute(c.thisElement(this), attrName, v.String())
+	cl.accessor(prop, func(this js.Value) (js.Value, error) {
+		return js.Str(attr(c.thisElement(this), attrName)), nil
+	}, func(this js.Value, v js.Value) error {
+		c.setAttribute(c.thisElement(this), attrName, toStr(v))
+		return nil
 	})
 }
 
 func (c *Context) reflectNullableString(cl *class, prop, attrName string) {
-	cl.accessor(prop, func(this goja.Value) goja.Value {
+	cl.accessor(prop, func(this js.Value) (js.Value, error) {
 		v, ok := getAttr(c.thisElement(this), attrName)
-		return c.strOrNull(v, ok)
-	}, func(this goja.Value, v goja.Value) {
+		return c.strOrNull(v, ok), nil
+	}, func(this js.Value, v js.Value) error {
 		n := c.thisElement(this)
-		if goja.IsNull(v) {
+		if v.IsNull() {
 			c.removeAttribute(n, attrName)
-			return
+			return nil
 		}
-		c.setAttribute(n, attrName, v.String())
+		c.setAttribute(n, attrName, toStr(v))
+		return nil
 	})
 }
 
 func (c *Context) reflectBool(cl *class, prop, attrName string) {
-	cl.accessor(prop, func(this goja.Value) goja.Value {
-		return c.vm.ToValue(hasAttr(c.thisElement(this), attrName))
-	}, func(this goja.Value, v goja.Value) {
+	cl.accessor(prop, func(this js.Value) (js.Value, error) {
+		return js.Bool(hasAttr(c.thisElement(this), attrName)), nil
+	}, func(this js.Value, v js.Value) error {
 		n := c.thisElement(this)
-		if v.ToBoolean() {
+		if v.Truthy() {
 			c.setAttribute(n, attrName, "")
 		} else {
 			c.removeAttribute(n, attrName)
 		}
+		return nil
 	})
 }
 
 func (c *Context) reflectURL(cl *class, prop, attrName string) {
-	cl.accessor(prop, func(this goja.Value) goja.Value {
-		return c.vm.ToValue(c.reflectedURL(c.thisElement(this), attrName))
-	}, func(this goja.Value, v goja.Value) {
-		c.setAttribute(c.thisElement(this), attrName, v.String())
+	cl.accessor(prop, func(this js.Value) (js.Value, error) {
+		return js.Str(c.reflectedURL(c.thisElement(this), attrName)), nil
+	}, func(this js.Value, v js.Value) error {
+		c.setAttribute(c.thisElement(this), attrName, toStr(v))
+		return nil
 	})
 }
 
 func (c *Context) reflectInt(cl *class, prop, attrName string, def int64, nonNegative bool) {
-	cl.accessor(prop, func(this goja.Value) goja.Value {
+	cl.accessor(prop, func(this js.Value) (js.Value, error) {
 		s, ok := getAttr(c.thisElement(this), attrName)
 		if !ok {
-			return c.vm.ToValue(def)
+			return js.Int(def), nil
 		}
 		v, ok := parseHTMLInt(s)
 		if !ok || (nonNegative && v < 0) {
-			return c.vm.ToValue(def)
+			return js.Int(def), nil
 		}
-		return c.vm.ToValue(v)
-	}, func(this goja.Value, v goja.Value) {
-		i := v.ToInteger()
+		return js.Int(v), nil
+	}, func(this js.Value, v js.Value) error {
+		i := toInt(v)
 		if nonNegative && i < 0 {
-			c.throwDOM("IndexSizeError", "The value provided ("+strconv.FormatInt(i, 10)+") is negative.")
+			return js.DOMException("IndexSizeError", "The value provided ("+strconv.FormatInt(i, 10)+") is negative.")
 		}
 		c.setAttribute(c.thisElement(this), attrName, strconv.FormatInt(i, 10))
+		return nil
 	})
 }
 
 func (c *Context) reflectEnum(cl *class, prop, attrName string, values []string, missing, invalid string) {
-	cl.accessor(prop, func(this goja.Value) goja.Value {
+	cl.accessor(prop, func(this js.Value) (js.Value, error) {
 		s, ok := getAttr(c.thisElement(this), attrName)
 		if !ok {
-			return c.vm.ToValue(missing)
+			return js.Str(missing), nil
 		}
 		ls := strings.ToLower(s)
 		for _, v := range values {
 			if v == ls {
-				return c.vm.ToValue(v)
+				return js.Str(v), nil
 			}
 		}
-		return c.vm.ToValue(invalid)
-	}, func(this goja.Value, v goja.Value) {
-		c.setAttribute(c.thisElement(this), attrName, v.String())
+		return js.Str(invalid), nil
+	}, func(this js.Value, v js.Value) error {
+		c.setAttribute(c.thisElement(this), attrName, toStr(v))
+		return nil
 	})
 }
 
@@ -164,42 +170,49 @@ func parseHTMLInt(s string) (int64, bool) {
 // ---------------------------------------------------------------------------
 
 func (c *Context) installHTMLClasses() {
-	vm := c.vm
+	vm := c.realm
 	c.installTokenList()
 	c.installStyleDecl()
 	elem := c.classes["Element"]
-	he := c.defineClass("HTMLElement", elem, func(call goja.ConstructorCall) *goja.Object {
-		return c.constructCustomElement(call)
+	he := c.defineClass("HTMLElement", elem, func(call *js.Call, this *js.Object) (*js.Object, error) {
+		return c.constructCustomElement(call, this)
 	})
 	c.defineClass("HTMLUnknownElement", he, nil)
 
 	// Shared by HTML and SVG elements.
 	for _, cl := range []*class{he} {
-		cl.getter("dataset", func(this goja.Value) goja.Value { return c.dataset(c.thisElement(this)) })
-		cl.accessor("style", func(this goja.Value) goja.Value { return c.styleObject(c.thisElement(this)) },
-			func(this goja.Value, v goja.Value) { c.setAttribute(c.thisElement(this), "style", v.String()) })
-		cl.method("focus", func(call goja.FunctionCall) goja.Value {
-			c.focus(c.thisElement(call.This))
-			return goja.Undefined()
+		cl.getter("dataset", func(this js.Value) (js.Value, error) { return c.dataset(c.thisElement(this)), nil })
+		cl.accessor("style", func(this js.Value) (js.Value, error) { return c.styleObject(c.thisElement(this)), nil },
+			func(this js.Value, v js.Value) error {
+				c.setAttribute(c.thisElement(this), "style", toStr(v))
+				return nil
+			})
+		cl.method("focus", func(call *js.Call) (js.Value, error) {
+			c.focus(c.thisElement(call.This()))
+			return js.Undefined, nil
 		})
-		cl.method("blur", func(call goja.FunctionCall) goja.Value {
-			if n := c.thisElement(call.This); c.focused == n {
+		cl.method("blur", func(call *js.Call) (js.Value, error) {
+			if n := c.thisElement(call.This()); c.focused == n {
 				c.blur()
 			}
-			return goja.Undefined()
+			return js.Undefined, nil
 		})
-		cl.accessor("tabIndex", func(this goja.Value) goja.Value {
+		cl.accessor("tabIndex", func(this js.Value) (js.Value, error) {
 			n := c.thisElement(this)
 			if v, ok := parseHTMLInt(attr(n, "tabindex")); ok {
-				return vm.ToValue(v)
+				return js.Int(v), nil
 			}
-			return vm.ToValue(defaultTabIndex(n))
-		}, func(this goja.Value, v goja.Value) {
-			c.setAttribute(c.thisElement(this), "tabindex", strconv.FormatInt(v.ToInteger(), 10))
+			return js.Int(int64(defaultTabIndex(n))), nil
+		}, func(this js.Value, v js.Value) error {
+			c.setAttribute(c.thisElement(this), "tabindex", strconv.FormatInt(toInt(v), 10))
+			return nil
 		})
-		cl.accessor("nonce", func(this goja.Value) goja.Value { return vm.ToValue(attr(c.thisElement(this), "nonce")) },
-			func(this goja.Value, v goja.Value) { c.setAttribute(c.thisElement(this), "nonce", v.String()) })
-		cl.getter("autofocus", func(this goja.Value) goja.Value { return vm.ToValue(hasAttr(c.thisElement(this), "autofocus")) })
+		cl.accessor("nonce", func(this js.Value) (js.Value, error) { return js.Str(attr(c.thisElement(this), "nonce")), nil },
+			func(this js.Value, v js.Value) error {
+				c.setAttribute(c.thisElement(this), "nonce", toStr(v))
+				return nil
+			})
+		cl.getter("autofocus", func(this js.Value) (js.Value, error) { return js.Bool(hasAttr(c.thisElement(this), "autofocus")), nil })
 	}
 	c.defineHandlerProps(he.proto, globalEventHandlers)
 	c.reflectString(he, "title", "title")
@@ -211,164 +224,186 @@ func (c *Context) installHTMLClasses() {
 	c.reflectNullableString(he, "popover", "popover")
 	c.reflectBool(he, "inert", "inert")
 	c.reflectEnum(he, "dir", "dir", []string{"ltr", "rtl", "auto"}, "", "")
-	he.accessor("hidden", func(this goja.Value) goja.Value {
+	he.accessor("hidden", func(this js.Value) (js.Value, error) {
 		n := c.thisElement(this)
 		v, ok := getAttr(n, "hidden")
 		if !ok {
-			return vm.ToValue(false)
+			return js.Bool(false), nil
 		}
 		if strings.EqualFold(v, "until-found") {
-			return vm.ToValue("until-found")
+			return js.Str("until-found"), nil
 		}
-		return vm.ToValue(true)
-	}, func(this goja.Value, v goja.Value) {
+		return js.Bool(true), nil
+	}, func(this js.Value, v js.Value) error {
 		n := c.thisElement(this)
-		if s, ok := v.Export().(string); ok && strings.EqualFold(s, "until-found") {
+		if s, ok := exportValue(v).(string); ok && strings.EqualFold(s, "until-found") {
 			c.setAttribute(n, "hidden", "until-found")
-		} else if v.ToBoolean() {
+		} else if v.Truthy() {
 			c.setAttribute(n, "hidden", "")
 		} else {
 			c.removeAttribute(n, "hidden")
 		}
+		return nil
 	})
-	he.accessor("translate", func(this goja.Value) goja.Value {
+	he.accessor("translate", func(this js.Value) (js.Value, error) {
 		for n := c.thisElement(this); n != nil && n.Type == html.ElementNode; n = n.Parent {
 			if v, ok := getAttr(n, "translate"); ok {
-				return vm.ToValue(!strings.EqualFold(v, "no"))
+				return js.Bool(!strings.EqualFold(v, "no")), nil
 			}
 		}
-		return vm.ToValue(true)
-	}, func(this goja.Value, v goja.Value) {
+		return js.Bool(true), nil
+	}, func(this js.Value, v js.Value) error {
 		val := "no"
-		if v.ToBoolean() {
+		if v.Truthy() {
 			val = "yes"
 		}
 		c.setAttribute(c.thisElement(this), "translate", val)
+		return nil
 	})
-	he.accessor("draggable", func(this goja.Value) goja.Value {
+	he.accessor("draggable", func(this js.Value) (js.Value, error) {
 		n := c.thisElement(this)
 		v := strings.ToLower(attr(n, "draggable"))
 		if v == "true" {
-			return vm.ToValue(true)
+			return js.Bool(true), nil
 		}
 		if v == "false" {
-			return vm.ToValue(false)
+			return js.Bool(false), nil
 		}
-		return vm.ToValue(isTag(n, "img") || (isTag(n, "a") && hasAttr(n, "href")))
-	}, func(this goja.Value, v goja.Value) {
-		c.setAttribute(c.thisElement(this), "draggable", strconv.FormatBool(v.ToBoolean()))
+		return js.Bool(isTag(n, "img") || (isTag(n, "a") && hasAttr(n, "href"))), nil
+	}, func(this js.Value, v js.Value) error {
+		c.setAttribute(c.thisElement(this), "draggable", strconv.FormatBool(v.Truthy()))
+		return nil
 	})
-	he.accessor("spellcheck", func(this goja.Value) goja.Value {
+	he.accessor("spellcheck", func(this js.Value) (js.Value, error) {
 		for n := c.thisElement(this); n != nil && n.Type == html.ElementNode; n = n.Parent {
 			if v, ok := getAttr(n, "spellcheck"); ok {
 				if v == "" || strings.EqualFold(v, "true") {
-					return vm.ToValue(true)
+					return js.Bool(true), nil
 				}
 				if strings.EqualFold(v, "false") {
-					return vm.ToValue(false)
+					return js.Bool(false), nil
 				}
 			}
 		}
-		return vm.ToValue(true)
-	}, func(this goja.Value, v goja.Value) {
-		c.setAttribute(c.thisElement(this), "spellcheck", strconv.FormatBool(v.ToBoolean()))
+		return js.Bool(true), nil
+	}, func(this js.Value, v js.Value) error {
+		c.setAttribute(c.thisElement(this), "spellcheck", strconv.FormatBool(v.Truthy()))
+		return nil
 	})
-	he.accessor("contentEditable", func(this goja.Value) goja.Value {
+	he.accessor("contentEditable", func(this js.Value) (js.Value, error) {
 		v, ok := getAttr(c.thisElement(this), "contenteditable")
 		if !ok {
-			return vm.ToValue("inherit")
+			return js.Str("inherit"), nil
 		}
 		switch strings.ToLower(v) {
 		case "", "true":
-			return vm.ToValue("true")
+			return js.Str("true"), nil
 		case "false":
-			return vm.ToValue("false")
+			return js.Str("false"), nil
 		case "plaintext-only":
-			return vm.ToValue("plaintext-only")
+			return js.Str("plaintext-only"), nil
 		}
-		return vm.ToValue("inherit")
-	}, func(this goja.Value, v goja.Value) {
+		return js.Str("inherit"), nil
+	}, func(this js.Value, v js.Value) error {
 		n := c.thisElement(this)
-		s := strings.ToLower(v.String())
+		s := strings.ToLower(toStr(v))
 		switch s {
 		case "inherit":
 			c.removeAttribute(n, "contenteditable")
 		case "true", "false", "plaintext-only":
 			c.setAttribute(n, "contenteditable", s)
 		default:
-			c.throwDOM("SyntaxError", "The value provided ('"+v.String()+"') is not one of 'true', 'false', 'plaintext-only', or 'inherit'.")
+			return js.DOMException("SyntaxError", "The value provided ('"+toStr(v)+"') is not one of 'true', 'false', 'plaintext-only', or 'inherit'.")
 		}
+		return nil
 	})
-	he.getter("isContentEditable", func(this goja.Value) goja.Value { return vm.ToValue(c.isEditable(c.thisElement(this))) })
-	he.accessor("innerText", func(this goja.Value) goja.Value {
-		return vm.ToValue(c.innerText(c.thisElement(this))) // css_innertext.go
-	}, func(this goja.Value, v goja.Value) {
+	he.getter("isContentEditable", func(this js.Value) (js.Value, error) { return js.Bool(c.isEditable(c.thisElement(this))), nil })
+	he.accessor("innerText", func(this js.Value) (js.Value, error) {
+		return js.Str(c.innerText(c.thisElement(this))), nil // css_innertext.go
+	}, func(this js.Value, v js.Value) error {
 		c.setInnerText(c.thisElement(this), htmlString(v))
+		return nil
 	})
-	he.accessor("outerText", func(this goja.Value) goja.Value {
-		return vm.ToValue(c.innerText(c.thisElement(this)))
-	}, func(this goja.Value, v goja.Value) {
+	he.accessor("outerText", func(this js.Value) (js.Value, error) {
+		return js.Str(c.innerText(c.thisElement(this))), nil
+	}, func(this js.Value, v js.Value) error {
 		n := c.thisElement(this)
 		if n.Parent == nil {
-			c.throwDOM("NoModificationAllowedError", "The element has no parent.")
+			return js.DOMException("NoModificationAllowedError", "The element has no parent.")
 		}
 		t := newText(htmlString(v))
 		c.insertBefore(n.Parent, t, n)
 		c.removeNode(n)
+		return nil
 	})
-	he.getter("offsetParent", func(this goja.Value) goja.Value {
+	he.getter("offsetParent", func(this js.Value) (js.Value, error) {
 		if p := c.cssOffsetParent(c.thisElement(this)); p != nil { // css_innertext.go
-			return c.wrap(p)
+			return c.wrap(p), nil
 		}
-		return goja.Null()
+		return js.Null, nil
 	})
-	he.getter("offsetTop", func(this goja.Value) goja.Value { return vm.ToValue(c.box(c.thisElement(this)).y) })
-	he.getter("offsetLeft", func(this goja.Value) goja.Value { return vm.ToValue(c.box(c.thisElement(this)).x) })
-	he.getter("offsetWidth", func(this goja.Value) goja.Value { w, _ := c.boxSize(c.thisElement(this)); return vm.ToValue(w) })
-	he.getter("offsetHeight", func(this goja.Value) goja.Value { _, h := c.boxSize(c.thisElement(this)); return vm.ToValue(h) })
-	he.method("click", func(call goja.FunctionCall) goja.Value {
-		c.clickFromScript(c.thisElement(call.This))
-		return goja.Undefined()
+	he.getter("offsetTop", func(this js.Value) (js.Value, error) { return js.Number(c.box(c.thisElement(this)).y), nil })
+	he.getter("offsetLeft", func(this js.Value) (js.Value, error) { return js.Number(c.box(c.thisElement(this)).x), nil })
+	he.getter("offsetWidth", func(this js.Value) (js.Value, error) {
+		w, _ := c.boxSize(c.thisElement(this))
+		return js.Number(w), nil
+	})
+	he.getter("offsetHeight", func(this js.Value) (js.Value, error) {
+		_, h := c.boxSize(c.thisElement(this))
+		return js.Number(h), nil
+	})
+	he.method("click", func(call *js.Call) (js.Value, error) {
+		c.clickFromScript(c.thisElement(call.This()))
+		return js.Undefined, nil
 	})
 	c.installPopoverAPI(he) // popover.go
 	c.installElementInternals(he)
 
 	// SVG
 	svg := c.defineClass("SVGElement", elem, nil)
-	svg.getter("dataset", func(this goja.Value) goja.Value { return c.dataset(c.thisElement(this)) })
-	svg.accessor("style", func(this goja.Value) goja.Value { return c.styleObject(c.thisElement(this)) },
-		func(this goja.Value, v goja.Value) { c.setAttribute(c.thisElement(this), "style", v.String()) })
-	svg.method("focus", func(call goja.FunctionCall) goja.Value { c.focus(c.thisElement(call.This)); return goja.Undefined() })
-	svg.method("blur", func(call goja.FunctionCall) goja.Value { c.blur(); return goja.Undefined() })
-	svg.getter("ownerSVGElement", func(this goja.Value) goja.Value {
+	svg.getter("dataset", func(this js.Value) (js.Value, error) { return c.dataset(c.thisElement(this)), nil })
+	svg.accessor("style", func(this js.Value) (js.Value, error) { return c.styleObject(c.thisElement(this)), nil },
+		func(this js.Value, v js.Value) error {
+			c.setAttribute(c.thisElement(this), "style", toStr(v))
+			return nil
+		})
+	svg.method("focus", func(call *js.Call) (js.Value, error) { c.focus(c.thisElement(call.This())); return js.Undefined, nil })
+	svg.method("blur", func(call *js.Call) (js.Value, error) { c.blur(); return js.Undefined, nil })
+	svg.getter("ownerSVGElement", func(this js.Value) (js.Value, error) {
 		for p := c.thisElement(this).Parent; p != nil; p = p.Parent {
 			if p.Namespace == "svg" && p.Data == "svg" {
-				return c.wrap(p)
+				return c.wrap(p), nil
 			}
 		}
-		return goja.Null()
+		return js.Null, nil
 	})
-	svg.getter("viewportElement", func(this goja.Value) goja.Value { return goja.Null() })
+	svg.getter("viewportElement", func(this js.Value) (js.Value, error) { return js.Null, nil })
 	c.defineHandlerProps(svg.proto, globalEventHandlers)
 	// MathML: HTMLOrSVGElement, ElementCSSInlineStyle, GlobalEventHandlers.
 	math := c.defineClass("MathMLElement", elem, nil)
-	math.getter("dataset", func(this goja.Value) goja.Value { return c.dataset(c.thisElement(this)) })
-	math.accessor("style", func(this goja.Value) goja.Value { return c.styleObject(c.thisElement(this)) },
-		func(this goja.Value, v goja.Value) { c.setAttribute(c.thisElement(this), "style", v.String()) })
-	math.accessor("nonce", func(this goja.Value) goja.Value { return vm.ToValue(attr(c.thisElement(this), "nonce")) },
-		func(this goja.Value, v goja.Value) { c.setAttribute(c.thisElement(this), "nonce", v.String()) })
+	math.getter("dataset", func(this js.Value) (js.Value, error) { return c.dataset(c.thisElement(this)), nil })
+	math.accessor("style", func(this js.Value) (js.Value, error) { return c.styleObject(c.thisElement(this)), nil },
+		func(this js.Value, v js.Value) error {
+			c.setAttribute(c.thisElement(this), "style", toStr(v))
+			return nil
+		})
+	math.accessor("nonce", func(this js.Value) (js.Value, error) { return js.Str(attr(c.thisElement(this), "nonce")), nil },
+		func(this js.Value, v js.Value) error {
+			c.setAttribute(c.thisElement(this), "nonce", toStr(v))
+			return nil
+		})
 	c.reflectBool(math, "autofocus", "autofocus")
-	math.method("focus", func(call goja.FunctionCall) goja.Value { c.focus(c.thisElement(call.This)); return goja.Undefined() })
-	math.method("blur", func(call goja.FunctionCall) goja.Value { c.blur(); return goja.Undefined() })
+	math.method("focus", func(call *js.Call) (js.Value, error) { c.focus(c.thisElement(call.This())); return js.Undefined, nil })
+	math.method("blur", func(call *js.Call) (js.Value, error) { c.blur(); return js.Undefined, nil })
 	c.defineHandlerProps(math.proto, globalEventHandlers)
 	gfx := c.defineClass("SVGGraphicsElement", svg, nil)
-	gfx.method("getBBox", func(call goja.FunctionCall) goja.Value { return c.domRect(c.box(c.thisElement(call.This))) })
-	gfx.method("getCTM", func(call goja.FunctionCall) goja.Value { return goja.Null() })
-	gfx.method("getScreenCTM", func(call goja.FunctionCall) goja.Value { return goja.Null() })
+	gfx.method("getBBox", func(call *js.Call) (js.Value, error) { return c.domRect(c.box(c.thisElement(call.This()))), nil })
+	gfx.method("getCTM", func(call *js.Call) (js.Value, error) { return js.Null, nil })
+	gfx.method("getScreenCTM", func(call *js.Call) (js.Value, error) { return js.Null, nil })
 	svgsvg := c.defineClass("SVGSVGElement", gfx, nil)
-	svgsvg.method("createSVGPoint", func(call goja.FunctionCall) goja.Value {
-		v, _ := vm.RunString(`({x:0, y:0, matrixTransform(){ return this }})`)
-		return v
+	svgsvg.method("createSVGPoint", func(call *js.Call) (js.Value, error) {
+		v, _ := vm.RunScript("", `({x:0, y:0, matrixTransform(){ return this }})`)
+		return v, nil
 	})
 	c.installSVGClasses(svg, gfx) // svg.go
 	c.defineHandlerProps(c.classes["Document"].proto, append(globalEventHandlers, "readystatechange", "visibilitychange", "fullscreenchange", "fullscreenerror", "pointerlockchange", "pointerlockerror"))
@@ -400,7 +435,6 @@ func (c *Context) installHTMLClasses() {
 }
 
 func (c *Context) installAnchor(cl *class) {
-	vm := c.vm
 	c.reflectURL(cl, "href", "href")
 	c.reflectString(cl, "target", "target")
 	c.reflectString(cl, "rel", "rel")
@@ -409,11 +443,14 @@ func (c *Context) installAnchor(cl *class) {
 	c.reflectString(cl, "type", "type")
 	c.reflectString(cl, "ping", "ping")
 	c.reflectString(cl, "referrerPolicy", "referrerpolicy")
-	cl.getter("relList", func(this goja.Value) goja.Value { return c.tokenList(c.thisElement(this), "rel") })
-	cl.accessor("text", func(this goja.Value) goja.Value { return vm.ToValue(textContent(c.thisElement(this))) },
-		func(this goja.Value, v goja.Value) { c.setTextContent(c.thisElement(this), v.String()) })
-	cl.method("toString", func(call goja.FunctionCall) goja.Value {
-		return vm.ToValue(c.resolveAttrURL(c.thisElement(call.This), "href"))
+	cl.getter("relList", func(this js.Value) (js.Value, error) { return c.tokenList(c.thisElement(this), "rel"), nil })
+	cl.accessor("text", func(this js.Value) (js.Value, error) { return js.Str(textContent(c.thisElement(this))), nil },
+		func(this js.Value, v js.Value) error {
+			c.setTextContent(c.thisElement(this), toStr(v))
+			return nil
+		})
+	cl.method("toString", func(call *js.Call) (js.Value, error) {
+		return js.Str(c.resolveAttrURL(c.thisElement(call.This()), "href")), nil
 	})
 	parsed := func(n *html.Node) *url.URL {
 		h, ok := getAttr(n, "href")
@@ -429,28 +466,29 @@ func (c *Context) installAnchor(cl *class) {
 	parts := []string{"protocol", "host", "hostname", "port", "pathname", "search", "hash", "username", "password"}
 	for _, part := range parts {
 		part := part
-		cl.accessor(part, func(this goja.Value) goja.Value {
+		cl.accessor(part, func(this js.Value) (js.Value, error) {
 			u := parsed(c.thisElement(this))
 			if u == nil {
-				return vm.ToValue("")
+				return js.Str(""), nil
 			}
-			return vm.ToValue(urlPart(u, part))
-		}, func(this goja.Value, v goja.Value) {
+			return js.Str(urlPart(u, part)), nil
+		}, func(this js.Value, v js.Value) error {
 			n := c.thisElement(this)
 			u := parsed(n)
 			if u == nil {
-				return
+				return nil
 			}
-			setURLPart(u, part, v.String())
+			setURLPart(u, part, toStr(v))
 			c.setAttribute(n, "href", u.String())
+			return nil
 		})
 	}
-	cl.getter("origin", func(this goja.Value) goja.Value {
+	cl.getter("origin", func(this js.Value) (js.Value, error) {
 		u := parsed(c.thisElement(this))
 		if u == nil {
-			return vm.ToValue("")
+			return js.Str(""), nil
 		}
-		return vm.ToValue(urlOrigin(u))
+		return js.Str(urlOrigin(u)), nil
 	})
 }
 
@@ -549,7 +587,7 @@ func setURLPart(u *url.URL, part, v string) {
 }
 
 func (c *Context) installMiscElements(sub func(string) *class) {
-	vm := c.vm
+	vm := c.realm
 	img := sub("HTMLImageElement")
 	c.reflectURL(img, "src", "src")
 	c.reflectString(img, "srcset", "srcset")
@@ -576,23 +614,27 @@ func (c *Context) installMiscElements(sub func(string) *class) {
 	c.reflectBool(script, "defer", "defer")
 	c.reflectBool(script, "noModule", "nomodule")
 	c.reflectNullableString(script, "crossOrigin", "crossorigin")
-	script.accessor("async", func(this goja.Value) goja.Value {
+	script.accessor("async", func(this js.Value) (js.Value, error) {
 		n := c.thisElement(this)
-		return vm.ToValue(hasAttr(n, "async") || !c.nonAsync[n])
-	}, func(this goja.Value, v goja.Value) {
+		return js.Bool(hasAttr(n, "async") || !c.nonAsync[n]), nil
+	}, func(this js.Value, v js.Value) error {
 		n := c.thisElement(this)
-		c.nonAsync[n] = !v.ToBoolean()
-		if v.ToBoolean() {
+		c.nonAsync[n] = !v.Truthy()
+		if v.Truthy() {
 			c.setAttribute(n, "async", "")
 		} else {
 			c.removeAttribute(n, "async")
 		}
+		return nil
 	})
-	script.accessor("text", func(this goja.Value) goja.Value { return vm.ToValue(childText(c.thisElement(this))) },
-		func(this goja.Value, v goja.Value) { c.setTextContent(c.thisElement(this), v.String()) })
-	script.static("supports", func(call goja.FunctionCall) goja.Value {
-		t := argString(call, 0)
-		return vm.ToValue(t == "classic" || t == "module" || t == "importmap")
+	script.accessor("text", func(this js.Value) (js.Value, error) { return js.Str(childText(c.thisElement(this))), nil },
+		func(this js.Value, v js.Value) error {
+			c.setTextContent(c.thisElement(this), toStr(v))
+			return nil
+		})
+	script.static("supports", func(call *js.Call) (js.Value, error) {
+		t := call.String(0)
+		return js.Bool(t == "classic" || t == "module" || t == "importmap"), nil
 	})
 
 	link := sub("HTMLLinkElement")
@@ -606,7 +648,7 @@ func (c *Context) installMiscElements(sub func(string) *class) {
 	c.reflectString(link, "referrerPolicy", "referrerpolicy")
 	c.reflectNullableString(link, "crossOrigin", "crossorigin")
 	c.reflectBool(link, "disabled", "disabled")
-	link.getter("relList", func(this goja.Value) goja.Value { return c.tokenList(c.thisElement(this), "rel") })
+	link.getter("relList", func(this js.Value) (js.Value, error) { return c.tokenList(c.thisElement(this), "rel"), nil })
 
 	style := sub("HTMLStyleElement")
 	c.reflectString(style, "media", "media")
@@ -621,18 +663,21 @@ func (c *Context) installMiscElements(sub func(string) *class) {
 	c.reflectString(meta, "scheme", "scheme")
 
 	base := sub("HTMLBaseElement")
-	base.accessor("href", func(this goja.Value) goja.Value {
+	base.accessor("href", func(this js.Value) (js.Value, error) {
 		n := c.thisElement(this)
 		h, ok := getAttr(n, "href")
 		if !ok {
-			return vm.ToValue(c.url.String())
+			return js.Str(c.url.String()), nil
 		}
 		r, err := url.Parse(h)
 		if err != nil {
-			return vm.ToValue(h)
+			return js.Str(h), nil
 		}
-		return vm.ToValue(c.url.ResolveReference(r).String())
-	}, func(this goja.Value, v goja.Value) { c.setAttribute(c.thisElement(this), "href", v.String()) })
+		return js.Str(c.url.ResolveReference(r).String()), nil
+	}, func(this js.Value, v js.Value) error {
+		c.setAttribute(c.thisElement(this), "href", toStr(v))
+		return nil
+	})
 	c.reflectString(base, "target", "target")
 
 	iframe := sub("HTMLIFrameElement")
@@ -645,31 +690,31 @@ func (c *Context) installMiscElements(sub func(string) *class) {
 	c.reflectString(iframe, "loading", "loading")
 	c.reflectString(iframe, "referrerPolicy", "referrerpolicy")
 	c.reflectBool(iframe, "allowFullscreen", "allowfullscreen")
-	iframe.getter("sandbox", func(this goja.Value) goja.Value { return c.tokenList(c.thisElement(this), "sandbox") })
-	iframe.getter("contentWindow", func(this goja.Value) goja.Value { return goja.Null() })
-	iframe.getter("contentDocument", func(this goja.Value) goja.Value { return goja.Null() })
+	iframe.getter("sandbox", func(this js.Value) (js.Value, error) { return c.tokenList(c.thisElement(this), "sandbox"), nil })
+	iframe.getter("contentWindow", func(this js.Value) (js.Value, error) { return js.Null, nil })
+	iframe.getter("contentDocument", func(this js.Value) (js.Value, error) { return js.Null, nil })
 
 	canvas := sub("HTMLCanvasElement")
 	c.reflectInt(canvas, "width", "width", 300, true)
 	c.reflectInt(canvas, "height", "height", 150, true)
-	canvas.method("getContext", func(call goja.FunctionCall) goja.Value { return goja.Null() })
-	canvas.method("toDataURL", func(call goja.FunctionCall) goja.Value { return vm.ToValue("data:,") })
-	canvas.method("toBlob", func(call goja.FunctionCall) goja.Value {
-		if fn, ok := goja.AssertFunction(call.Argument(0)); ok {
-			c.addTimer(vm.ToValue(func(goja.FunctionCall) goja.Value { _, _ = fn(goja.Undefined(), goja.Null()); return goja.Undefined() }), 0, false, nil)
+	canvas.method("getContext", func(call *js.Call) (js.Value, error) { return js.Null, nil })
+	canvas.method("toDataURL", func(call *js.Call) (js.Value, error) { return js.Str("data:,"), nil })
+	canvas.method("toBlob", func(call *js.Call) (js.Value, error) {
+		if fn, ok := assertFunction(call.Arg(0)); ok {
+			c.addTimer(newFn(vm, "", func(*js.Call) (js.Value, error) { _, _ = fn(js.Undefined, js.Null); return js.Undefined, nil }), 0, false, nil)
 		}
-		return goja.Undefined()
+		return js.Undefined, nil
 	})
 
 	tmpl := sub("HTMLTemplateElement")
-	tmpl.getter("content", func(this goja.Value) goja.Value {
+	tmpl.getter("content", func(this js.Value) (js.Value, error) {
 		n := c.thisElement(this)
 		f := c.templateContent[n]
 		if f == nil {
 			f = c.newTemplateContent(n)
 			c.templateContent[n] = f
 		}
-		return c.wrap(f)
+		return c.wrap(f), nil
 	})
 	c.reflectEnum(tmpl, "shadowRootMode", "shadowrootmode", []string{"open", "closed"}, "", "")
 	c.reflectBool(tmpl, "shadowRootDelegatesFocus", "shadowrootdelegatesfocus")
@@ -715,7 +760,7 @@ func (c *Context) installMiscElements(sub func(string) *class) {
 	c.reflectURL(obj, "data", "data")
 	c.reflectString(obj, "type", "type")
 	c.reflectString(obj, "name", "name")
-	obj.getter("contentDocument", func(this goja.Value) goja.Value { return goja.Null() })
+	obj.getter("contentDocument", func(this js.Value) (js.Value, error) { return js.Null, nil })
 	source := sub("HTMLSourceElement")
 	c.reflectURL(source, "src", "src")
 	c.reflectString(source, "srcset", "srcset")
@@ -730,43 +775,46 @@ func (c *Context) installMiscElements(sub func(string) *class) {
 	c.reflectBool(track, "default", "default")
 	mapEl := sub("HTMLMapElement")
 	c.reflectString(mapEl, "name", "name")
-	mapEl.getter("areas", func(this goja.Value) goja.Value {
+	mapEl.getter("areas", func(this js.Value) (js.Value, error) {
 		n := c.thisElement(this)
-		return c.liveCollection(func() []*html.Node { return findAll(n, func(x *html.Node) bool { return isTag(x, "area") }) })
+		return c.liveCollection(func() []*html.Node { return findAll(n, func(x *html.Node) bool { return isTag(x, "area") }) }), nil
 	})
 	progress := sub("HTMLProgressElement")
-	progress.accessor("value", func(this goja.Value) goja.Value {
+	progress.accessor("value", func(this js.Value) (js.Value, error) {
 		f, err := strconv.ParseFloat(attr(c.thisElement(this), "value"), 64)
 		if err != nil {
-			return vm.ToValue(0)
+			return js.Int(0), nil
 		}
-		return vm.ToValue(f)
-	}, func(this goja.Value, v goja.Value) {
-		c.setAttribute(c.thisElement(this), "value", formatNumber(v.ToFloat()))
+		return js.Number(f), nil
+	}, func(this js.Value, v js.Value) error {
+		c.setAttribute(c.thisElement(this), "value", formatNumber(toNum(v)))
+		return nil
 	})
-	progress.accessor("max", func(this goja.Value) goja.Value {
+	progress.accessor("max", func(this js.Value) (js.Value, error) {
 		f, err := strconv.ParseFloat(attr(c.thisElement(this), "max"), 64)
 		if err != nil || f <= 0 {
-			return vm.ToValue(1)
+			return js.Int(1), nil
 		}
-		return vm.ToValue(f)
-	}, func(this goja.Value, v goja.Value) {
-		c.setAttribute(c.thisElement(this), "max", formatNumber(v.ToFloat()))
+		return js.Number(f), nil
+	}, func(this js.Value, v js.Value) error {
+		c.setAttribute(c.thisElement(this), "max", formatNumber(toNum(v)))
+		return nil
 	})
 	meter := sub("HTMLMeterElement")
 	for _, p := range []string{"value", "min", "max", "low", "high", "optimum"} {
 		p := p
-		meter.accessor(p, func(this goja.Value) goja.Value {
+		meter.accessor(p, func(this js.Value) (js.Value, error) {
 			f, err := strconv.ParseFloat(attr(c.thisElement(this), p), 64)
 			if err != nil {
 				if p == "max" {
-					return vm.ToValue(1)
+					return js.Int(1), nil
 				}
-				return vm.ToValue(0)
+				return js.Int(0), nil
 			}
-			return vm.ToValue(f)
-		}, func(this goja.Value, v goja.Value) {
-			c.setAttribute(c.thisElement(this), p, formatNumber(v.ToFloat()))
+			return js.Number(f), nil
+		}, func(this js.Value, v js.Value) error {
+			c.setAttribute(c.thisElement(this), p, formatNumber(toNum(v)))
+			return nil
 		})
 	}
 
@@ -817,19 +865,19 @@ func (t *tokenList) tokens() []string {
 	return out
 }
 
-func (t *tokenList) Get(key string) goja.Value {
+func (t *tokenList) Get(key string) js.Value {
 	if i, err := strconv.Atoi(key); err == nil {
 		toks := t.tokens()
 		if i >= 0 && i < len(toks) {
-			return t.c.vm.ToValue(toks[i])
+			return js.Str(toks[i])
 		}
-		return nil
+		return js.Undefined
 	}
-	return nil
+	return js.Undefined
 }
-func (t *tokenList) Set(string, goja.Value) bool { return false }
-func (t *tokenList) Has(key string) bool         { return t.Get(key) != nil }
-func (t *tokenList) Delete(string) bool          { return false }
+func (t *tokenList) Set(string, js.Value) bool { return false }
+func (t *tokenList) Has(key string) bool       { return !t.Get(key).IsUndefined() }
+func (t *tokenList) Delete(string) bool        { return false }
 func (t *tokenList) Keys() []string {
 	toks := t.tokens()
 	keys := make([]string, len(toks))
@@ -839,33 +887,31 @@ func (t *tokenList) Keys() []string {
 	return keys
 }
 
-func (c *Context) tokenList(n *html.Node, attrName string) goja.Value {
+func (c *Context) tokenList(n *html.Node, attrName string) js.Value {
 	key := n
 	if attrName != "class" {
 		// One list per (element, attribute): use a derived map key.
 		if c.otherTokenLists[attrKey{n, attrName}] != nil {
-			return c.otherTokenLists[attrKey{n, attrName}]
+			return c.otherTokenLists[attrKey{n, attrName}].Value()
 		}
 	} else if o := c.tokenLists[key]; o != nil {
-		return o
+		return o.Value()
 	}
 	tl := &tokenList{c: c, n: n, attr: attrName}
-	o := c.vm.NewDynamicObject(tl)
-	_ = o.SetPrototype(c.classes["DOMTokenList"].proto)
+	o := c.newDynamic(dynKindList, tl, c.classes["DOMTokenList"].proto)
 	c.tokenListState[o] = tl
 	if attrName == "class" {
 		c.tokenLists[key] = o
 	} else {
 		c.otherTokenLists[attrKey{n, attrName}] = o
 	}
-	return o
+	return o.Value()
 }
 
 func (c *Context) installTokenList() {
-	vm := c.vm
 	cl := c.defineClass("DOMTokenList", nil, nil)
-	get := func(this goja.Value) *tokenList {
-		o, _ := this.(*goja.Object)
+	get := func(this js.Value) *tokenList {
+		o, _ := asObj(this)
 		if t := c.tokenListState[o]; t != nil {
 			return t
 		}
@@ -883,84 +929,88 @@ func (c *Context) installTokenList() {
 	write := func(t *tokenList, toks []string) {
 		c.setAttribute(t.n, t.attr, strings.Join(toks, " "))
 	}
-	cl.getter("length", func(this goja.Value) goja.Value { return vm.ToValue(len(get(this).tokens())) })
-	cl.accessor("value", func(this goja.Value) goja.Value { return vm.ToValue(attr(get(this).n, get(this).attr)) },
-		func(this goja.Value, v goja.Value) { t := get(this); c.setAttribute(t.n, t.attr, v.String()) })
-	cl.method("toString", func(call goja.FunctionCall) goja.Value {
-		t := get(call.This)
-		return vm.ToValue(attr(t.n, t.attr))
+	cl.getter("length", func(this js.Value) (js.Value, error) { return js.Int(int64(len(get(this).tokens()))), nil })
+	cl.accessor("value", func(this js.Value) (js.Value, error) { return js.Str(attr(get(this).n, get(this).attr)), nil },
+		func(this js.Value, v js.Value) error {
+			t := get(this)
+			c.setAttribute(t.n, t.attr, toStr(v))
+			return nil
+		})
+	cl.method("toString", func(call *js.Call) (js.Value, error) {
+		t := get(call.This())
+		return js.Str(attr(t.n, t.attr)), nil
 	})
-	cl.method("item", func(call goja.FunctionCall) goja.Value {
-		toks := get(call.This).tokens()
-		i := int(call.Argument(0).ToInteger())
+	cl.method("item", func(call *js.Call) (js.Value, error) {
+		toks := get(call.This()).tokens()
+		i := int(toInt(call.Arg(0)))
 		if i < 0 || i >= len(toks) {
-			return goja.Null()
+			return js.Null, nil
 		}
-		return vm.ToValue(toks[i])
+		return js.Str(toks[i]), nil
 	})
-	cl.method("contains", func(call goja.FunctionCall) goja.Value {
-		tok := argString(call, 0)
-		for _, x := range get(call.This).tokens() {
+	cl.method("contains", func(call *js.Call) (js.Value, error) {
+		tok := call.String(0)
+		for _, x := range get(call.This()).tokens() {
 			if x == tok {
-				return vm.ToValue(true)
+				return js.Bool(true), nil
 			}
 		}
-		return vm.ToValue(false)
+		return js.Bool(false), nil
 	})
-	cl.method("add", func(call goja.FunctionCall) goja.Value {
-		t := get(call.This)
+	cl.method("add", func(call *js.Call) (js.Value, error) {
+		t := get(call.This())
 		toks := t.tokens()
-		for i := range call.Arguments {
-			tok := argString(call, i)
+		for i := range call.Args() {
+			tok := call.String(i)
 			check(tok)
 			if !containsStr(toks, tok) {
 				toks = append(toks, tok)
 			}
 		}
 		write(t, toks)
-		return goja.Undefined()
+		return js.Undefined, nil
 	})
-	cl.method("remove", func(call goja.FunctionCall) goja.Value {
-		t := get(call.This)
+	cl.method("remove", func(call *js.Call) (js.Value, error) {
+		t := get(call.This())
 		toks := t.tokens()
-		for i := range call.Arguments {
-			tok := argString(call, i)
+		for i := range call.Args() {
+			tok := call.String(i)
 			check(tok)
 			toks = removeStr(toks, tok)
 		}
 		if hasAttr(t.n, t.attr) {
 			write(t, toks)
 		}
-		return goja.Undefined()
+		return js.Undefined, nil
 	})
-	cl.method("toggle", func(call goja.FunctionCall) goja.Value {
-		t := get(call.This)
-		tok := argString(call, 0)
+	cl.method("toggle", func(call *js.Call) (js.Value, error) {
+		t := get(call.This())
+		tok := call.String(0)
 		check(tok)
 		toks := t.tokens()
 		has := containsStr(toks, tok)
-		force := call.Argument(1)
+		force := call.Arg(1)
 		if has {
-			if goja.IsUndefined(force) || !force.ToBoolean() {
+			if force.IsUndefined() || !force.Truthy() {
 				write(t, removeStr(toks, tok))
-				return vm.ToValue(false)
+				return js.Bool(false), nil
 			}
-			return vm.ToValue(true)
+			return js.Bool(true), nil
 		}
-		if goja.IsUndefined(force) || force.ToBoolean() {
+		if force.IsUndefined() || force.Truthy() {
 			write(t, append(toks, tok))
-			return vm.ToValue(true)
+			return js.Bool(true), nil
 		}
-		return vm.ToValue(false)
+		return js.Bool(false), nil
 	})
-	cl.method("replace", func(call goja.FunctionCall) goja.Value {
-		t := get(call.This)
-		old, nw := argString(call, 0), argString(call, 1)
+	cl.method("replace", func(call *js.Call) (js.Value, error) {
+		t := get(call.This())
+		old, nw := call.String(0), call.String(1)
 		check(old)
 		check(nw)
 		toks := t.tokens()
 		if !containsStr(toks, old) {
-			return vm.ToValue(false)
+			return js.Bool(false), nil
 		}
 		var out []string
 		for _, x := range toks {
@@ -973,15 +1023,15 @@ func (c *Context) installTokenList() {
 			}
 		}
 		write(t, out)
-		return vm.ToValue(true)
+		return js.Bool(true), nil
 	})
-	cl.method("supports", func(call goja.FunctionCall) goja.Value {
-		t := get(call.This)
+	cl.method("supports", func(call *js.Call) (js.Value, error) {
+		t := get(call.This())
 		set := supportedTokens(t.n, t.attr)
 		if set == nil {
-			c.throwType("Failed to execute 'supports' on 'DOMTokenList': DOMTokenList has no supported tokens.")
+			return js.Undefined, js.TypeError("Failed to execute 'supports' on 'DOMTokenList': DOMTokenList has no supported tokens.")
 		}
-		return vm.ToValue(set[strings.ToLower(argString(call, 0))])
+		return js.Bool(set[strings.ToLower(call.String(0))]), nil
 	})
 }
 
@@ -1084,22 +1134,22 @@ func datasetNamed(key string) bool {
 	return true
 }
 
-func (d *datasetMap) Get(key string) goja.Value {
+func (d *datasetMap) Get(key string) js.Value {
 	if !datasetNamed(key) {
-		return nil
+		return js.Undefined
 	}
 	if v, ok := getAttr(d.n, dataAttrName(key)); ok {
-		return d.c.vm.ToValue(v)
+		return js.Str(v)
 	}
-	return nil
+	return js.Undefined
 }
-func (d *datasetMap) Set(key string, val goja.Value) bool {
+func (d *datasetMap) Set(key string, val js.Value) bool {
 	if !datasetNamed(key) {
 		d.c.throwDOM("SyntaxError", "Failed to set a named property '"+key+"' on 'DOMStringMap': '"+key+"' is not a valid property name.")
 	}
 	name := dataAttrName(key)
 	d.c.validateAttrName(name)
-	v := val.String()
+	v := toStr(val)
 	d.c.ceScope(func() { d.c.setAttribute(d.n, name, v) })
 	return true
 }
@@ -1122,14 +1172,13 @@ func (d *datasetMap) Keys() []string {
 	return keys
 }
 
-func (c *Context) dataset(n *html.Node) goja.Value {
+func (c *Context) dataset(n *html.Node) js.Value {
 	if o := c.datasets[n]; o != nil {
-		return o
+		return o.Value()
 	}
-	o := c.vm.NewDynamicObject(&datasetMap{c: c, n: n})
-	_ = o.SetPrototype(c.classes["DOMStringMap"].proto)
+	o := c.newDynamic(dynKindMap, &datasetMap{c: c, n: n}, c.classes["DOMStringMap"].proto)
 	c.datasets[n] = o
-	return o
+	return o.Value()
 }
 
 // ---------------------------------------------------------------------------
@@ -1235,9 +1284,9 @@ func cssPropName(js string) string {
 	return s
 }
 
-func (c *Context) styleObject(n *html.Node) goja.Value { return c.cssInlineStyle(n) }
+func (c *Context) styleObject(n *html.Node) js.Value { return c.cssInlineStyle(n) }
 
-func (c *Context) computedStyle(n *html.Node) goja.Value { return c.cssComputedStyle(n, "") }
+func (c *Context) computedStyle(n *html.Node) js.Value { return c.cssComputedStyle(n, "") }
 
 func (c *Context) installStyleDecl() {
 	c.defineClass("DOMStringMap", nil, nil)
@@ -1348,7 +1397,7 @@ func (c *Context) fireFocusEvent(n *html.Node, typ string, bubbles bool, related
 	if related != nil {
 		c.setEventField(ev, "relatedTarget", c.wrap(related))
 	}
-	c.dispatch(c.wrap(n).(*goja.Object), ev)
+	c.dispatch(c.wrap(n).Object(), ev)
 }
 
 // ---------------------------------------------------------------------------

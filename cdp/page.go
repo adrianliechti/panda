@@ -15,7 +15,7 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/dop251/goja"
+	"panda/js"
 
 	"panda/browser"
 )
@@ -105,7 +105,7 @@ func init() {
 		}
 		var ferr error
 		err := r.s.target.page.Do(func(c *browser.Context) {
-			_, ferr = c.CallFunction(`function (h) { document.open(); document.write(h); document.close(); }`, goja.Undefined(), c.VM().ToValue(p.HTML))
+			_, ferr = c.CallFunction(`function (h) { document.open(); document.write(h); document.close(); }`, js.Undefined, js.Str(p.HTML))
 		})
 		if err == nil {
 			err = ferr
@@ -297,9 +297,9 @@ func viewportOf(t *target) (int, int) {
 		}
 		v, err := c.Evaluate("[innerWidth, innerHeight]")
 		if err == nil {
-			if o, ok := v.(*goja.Object); ok {
-				w = o.Get("0").ToFloat()
-				h = o.Get("1").ToFloat()
+			if o, ok := asObj(v); ok {
+				w = toNum(jsGet(o, "0"))
+				h = toNum(jsGet(o, "1"))
 			}
 		}
 	})

@@ -5,7 +5,7 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/dop251/goja"
+	"panda/js"
 )
 
 // Blob URL store (File API "blob URL store"): URL.createObjectURL registers
@@ -17,32 +17,32 @@ type blobEntry struct {
 	typ  string
 }
 
-func (c *Context) installBlobURLNatives(n *goja.Object) {
-	_ = n.Set("blobURLRegister", func(call goja.FunctionCall) goja.Value {
-		data := append([]byte(nil), bytesOf(call.Argument(1))...)
-		c.page.b.blobs.Store(argString(call, 0), blobEntry{data: data, typ: argString(call, 2)})
-		return goja.Undefined()
-	})
-	_ = n.Set("blobURLLookup", func(call goja.FunctionCall) goja.Value {
-		id := argString(call, 0)
+func (c *Context) installBlobURLNatives(n *js.Object) {
+	_ = n.Set("blobURLRegister", newFn(c.realm, "blobURLRegister", func(call *js.Call) (js.Value, error) {
+		data := append([]byte(nil), bytesOf(call.Arg(1))...)
+		c.page.b.blobs.Store(call.String(0), blobEntry{data: data, typ: call.String(2)})
+		return js.Undefined, nil
+	}))
+	_ = n.Set("blobURLLookup", newFn(c.realm, "blobURLLookup", func(call *js.Call) (js.Value, error) {
+		id := call.String(0)
 		u, err := url.Parse(id)
 		if err != nil || urlOrigin(u) != c.origin() {
-			return goja.Null() // only same-origin documents can fetch a blob URL
+			return js.Null, nil // only same-origin documents can fetch a blob URL
 		}
 		v, ok := c.page.b.blobs.Load(id)
 		if !ok {
-			return goja.Null()
+			return js.Null, nil
 		}
 		e := v.(blobEntry)
-		o := c.vm.NewObject()
-		_ = o.Set("bytes", c.vm.NewArrayBuffer(append([]byte(nil), e.data...)))
-		_ = o.Set("type", e.typ)
-		return o
-	})
-	_ = n.Set("blobURLRevoke", func(call goja.FunctionCall) goja.Value {
-		c.page.b.blobs.Delete(argString(call, 0))
-		return goja.Undefined()
-	})
+		o := c.realm.NewObject()
+		_ = o.Set("bytes", toValue(c.realm, c.realm.NewArrayBuffer(append([]byte(nil), e.data...))))
+		_ = o.Set("type", js.Str(e.typ))
+		return o.Value(), nil
+	}))
+	_ = n.Set("blobURLRevoke", newFn(c.realm, "blobURLRevoke", func(call *js.Call) (js.Value, error) {
+		c.page.b.blobs.Delete(call.String(0))
+		return js.Undefined, nil
+	}))
 }
 
 // fetchBlobURL serves a blob: URL from the store.

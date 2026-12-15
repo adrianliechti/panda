@@ -101,7 +101,7 @@
   }
   // importKey's (BufferSource or JsonWebKey) keyData.
   function keyDataArg(v) {
-    if (isObject(v) && (v instanceof ArrayBuffer || ArrayBuffer.isView(v))) return { buffer: bufferSource(v, 'keyData') };
+    if (isObject(v) && (v instanceof ArrayBuffer || ArrayBuffer.isView(v) || isShared(v))) return { buffer: bufferSource(v, 'keyData') };
     if (v === undefined || v === null || isObject(v)) return { jwk: jsonWebKey(v) };
     throw new TypeError("keyData is not of type '(ArrayBuffer or ArrayBufferView or JsonWebKey)'.");
   }

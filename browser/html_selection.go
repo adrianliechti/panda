@@ -8,8 +8,8 @@ import (
 	"math"
 	"strings"
 
-	"github.com/dop251/goja"
 	"golang.org/x/net/html"
+	"panda/js"
 )
 
 // selectionAPIApplies reports whether selectionStart, selectionEnd,
@@ -91,117 +91,120 @@ func (c *Context) scheduleSelectionChange(n *html.Node) {
 		return
 	}
 	hs.selChange[n] = true
-	c.addTimer(c.vm.ToValue(func(goja.FunctionCall) goja.Value {
+	c.addTimer(newFn(c.realm, "", func(*js.Call) (js.Value, error) {
 		delete(hs.selChange, n)
 		c.dispatchSimple(c.wrap(n), "selectionchange", true, false)
-		return goja.Undefined()
+		return js.Undefined, nil
 	}), 0, false, nil)
 }
 
 // selectionOffset converts a selection IDL value (unsigned long?).
-func selectionOffset(v goja.Value) int {
-	if goja.IsNull(v) {
+func selectionOffset(v js.Value) int {
+	if v.IsNull() {
 		return 0
 	}
 	return int(toUint32(v))
 }
 
 func (c *Context) installSelectionAPI(cl *class) {
-	vm := c.vm
+	vm := c.realm
 	check := func(n *html.Node) {
 		if !selectionAPIApplies(n) {
 			c.throwDOM("InvalidStateError", "The input element's type ('"+inputType(n)+"') does not support selection.")
 		}
 	}
-	cl.accessor("selectionStart", func(this goja.Value) goja.Value {
+	cl.accessor("selectionStart", func(this js.Value) (js.Value, error) {
 		n := c.thisElement(this)
 		if !selectionAPIApplies(n) {
-			return goja.Null()
+			return js.Null, nil
 		}
 		s, _ := c.textSelection(n)
-		return vm.ToValue(s)
-	}, func(this goja.Value, v goja.Value) {
+		return js.Int(int64(s)), nil
+	}, func(this js.Value, v js.Value) error {
 		n := c.thisElement(this)
 		check(n)
 		start := selectionOffset(v)
 		_, end := c.textSelection(n)
 		c.setTextSelection(n, start, max(start, end), c.selectionDirection(n))
+		return nil
 	})
-	cl.accessor("selectionEnd", func(this goja.Value) goja.Value {
+	cl.accessor("selectionEnd", func(this js.Value) (js.Value, error) {
 		n := c.thisElement(this)
 		if !selectionAPIApplies(n) {
-			return goja.Null()
+			return js.Null, nil
 		}
 		_, e := c.textSelection(n)
-		return vm.ToValue(e)
-	}, func(this goja.Value, v goja.Value) {
+		return js.Int(int64(e)), nil
+	}, func(this js.Value, v js.Value) error {
 		n := c.thisElement(this)
 		check(n)
 		start, _ := c.textSelection(n)
 		c.setTextSelection(n, start, selectionOffset(v), c.selectionDirection(n))
+		return nil
 	})
-	cl.accessor("selectionDirection", func(this goja.Value) goja.Value {
+	cl.accessor("selectionDirection", func(this js.Value) (js.Value, error) {
 		n := c.thisElement(this)
 		if !selectionAPIApplies(n) {
-			return goja.Null()
+			return js.Null, nil
 		}
-		return vm.ToValue(c.selectionDirection(n))
-	}, func(this goja.Value, v goja.Value) {
+		return js.Str(c.selectionDirection(n)), nil
+	}, func(this js.Value, v js.Value) error {
 		n := c.thisElement(this)
 		check(n)
 		s, e := c.textSelection(n)
 		dir := ""
-		if !goja.IsNull(v) {
-			dir = v.String()
+		if !v.IsNull() {
+			dir = toStr(v)
 		}
 		c.setTextSelection(n, s, e, dir)
+		return nil
 	})
-	cl.method("select", func(call goja.FunctionCall) goja.Value {
-		n := c.thisElement(call.This)
+	cl.method("select", func(call *js.Call) (js.Value, error) {
+		n := c.thisElement(call.This())
 		if !hasSelectableText(n) {
-			return goja.Undefined()
+			return js.Undefined, nil
 		}
 		c.setTextSelection(n, 0, math.MaxInt32, "none")
-		c.addTimer(vm.ToValue(func(goja.FunctionCall) goja.Value {
+		c.addTimer(newFn(vm, "", func(*js.Call) (js.Value, error) {
 			c.dispatchSimple(c.wrap(n), "select", true, false)
-			return goja.Undefined()
+			return js.Undefined, nil
 		}), 0, false, nil)
-		return goja.Undefined()
+		return js.Undefined, nil
 	})
-	cl.method("setSelectionRange", func(call goja.FunctionCall) goja.Value {
-		n := c.thisElement(call.This)
-		start, end := selectionOffset(call.Argument(0)), selectionOffset(call.Argument(1))
+	cl.method("setSelectionRange", func(call *js.Call) (js.Value, error) {
+		n := c.thisElement(call.This())
+		start, end := selectionOffset(call.Arg(0)), selectionOffset(call.Arg(1))
 		dir := ""
-		if d := call.Argument(2); !goja.IsUndefined(d) {
-			dir = d.String()
+		if d := call.Arg(2); !d.IsUndefined() {
+			dir = toStr(d)
 		}
 		check(n)
 		c.setTextSelection(n, start, end, dir)
-		return goja.Undefined()
+		return js.Undefined, nil
 	})
-	cl.method("setRangeText", func(call goja.FunctionCall) goja.Value {
-		n := c.thisElement(call.This)
-		if len(call.Arguments) == 2 {
-			c.throwType("Failed to execute 'setRangeText': 2 arguments is not a valid overload.")
+	cl.method("setRangeText", func(call *js.Call) (js.Value, error) {
+		n := c.thisElement(call.This())
+		if call.Len() == 2 {
+			return js.Undefined, js.TypeError("Failed to execute 'setRangeText': 2 arguments is not a valid overload.")
 		}
-		repl := argString(call, 0)
-		explicit := len(call.Arguments) >= 3
+		repl := call.String(0)
+		explicit := call.Len() >= 3
 		var start, end int
 		mode := "preserve"
 		if explicit {
-			start, end = int(toUint32(call.Argument(1))), int(toUint32(call.Argument(2)))
-			if m := call.Argument(3); !goja.IsUndefined(m) {
-				switch ms := m.String(); ms {
+			start, end = int(toUint32(call.Arg(1))), int(toUint32(call.Arg(2)))
+			if m := call.Arg(3); !m.IsUndefined() {
+				switch ms := toStr(m); ms {
 				case "select", "start", "end", "preserve":
 					mode = ms
 				default:
-					c.throwType("Failed to execute 'setRangeText': The provided value '" + ms + "' is not a valid enum value of type SelectionMode.")
+					return js.Undefined, js.TypeError("Failed to execute 'setRangeText': The provided value '" + ms + "' is not a valid enum value of type SelectionMode.")
 				}
 			}
 		}
 		check(n)
 		if explicit && start > end {
-			c.throwDOM("IndexSizeError", "The provided start value is larger than the end value.")
+			return js.Undefined, js.DOMException("IndexSizeError", "The provided start value is larger than the end value.")
 		}
 		selStart, selEnd := c.textSelection(n)
 		if !explicit {
@@ -234,7 +237,7 @@ func (c *Context) installSelectionAPI(cl *class) {
 			}
 		}
 		c.setTextSelection(n, selStart, selEnd, c.selectionDirection(n))
-		return goja.Undefined()
+		return js.Undefined, nil
 	})
 }
 

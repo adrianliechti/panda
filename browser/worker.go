@@ -4,11 +4,10 @@ import (
 	"context"
 	"net/http"
 	"net/url"
-	"reflect"
 	"strconv"
 	"sync"
 
-	"github.com/dop251/goja"
+	"panda/js"
 )
 
 // Dedicated workers (HTML "Web workers"). Each worker runs its script in a
@@ -22,9 +21,9 @@ import (
 type workerState struct {
 	id       int64
 	page     *Page
-	owner    *Context     // the realm that created the Worker object
-	obj      *goja.Object // the Worker object, in owner
-	ctx      *Context     // the worker realm, once its script arrived
+	owner    *Context   // the realm that created the Worker object
+	obj      *js.Object // the Worker object, in owner
+	ctx      *Context   // the worker realm, once its script arrived
 	url      *url.URL
 	loaderID string
 	module   bool
@@ -40,7 +39,7 @@ type workerState struct {
 
 type sharedOwner struct {
 	ctx *Context
-	obj *goja.Object
+	obj *js.Object
 }
 
 // portBridge links two MessagePorts entangled across realms; ends[i] is the
@@ -48,7 +47,7 @@ type sharedOwner struct {
 type portBridge struct {
 	ends [2]struct {
 		ctx     *Context
-		fn      goja.Value
+		fn      js.Value
 		pending []any
 		gone    bool // its realm was discarded
 	}
@@ -113,8 +112,6 @@ func (ws *workerState) terminate() {
 // ---------------------------------------------------------------------------
 // Realm-neutral values
 
-var arrayBufferType = reflect.TypeOf(goja.ArrayBuffer{})
-
 type neutralObj struct {
 	keys []string
 	vals []any
@@ -122,55 +119,53 @@ type neutralObj struct {
 
 // exportNeutral copies a record tree built by worker.js out of its runtime.
 // Primitives are runtime-independent goja values and are kept as is.
-func exportNeutral(v goja.Value) any {
-	o, ok := v.(*goja.Object)
+func exportNeutral(v js.Value) any {
+	o, ok := asObj(v)
 	if !ok {
 		return v
 	}
 	if o.ClassName() == "Array" {
-		n := int(o.Get("length").ToInteger())
+		n := int(toInt(jsGet(o, "length")))
 		out := make([]any, n)
 		for i := 0; i < n; i++ {
-			out[i] = exportNeutral(o.Get(strconv.Itoa(i)))
+			out[i] = exportNeutral(jsGet(o, strconv.Itoa(i)))
 		}
 		return out
 	}
-	if o.ExportType() == arrayBufferType {
-		if ab, ok := o.Export().(goja.ArrayBuffer); ok {
-			return append([]byte{}, ab.Bytes()...)
-		}
+	if b, ok := arrayBufferBytes(o.Value()); ok {
+		return append([]byte{}, b...)
 	}
-	keys := o.Keys()
+	keys := keysOf(o)
 	out := &neutralObj{keys: keys, vals: make([]any, len(keys))}
 	for i, k := range keys {
-		out.vals[i] = exportNeutral(o.Get(k))
+		out.vals[i] = exportNeutral(jsGet(o, k))
 	}
 	return out
 }
 
 // importNeutral builds a record tree in vm.
-func importNeutral(vm *goja.Runtime, x any) goja.Value {
+func importNeutral(vm *js.Realm, x any) js.Value {
 	switch v := x.(type) {
 	case nil:
-		return goja.Undefined()
-	case goja.Value:
+		return js.Undefined
+	case js.Value:
 		return v
 	case []any:
 		items := make([]any, len(v))
 		for i, e := range v {
 			items[i] = importNeutral(vm, e)
 		}
-		return vm.NewArray(items...)
+		return toValue(vm, items).Object().Value()
 	case []byte:
-		return vm.ToValue(vm.NewArrayBuffer(append([]byte{}, v...)))
+		return vm.NewArrayBuffer(append([]byte{}, v...)).Value()
 	case *neutralObj:
 		o := vm.NewObject()
 		for i, k := range v.keys {
 			_ = o.Set(k, importNeutral(vm, v.vals[i]))
 		}
-		return o
+		return o.Value()
 	}
-	return goja.Undefined()
+	return js.Undefined
 }
 
 // ---------------------------------------------------------------------------
@@ -178,25 +173,25 @@ func importNeutral(vm *goja.Runtime, x any) goja.Value {
 
 // installWorkerNatives adds the helpers worker.js uses, in every realm (any
 // realm can create workers); N.isWorker marks a worker realm.
-func (c *Context) installWorkerNatives(n *goja.Object) {
-	vm := c.vm
-	_ = n.Set("isWorker", c.worker != nil)
+func (c *Context) installWorkerNatives(n *js.Object) {
+	vm := c.realm
+	_ = n.Set("isWorker", js.Bool(c.worker != nil))
 
 	// N.workerNew(obj, url, type, name, blob) -> id. blob is undefined
 	// (fetch url), null (a revoked blob URL: load failure) or the
 	// {bytes, type} of a blob URL resolved at construction.
-	_ = n.Set("workerNew", func(call goja.FunctionCall) goja.Value {
+	_ = n.Set("workerNew", newFn(vm, "workerNew", func(call *js.Call) (js.Value, error) {
 		ws := c.newWorker(call, false)
 		c.onDispose = append(c.onDispose, ws.terminate)
-		ws.begin(call.Argument(4))
-		return vm.ToValue(ws.id)
-	})
+		ws.begin(call.Arg(4))
+		return js.Int(ws.id), nil
+	}))
 	// N.sharedWorkerConnect(obj, url, type, name, blob, port): connects a
 	// SharedWorker object to the page's worker for (url, name), creating
 	// it if needed; port is the serialized worker side of its port.
-	_ = n.Set("sharedWorkerConnect", func(call goja.FunctionCall) goja.Value {
-		obj, _ := call.Argument(0).(*goja.Object)
-		u, name := call.Argument(1).String(), call.Argument(3).String()
+	_ = n.Set("sharedWorkerConnect", newFn(vm, "sharedWorkerConnect", func(call *js.Call) (js.Value, error) {
+		obj, _ := asObj(call.Arg(0))
+		u, name := call.String(1), call.String(3)
 		var ws *workerState
 		workerReg.Lock()
 		for _, x := range workerReg.list {
@@ -211,56 +206,56 @@ func (c *Context) installWorkerNatives(n *goja.Object) {
 		}
 		ws.owners = append(ws.owners, sharedOwner{c, obj})
 		c.onDispose = append(c.onDispose, func() { ws.dropOwner(c) })
-		ws.inbox = append(ws.inbox, exportNeutral(call.Argument(5)))
+		ws.inbox = append(ws.inbox, exportNeutral(call.Arg(5)))
 		if fresh {
-			ws.begin(call.Argument(4))
+			ws.begin(call.Arg(4))
 		} else if ws.ready {
 			c.page.post(ws.deliverOne)
 		}
-		return goja.Undefined()
-	})
-	_ = n.Set("workerPost", func(call goja.FunctionCall) goja.Value {
-		ws := workerByID(call.Argument(0).ToInteger())
+		return js.Undefined, nil
+	}))
+	_ = n.Set("workerPost", newFn(vm, "workerPost", func(call *js.Call) (js.Value, error) {
+		ws := workerByID(toInt(call.Arg(0)))
 		if ws == nil || ws.terminated {
-			return goja.Undefined()
+			return js.Undefined, nil
 		}
-		ws.inbox = append(ws.inbox, exportNeutral(call.Argument(1)))
+		ws.inbox = append(ws.inbox, exportNeutral(call.Arg(1)))
 		if ws.ready {
 			c.page.post(ws.deliverOne)
 		}
-		return goja.Undefined()
-	})
-	_ = n.Set("workerTerminate", func(call goja.FunctionCall) goja.Value {
-		if ws := workerByID(call.Argument(0).ToInteger()); ws != nil {
+		return js.Undefined, nil
+	}))
+	_ = n.Set("workerTerminate", newFn(vm, "workerTerminate", func(call *js.Call) (js.Value, error) {
+		if ws := workerByID(toInt(call.Arg(0))); ws != nil {
 			ws.terminate()
 		}
-		return goja.Undefined()
-	})
+		return js.Undefined, nil
+	}))
 
 	// Ports entangled across realms (worker.js).
-	_ = n.Set("portBridgeNew", func(goja.FunctionCall) goja.Value {
+	_ = n.Set("portBridgeNew", newFn(vm, "portBridgeNew", func(*js.Call) (js.Value, error) {
 		workerReg.Lock()
 		defer workerReg.Unlock()
 		workerReg.seq++
 		workerReg.bridges[workerReg.seq] = &portBridge{}
-		return vm.ToValue(workerReg.seq)
-	})
-	_ = n.Set("portBridgeAttach", func(call goja.FunctionCall) goja.Value {
+		return js.Int(workerReg.seq), nil
+	}))
+	_ = n.Set("portBridgeAttach", newFn(vm, "portBridgeAttach", func(call *js.Call) (js.Value, error) {
 		workerReg.Lock()
-		b := workerReg.bridges[call.Argument(0).ToInteger()]
+		b := workerReg.bridges[toInt(call.Arg(0))]
 		workerReg.Unlock()
-		side := int(call.Argument(1).ToInteger()) & 1
+		side := int(toInt(call.Arg(1))) & 1
 		if b == nil {
-			return goja.Undefined()
+			return js.Undefined, nil
 		}
 		e := &b.ends[side]
-		e.ctx, e.fn = c, call.Argument(2)
+		e.ctx, e.fn = c, call.Arg(2)
 		for range e.pending {
 			c.page.post(func() { b.deliverOne(side) })
 		}
-		id := call.Argument(0).ToInteger()
+		id := toInt(call.Arg(0))
 		c.onDispose = append(c.onDispose, func() { // drop the realm's end
-			e.ctx, e.fn, e.pending = nil, nil, nil
+			e.ctx, e.fn, e.pending = nil, js.Undefined, nil
 			e.gone = true
 			if b.ends[1-side].gone {
 				workerReg.Lock()
@@ -268,117 +263,103 @@ func (c *Context) installWorkerNatives(n *goja.Object) {
 				workerReg.Unlock()
 			}
 		})
-		return goja.Undefined()
-	})
-	_ = n.Set("portBridgeSend", func(call goja.FunctionCall) goja.Value {
+		return js.Undefined, nil
+	}))
+	_ = n.Set("portBridgeSend", newFn(vm, "portBridgeSend", func(call *js.Call) (js.Value, error) {
 		workerReg.Lock()
-		b := workerReg.bridges[call.Argument(0).ToInteger()]
+		b := workerReg.bridges[toInt(call.Arg(0))]
 		workerReg.Unlock()
 		if b == nil {
-			return goja.Undefined()
+			return js.Undefined, nil
 		}
-		to := 1 - int(call.Argument(1).ToInteger())&1
+		to := 1 - int(toInt(call.Arg(1)))&1
 		e := &b.ends[to]
 		if e.gone {
-			return goja.Undefined()
+			return js.Undefined, nil
 		}
-		e.pending = append(e.pending, exportNeutral(call.Argument(2)))
+		e.pending = append(e.pending, exportNeutral(call.Arg(2)))
 		if e.ctx != nil {
 			c.page.post(func() { b.deliverOne(to) })
 		}
-		return goja.Undefined()
-	})
+		return js.Undefined, nil
+	}))
 
 	ws := c.worker
 	if ws == nil {
 		return
 	}
-	_ = n.Set("workerInfo", func(goja.FunctionCall) goja.Value {
+	_ = n.Set("workerInfo", newFn(vm, "workerInfo", func(*js.Call) (js.Value, error) {
 		o := vm.NewObject()
-		_ = o.Set("url", c.url.String())
-		_ = o.Set("name", ws.name)
-		_ = o.Set("type", map[bool]string{true: "module", false: "classic"}[ws.module])
-		_ = o.Set("shared", ws.shared)
-		_ = o.Set("origin", c.origin())
-		return o
-	})
-	_ = n.Set("setWorkerLocation", func(call goja.FunctionCall) goja.Value {
-		if o, ok := call.Argument(0).(*goja.Object); ok {
+		_ = o.Set("url", js.Str(c.url.String()))
+		_ = o.Set("name", js.Str(ws.name))
+		_ = o.Set("type", js.Str(map[bool]string{true: "module", false: "classic"}[ws.module]))
+		_ = o.Set("shared", js.Bool(ws.shared))
+		_ = o.Set("origin", js.Str(c.origin()))
+		return o.Value(), nil
+	}))
+	_ = n.Set("setWorkerLocation", newFn(vm, "setWorkerLocation", func(call *js.Call) (js.Value, error) {
+		if o, ok := asObj(call.Arg(0)); ok {
 			c.location = o
 		}
-		return goja.Undefined()
-	})
-	_ = n.Set("defineHandlerProps", func(call goja.FunctionCall) goja.Value {
-		proto, _ := call.Argument(0).(*goja.Object)
+		return js.Undefined, nil
+	}))
+	_ = n.Set("defineHandlerProps", newFn(vm, "defineHandlerProps", func(call *js.Call) (js.Value, error) {
+		proto, _ := asObj(call.Arg(0))
 		var names []string
-		_ = vm.ExportTo(call.Argument(1), &names)
+		_ = exportTo(call.Arg(1), &names)
 		if proto != nil {
 			c.defineHandlerProps(proto, names)
 		}
-		return goja.Undefined()
-	})
+		return js.Undefined, nil
+	}))
 	// N.workerGlobalPost(data): self.postMessage.
-	_ = n.Set("workerGlobalPost", func(call goja.FunctionCall) goja.Value {
+	_ = n.Set("workerGlobalPost", newFn(vm, "workerGlobalPost", func(call *js.Call) (js.Value, error) {
 		if ws.terminated {
-			return goja.Undefined()
+			return js.Undefined, nil
 		}
-		data := exportNeutral(call.Argument(0))
+		data := exportNeutral(call.Arg(0))
 		ws.toOwner(func() {
 			o := ws.owner
-			if fn, ok := goja.AssertFunction(o.native.Get("workerMessage")); ok {
-				_, _ = o.Call(fn, goja.Undefined(), ws.obj, importNeutral(o.vm, data))
+			if fn, ok := assertFunction(jsGet(o.native, "workerMessage")); ok {
+				_, _ = o.Call(fn, js.Undefined, ws.obj.Value(), importNeutral(o.realm, data))
 			}
 		})
-		return goja.Undefined()
-	})
+		return js.Undefined, nil
+	}))
 	// N.workerClose(): self.close() takes effect once the current task ends.
-	_ = n.Set("workerClose", func(goja.FunctionCall) goja.Value {
+	_ = n.Set("workerClose", newFn(vm, "workerClose", func(*js.Call) (js.Value, error) {
 		ws.inbox = nil
 		ws.ready = false
 		c.timers = nil // closing: no more tasks run here
 		c.timerMap = map[int]*jsTimer{}
 		c.page.post(ws.terminate)
-		return goja.Undefined()
-	})
+		return js.Undefined, nil
+	}))
 	// N.importScriptFetch(url) -> source text, fetched synchronously.
-	_ = n.Set("importScriptFetch", func(call goja.FunctionCall) goja.Value {
-		raw := call.Argument(0).String()
+	_ = n.Set("importScriptFetch", newFn(vm, "importScriptFetch", func(call *js.Call) (js.Value, error) {
+		raw := call.String(0)
 		u, err := url.Parse(raw)
 		if err == nil {
 			res, err2 := c.page.doRequest(context.Background(), resourceRequest{url: u, typ: "Script", loaderID: c.loaderID,
 				referrer: c.url.String(), headers: http.Header{"Accept": {"*/*"}}})
 			if err2 == nil && res.status < 400 {
-				return vm.ToValue(string(res.body))
+				return js.Str(string(res.body)), nil
 			}
 		}
-		c.throwDOM("NetworkError", "Failed to execute 'importScripts' on 'WorkerGlobalScope': The script at '"+raw+"' failed to load.")
-		return goja.Undefined()
-	})
+		return js.Undefined, js.DOMException("NetworkError", "Failed to execute 'importScripts' on 'WorkerGlobalScope': The script at '"+raw+"' failed to load.")
+	}))
 	// N.workerRunScript(src, url): runs a classic script in the global
 	// scope; its exceptions propagate to the caller.
-	_ = n.Set("workerRunScript", func(call goja.FunctionCall) goja.Value {
-		prg, err := c.page.b.compile(call.Argument(1).String(), call.Argument(0).String(), false)
-		if err != nil {
-			if ctor, ok := vm.Get("SyntaxError").(*goja.Object); ok {
-				if ex, err2 := vm.New(ctor, vm.ToValue(err.Error())); err2 == nil {
-					panic(ex)
-				}
-			}
-			panic(vm.NewGoError(err))
-		}
-		v, err := vm.RunProgram(prg)
-		if err != nil {
-			panic(err)
-		}
-		return v
-	})
+	_ = n.Set("workerRunScript", newFn(vm, "workerRunScript", func(call *js.Call) (js.Value, error) {
+		return vm.RunScript(call.String(1), call.String(0))
+	}))
 	// N.ownerBlob(url) -> {bytes, type} | null: a blob URL of the worker's
 	// owner (or its owners).
-	_ = n.Set("ownerBlob", func(call goja.FunctionCall) goja.Value {
+	_ = n.Set("ownerBlob", newFn(vm, "ownerBlob", func(call *js.Call) (js.Value, error) {
 		for o := ws.owner; o != nil && !o.disposed; {
-			if fn, ok := goja.AssertFunction(o.native.Get("blobLookup")); ok {
-				if v, err := fn(goja.Undefined(), call.Argument(0)); err == nil && !goja.IsNull(v) && !goja.IsUndefined(v) {
-					return importNeutral(vm, exportNeutral(v))
+			if fn, ok := assertFunction(jsGet(o.native, "blobLookup")); ok {
+				if v, err := fn(js.Undefined, call.Arg(0)); err == nil && !v.IsNull() && !v.IsUndefined() {
+					return importNeutral(vm, exportNeutral(v)), nil
 				}
 			}
 			if o.worker == nil {
@@ -386,8 +367,8 @@ func (c *Context) installWorkerNatives(n *goja.Object) {
 			}
 			o = o.worker.owner
 		}
-		return goja.Null()
-	})
+		return js.Null, nil
+	}))
 }
 
 // ---------------------------------------------------------------------------
@@ -395,9 +376,9 @@ func (c *Context) installWorkerNatives(n *goja.Object) {
 
 // newWorker registers a worker created by c from the arguments
 // (obj, url, type, name) of N.workerNew or N.sharedWorkerConnect.
-func (c *Context) newWorker(call goja.FunctionCall, shared bool) *workerState {
-	obj, _ := call.Argument(0).(*goja.Object)
-	u, err := url.Parse(call.Argument(1).String())
+func (c *Context) newWorker(call *js.Call, shared bool) *workerState {
+	obj, _ := asObj(call.Arg(0))
+	u, err := url.Parse(call.String(1))
 	if obj == nil || err != nil {
 		c.throwType("Failed to construct 'Worker': invalid arguments.")
 	}
@@ -405,7 +386,7 @@ func (c *Context) newWorker(call goja.FunctionCall, shared bool) *workerState {
 	defer workerReg.Unlock()
 	workerReg.seq++
 	ws := &workerState{id: workerReg.seq, page: c.page, owner: c, obj: obj, url: u, loaderID: newLoaderID(),
-		module: call.Argument(2).String() == "module", name: call.Argument(3).String(), shared: shared}
+		module: call.String(2) == "module", name: call.String(3), shared: shared}
 	workerReg.list = append(workerReg.list, ws)
 	return ws
 }
@@ -413,14 +394,14 @@ func (c *Context) newWorker(call goja.FunctionCall, shared bool) *workerState {
 // begin loads the worker's script: blob is undefined (fetch the URL), null
 // (a revoked blob URL: load failure) or the {bytes, type} of a blob URL
 // resolved at construction.
-func (ws *workerState) begin(blob goja.Value) {
+func (ws *workerState) begin(blob js.Value) {
 	switch {
-	case goja.IsNull(blob):
+	case blob.IsNull():
 		ws.page.post(ws.loadFailed)
-	case !goja.IsUndefined(blob):
+	case !blob.IsUndefined():
 		src := ""
-		if o, ok := blob.(*goja.Object); ok {
-			if b, ok := exportNeutral(o.Get("bytes")).([]byte); ok {
+		if o, ok := asObj(blob); ok {
+			if b, ok := exportNeutral(jsGet(o, "bytes")).([]byte); ok {
 				src = string(b)
 			}
 		}
@@ -475,11 +456,11 @@ func (ws *workerState) loadFailed() {
 	if ws.shared {
 		for _, o := range ws.owners {
 			if !o.ctx.disposed {
-				o.ctx.dispatchSimple(o.obj, "error", false, true)
+				o.ctx.dispatchSimple(o.obj.Value(), "error", false, true)
 			}
 		}
 	} else {
-		ws.owner.dispatchSimple(ws.obj, "error", false, true)
+		ws.owner.dispatchSimple(ws.obj.Value(), "error", false, true)
 	}
 	ws.terminate()
 }
@@ -533,8 +514,8 @@ func (ws *workerState) deliverOne() {
 	if ws.shared {
 		deliver = "globalConnect"
 	}
-	if fn, ok := goja.AssertFunction(c.native.Get(deliver)); ok {
-		_, _ = c.Call(fn, goja.Undefined(), importNeutral(c.vm, data))
+	if fn, ok := assertFunction(jsGet(c.native, deliver)); ok {
+		_, _ = c.Call(fn, js.Undefined, importNeutral(c.realm, data))
 	}
 }
 
@@ -564,7 +545,7 @@ func (ws *workerState) uncaughtError(msg, file string, line, col int) {
 		o.setEventField(ev, "filename", file)
 		o.setEventField(ev, "lineno", line)
 		o.setEventField(ev, "colno", col)
-		o.setEventField(ev, "error", goja.Null())
+		o.setEventField(ev, "error", js.Null)
 		o.dispatch(ws.obj, ev)
 	})
 }
@@ -581,7 +562,7 @@ func (b *portBridge) deliverOne(i int) {
 	if c.disposed {
 		return
 	}
-	if fn, ok := goja.AssertFunction(e.fn); ok {
-		_, _ = c.Call(fn, goja.Undefined(), importNeutral(c.vm, data))
+	if fn, ok := assertFunction(e.fn); ok {
+		_, _ = c.Call(fn, js.Undefined, importNeutral(c.realm, data))
 	}
 }

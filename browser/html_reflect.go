@@ -9,13 +9,13 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/dop251/goja"
 	"golang.org/x/net/html"
+	"panda/js"
 )
 
 // toInt32 is WebIDL's conversion to long (ECMAScript ToInt32).
-func toInt32(v goja.Value) int32 {
-	f := v.ToFloat()
+func toInt32(v js.Value) int32 {
+	f := toNum(v)
 	if math.IsNaN(f) || math.IsInf(f, 0) {
 		return 0
 	}
@@ -23,8 +23,8 @@ func toInt32(v goja.Value) int32 {
 }
 
 // toUint32 is WebIDL's conversion to unsigned long (ECMAScript ToUint32).
-func toUint32(v goja.Value) uint32 {
-	f := v.ToFloat()
+func toUint32(v js.Value) uint32 {
+	f := toNum(v)
 	if math.IsNaN(f) || math.IsInf(f, 0) {
 		return 0
 	}
@@ -42,30 +42,32 @@ func parseHTMLNonNegInt(s string) (int64, bool) {
 
 // reflectLong reflects a "long" attribute with a default value.
 func (c *Context) reflectLong(cl *class, prop, attrName string, def int64) {
-	cl.accessor(prop, func(this goja.Value) goja.Value {
+	cl.accessor(prop, func(this js.Value) (js.Value, error) {
 		if v, ok := parseHTMLInt(attr(c.thisElement(this), attrName)); ok {
-			return c.vm.ToValue(v)
+			return js.Int(v), nil
 		}
-		return c.vm.ToValue(def)
-	}, func(this goja.Value, v goja.Value) {
+		return js.Int(def), nil
+	}, func(this js.Value, v js.Value) error {
 		c.setAttribute(c.thisElement(this), attrName, strconv.FormatInt(int64(toInt32(v)), 10))
+		return nil
 	})
 }
 
 // reflectLongNonNeg reflects a "long" attribute limited to only
 // non-negative numbers (negative values throw IndexSizeError on setting).
 func (c *Context) reflectLongNonNeg(cl *class, prop, attrName string, def int64) {
-	cl.accessor(prop, func(this goja.Value) goja.Value {
+	cl.accessor(prop, func(this js.Value) (js.Value, error) {
 		if v, ok := parseHTMLNonNegInt(attr(c.thisElement(this), attrName)); ok {
-			return c.vm.ToValue(v)
+			return js.Int(v), nil
 		}
-		return c.vm.ToValue(def)
-	}, func(this goja.Value, v goja.Value) {
+		return js.Int(def), nil
+	}, func(this js.Value, v js.Value) error {
 		i := toInt32(v)
 		if i < 0 {
-			c.throwDOM("IndexSizeError", "The value provided ("+strconv.FormatInt(int64(i), 10)+") is negative.")
+			return js.DOMException("IndexSizeError", "The value provided ("+strconv.FormatInt(int64(i), 10)+") is negative.")
 		}
 		c.setAttribute(c.thisElement(this), attrName, strconv.FormatInt(int64(i), 10))
+		return nil
 	})
 }
 
@@ -82,43 +84,45 @@ func (c *Context) reflectULongRange(cl *class, prop, attrName string, def int64,
 	if positive {
 		minValid = 1
 	}
-	cl.accessor(prop, func(this goja.Value) goja.Value {
+	cl.accessor(prop, func(this js.Value) (js.Value, error) {
 		v, ok := parseHTMLNonNegInt(attr(c.thisElement(this), attrName))
 		if !ok || v < minValid || v > math.MaxInt32 {
-			return c.vm.ToValue(def)
+			return js.Int(def), nil
 		}
 		if hi > 0 {
 			v = max(lo, min(hi, v))
 		}
-		return c.vm.ToValue(v)
-	}, func(this goja.Value, v goja.Value) {
+		return js.Int(v), nil
+	}, func(this js.Value, v js.Value) error {
 		u := int64(toUint32(v))
 		if positive && u == 0 {
-			c.throwDOM("IndexSizeError", "The value provided is 0, which is an invalid size.")
+			return js.DOMException("IndexSizeError", "The value provided is 0, which is an invalid size.")
 		}
 		if u > math.MaxInt32 {
 			u = def
 		}
 		c.setAttribute(c.thisElement(this), attrName, strconv.FormatInt(u, 10))
+		return nil
 	})
 }
 
 // reflectDouble reflects a "double" attribute; the setter rejects NaN and
 // infinities (TypeError) as WebIDL requires for unrestricted conversions.
 func (c *Context) reflectDouble(cl *class, prop, attrName string, def float64) {
-	cl.accessor(prop, func(this goja.Value) goja.Value {
+	cl.accessor(prop, func(this js.Value) (js.Value, error) {
 		if f, ok := parseHTMLFloat(attr(c.thisElement(this), attrName)); ok {
-			return c.vm.ToValue(f)
+			return js.Number(f), nil
 		}
-		return c.vm.ToValue(def)
-	}, func(this goja.Value, v goja.Value) {
+		return js.Number(def), nil
+	}, func(this js.Value, v js.Value) error {
 		c.setAttribute(c.thisElement(this), attrName, formatNumber(c.finiteDouble(v)))
+		return nil
 	})
 }
 
 // finiteDouble converts v to a WebIDL "double", throwing on NaN/Infinity.
-func (c *Context) finiteDouble(v goja.Value) float64 {
-	f := v.ToFloat()
+func (c *Context) finiteDouble(v js.Value) float64 {
+	f := toNum(v)
 	if math.IsNaN(f) || math.IsInf(f, 0) {
 		c.throwType("The provided double value is non-finite.")
 	}
@@ -180,40 +184,42 @@ func parseHTMLFloat(s string) (float64, bool) {
 // invalid value defaults apply otherwise. A nullable attribute (invalid
 // "") returns null when the attribute is absent and missing is "\x00".
 func (c *Context) reflectEnumerated(cl *class, prop, attrName string, keywords []string, missing, invalid string) {
-	cl.accessor(prop, func(this goja.Value) goja.Value {
-		return c.enumValue(c.thisElement(this), attrName, keywords, missing, invalid)
-	}, func(this goja.Value, v goja.Value) {
+	cl.accessor(prop, func(this js.Value) (js.Value, error) {
+		return c.enumValue(c.thisElement(this), attrName, keywords, missing, invalid), nil
+	}, func(this js.Value, v js.Value) error {
 		n := c.thisElement(this)
-		if missing == "\x00" && goja.IsNull(v) {
+		if missing == "\x00" && v.IsNull() {
 			c.removeAttribute(n, attrName)
-			return
+			return nil
 		}
-		c.setAttribute(n, attrName, v.String())
+		c.setAttribute(n, attrName, toStr(v))
+		return nil
 	})
 }
 
-func (c *Context) enumValue(n *html.Node, attrName string, keywords []string, missing, invalid string) goja.Value {
+func (c *Context) enumValue(n *html.Node, attrName string, keywords []string, missing, invalid string) js.Value {
 	s, ok := getAttr(n, attrName)
 	if !ok {
 		if missing == "\x00" {
-			return goja.Null()
+			return js.Null
 		}
-		return c.vm.ToValue(missing)
+		return js.Str(missing)
 	}
 	for _, k := range keywords {
 		if strings.EqualFold(k, s) {
-			return c.vm.ToValue(k)
+			return js.Str(k)
 		}
 	}
-	return c.vm.ToValue(invalid)
+	return js.Str(invalid)
 }
 
 // reflectStringLegacyNull reflects a [LegacyNullToEmptyString] DOMString.
 func (c *Context) reflectStringLegacyNull(cl *class, prop, attrName string) {
-	cl.accessor(prop, func(this goja.Value) goja.Value {
-		return c.vm.ToValue(attr(c.thisElement(this), attrName))
-	}, func(this goja.Value, v goja.Value) {
+	cl.accessor(prop, func(this js.Value) (js.Value, error) {
+		return js.Str(attr(c.thisElement(this), attrName)), nil
+	}, func(this js.Value, v js.Value) error {
 		c.setAttribute(c.thisElement(this), attrName, htmlString(v))
+		return nil
 	})
 }
 

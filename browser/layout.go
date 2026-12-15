@@ -4,8 +4,8 @@ import (
 	"math"
 	"strings"
 
-	"github.com/dop251/goja"
 	"golang.org/x/net/html"
+	"panda/js"
 )
 
 // There is no CSS layout. To let automation clients use coordinates (CDP's
@@ -270,17 +270,17 @@ func (c *Context) hiddenBy(n *html.Node, connected bool, st *cssState) bool {
 	return false
 }
 
-func (c *Context) domRect(b rect) goja.Value {
-	ctor, ok := c.window.Get("DOMRect").(*goja.Object)
+func (c *Context) domRect(b rect) js.Value {
+	ctor, ok := asObj(jsGet(c.window, "DOMRect"))
 	if ok {
-		v, err := c.vm.New(ctor, c.vm.ToValue(b.x), c.vm.ToValue(b.y), c.vm.ToValue(b.w), c.vm.ToValue(b.h))
+		v, err := jsConstruct(ctor.Value(), js.Number(b.x), js.Number(b.y), js.Number(b.w), js.Number(b.h))
 		if err == nil {
-			return v
+			return v.Value()
 		}
 	}
-	o := c.vm.NewObject()
+	o := c.realm.NewObject()
 	for k, v := range map[string]float64{"x": b.x, "y": b.y, "width": b.w, "height": b.h, "top": b.y, "left": b.x, "right": b.x + b.w, "bottom": b.y + b.h} {
-		_ = o.Set(k, v)
+		_ = o.Set(k, js.Number(v))
 	}
-	return o
+	return o.Value()
 }

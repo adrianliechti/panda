@@ -1,6 +1,6 @@
 package browser
 
-import "github.com/dop251/goja"
+import "panda/js"
 
 // storageQuota is the per-origin Web Storage quota, in UTF-16 code units
 // of the stored values.
@@ -27,21 +27,21 @@ func storageQuotaExceeded(a *storageArea, k, v string) bool {
 }
 
 // installNavNatives adds helpers for navapis.js.
-func (c *Context) installNavNatives(n *goja.Object) {
-	vm := c.vm
+func (c *Context) installNavNatives(n *js.Object) {
+	vm := c.realm
 	// nativeFn(fn) wraps a JS function in a native one (its source text is
 	// "[native code]", like the platform's own functions).
-	_ = n.Set("nativeFn", func(call goja.FunctionCall) goja.Value {
-		fn, ok := goja.AssertFunction(call.Argument(0))
+	_ = n.Set("nativeFn", newFn(vm, "nativeFn", func(call *js.Call) (js.Value, error) {
+		fn, ok := assertFunction(call.Arg(0))
 		if !ok {
-			c.throwType("nativeFn: not a function")
+			return js.Undefined, js.TypeError("nativeFn: not a function")
 		}
-		return vm.ToValue(func(call goja.FunctionCall) goja.Value {
-			v, err := fn(call.This, call.Arguments...)
+		return newFn(vm, "", func(call *js.Call) (js.Value, error) {
+			v, err := fn(call.This(), call.Args()...)
 			if err != nil {
-				panic(err)
+				return js.Undefined, err
 			}
-			return v
-		})
-	})
+			return v, nil
+		}), nil
+	}))
 }

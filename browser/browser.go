@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/cookiejar"
+	"os"
 	"sync"
 	"time"
 
@@ -81,6 +82,9 @@ func New(opts Options) *Browser {
 	}
 	if opts.ViewportHeight == 0 {
 		opts.ViewportHeight = 1080
+	}
+	if opts.Logger == nil && os.Getenv("PANDA_LOG") != "" {
+		opts.Logger = slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	}
 	if opts.Logger == nil {
 		opts.Logger = slog.New(slog.DiscardHandler)

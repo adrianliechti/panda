@@ -16,8 +16,8 @@ import (
 	"strings"
 	"weak"
 
-	"github.com/dop251/goja"
 	"golang.org/x/net/html"
+	"panda/js"
 )
 
 type boundary struct {
@@ -40,8 +40,8 @@ type dataEdit struct {
 }
 
 type rangeState struct {
-	live      map[weak.Pointer[goja.Object]]*liveRange
-	static    map[weak.Pointer[goja.Object]]*liveRange
+	live      map[weak.Pointer[js.Object]]*liveRange
+	static    map[weak.Pointer[js.Object]]*liveRange
 	liveMax   int // registry sizes past which dead entries are pruned
 	staticMax int
 	edit      dataEdit
@@ -54,8 +54,8 @@ type rangeState struct {
 func (c *Context) rangeReg() *rangeState {
 	if c.ranges == nil {
 		c.ranges = &rangeState{
-			live:   map[weak.Pointer[goja.Object]]*liveRange{},
-			static: map[weak.Pointer[goja.Object]]*liveRange{},
+			live:   map[weak.Pointer[js.Object]]*liveRange{},
+			static: map[weak.Pointer[js.Object]]*liveRange{},
 		}
 	}
 	return c.ranges
@@ -63,7 +63,7 @@ func (c *Context) rangeReg() *rangeState {
 
 // pruneRanges drops the entries of collected objects once a registry has
 // grown past its threshold (amortized constant time per registration).
-func pruneRanges(m map[weak.Pointer[goja.Object]]*liveRange, limit *int) {
+func pruneRanges(m map[weak.Pointer[js.Object]]*liveRange, limit *int) {
 	if len(m) < *limit {
 		return
 	}
@@ -76,7 +76,7 @@ func pruneRanges(m map[weak.Pointer[goja.Object]]*liveRange, limit *int) {
 }
 
 // registerRange makes o the Range object of r.
-func (c *Context) registerRange(o *goja.Object, r *liveRange) *goja.Object {
+func (c *Context) registerRange(o *js.Object, r *liveRange) *js.Object {
 	rs := c.rangeReg()
 	pruneRanges(rs.live, &rs.liveMax)
 	rs.live[weak.Make(o)] = r
@@ -84,18 +84,18 @@ func (c *Context) registerRange(o *goja.Object, r *liveRange) *goja.Object {
 }
 
 // newRangeObject returns a new Range object for r.
-func (c *Context) newRangeObject(r *liveRange) *goja.Object {
+func (c *Context) newRangeObject(r *liveRange) *js.Object {
 	return c.registerRange(c.ranges.rangeCls.instance(), r)
 }
 
-func (c *Context) liveRangeOf(v goja.Value) *liveRange {
-	if o, ok := v.(*goja.Object); ok && c.ranges != nil {
+func (c *Context) liveRangeOf(v js.Value) *liveRange {
+	if o, ok := asObj(v); ok && c.ranges != nil {
 		return c.ranges.live[weak.Make(o)]
 	}
 	return nil
 }
 
-func (c *Context) thisRange(v goja.Value) *liveRange {
+func (c *Context) thisRange(v js.Value) *liveRange {
 	r := c.liveRangeOf(v)
 	if r == nil {
 		c.throwType("Illegal invocation")
@@ -919,18 +919,18 @@ func pxValue(v string, def float64) float64 {
 	return f
 }
 
-func (c *Context) rectList(rs []rect) goja.Value {
-	items := make([]goja.Value, len(rs))
+func (c *Context) rectList(rs []rect) js.Value {
+	items := make([]js.Value, len(rs))
 	for i, b := range rs {
 		items[i] = c.domRect(b)
 	}
 	arr := c.array(items)
-	if mk, ok := goja.AssertFunction(c.native.Get("makeRectList")); ok {
-		if v, err := mk(goja.Undefined(), arr); err == nil {
+	if mk, ok := assertFunction(jsGet(c.native, "makeRectList")); ok {
+		if v, err := mk(js.Undefined, arr.Value()); err == nil {
 			return v
 		}
 	}
-	return arr
+	return arr.Value()
 }
 
 // unionRects implements getBoundingClientRect's union: of the rects with a
@@ -961,11 +961,11 @@ func unionRects(rs []rect) rect {
 
 // rangeNodeArg converts argument i to a node that can be a boundary point
 // container (Attr nodes can't in this implementation).
-func (c *Context) rangeNodeArg(call goja.FunctionCall, i int, method, iface string) *html.Node {
-	v := call.Argument(i)
+func (c *Context) rangeNodeArg(call *js.Call, i int, method, iface string) *html.Node {
+	v := call.Arg(i)
 	n := c.nodeArg(v)
 	if n == nil {
-		if o, ok := v.(*goja.Object); ok {
+		if o, ok := asObj(v); ok {
 			if _, isAttr := c.attrNamesOf[o]; isAttr {
 				c.throwDOM("InvalidNodeTypeError", "The node provided is of type 'Attr'.")
 			}
@@ -975,9 +975,9 @@ func (c *Context) rangeNodeArg(call goja.FunctionCall, i int, method, iface stri
 	return n
 }
 
-func (c *Context) needArgs(call goja.FunctionCall, n int, method, iface string) {
-	if len(call.Arguments) < n {
-		c.throwType("Failed to execute '%s' on '%s': %d argument%s required, but only %d present.", method, iface, n, plural(n), len(call.Arguments))
+func (c *Context) needArgs(call *js.Call, n int, method, iface string) {
+	if call.Len() < n {
+		c.throwType("Failed to execute '%s' on '%s': %d argument%s required, but only %d present.", method, iface, n, plural(n), call.Len())
 	}
 }
 
@@ -989,33 +989,32 @@ func plural(n int) string {
 }
 
 func (c *Context) installRanges() {
-	vm := c.vm
 	rs := c.rangeReg()
 	abstract := c.defineClass("AbstractRange", nil, nil)
-	rng := c.defineClass("Range", abstract, func(call goja.ConstructorCall) *goja.Object {
-		c.registerRange(call.This, &liveRange{start: boundary{c.doc, 0}, end: boundary{c.doc, 0}})
-		return nil
+	rng := c.defineClass("Range", abstract, func(call *js.Call, this *js.Object) (*js.Object, error) {
+		c.registerRange(this, &liveRange{start: boundary{c.doc, 0}, end: boundary{c.doc, 0}})
+		return nil, nil
 	})
 	rs.rangeCls = rng
-	static := c.defineClass("StaticRange", abstract, func(call goja.ConstructorCall) *goja.Object {
+	static := c.defineClass("StaticRange", abstract, func(call *js.Call, this *js.Object) (*js.Object, error) {
 		const pre = "Failed to construct 'StaticRange': "
-		if len(call.Arguments) == 0 {
-			c.throwType(pre + "1 argument required, but only 0 present.")
+		if call.Len() == 0 {
+			return nil, js.TypeError(pre + "1 argument required, but only 0 present.")
 		}
-		var init *goja.Object
-		if v := call.Argument(0); !isNullish(v) {
-			o, ok := v.(*goja.Object)
+		var init *js.Object
+		if v := call.Arg(0); !isNullish(v) {
+			o, ok := asObj(v)
 			if !ok {
-				c.throwType(pre + "The provided value is not of type 'StaticRangeInit'.")
+				return nil, js.TypeError(pre + "The provided value is not of type 'StaticRangeInit'.")
 			}
 			init = o
 		}
-		member := func(k string) goja.Value {
-			var v goja.Value
+		member := func(k string) js.Value {
+			var v js.Value
 			if init != nil {
-				v = init.Get(k)
+				v = jsGet(init, k)
 			}
-			if v == nil || goja.IsUndefined(v) {
+			if v.IsUndefined() {
 				c.throwType(pre + "Failed to read the '" + k + "' property from 'StaticRangeInit': Required member is undefined.")
 			}
 			return v
@@ -1025,7 +1024,7 @@ func (c *Context) installRanges() {
 			if n := c.nodeArg(v); n != nil {
 				return n, n.Type == html.DoctypeNode
 			}
-			if o, ok := v.(*goja.Object); ok {
+			if o, ok := asObj(v); ok {
 				if _, isAttr := c.attrNamesOf[o]; isAttr {
 					return nil, true
 				}
@@ -1039,16 +1038,16 @@ func (c *Context) installRanges() {
 		sc, badStart := node("startContainer")
 		so := toUint32(member("startOffset"))
 		if badStart || badEnd {
-			c.throwDOM("InvalidNodeTypeError", pre+"StaticRange can't have a DocumentType or Attr boundary.")
+			return nil, js.DOMException("InvalidNodeTypeError", pre+"StaticRange can't have a DocumentType or Attr boundary.")
 		}
 		pruneRanges(rs.static, &rs.staticMax)
-		rs.static[weak.Make(call.This)] = &liveRange{start: boundary{sc, int(so)}, end: boundary{ec, int(eo)}}
-		return nil
+		rs.static[weak.Make(this)] = &liveRange{start: boundary{sc, int(so)}, end: boundary{ec, int(eo)}}
+		return nil, nil
 	})
 	rs.staticCls = static
 
-	anyRange := func(this goja.Value) *liveRange {
-		if o, ok := this.(*goja.Object); ok {
+	anyRange := func(this js.Value) *liveRange {
+		if o, ok := asObj(this); ok {
 			k := weak.Make(o)
 			if r := rs.live[k]; r != nil {
 				return r
@@ -1060,18 +1059,18 @@ func (c *Context) installRanges() {
 		c.throwType("Illegal invocation")
 		return nil
 	}
-	abstract.getter("startContainer", func(this goja.Value) goja.Value { return c.wrap(anyRange(this).start.node) })
-	abstract.getter("startOffset", func(this goja.Value) goja.Value { return vm.ToValue(anyRange(this).start.off) })
-	abstract.getter("endContainer", func(this goja.Value) goja.Value { return c.wrap(anyRange(this).end.node) })
-	abstract.getter("endOffset", func(this goja.Value) goja.Value { return vm.ToValue(anyRange(this).end.off) })
-	abstract.getter("collapsed", func(this goja.Value) goja.Value { return vm.ToValue(anyRange(this).collapsed()) })
+	abstract.getter("startContainer", func(this js.Value) (js.Value, error) { return c.wrap(anyRange(this).start.node), nil })
+	abstract.getter("startOffset", func(this js.Value) (js.Value, error) { return js.Int(int64(anyRange(this).start.off)), nil })
+	abstract.getter("endContainer", func(this js.Value) (js.Value, error) { return c.wrap(anyRange(this).end.node), nil })
+	abstract.getter("endOffset", func(this js.Value) (js.Value, error) { return js.Int(int64(anyRange(this).end.off)), nil })
+	abstract.getter("collapsed", func(this js.Value) (js.Value, error) { return js.Bool(anyRange(this).collapsed()), nil })
 
 	for i, k := range []string{"START_TO_START", "START_TO_END", "END_TO_END", "END_TO_START"} {
 		rng.constant(k, i)
 	}
-	rng.getter("commonAncestorContainer", func(this goja.Value) goja.Value {
+	rng.getter("commonAncestorContainer", func(this js.Value) (js.Value, error) {
 		r := c.thisRange(this)
-		return c.wrap(commonAncestor(r.start.node, r.end.node))
+		return c.wrap(commonAncestor(r.start.node, r.end.node)), nil
 	})
 	// changed reports a change of r to the selection holding it.
 	changed := func(r *liveRange) {
@@ -1080,69 +1079,69 @@ func (c *Context) installRanges() {
 		}
 	}
 	setter := func(name string, start bool) {
-		rng.method(name, func(call goja.FunctionCall) goja.Value {
-			r := c.thisRange(call.This)
+		rng.method(name, func(call *js.Call) (js.Value, error) {
+			r := c.thisRange(call.This())
 			c.needArgs(call, 2, name, "Range")
 			n := c.rangeNodeArg(call, 0, name, "Range")
-			c.setBoundary(r, n, int(toUint32(call.Argument(1))), start)
+			c.setBoundary(r, n, int(toUint32(call.Arg(1))), start)
 			changed(r)
-			return goja.Undefined()
+			return js.Undefined, nil
 		})
 	}
 	setter("setStart", true)
 	setter("setEnd", false)
 	relative := func(name string, start bool, after int) {
-		rng.method(name, func(call goja.FunctionCall) goja.Value {
-			r := c.thisRange(call.This)
+		rng.method(name, func(call *js.Call) (js.Value, error) {
+			r := c.thisRange(call.This())
 			c.needArgs(call, 1, name, "Range")
 			n := c.rangeNodeArg(call, 0, name, "Range")
 			p := c.parentOrThrow(n)
 			c.setBoundary(r, p, nodeIndex(n)+after, start)
 			changed(r)
-			return goja.Undefined()
+			return js.Undefined, nil
 		})
 	}
 	relative("setStartBefore", true, 0)
 	relative("setStartAfter", true, 1)
 	relative("setEndBefore", false, 0)
 	relative("setEndAfter", false, 1)
-	rng.method("collapse", func(call goja.FunctionCall) goja.Value {
-		r := c.thisRange(call.This)
-		if call.Argument(0).ToBoolean() {
+	rng.method("collapse", func(call *js.Call) (js.Value, error) {
+		r := c.thisRange(call.This())
+		if call.Bool(0) {
 			r.end = r.start
 		} else {
 			r.start = r.end
 		}
 		changed(r)
-		return goja.Undefined()
+		return js.Undefined, nil
 	})
-	rng.method("selectNode", func(call goja.FunctionCall) goja.Value {
-		r := c.thisRange(call.This)
+	rng.method("selectNode", func(call *js.Call) (js.Value, error) {
+		r := c.thisRange(call.This())
 		c.needArgs(call, 1, "selectNode", "Range")
 		c.selectNode(r, c.rangeNodeArg(call, 0, "selectNode", "Range"))
 		changed(r)
-		return goja.Undefined()
+		return js.Undefined, nil
 	})
-	rng.method("selectNodeContents", func(call goja.FunctionCall) goja.Value {
-		r := c.thisRange(call.This)
+	rng.method("selectNodeContents", func(call *js.Call) (js.Value, error) {
+		r := c.thisRange(call.This())
 		c.needArgs(call, 1, "selectNodeContents", "Range")
 		c.selectNodeContents(r, c.rangeNodeArg(call, 0, "selectNodeContents", "Range"))
 		changed(r)
-		return goja.Undefined()
+		return js.Undefined, nil
 	})
-	rng.method("compareBoundaryPoints", func(call goja.FunctionCall) goja.Value {
-		r := c.thisRange(call.This)
+	rng.method("compareBoundaryPoints", func(call *js.Call) (js.Value, error) {
+		r := c.thisRange(call.This())
 		c.needArgs(call, 2, "compareBoundaryPoints", "Range")
-		how := uint16(toUint32(call.Argument(0)))
-		src := c.liveRangeOf(call.Argument(1))
+		how := uint16(toUint32(call.Arg(0)))
+		src := c.liveRangeOf(call.Arg(1))
 		if src == nil {
-			c.throwType("Failed to execute 'compareBoundaryPoints' on 'Range': parameter 2 is not of type 'Range'.")
+			return js.Undefined, js.TypeError("Failed to execute 'compareBoundaryPoints' on 'Range': parameter 2 is not of type 'Range'.")
 		}
 		if how > 3 {
-			c.throwDOM("NotSupportedError", "The comparison method provided must be one of 'START_TO_START', 'START_TO_END', 'END_TO_END', or 'END_TO_START'.")
+			return js.Undefined, js.DOMException("NotSupportedError", "The comparison method provided must be one of 'START_TO_START', 'START_TO_END', 'END_TO_END', or 'END_TO_START'.")
 		}
 		if rootOf(r.start.node) != rootOf(src.start.node) {
-			c.throwDOM("WrongDocumentError", "The source range is in a different document than this range.")
+			return js.Undefined, js.DOMException("WrongDocumentError", "The source range is in a different document than this range.")
 		}
 		var this, other boundary
 		switch how {
@@ -1155,98 +1154,98 @@ func (c *Context) installRanges() {
 		case 3:
 			this, other = r.start, src.end
 		}
-		return vm.ToValue(cmpBoundary(this, other))
+		return js.Int(int64(cmpBoundary(this, other))), nil
 	})
-	point := func(call goja.FunctionCall, method string) (*liveRange, *html.Node, int) {
-		r := c.thisRange(call.This)
+	point := func(call *js.Call, method string) (*liveRange, *html.Node, int) {
+		r := c.thisRange(call.This())
 		c.needArgs(call, 2, method, "Range")
-		return r, c.rangeNodeArg(call, 0, method, "Range"), int(toUint32(call.Argument(1)))
+		return r, c.rangeNodeArg(call, 0, method, "Range"), int(toUint32(call.Arg(1)))
 	}
-	rng.method("comparePoint", func(call goja.FunctionCall) goja.Value {
+	rng.method("comparePoint", func(call *js.Call) (js.Value, error) {
 		r, n, off := point(call, "comparePoint")
 		if rootOf(n) != rootOf(r.start.node) {
-			c.throwDOM("WrongDocumentError", "The node provided and the Range are not in the same tree.")
+			return js.Undefined, js.DOMException("WrongDocumentError", "The node provided and the Range are not in the same tree.")
 		}
 		c.checkBoundary(n, off)
 		switch {
 		case comparePoints(n, off, r.start.node, r.start.off) < 0:
-			return vm.ToValue(-1)
+			return js.Int(-1), nil
 		case comparePoints(n, off, r.end.node, r.end.off) > 0:
-			return vm.ToValue(1)
+			return js.Int(1), nil
 		}
-		return vm.ToValue(0)
+		return js.Int(0), nil
 	})
-	rng.method("isPointInRange", func(call goja.FunctionCall) goja.Value {
+	rng.method("isPointInRange", func(call *js.Call) (js.Value, error) {
 		r, n, off := point(call, "isPointInRange")
 		if rootOf(n) != rootOf(r.start.node) {
-			return vm.ToValue(false)
+			return js.Bool(false), nil
 		}
 		c.checkBoundary(n, off)
 		in := comparePoints(n, off, r.start.node, r.start.off) >= 0 && comparePoints(n, off, r.end.node, r.end.off) <= 0
-		return vm.ToValue(in)
+		return js.Bool(in), nil
 	})
-	rng.method("intersectsNode", func(call goja.FunctionCall) goja.Value {
-		r := c.thisRange(call.This)
+	rng.method("intersectsNode", func(call *js.Call) (js.Value, error) {
+		r := c.thisRange(call.This())
 		c.needArgs(call, 1, "intersectsNode", "Range")
-		return vm.ToValue(c.intersectsNode(r, c.rangeNodeArg(call, 0, "intersectsNode", "Range")))
+		return js.Bool(c.intersectsNode(r, c.rangeNodeArg(call, 0, "intersectsNode", "Range"))), nil
 	})
-	rng.method("deleteContents", func(call goja.FunctionCall) goja.Value {
-		r := c.thisRange(call.This)
+	rng.method("deleteContents", func(call *js.Call) (js.Value, error) {
+		r := c.thisRange(call.This())
 		c.deleteRange(r)
 		changed(r)
-		return goja.Undefined()
+		return js.Undefined, nil
 	})
-	rng.method("extractContents", func(call goja.FunctionCall) goja.Value {
-		r := c.thisRange(call.This)
+	rng.method("extractContents", func(call *js.Call) (js.Value, error) {
+		r := c.thisRange(call.This())
 		f := c.extractRange(r, false)
 		changed(r)
-		return c.wrap(f)
+		return c.wrap(f), nil
 	})
-	rng.method("cloneContents", func(call goja.FunctionCall) goja.Value {
-		return c.wrap(c.extractRange(c.thisRange(call.This), true))
+	rng.method("cloneContents", func(call *js.Call) (js.Value, error) {
+		return c.wrap(c.extractRange(c.thisRange(call.This()), true)), nil
 	})
-	rng.method("insertNode", func(call goja.FunctionCall) goja.Value {
-		r := c.thisRange(call.This)
+	rng.method("insertNode", func(call *js.Call) (js.Value, error) {
+		r := c.thisRange(call.This())
 		c.needArgs(call, 1, "insertNode", "Range")
 		c.insertIntoRange(r, c.rangeNodeArg(call, 0, "insertNode", "Range"))
 		changed(r)
-		return goja.Undefined()
+		return js.Undefined, nil
 	})
-	rng.method("surroundContents", func(call goja.FunctionCall) goja.Value {
-		r := c.thisRange(call.This)
+	rng.method("surroundContents", func(call *js.Call) (js.Value, error) {
+		r := c.thisRange(call.This())
 		c.needArgs(call, 1, "surroundContents", "Range")
 		c.surroundContents(r, c.rangeNodeArg(call, 0, "surroundContents", "Range"))
 		changed(r)
-		return goja.Undefined()
+		return js.Undefined, nil
 	})
-	rng.method("cloneRange", func(call goja.FunctionCall) goja.Value {
-		r := c.thisRange(call.This)
+	rng.method("cloneRange", func(call *js.Call) (js.Value, error) {
+		r := c.thisRange(call.This())
 		cp := *r
-		return c.newRangeObject(&cp)
+		return c.newRangeObject(&cp).Value(), nil
 	})
-	rng.method("detach", func(call goja.FunctionCall) goja.Value {
-		c.thisRange(call.This)
-		return goja.Undefined()
+	rng.method("detach", func(call *js.Call) (js.Value, error) {
+		c.thisRange(call.This())
+		return js.Undefined, nil
 	})
-	rng.method("toString", func(call goja.FunctionCall) goja.Value {
-		return vm.ToValue(c.rangeString(c.thisRange(call.This)))
+	rng.method("toString", func(call *js.Call) (js.Value, error) {
+		return js.Str(c.rangeString(c.thisRange(call.This()))), nil
 	})
-	rng.method("createContextualFragment", func(call goja.FunctionCall) goja.Value {
-		r := c.thisRange(call.This)
+	rng.method("createContextualFragment", func(call *js.Call) (js.Value, error) {
+		r := c.thisRange(call.This())
 		c.needArgs(call, 1, "createContextualFragment", "Range")
-		return c.wrap(c.contextualFragment(r, htmlString(call.Argument(0))))
+		return c.wrap(c.contextualFragment(r, htmlString(call.Arg(0)))), nil
 	})
-	rng.method("getClientRects", func(call goja.FunctionCall) goja.Value {
-		return c.rectList(c.rangeRects(c.thisRange(call.This)))
+	rng.method("getClientRects", func(call *js.Call) (js.Value, error) {
+		return c.rectList(c.rangeRects(c.thisRange(call.This()))), nil
 	})
-	rng.method("getBoundingClientRect", func(call goja.FunctionCall) goja.Value {
-		return c.domRect(unionRects(c.rangeRects(c.thisRange(call.This))))
+	rng.method("getBoundingClientRect", func(call *js.Call) (js.Value, error) {
+		return c.domRect(unionRects(c.rangeRects(c.thisRange(call.This())))), nil
 	})
 
 	if doc := c.classes["Document"]; doc != nil {
-		doc.method("createRange", func(call goja.FunctionCall) goja.Value {
-			d := c.thisNode(call.This)
-			return c.newRangeObject(&liveRange{start: boundary{d, 0}, end: boundary{d, 0}})
+		doc.method("createRange", func(call *js.Call) (js.Value, error) {
+			d := c.thisNode(call.This())
+			return c.newRangeObject(&liveRange{start: boundary{d, 0}, end: boundary{d, 0}}).Value(), nil
 		})
 	}
 	c.installSelection() // selection.go

@@ -13,8 +13,8 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/dop251/goja"
 	"golang.org/x/net/html"
+	"panda/js"
 )
 
 // cssState is a context's style state.
@@ -26,16 +26,16 @@ type cssState struct {
 	links      map[*html.Node]*cssLinkState
 	// document or shadow root -> adopted sheets
 	adopted    map[*html.Node][]*cssSheet
-	adoptedArr map[*html.Node]*goja.Object
+	adoptedArr map[*html.Node]*js.Object
 
-	sheetObjs  map[*goja.Object]*cssSheet
-	ruleObjs   map[*goja.Object]*cssRule
-	listObjs   map[*html.Node]*goja.Object // StyleSheetList per root
-	mediaObjs  map[*goja.Object]*cssMediaList
-	ruleLists  map[*goja.Object]*cssRuleList
-	sheetLists map[*goja.Object]*cssStyleSheetList
-	declObjs   map[*goja.Object]*cssStyleDecl
-	inlineObjs map[*html.Node]*goja.Object
+	sheetObjs  map[*js.Object]*cssSheet
+	ruleObjs   map[*js.Object]*cssRule
+	listObjs   map[*html.Node]*js.Object // StyleSheetList per root
+	mediaObjs  map[*js.Object]*cssMediaList
+	ruleLists  map[*js.Object]*cssRuleList
+	sheetLists map[*js.Object]*cssStyleSheetList
+	declObjs   map[*js.Object]*cssStyleDecl
+	inlineObjs map[*html.Node]*js.Object
 
 	// cascade cache
 	cacheKey     cssCacheKey
@@ -86,15 +86,15 @@ func (c *Context) cssState() *cssState {
 			elemSheets: map[*html.Node]*cssSheet{},
 			links:      map[*html.Node]*cssLinkState{},
 			adopted:    map[*html.Node][]*cssSheet{},
-			adoptedArr: map[*html.Node]*goja.Object{},
-			sheetObjs:  map[*goja.Object]*cssSheet{},
-			ruleObjs:   map[*goja.Object]*cssRule{},
-			listObjs:   map[*html.Node]*goja.Object{},
-			mediaObjs:  map[*goja.Object]*cssMediaList{},
-			ruleLists:  map[*goja.Object]*cssRuleList{},
-			sheetLists: map[*goja.Object]*cssStyleSheetList{},
-			declObjs:   map[*goja.Object]*cssStyleDecl{},
-			inlineObjs: map[*html.Node]*goja.Object{},
+			adoptedArr: map[*html.Node]*js.Object{},
+			sheetObjs:  map[*js.Object]*cssSheet{},
+			ruleObjs:   map[*js.Object]*cssRule{},
+			listObjs:   map[*html.Node]*js.Object{},
+			mediaObjs:  map[*js.Object]*cssMediaList{},
+			ruleLists:  map[*js.Object]*cssRuleList{},
+			sheetLists: map[*js.Object]*cssStyleSheetList{},
+			declObjs:   map[*js.Object]*cssStyleDecl{},
+			inlineObjs: map[*html.Node]*js.Object{},
 			inline:     map[*html.Node]*cssInlineCache{},
 		}
 	}

@@ -4,34 +4,34 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/dop251/goja"
+	"panda/js"
 )
 
 // installWebAPIHelpers adds the native helpers used by webapis.js to the
 // helper object N: firing trusted events from JS-implemented interfaces and
 // the permissions policy of the frames containing this document.
-func (c *Context) installWebAPIHelpers(n *goja.Object) {
-	vm := c.vm
+func (c *Context) installWebAPIHelpers(n *js.Object) {
+	vm := c.realm
 	// dispatchTrusted(target, event) dispatches event as a user-agent
 	// (isTrusted) event and returns dispatchEvent's result.
-	_ = n.Set("dispatchTrusted", func(call goja.FunctionCall) goja.Value {
-		t, ok := call.Argument(0).(*goja.Object)
-		ev, ok2 := call.Argument(1).(*goja.Object)
+	_ = n.Set("dispatchTrusted", newFn(vm, "dispatchTrusted", func(call *js.Call) (js.Value, error) {
+		t, ok := asObj(call.Arg(0))
+		ev, ok2 := asObj(call.Arg(1))
 		if !ok || !ok2 || c.events[ev] == nil {
-			c.throwType("dispatchTrusted: invalid target or event")
+			return js.Undefined, js.TypeError("dispatchTrusted: invalid target or event")
 		}
 		es := c.events[ev]
 		if es.dispatching {
-			c.throwDOM("InvalidStateError", "The event is already being dispatched.")
+			return js.Undefined, js.DOMException("InvalidStateError", "The event is already being dispatched.")
 		}
 		es.trusted = true
-		return vm.ToValue(c.dispatch(t, ev))
-	})
+		return js.Bool(c.dispatch(t, ev)), nil
+	}))
 	// policyAllows(feature) reports whether the permissions policy lets this
 	// document use feature (one whose default allowlist is 'self').
-	_ = n.Set("policyAllows", func(call goja.FunctionCall) goja.Value {
-		return vm.ToValue(c.policyAllows(argString(call, 0)))
-	})
+	_ = n.Set("policyAllows", newFn(vm, "policyAllows", func(call *js.Call) (js.Value, error) {
+		return js.Bool(c.policyAllows(call.String(0))), nil
+	}))
 }
 
 // policyAllows walks up the frame tree applying each container's allow

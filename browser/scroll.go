@@ -4,7 +4,7 @@ import (
 	"math"
 	"time"
 
-	"github.com/dop251/goja"
+	"panda/js"
 )
 
 // Window scrolling (CSSOM View "scroll", "scrollTo", "scrollBy", scrollX/Y)
@@ -72,13 +72,13 @@ func (c *Context) scrollViewportTo(x, y float64) {
 
 func (c *Context) queueScrollFrame() {
 	s := c.scrollState()
-	if s.frameQueued || c.disposed || c.vm == nil {
+	if s.frameQueued || c.disposed || c.realm == nil {
 		return
 	}
 	s.frameQueued = true
-	c.addTimer(c.vm.ToValue(func(goja.FunctionCall) goja.Value {
+	c.addTimer(newFn(c.realm, "", func(*js.Call) (js.Value, error) {
 		c.runScrollSteps()
-		return goja.Undefined()
+		return js.Undefined, nil
 	}), 16*time.Millisecond, false, nil)
 }
 
@@ -106,52 +106,52 @@ func (c *Context) runScrollSteps() {
 
 // installWindowScroll defines scroll, scrollTo, scrollBy and the scroll
 // position attributes on the window.
-func (c *Context) installWindowScroll(w *goja.Object, replaceable func(name string, get func() goja.Value)) {
-	vm := c.vm
-	finite := func(v goja.Value) float64 {
-		f := v.ToFloat()
+func (c *Context) installWindowScroll(w *js.Object, replaceable func(name string, get func() js.Value)) {
+	vm := c.realm
+	finite := func(v js.Value) float64 {
+		f := toNum(v)
 		if math.IsNaN(f) || math.IsInf(f, 0) {
 			return 0
 		}
 		return f
 	}
 	// target reads scroll(x, y) or scroll({left, top}) relative to (bx, by).
-	target := func(call goja.FunctionCall, name string, bx, by float64, rel bool) (float64, float64, bool) {
+	target := func(call *js.Call, name string, bx, by float64, rel bool) (float64, float64, bool) {
 		x, y := c.windowScroll()
-		if len(call.Arguments) >= 2 {
-			dx, dy := finite(call.Arguments[0]), finite(call.Arguments[1])
+		if call.Len() >= 2 {
+			dx, dy := finite(call.Args()[0]), finite(call.Args()[1])
 			if rel {
 				return x + dx, y + dy, true
 			}
 			return dx, dy, true
 		}
-		opt := call.Argument(0)
+		opt := call.Arg(0)
 		if isNullish(opt) {
-			return x, y, len(call.Arguments) > 0 || rel
+			return x, y, call.Len() > 0 || rel
 		}
-		o, ok := opt.(*goja.Object)
+		o, ok := asObj(opt)
 		if !ok {
 			c.throwType("Failed to execute '" + name + "' on 'Window': The provided value is not of type 'ScrollToOptions'.")
 		}
-		if b := o.Get("behavior"); b != nil && !goja.IsUndefined(b) {
-			switch b.String() {
+		if b := jsGet(o, "behavior"); !b.IsUndefined() {
+			switch toStr(b) {
 			case "auto", "instant", "smooth":
 			default:
-				c.throwType("Failed to execute '" + name + "' on 'Window': Failed to read the 'behavior' property from 'ScrollOptions': The provided value '" + b.String() + "' is not a valid enum value of type ScrollBehavior.")
+				c.throwType("Failed to execute '" + name + "' on 'Window': Failed to read the 'behavior' property from 'ScrollOptions': The provided value '" + toStr(b) + "' is not a valid enum value of type ScrollBehavior.")
 			}
 		}
 		nx, ny := bx, by
 		if rel {
 			nx, ny = x, y
 		}
-		if v := o.Get("left"); v != nil && !goja.IsUndefined(v) {
+		if v := jsGet(o, "left"); !v.IsUndefined() {
 			if rel {
 				nx = x + finite(v)
 			} else {
 				nx = finite(v)
 			}
 		}
-		if v := o.Get("top"); v != nil && !goja.IsUndefined(v) {
+		if v := jsGet(o, "top"); !v.IsUndefined() {
 			if rel {
 				ny = y + finite(v)
 			} else {
@@ -160,33 +160,33 @@ func (c *Context) installWindowScroll(w *goja.Object, replaceable func(name stri
 		}
 		return nx, ny, true
 	}
-	scrollTo := func(name string) func(goja.FunctionCall) goja.Value {
-		return func(call goja.FunctionCall) goja.Value {
+	scrollTo := func(name string) func(*js.Call) (js.Value, error) {
+		return func(call *js.Call) (js.Value, error) {
 			x, y := c.windowScroll()
 			if nx, ny, ok := target(call, name, x, y, false); ok {
 				c.scrollViewportTo(nx, ny)
 			}
-			return goja.Undefined()
+			return js.Undefined, nil
 		}
 	}
-	_ = w.Set("scroll", scrollTo("scroll"))
-	_ = w.Set("scrollTo", scrollTo("scrollTo"))
-	_ = w.Set("scrollBy", func(call goja.FunctionCall) goja.Value {
+	_ = w.Set("scroll", newFn(vm, "scroll", scrollTo("scroll")))
+	_ = w.Set("scrollTo", newFn(vm, "scrollTo", scrollTo("scrollTo")))
+	_ = w.Set("scrollBy", newFn(vm, "scrollBy", func(call *js.Call) (js.Value, error) {
 		x, y := c.windowScroll()
 		if nx, ny, ok := target(call, "scrollBy", x, y, true); ok {
 			c.scrollViewportTo(nx, ny)
 		}
-		return goja.Undefined()
-	})
+		return js.Undefined, nil
+	}))
 	for _, name := range []string{"scroll", "scrollTo", "scrollBy"} {
-		if f, ok := w.Get(name).(*goja.Object); ok {
-			_ = f.DefineDataProperty("name", vm.ToValue(name), goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_TRUE)
+		if f, ok := asObj(jsGet(w, name)); ok {
+			_ = defineData(f, "name", js.Str(name), false, false, true)
 		}
 	}
 	for _, name := range []string{"scrollX", "pageXOffset"} {
-		replaceable(name, func() goja.Value { x, _ := c.windowScroll(); return vm.ToValue(x) })
+		replaceable(name, func() js.Value { x, _ := c.windowScroll(); return js.Number(x) })
 	}
 	for _, name := range []string{"scrollY", "pageYOffset"} {
-		replaceable(name, func() goja.Value { _, y := c.windowScroll(); return vm.ToValue(y) })
+		replaceable(name, func() js.Value { _, y := c.windowScroll(); return js.Number(y) })
 	}
 }

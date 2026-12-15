@@ -10,8 +10,8 @@ package browser
 import (
 	"strings"
 
-	"github.com/dop251/goja"
 	"golang.org/x/net/html"
+	"panda/js"
 )
 
 // popoverState is a popover element's visibility state.
@@ -108,7 +108,7 @@ func (c *Context) firePopoverBeforeToggle(n *html.Node, oldState, newState strin
 	ev := c.newEventObject("ToggleEvent", "beforetoggle", false, cancelable)
 	c.setEventField(ev, "oldState", oldState)
 	c.setEventField(ev, "newState", newState)
-	return c.dispatch(c.wrap(n).(*goja.Object), ev)
+	return c.dispatch(c.wrap(n).Object(), ev)
 }
 
 // queuePopoverToggle implements "queue a popover toggle event task":
@@ -121,16 +121,16 @@ func (c *Context) queuePopoverToggle(n *html.Node, oldState, newState string) {
 	st.pending, st.pendingOld = true, oldState
 	st.pendingGen++
 	gen := st.pendingGen
-	c.addTimer(c.vm.ToValue(func(goja.FunctionCall) goja.Value {
+	c.addTimer(newFn(c.realm, "", func(*js.Call) (js.Value, error) {
 		if !st.pending || st.pendingGen != gen {
-			return goja.Undefined()
+			return js.Undefined, nil
 		}
 		st.pending = false
 		ev := c.newEventObject("ToggleEvent", "toggle", false, false)
 		c.setEventField(ev, "oldState", oldState)
 		c.setEventField(ev, "newState", newState)
-		c.dispatch(c.wrap(n).(*goja.Object), ev)
-		return goja.Undefined()
+		c.dispatch(c.wrap(n).Object(), ev)
+		return js.Undefined, nil
 	}), 0, false, nil)
 }
 
@@ -264,36 +264,35 @@ func (c *Context) popoverTargetActivation(node, target *html.Node) {
 
 // installPopoverAPI defines the popover methods on HTMLElement.prototype.
 func (c *Context) installPopoverAPI(he *class) {
-	vm := c.vm
-	source := func(v goja.Value) *html.Node {
-		if o, ok := v.(*goja.Object); ok {
-			if s := o.Get("source"); s != nil && !isNullish(s) {
+	source := func(v js.Value) *html.Node {
+		if o, ok := asObj(v); ok {
+			if s := jsGet(o, "source"); !s.IsUndefined() && !isNullish(s) {
 				return c.nodeArg(s)
 			}
 		}
 		return nil
 	}
-	he.method("showPopover", func(call goja.FunctionCall) goja.Value {
-		c.showPopover(c.thisElement(call.This), true, source(call.Argument(0)))
-		return goja.Undefined()
+	he.method("showPopover", func(call *js.Call) (js.Value, error) {
+		c.showPopover(c.thisElement(call.This()), true, source(call.Arg(0)))
+		return js.Undefined, nil
 	})
-	he.method("hidePopover", func(call goja.FunctionCall) goja.Value {
-		c.hidePopover(c.thisElement(call.This), true, true)
-		return goja.Undefined()
+	he.method("hidePopover", func(call *js.Call) (js.Value, error) {
+		c.hidePopover(c.thisElement(call.This()), true, true)
+		return js.Undefined, nil
 	})
-	he.method("togglePopover", func(call goja.FunctionCall) goja.Value {
-		n := c.thisElement(call.This)
-		arg := call.Argument(0)
+	he.method("togglePopover", func(call *js.Call) (js.Value, error) {
+		n := c.thisElement(call.This())
+		arg := call.Arg(0)
 		var force *bool
 		var invoker *html.Node
-		if o, ok := arg.(*goja.Object); ok {
-			if f := o.Get("force"); f != nil && !goja.IsUndefined(f) {
-				b := f.ToBoolean()
+		if o, ok := asObj(arg); ok {
+			if f := jsGet(o, "force"); !f.IsUndefined() {
+				b := f.Truthy()
 				force = &b
 			}
 			invoker = source(arg)
-		} else if !goja.IsUndefined(arg) {
-			b := arg.ToBoolean()
+		} else if !arg.IsUndefined() {
+			b := arg.Truthy()
 			force = &b
 		}
 		showing := c.popoverShowing(n)
@@ -305,7 +304,7 @@ func (c *Context) installPopoverAPI(he *class) {
 		default:
 			c.checkPopoverValidity(n, showing, true)
 		}
-		return vm.ToValue(c.popoverShowing(n))
+		return js.Bool(c.popoverShowing(n)), nil
 	})
 	c.selSetLength(he.proto, "showPopover", 0)
 	c.selSetLength(he.proto, "hidePopover", 0)

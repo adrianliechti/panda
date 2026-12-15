@@ -21,8 +21,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/dop251/goja"
 	"golang.org/x/net/html"
+	"panda/js"
 )
 
 // imgState is an img element's current image request.
@@ -38,7 +38,7 @@ type imgState struct {
 }
 
 type imgDecode struct {
-	resolve, reject func(interface{}) error
+	resolve, reject func(js.Value)
 }
 
 func (c *Context) imgState(n *html.Node) *imgState {
@@ -519,9 +519,9 @@ func (c *Context) imgSettleDecodes(st *imgState, ok bool) {
 	st.decodes = nil
 	for _, d := range ds {
 		if ok {
-			_ = d.resolve(goja.Undefined())
+			d.resolve(js.Undefined)
 		} else {
-			_ = d.reject(c.domExceptionValue("EncodingError", "The source image cannot be decoded."))
+			d.reject(c.domExceptionValue("EncodingError", "The source image cannot be decoded."))
 		}
 	}
 }
@@ -530,14 +530,14 @@ func (c *Context) imgSettleDecodes(st *imgState, ok bool) {
 // (ok) or error. The document's load event waits for it.
 func (c *Context) imgQueue(n *html.Node, gen int, ok bool) {
 	delayed := c.delayLoad()
-	c.addTimer(c.vm.ToValue(func(goja.FunctionCall) goja.Value {
+	c.addTimer(newFn(c.realm, "", func(*js.Call) (js.Value, error) {
 		if delayed {
 			defer c.undelayLoad()
 		}
 		if !c.disposed {
 			c.imgSettle(n, gen, ok, 0, 0)
 		}
-		return goja.Undefined()
+		return js.Undefined, nil
 	}), 0, false, nil)
 }
 
@@ -749,40 +749,40 @@ func (c *Context) imgInserted(parent *html.Node, added []*html.Node) {
 // installHTMLImage defines the request-dependent members of
 // HTMLImageElement.
 func (c *Context) installHTMLImage(img *class) {
-	vm := c.vm
-	state := func(this goja.Value) (*html.Node, *imgState) {
+	vm := c.realm
+	state := func(this js.Value) (*html.Node, *imgState) {
 		n := c.thisElement(this)
 		return n, c.hstate().img[n]
 	}
-	img.getter("currentSrc", func(this goja.Value) goja.Value {
+	img.getter("currentSrc", func(this js.Value) (js.Value, error) {
 		if _, st := state(this); st != nil {
-			return vm.ToValue(st.url)
+			return js.Str(st.url), nil
 		}
-		return vm.ToValue("")
+		return js.Str(""), nil
 	})
-	img.getter("complete", func(this goja.Value) goja.Value {
+	img.getter("complete", func(this js.Value) (js.Value, error) {
 		n, st := state(this)
 		src, hasSrc := getAttr(n, "src")
 		hasSrcset := hasAttr(n, "srcset")
 		switch {
 		case !hasSrc && !hasSrcset, !hasSrcset && src == "":
-			return vm.ToValue(true)
+			return js.Bool(true), nil
 		case st == nil:
-			return vm.ToValue(true) // never requested (a detached parse)
+			return js.Bool(true), nil // never requested (a detached parse)
 		}
-		return vm.ToValue(!st.pending)
+		return js.Bool(!st.pending), nil
 	})
-	img.getter("naturalWidth", func(this goja.Value) goja.Value {
+	img.getter("naturalWidth", func(this js.Value) (js.Value, error) {
 		if _, st := state(this); st != nil {
-			return vm.ToValue(st.natW)
+			return js.Int(int64(st.natW)), nil
 		}
-		return vm.ToValue(0)
+		return js.Int(0), nil
 	})
-	img.getter("naturalHeight", func(this goja.Value) goja.Value {
+	img.getter("naturalHeight", func(this js.Value) (js.Value, error) {
 		if _, st := state(this); st != nil {
-			return vm.ToValue(st.natH)
+			return js.Int(int64(st.natH)), nil
 		}
-		return vm.ToValue(0)
+		return js.Int(0), nil
 	})
 	// width/height: the attribute, else (no rendering) the natural size.
 	for _, d := range []struct {
@@ -790,28 +790,29 @@ func (c *Context) installHTMLImage(img *class) {
 		natural func(*imgState) int
 	}{{"width", func(st *imgState) int { return st.natW }}, {"height", func(st *imgState) int { return st.natH }}} {
 		d := d
-		img.accessor(d.name, func(this goja.Value) goja.Value {
+		img.accessor(d.name, func(this js.Value) (js.Value, error) {
 			n, st := state(this)
 			if v, ok := parseHTMLNonNegInt(attr(n, d.name)); ok && v <= math.MaxInt32 {
-				return vm.ToValue(v)
+				return js.Int(v), nil
 			}
 			if st != nil {
-				return vm.ToValue(d.natural(st))
+				return js.Int(int64(d.natural(st))), nil
 			}
-			return vm.ToValue(0)
-		}, func(this goja.Value, v goja.Value) {
+			return js.Int(0), nil
+		}, func(this js.Value, v js.Value) error {
 			u := toUint32(v)
 			if u > math.MaxInt32 {
 				u = 0
 			}
 			c.setAttribute(c.thisElement(this), d.name, strconv.FormatUint(uint64(u), 10))
+			return nil
 		})
 	}
-	img.method("decode", func(call goja.FunctionCall) goja.Value {
-		n, st := state(call.This)
+	img.method("decode", func(call *js.Call) (js.Value, error) {
+		n, st := state(call.This())
 		p, resolve, reject := vm.NewPromise()
 		fail := func() {
-			_ = reject(c.domExceptionValue("EncodingError", "The source image cannot be decoded."))
+			reject(c.domExceptionValue("EncodingError", "The source image cannot be decoded."))
 		}
 		switch {
 		case c.ownerDocument(n) != c.doc, st == nil, st.waiting:
@@ -821,8 +822,8 @@ func (c *Context) installHTMLImage(img *class) {
 		case st.broken:
 			fail()
 		default:
-			_ = resolve(goja.Undefined())
+			resolve(js.Undefined)
 		}
-		return vm.ToValue(p)
+		return p.Value(), nil
 	})
 }

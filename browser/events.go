@@ -4,7 +4,7 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/dop251/goja"
+	"panda/js"
 )
 
 // Event is emitted by a Page to its subscribers (see Page.Subscribe).
@@ -50,7 +50,7 @@ type ContextDestroyedEvent struct{ Context *Context }
 type ConsoleEvent struct {
 	Context *Context
 	Level   string
-	Args    []goja.Value
+	Args    []js.Value
 	Text    string
 	Time    time.Time
 }
@@ -61,7 +61,7 @@ type ExceptionEvent struct {
 	Message string
 	Stack   string
 	URL     string
-	Value   goja.Value
+	Value   js.Value
 }
 
 // RequestEvent: a network request is about to be sent.

@@ -4,7 +4,7 @@ import (
 	"errors"
 	"sync/atomic"
 
-	"github.com/dop251/goja"
+	"panda/js"
 )
 
 // errFrozen is returned by JavaScript entry points of a frozen page.
@@ -19,7 +19,7 @@ var errFrozen = errors.New("the page is frozen")
 type scriptSwitch struct {
 	disabled atomic.Bool
 	frozen   atomic.Bool
-	running  atomic.Pointer[goja.Runtime]
+	running  atomic.Pointer[js.Runtime]
 }
 
 // SetScriptsEnabled turns the page's JavaScript on or off, like CDP's

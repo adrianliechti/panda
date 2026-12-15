@@ -3,8 +3,8 @@ package browser
 import (
 	"strings"
 
-	"github.com/dop251/goja"
 	"golang.org/x/net/html"
+	"panda/js"
 )
 
 // Custom elements (HTML §4.13): the registry, element creation and
@@ -13,9 +13,9 @@ import (
 type customElementDef struct {
 	name      string // the custom element name
 	localName string // == name, or the extended built-in's local name
-	ctor      *goja.Object
+	ctor      *js.Object
 	observed  map[string]bool
-	callbacks map[string]goja.Callable
+	callbacks map[string]callable
 	// constructionStack holds the elements being upgraded; nil entries are
 	// "already constructed" markers.
 	constructionStack []*html.Node
@@ -34,8 +34,8 @@ var formCallbackNames = []string{"formAssociatedCallback", "formResetCallback", 
 
 type ceReaction struct {
 	upgrade *customElementDef // an upgrade reaction, or else a callback
-	cb      goja.Callable
-	args    []goja.Value
+	cb      callable
+	args    []js.Value
 }
 
 // ceState is the per-realm custom element bookkeeping.
@@ -48,14 +48,14 @@ type ceState struct {
 	backupQueued bool
 	defining     bool
 	unknown      map[*html.Node]bool // failed creations, exposed as HTMLUnknownElement
-	whenDefined  map[string]goja.Value
-	resolvers    map[string]func(any) error
+	whenDefined  map[string]js.Value
+	resolvers    map[string]func(js.Value)
 	internals    map[*html.Node]*internalsState
-	internalsObj map[*goja.Object]*internalsState
+	internalsObj map[*js.Object]*internalsState
 	face         map[*html.Node]*faceRecord
 	faceList     []*html.Node
 	faceHold     int
-	toStrings    goja.Callable
+	toStrings    callable
 }
 
 var reservedCustomNames = map[string]bool{
@@ -87,10 +87,10 @@ func (c *Context) ceInit() {
 	c.ce.isValues = map[*html.Node]string{}
 	c.ce.reactions = map[*html.Node][]ceReaction{}
 	c.ce.unknown = map[*html.Node]bool{}
-	c.ce.whenDefined = map[string]goja.Value{}
-	c.ce.resolvers = map[string]func(any) error{}
+	c.ce.whenDefined = map[string]js.Value{}
+	c.ce.resolvers = map[string]func(js.Value){}
 	c.ce.internals = map[*html.Node]*internalsState{}
-	c.ce.internalsObj = map[*goja.Object]*internalsState{}
+	c.ce.internalsObj = map[*js.Object]*internalsState{}
 }
 
 // lookupCustomDef implements "look up a custom element definition" for an
@@ -198,7 +198,7 @@ func (c *Context) ceEnqueueUpgrade(n *html.Node, def *customElementDef) {
 }
 
 // ceEnqueueCallback enqueues a lifecycle callback reaction for n.
-func (c *Context) ceEnqueueCallback(n *html.Node, name string, args ...goja.Value) {
+func (c *Context) ceEnqueueCallback(n *html.Node, name string, args ...js.Value) {
 	def := c.ce.defs[n]
 	if def == nil {
 		return
@@ -207,7 +207,7 @@ func (c *Context) ceEnqueueCallback(n *html.Node, name string, args ...goja.Valu
 	if cb == nil {
 		return
 	}
-	if name == "attributeChangedCallback" && !def.observed[args[0].String()] {
+	if name == "attributeChangedCallback" && !def.observed[toStr(args[0])] {
 		return
 	}
 	c.ce.reactions[n] = append(c.ce.reactions[n], ceReaction{cb: cb, args: args})
@@ -238,28 +238,28 @@ func (c *Context) upgradeElement(n *html.Node, def *customElementDef) error {
 	if def.callbacks["attributeChangedCallback"] != nil {
 		for _, a := range append([]html.Attribute(nil), n.Attr...) {
 			name := qualifiedAttrName(a)
-			ns := goja.Value(goja.Null())
+			ns := js.Value(js.Null)
 			if a.Namespace != "" {
-				ns = c.vm.ToValue(attrNamespaceURI(a))
+				ns = js.Str(attrNamespaceURI(a))
 			}
-			c.ceEnqueueCallback(n, "attributeChangedCallback", c.vm.ToValue(name), goja.Null(), c.vm.ToValue(a.Val), ns)
+			c.ceEnqueueCallback(n, "attributeChangedCallback", js.Str(name), js.Null, js.Str(a.Val), ns)
 		}
 	}
 	if c.isConnected(n) {
 		c.ceEnqueueCallback(n, "connectedCallback")
 	}
 	def.constructionStack = append(def.constructionStack, n)
-	var res goja.Value
+	var res js.Value
 	var err error
 	if def.disableShadow && c.shadowRoots[n] != nil {
 		err = c.jsError(c.domExceptionValue("NotSupportedError", "Failed to upgrade the element: the definition disables shadow roots but the element has one."))
 	} else {
 		c.customState[n] = "precustomized"
-		res, err = c.guard(func() (goja.Value, error) { return c.vm.New(def.ctor) })
+		res, err = c.guard(func() (js.Value, error) { return objValue(jsConstruct(def.ctor.Value())) })
 	}
 	def.constructionStack = def.constructionStack[:len(def.constructionStack)-1]
-	if err == nil && !res.SameAs(c.wrap(n)) {
-		err = c.jsError(c.vm.NewTypeError("Failed to construct 'CustomElement': The result must implement HTMLElement interface"))
+	if err == nil && !res.SameValue(c.wrap(n)) {
+		err = c.jsError(newTypeError(c.realm, "Failed to construct 'CustomElement': The result must implement HTMLElement interface").Value())
 	}
 	if err != nil {
 		c.customState[n] = "failed"
@@ -275,12 +275,12 @@ func (c *Context) upgradeElement(n *html.Node, def *customElementDef) error {
 }
 
 // jsError turns a value into the error a JavaScript throw of it gives.
-func (c *Context) jsError(v goja.Value) error {
+func (c *Context) jsError(v js.Value) error {
 	if c.thrower == nil {
-		fn, _ := c.vm.RunString("(function (e) { throw e; })")
-		c.thrower, _ = goja.AssertFunction(fn)
+		fn, _ := c.realm.RunScript("", "(function (e) { throw e; })")
+		c.thrower, _ = assertFunction(fn)
 	}
-	_, err := c.thrower(goja.Undefined(), v)
+	_, err := c.thrower(js.Undefined, v)
 	return err
 }
 
@@ -321,12 +321,12 @@ func (c *Context) createElementFor(doc *html.Node, n *html.Node, is string, sync
 		c.ceEnqueueUpgrade(n, def)
 		return n
 	}
-	res, err := c.guard(func() (goja.Value, error) { return c.vm.New(def.ctor) })
+	res, err := c.guard(func() (js.Value, error) { return objValue(jsConstruct(def.ctor.Value())) })
 	var result *html.Node
 	if err == nil {
 		result = c.nodeArg(res)
 		if result == nil || result.Type != html.ElementNode || result.Namespace != "" || c.classFor(result) == nil {
-			err = c.jsError(c.vm.NewTypeError("Failed to execute 'createElement' on 'Document': The result must implement HTMLElement interface"))
+			err = c.jsError(newTypeError(c.realm, "Failed to execute 'createElement' on 'Document': The result must implement HTMLElement interface").Value())
 		} else {
 			msg := ""
 			switch {
@@ -396,11 +396,11 @@ func (c *Context) parserCreateElement(n *html.Node) *html.Node {
 		result.Attr = append(result.Attr, attrs...)
 		if c.isCustom(result) {
 			for _, a := range attrs {
-				ns := goja.Value(goja.Null())
+				ns := js.Value(js.Null)
 				if a.Namespace != "" {
-					ns = c.vm.ToValue(attrNamespaceURI(a))
+					ns = js.Str(attrNamespaceURI(a))
 				}
-				c.ceEnqueueCallback(result, "attributeChangedCallback", c.vm.ToValue(qualifiedAttrName(a)), goja.Null(), c.vm.ToValue(a.Val), ns)
+				c.ceEnqueueCallback(result, "attributeChangedCallback", js.Str(qualifiedAttrName(a)), js.Null, js.Str(a.Val), ns)
 			}
 		}
 	})
@@ -427,23 +427,23 @@ func (c *Context) elementsCreatedAsync(nodes []*html.Node) {
 // ---------------------------------------------------------------------------
 // The [HTMLConstructor] of HTMLElement and its subclasses.
 
-func (c *Context) htmlConstruct(iface string, call goja.ConstructorCall) *goja.Object {
-	nt := call.NewTarget
+func (c *Context) htmlConstruct(iface string, call *js.Call, this *js.Object) (*js.Object, error) {
+	nt := call.NewTarget()
 	var def *customElementDef
 	if nt != nil {
 		for _, d := range c.customElements {
-			if d.ctor.SameAs(nt) {
+			if d.ctor == nt {
 				def = d
 				break
 			}
 		}
 	}
 	if def == nil {
-		panic(c.vm.NewTypeError("Illegal constructor"))
+		throwErr(js.TypeError("Illegal constructor"))
 	}
 	if def.autonomous() {
 		if iface != "HTMLElement" {
-			panic(c.vm.NewTypeError("Illegal constructor"))
+			throwErr(js.TypeError("Illegal constructor"))
 		}
 	} else {
 		want := "HTMLUnknownElement"
@@ -455,14 +455,14 @@ func (c *Context) htmlConstruct(iface string, call goja.ConstructorCall) *goja.O
 		// HTMLElement itself is accepted as the base of any customized
 		// built-in (Lightpanda's behavior; the spec wants the exact interface).
 		if want != iface && iface != "HTMLElement" {
-			panic(c.vm.NewTypeError("Illegal constructor"))
+			throwErr(js.TypeError("Illegal constructor"))
 		}
 	}
 	if len(def.constructionStack) == 0 {
 		c.ceInit()
 		n := newElement(def.localName, "")
-		c.wrappers[n] = call.This
-		c.nodes[call.This] = n
+		c.setWrapper(n, this)
+		this.SetHost(n)
 		c.customState[n] = "custom"
 		c.ce.defs[n] = def
 		if !def.autonomous() {
@@ -471,88 +471,88 @@ func (c *Context) htmlConstruct(iface string, call goja.ConstructorCall) *goja.O
 		if def.formAssociated {
 			c.faceRegister(n)
 		}
-		return nil
+		return nil, nil
 	}
 	top := len(def.constructionStack) - 1
 	n := def.constructionStack[top]
 	if n == nil {
-		panic(c.vm.NewTypeError("Failed to construct 'HTMLElement': This instance is already constructed"))
+		throwErr(js.TypeError("Failed to construct 'HTMLElement': This instance is already constructed"))
 	}
 	def.constructionStack[top] = nil
 	if existing := c.wrappers[n]; existing != nil {
-		if proto, ok := nt.Get("prototype").(*goja.Object); ok {
+		if proto, ok := asObj(jsGet(nt, "prototype")); ok {
 			_ = existing.SetPrototype(proto)
 		}
-		return existing
+		return existing, nil
 	}
-	c.wrappers[n] = call.This
-	c.nodes[call.This] = n
-	return nil
+	c.setWrapper(n, this)
+	this.SetHost(n)
+	return nil, nil
 }
 
 // constructCustomElement is the HTMLElement constructor.
-func (c *Context) constructCustomElement(call goja.ConstructorCall) *goja.Object {
-	return c.htmlConstruct("HTMLElement", call)
+func (c *Context) constructCustomElement(call *js.Call, this *js.Object) (*js.Object, error) {
+	return c.htmlConstruct("HTMLElement", call, this)
 }
 
 // ---------------------------------------------------------------------------
 // Registry
 
 func (c *Context) installCustomElements() {
-	vm := c.vm
+	vm := c.realm
 	c.ceInit()
 	reg := c.defineClass("CustomElementRegistry", nil, nil)
-	reg.method("define", func(call goja.FunctionCall) goja.Value {
-		name := argString(call, 0)
-		ctor, ok := call.Argument(1).(*goja.Object)
+	reg.method("define", func(call *js.Call) (js.Value, error) {
+		name := call.String(0)
+		ctor, ok := asObj(call.Arg(1))
 		if ok {
-			_, ok = goja.AssertConstructor(ctor)
+			_, ok = assertConstructor(ctor.Value())
 		}
 		if !ok {
-			c.throwType("Failed to execute 'define' on 'CustomElementRegistry': parameter 2 is not a constructor.")
+			return js.Undefined, js.TypeError("Failed to execute 'define' on 'CustomElementRegistry': parameter 2 is not a constructor.")
 		}
 		if !validCustomElementName(name) {
-			c.throwDOM("SyntaxError", "Failed to execute 'define' on 'CustomElementRegistry': \""+name+"\" is not a valid custom element name")
+			return js.Undefined, js.DOMException("SyntaxError", "Failed to execute 'define' on 'CustomElementRegistry': \""+name+"\" is not a valid custom element name")
 		}
 		if c.customElements[name] != nil {
-			c.throwDOM("NotSupportedError", "Failed to execute 'define' on 'CustomElementRegistry': the name \""+name+"\" has already been used with this registry")
+			return js.Undefined, js.DOMException("NotSupportedError", "Failed to execute 'define' on 'CustomElementRegistry': the name \""+name+"\" has already been used with this registry")
 		}
 		for _, d := range c.customElements {
-			if d.ctor.SameAs(ctor) {
-				c.throwDOM("NotSupportedError", "Failed to execute 'define' on 'CustomElementRegistry': this constructor has already been used with this registry")
+			if d.ctor == ctor {
+				return js.Undefined, js.DOMException("NotSupportedError", "Failed to execute 'define' on 'CustomElementRegistry': this constructor has already been used with this registry")
 			}
 		}
 		localName := name
-		if o, ok := call.Argument(2).(*goja.Object); ok {
-			if ext := o.Get("extends"); !isNullish(ext) {
-				e := ext.String()
+		if o, ok := asObj(call.Arg(2)); ok {
+			if ext := jsGet(o, "extends"); !isNullish(ext) {
+				e := toStr(ext)
 				if validCustomElementName(e) {
-					c.throwDOM("NotSupportedError", "Failed to execute 'define' on 'CustomElementRegistry': \""+e+"\" is a valid custom element name")
+					return js.Undefined, js.DOMException("NotSupportedError", "Failed to execute 'define' on 'CustomElementRegistry': \""+e+"\" is a valid custom element name")
 				}
 				if _, ok := htmlTagClass[e]; !ok && !knownHTMLElements[e] {
-					c.throwDOM("NotSupportedError", "Failed to execute 'define' on 'CustomElementRegistry': \""+e+"\" is an HTMLUnknownElement")
+					return js.Undefined, js.DOMException("NotSupportedError", "Failed to execute 'define' on 'CustomElementRegistry': \""+e+"\" is an HTMLUnknownElement")
 				}
 				localName = e
 			}
 		}
 		if c.ce.defining {
-			c.throwDOM("NotSupportedError", "Failed to execute 'define' on 'CustomElementRegistry': this registry is already defining an element")
+			return js.Undefined, js.DOMException("NotSupportedError", "Failed to execute 'define' on 'CustomElementRegistry': this registry is already defining an element")
 		}
 		c.ce.defining = true
-		def := &customElementDef{name: name, localName: localName, ctor: ctor, observed: map[string]bool{}, callbacks: map[string]goja.Callable{}}
+		def := &customElementDef{name: name, localName: localName, ctor: ctor, observed: map[string]bool{}, callbacks: map[string]callable{}}
 		func() {
 			defer func() { c.ce.defining = false }()
-			proto, ok := ctor.Get("prototype").(*goja.Object)
+			proto, ok := asObj(jsGet(ctor, "prototype"))
 			if !ok {
 				c.throwType("Failed to execute 'define' on 'CustomElementRegistry': The prototype of the constructor is not an object.")
 			}
 			readCallbacks := func(names []string) {
 				for _, k := range names {
-					v := proto.Get(k)
-					if v == nil || goja.IsUndefined(v) {
+					v := jsGet(proto, k)
+					if v.IsUndefined() {
 						continue
 					}
-					fn, ok := goja.AssertFunction(v)
+					fn, ok := assertFunction(v)
 					if !ok {
 						c.throwType("Failed to execute 'define' on 'CustomElementRegistry': The '%s' property of the prototype is not a function.", k)
 					}
@@ -561,11 +561,11 @@ func (c *Context) installCustomElements() {
 			}
 			readCallbacks(lifecycleCallbackNames)
 			if def.callbacks["attributeChangedCallback"] != nil {
-				for _, s := range c.toStringSeq(ctor.Get("observedAttributes")) {
+				for _, s := range c.toStringSeq(jsGet(ctor, "observedAttributes")) {
 					def.observed[s] = true
 				}
 			}
-			for _, s := range c.toStringSeq(ctor.Get("disabledFeatures")) {
+			for _, s := range c.toStringSeq(jsGet(ctor, "disabledFeatures")) {
 				switch s {
 				case "internals":
 					def.disableInternals = true
@@ -573,7 +573,7 @@ func (c *Context) installCustomElements() {
 					def.disableShadow = true
 				}
 			}
-			if fa := ctor.Get("formAssociated"); fa != nil && fa.ToBoolean() {
+			if fa := jsGet(ctor, "formAssociated"); !fa.IsUndefined() && fa.Truthy() {
 				def.formAssociated = true
 				readCallbacks(formCallbackNames)
 			}
@@ -588,49 +588,49 @@ func (c *Context) installCustomElements() {
 			}
 		})
 		if p := c.ce.resolvers[name]; p != nil {
-			_ = p(ctor)
+			p(ctor.Value())
 			delete(c.ce.resolvers, name)
 		}
 		if _, ok := c.ce.whenDefined[name]; !ok {
 			p, resolve, _ := vm.NewPromise()
-			_ = resolve(ctor)
-			c.ce.whenDefined[name] = vm.ToValue(p)
+			resolve(ctor.Value())
+			c.ce.whenDefined[name] = p.Value()
 		}
-		return goja.Undefined()
+		return js.Undefined, nil
 	})
-	reg.method("get", func(call goja.FunctionCall) goja.Value {
-		if d := c.customElements[argString(call, 0)]; d != nil {
-			return d.ctor
+	reg.method("get", func(call *js.Call) (js.Value, error) {
+		if d := c.customElements[call.String(0)]; d != nil {
+			return d.ctor.Value(), nil
 		}
-		return goja.Undefined()
+		return js.Undefined, nil
 	})
-	reg.method("getName", func(call goja.FunctionCall) goja.Value {
+	reg.method("getName", func(call *js.Call) (js.Value, error) {
 		for name, d := range c.customElements {
-			if d.ctor.SameAs(call.Argument(0)) {
-				return vm.ToValue(name)
+			if d.ctor.Value().SameValue(call.Arg(0)) {
+				return js.Str(name), nil
 			}
 		}
-		return goja.Null()
+		return js.Null, nil
 	})
-	reg.method("whenDefined", func(call goja.FunctionCall) goja.Value {
-		name := argString(call, 0)
+	reg.method("whenDefined", func(call *js.Call) (js.Value, error) {
+		name := call.String(0)
 		if !validCustomElementName(name) {
-			return c.rejectedPromise(c.domExceptionValue("SyntaxError", "Failed to execute 'whenDefined' on 'CustomElementRegistry': \""+name+"\" is not a valid custom element name"))
+			return c.rejectedPromise(c.domExceptionValue("SyntaxError", "Failed to execute 'whenDefined' on 'CustomElementRegistry': \""+name+"\" is not a valid custom element name")), nil
 		}
 		if p, ok := c.ce.whenDefined[name]; ok {
-			return p
+			return p, nil
 		}
 		p, resolve, _ := vm.NewPromise()
-		pv := vm.ToValue(p)
+		pv := p.Value()
 		if d := c.customElements[name]; d != nil {
-			_ = resolve(d.ctor)
+			resolve(d.ctor.Value())
 		} else {
 			c.ce.resolvers[name] = resolve
 		}
 		c.ce.whenDefined[name] = pv
-		return pv
+		return pv, nil
 	})
-	reg.method("upgrade", func(call goja.FunctionCall) goja.Value {
+	reg.method("upgrade", func(call *js.Call) (js.Value, error) {
 		root := c.nodeParam(call, 0, "upgrade", "CustomElementRegistry")
 		c.walkShadowIncluding(root, func(n *html.Node) {
 			if n.Type != html.ElementNode || n.Namespace != "" {
@@ -646,29 +646,29 @@ func (c *Context) installCustomElements() {
 				c.ceEnqueueUpgrade(n, def)
 			}
 		})
-		return goja.Undefined()
+		return js.Undefined, nil
 	})
 	c.customRegistry = reg.instance()
 }
 
 // toStringSeq converts an iterable to a sequence<DOMString> (undefined: none).
-func (c *Context) toStringSeq(v goja.Value) []string {
-	if v == nil || goja.IsUndefined(v) {
+func (c *Context) toStringSeq(v js.Value) []string {
+	if v.IsUndefined() {
 		return nil
 	}
 	if c.ce.toStrings == nil {
-		fn, err := c.vm.RunString("(function (v) { if (Object(v) !== v) throw new TypeError('The provided value cannot be converted to a sequence.'); return Array.from(v, String); })")
+		fn, err := c.realm.RunScript("", "(function (v) { if (Object(v) !== v) throw new TypeError('The provided value cannot be converted to a sequence.'); return Array.from(v, String); })")
 		if err != nil {
 			return nil
 		}
-		c.ce.toStrings, _ = goja.AssertFunction(fn)
+		c.ce.toStrings, _ = assertFunction(fn)
 	}
-	res, err := c.ce.toStrings(goja.Undefined(), v)
+	res, err := c.ce.toStrings(js.Undefined, v)
 	if err != nil {
-		panic(err)
+		throwErr(err)
 	}
 	var out []string
-	_ = c.vm.ExportTo(res, &out)
+	_ = exportTo(res, &out)
 	return out
 }
 
@@ -686,14 +686,14 @@ func (c *Context) walkShadowIncluding(n *html.Node, fn func(*html.Node)) {
 	}
 }
 
-func (c *Context) domExceptionValue(name, msg string) goja.Value {
+func (c *Context) domExceptionValue(name, msg string) js.Value {
 	if c.helpers.domException != nil {
-		v, err := c.helpers.domException(goja.Undefined(), c.vm.ToValue(msg), c.vm.ToValue(name))
+		v, err := c.helpers.domException(js.Undefined, js.Str(msg), js.Str(name))
 		if err == nil {
 			return v
 		}
 	}
-	return c.vm.NewGoError(nil)
+	return c.realm.NewError(js.KindError, msg).Value()
 }
 
 // ---------------------------------------------------------------------------
@@ -744,15 +744,15 @@ func (c *Context) attributeChanged(n *html.Node, name, old string, had bool, new
 	if !c.isCustom(n) {
 		return
 	}
-	oldV := goja.Value(goja.Null())
+	oldV := js.Value(js.Null)
 	if had {
-		oldV = c.vm.ToValue(old)
+		oldV = js.Str(old)
 	}
-	newV := goja.Value(goja.Null())
+	newV := js.Value(js.Null)
 	if newVal != nil {
-		newV = c.vm.ToValue(*newVal)
+		newV = js.Str(*newVal)
 	}
-	c.ceEnqueueCallback(n, "attributeChangedCallback", c.vm.ToValue(name), oldV, newV, goja.Null())
+	c.ceEnqueueCallback(n, "attributeChangedCallback", js.Str(name), oldV, newV, js.Null)
 }
 
 // formAssociate is called when a form-associated custom element is

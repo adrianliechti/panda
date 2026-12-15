@@ -3,8 +3,8 @@ package browser
 import (
 	"strings"
 
-	"github.com/dop251/goja"
 	"golang.org/x/net/html"
+	"panda/js"
 )
 
 // The script-created parser: document.open() empties the document and
@@ -49,7 +49,7 @@ func (c *Context) documentOpen(d *html.Node) {
 // eraseListeners removes the event listeners and handlers of the window,
 // the document and its shadow-including descendants (document.open()).
 func (c *Context) eraseListeners() {
-	objs := []*goja.Object{c.window}
+	objs := []*js.Object{c.window}
 	c.walkShadowIncluding(c.doc, func(n *html.Node) {
 		if o := c.wrappers[n]; o != nil {
 			objs = append(objs, o)

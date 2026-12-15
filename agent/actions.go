@@ -9,8 +9,8 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/dop251/goja"
 	"golang.org/x/net/html"
+	"panda/js"
 
 	"panda/ax"
 	"panda/browser"
@@ -126,7 +126,7 @@ func (s *Session) Type(ctx context.Context, id int, text string, submit bool) (R
 				this.value = v;
 				this.dispatchEvent(new Event('input', {bubbles: true}));
 				this.dispatchEvent(new Event('change', {bubbles: true}));
-			}`, c.Wrap(n), c.VM().ToValue(text))
+			}`, c.Wrap(n), js.Str(text))
 			if err != nil {
 				return err
 			}
@@ -251,23 +251,23 @@ func (s *Session) selectOption(ctx context.Context, t *Tab, id int, option, what
 		if err != nil {
 			return err
 		}
-		v, err := c.CallFunction(selectJS, c.Wrap(n), c.VM().ToValue(option))
+		v, err := c.CallFunction(selectJS, c.Wrap(n), js.Str(option))
 		if err != nil {
 			return err
 		}
-		o := v.ToObject(c.VM())
-		if o.Get("ok").ToBoolean() {
-			chosen = o.Get("label").String()
+		o := toObj(v)
+		if jsGet(o, "ok").Truthy() {
+			chosen = toStr(jsGet(o, "label"))
 			return nil
 		}
-		if d := o.Get("disabled"); d != nil && !goja.IsUndefined(d) {
-			fail = fmt.Errorf("option %q of %s is disabled", d.String(), what)
+		if d := jsGet(o, "disabled"); !d.IsUndefined() {
+			fail = fmt.Errorf("option %q of %s is disabled", toStr(d), what)
 			return nil
 		}
 		var labels []string
-		_ = c.VM().ExportTo(o.Get("options"), &labels)
+		_ = exportTo(jsGet(o, "options"), &labels)
 		msg := fmt.Sprintf("no option matching %q in %s; options: %s", option, what, strings.Join(labels, " | "))
-		if total := o.Get("total").ToInteger(); int(total) > len(labels) {
+		if total := toInt(jsGet(o, "total")); int(total) > len(labels) {
 			msg += fmt.Sprintf(" | …(%d more)", int(total)-len(labels))
 		}
 		fail = errors.New(msg)
@@ -422,7 +422,7 @@ func (s *Session) Scroll(ctx context.Context, id int, down bool, pages float64) 
 				window.scrollBy(0, y);
 				window.dispatchEvent(new WheelEvent('wheel', {deltaY: y, bubbles: true}));
 				document.dispatchEvent(new Event('scroll', {bubbles: true}));
-			}`, goja.Undefined(), c.VM().ToValue(pages))
+			}`, js.Undefined, js.Number(pages))
 			return err
 		}
 		n, err := t.node(c, id)
@@ -434,7 +434,7 @@ func (s *Session) Scroll(ctx context.Context, id int, down bool, pages float64) 
 			if (typeof this.scrollBy === 'function') this.scrollBy(0, y); else this.scrollTop += y;
 			this.dispatchEvent(new WheelEvent('wheel', {deltaY: y, bubbles: true}));
 			this.dispatchEvent(new Event('scroll'));
-		}`, c.Wrap(n), c.VM().ToValue(pages))
+		}`, c.Wrap(n), js.Number(pages))
 		return err
 	})
 }
@@ -449,7 +449,7 @@ func (s *Session) Eval(ctx context.Context, src string, timeout time.Duration) (
 		timeout = 10 * time.Second
 	}
 	t := s.Active()
-	var p *goja.Promise
+	var p *js.Object
 	var out string
 	var evalErr error
 	res, err := s.act(ctx, t, "eval", func(c *browser.Context) error {
@@ -461,7 +461,7 @@ func (s *Session) Eval(ctx context.Context, src string, timeout time.Duration) (
 			evalErr = err
 			return nil
 		}
-		if pr, ok := v.Export().(*goja.Promise); ok {
+		if pr := v.Object(); pr != nil && pr.IsPromise() {
 			p = pr
 			return nil
 		}
@@ -477,18 +477,18 @@ func (s *Session) Eval(ctx context.Context, src string, timeout time.Duration) (
 	if p != nil {
 		deadline := time.Now().Add(timeout)
 		for {
-			var state goja.PromiseState
+			var state js.PromiseState
 			_ = t.do(func(c *browser.Context) error {
-				state = p.State()
+				state = promiseState(p)
 				switch state {
-				case goja.PromiseStateFulfilled:
-					out = format(c, p.Result())
-				case goja.PromiseStateRejected:
-					evalErr = fmt.Errorf("promise rejected: %s", c.FormatValue(p.Result(), 2))
+				case js.PromiseFulfilled:
+					out = format(c, promiseResult(p))
+				case js.PromiseRejected:
+					evalErr = fmt.Errorf("promise rejected: %s", c.FormatValue(promiseResult(p), 2))
 				}
 				return nil
 			})
-			if state != goja.PromiseStatePending {
+			if state != js.PromisePending {
 				break
 			}
 			if time.Now().After(deadline) {
@@ -512,16 +512,16 @@ func (s *Session) Eval(ctx context.Context, src string, timeout time.Duration) (
 	return out, res, nil
 }
 
-func format(c *browser.Context, v goja.Value) string {
-	if v == nil || goja.IsUndefined(v) {
+func format(c *browser.Context, v js.Value) string {
+	if v.IsUndefined() {
 		return "undefined"
 	}
 	if c.NodeOf(v) == nil {
 		j, err := c.CallFunction(`function (v) {
 			try { const s = JSON.stringify(v, null, 1); return s === undefined ? undefined : s; } catch (e) { return undefined; }
-		}`, goja.Undefined(), v)
-		if err == nil && j != nil && !goja.IsUndefined(j) {
-			return j.String()
+		}`, js.Undefined, v)
+		if err == nil && !j.IsUndefined() && !j.IsUndefined() {
+			return toStr(j)
 		}
 	}
 	return c.FormatValue(v, 3)

@@ -1,0 +1,247 @@
+# The browser on panda/js
+
+The browser runs JavaScript on panda's own engine, `panda/js`. Before that it
+ran on goja, with esbuild lowering modern syntax and converting ES modules to
+CommonJS. This file describes how the bindings sit on the engine, and how to
+port code that was written for goja. `tools/gojaport` does most of that work.
+
+## Runtime and realms
+
+- **One `js.Runtime` per Page** (`Page.jsRuntime`, jsruntime.go). The page's
+  top-level document, its frames, its popups and its workers all share it,
+  because they all run on the page's event loop. **Each Context has its own
+  Realm** (`Context.realm`). `Realm.SetData(c)` links a realm back to its
+  Context. Runtime-wide hooks find the Context through `ctxOf(realm)` and
+  `Page.currentContext()`. Those hooks are the rejection tracker, the error
+  reporter, the module fetcher and import.meta.
+- **Objects cross realms directly.** The goja-era membrane, which used
+  proxies, is gone. What membrane.go keeps:
+  - `incumbent`: the realm of the innermost script on the stack
+    (`Runtime.ScriptRealm`), else the Go-side realm stack (`pushRealm`,
+    `callIn`);
+  - `importValue`: a realm's global object, or another realm's WindowProxy,
+    maps to the WindowProxy the receiving realm uses;
+  - `Page.ownerOf(o)`: the realm owning an object. It checks, in order,
+    `Page.globals`, `Page.proxyFrames`, `Page.classOwner` (host classes),
+    then the end of the prototype chain, whose `constructor` is that
+    realm's `Object`; this also works for a realm that is gone.
+    `foreignTarget`, `foreignNode`, `foreignBrand`, `foreignBytes`, the
+    `N.forwardMethod`/`N.foreignNative` helpers and `nodeHome` (main's
+    cross-realm helpers) are built on it.
+- **Windows seen by the caller.** Every native returns a Window as the
+  caller's realm sees it: class members through `boundary`/`callerWindow`,
+  `newFn` and `defineAccessor` natives through `mapWindow`. Both use
+  `Call.CallerRealm`. A member invoked on a WindowProxy runs on its Window
+  (`unwrapProxyThis`, `Call.SetThis`).
+- **WindowProxy** (frames.go, `windowFor` / `newWindowProxy`) is a JavaScript
+  `Proxy`. Its traps call `windowProxy`'s Go methods, which forward to the
+  frame's current Window and enforce cross-origin rules.
+- **Node wrappers.** A node has one wrapper per page.
+  `Context.wrappers` is the page-wide map (`Page.nodeWrappers`). A wrapper
+  holds its `*html.Node` in the host slot. `nodeOfObj` is therefore a brand
+  check that works for wrappers from any realm. `setWrapper` records the
+  nodes a realm wrapped. `dispose` moves them to a map of the disposed
+  realm's own (`unmapWrappers`): code still holding the realm's objects keeps
+  their identity, and the page does not keep a gone document alive.
+- **Gone realms.** `dispose` calls `Realm.SetCallbacksEnabled(false)`: the
+  realm's own functions are no longer called back by promise jobs, while its
+  builtins and awaits, still used by other realms, run on (as in Chrome).
+- **Timeouts.** `Context.guard` sets `Runtime.SetDeadline` when page-level
+  JavaScript nesting (`Page.jsDepth`) starts at 0. The deadline is cleared,
+  and any interrupt reset, when the nesting is back to 0.
+- **Microtasks.** The engine performs a checkpoint when the outermost call
+  from Go returns. `microtaskCheckpoint` calls `RunJobs` for jobs that Go
+  code queued. Job exceptions go to the error reporter, which calls
+  `reportException`.
+
+## Classes (context.go)
+
+- `c.defineClass(name, parent, ctor)` and `c.defineExoticClass(..., *js.Exotic)`
+  create one `js.Class` per Context and install it in that Context's realm.
+  The Go closures in a class capture `c`.
+- Constructors have the type
+  `func(call *js.Call, this *js.Object) (*js.Object, error)`. `this` is the
+  new instance, with its prototype already taken from new.target. Return nil
+  to keep `this`, or return another object.
+- `ClassSpec.Call` throws "Please use the 'new' operator...". Calling a
+  constructor without `new` therefore throws, and `requireNew` is a no-op.
+- Methods are `js.Func` (`func(*js.Call) (js.Value, error)`). Getters are
+  `func(this js.Value) (js.Value, error)`. Setters are
+  `func(this, v js.Value) error`.
+- Every member goes through `c.boundary`, which converts a `*hostThrow`
+  panic into the native's error result and maps a returned Window to the
+  caller's view.
+- A member invoked on another live realm's platform object (or global) runs
+  that realm's native of the same class and name (`foreignOwner`,
+  `forwardMember`, `class.members`): the object's state lives in its realm.
+- Methods and setters are also `[CEReactions]` scopes (custom elements).
+
+### Throwing
+
+- Natives **return errors**: `js.TypeError(...)`, `js.DOMException(name, msg)`,
+  `js.Throw(value)`, `*js.Exception`.
+- Deep helpers such as `thisNode`, `throwType`, `throwDOM` and the `must(...)`
+  wrappers around engine calls instead panic with `*hostThrow`. A binding
+  boundary (`catchThrow`) turns that panic into the error result. Never let
+  a `*hostThrow` reach the engine.
+- Exotic hooks have no error result. They recover with `dynRecover`, which
+  calls `Runtime.Throw`.
+- Any other Go panic inside a native is a crash.
+
+### Dynamic objects (dynobj.go)
+
+The goja-era code used `goja.DynamicObject` types: NodeList,
+HTMLCollection, NamedNodeMap, DOMTokenList, CSSStyleDeclaration, the CSS
+lists, DOMStringMap, Storage, and the named-property objects of documents,
+forms and windows. These types keep their `Get/Set/Has/Delete/Keys`
+methods. They back exotic host objects:
+
+- `c.newDynamic(kind, d, proto)` creates the object.
+- Indexed types implement `dynLen()`.
+- `kind` selects the indexed getter and setter, the named setter and
+  deleter, `[LegacyOverrideBuiltIns]`, and whether named properties are
+  enumerable.
+- A named setter whose `Set` declines a write returns `js.NotHandled`. The
+  engine then continues with the ordinary algorithm: a prototype setter
+  such as `style.cssText`, or an own expando property.
+
+## Helpers (internal/jsport)
+
+The code that `tools/gojaport` emits calls short unexported helpers:
+
+- conversions: `toStr`, `toNum`, `toInt`, `toObj`, `exportValue`, `toValue`,
+  `exportTo`;
+- property access: `jsGet`, `keysOf`, `protoOf`, `defineData`,
+  `defineAccessorProp`;
+- functions: `newFn`, `assertFunction`, `jsConstruct`;
+- errors: `must`, `throwErr`, and the others.
+
+They are implemented once in `internal/jsport`. Each package that uses them
+has a wrapper file: `browser/jsbind.go`, `cdp/jsport.go`, `agent/jsport.go`
+and `ax/jsport.go`. A wrapper file is identical in every package except for
+its package clause. `catchThrow` has to call `recover` itself, so each
+package defines its own copy.
+
+Conversions that run user code (`toStr` of an object, `jsGet` of a getter)
+throw through `*hostThrow`. Use them only inside bindings, or defer
+`catchThrow`, as the reporting functions do.
+
+`toValue` wraps any other Go value in an opaque host object, which
+`exportValue` unwraps. This is how webcrypto passes its keys around.
+
+## Scripts and modules
+
+- **Classic page scripts** run with `Realm.RunScript`. They are compiled per
+  runtime, so page code does not intern names in the process-global atom
+  table. The browser's own polyfills are compiled once with `js.Compile`
+  (`polyfillPrograms`) and run in every realm.
+- **ES modules** are native.
+  - `runModule` calls `Realm.LoadModule`.
+  - The runtime's `ModuleFetcher` is `Page.fetchModule`. It resolves the
+    specifier with the import map, then fetches through the page.
+  - `loadModuleGraph` prefetches the static graph before a module script
+    becomes ready, so the engine then links it synchronously.
+  - `import()` goes through the same fetcher. It always runs from a task of
+    its own (`Runtime.SetImportScheduler`, `Page.importScheduler`), so even
+    a module map hit settles after already queued tasks.
+  - `import.meta.url` is preset by the engine. `Page.importMetaHook` adds
+    `resolve()` and strips the fragment that makes inline module names
+    unique.
+- Error messages keep Chromium's wording: the class layer, `v8Message`,
+  and the engine's own messages.
+
+## tools/gojaport
+
+The codemod type-checks goja-era sources with go/types and rewrites the
+patterns that repeat. Run it from a goja-era tree:
+
+    go build -o gojaport tools/gojaport/main.go   # //go:build ignore: not part of ./...
+    ./gojaport -src <goja-era root> -dst <out root> [-stats] browser cdp agent ax
+
+It handles the following patterns:
+
+- **Types:** `goja.Value` and `*goja.Object` become `js.Value` and
+  `*js.Object`, and similarly for the other types.
+- **Function signatures:**
+  - natives: `func(goja.FunctionCall) goja.Value` becomes
+    `func(*js.Call) (js.Value, error)`;
+  - getters and setters, detected from their call sites or from a first
+    parameter named `this`;
+  - constructors: `this` becomes a parameter;
+  - function types in parameters, fields and variables.
+- **Returns:** return statements gain the error result. Natives, getters
+  and setters that panic with `vm.NewTypeError` or `NewGoError`, or that
+  call `c.throwType` or `c.throwDOM`, return the error instead. Return
+  statements made unreachable by that are dropped.
+- **Arguments:** `call.Argument(i)` becomes `call.Arg(i)`, and the typed
+  argument accessors are rewritten too.
+- **Method calls:**
+  - Value methods: `String`, `ToInteger`, `Export`, `SameAs` and so on;
+  - Object methods: `Get`, `Set`, `Keys`, `DefineDataProperty` and so on;
+  - Runtime methods: `ToValue` by static type, `NewArray`, `NewTypeError`,
+    `RunString`, `New` and so on.
+- **Assertions and comparisons:**
+  - `x.(*goja.Object)` assertions;
+  - `v == nil` checks;
+  - Value-to-Object comparisons.
+- **Field and map access:**
+  - `c.nodes[o]` becomes `c.nodeOfObj(o)` or `o.SetHost(n)`;
+  - `c.vm` becomes `c.realm`.
+- **Promises and conversions:**
+  - promise resolve calls;
+  - implicit `*Object`-to-Value conversions;
+  - calls to converted natives are wrapped in `must`.
+
+### Merging new goja-era code
+
+`tools/gojaport/remerge.sh BASE NEW pkg...` merges a new codemod output
+into the working tree file by file, as a three-way merge:
+
+- **base**: the codemod output that the port started from. That is
+  commit `3bb5ece`, "raw codemod output". You can also regenerate it with
+  the codemod that was current then.
+- **theirs**: the codemod output of the new goja-era sources.
+- **mine**: the hand-fixed port in the working tree.
+
+Edits that were made by hand show up as conflicts only where the new code
+touched the same lines.
+
+The merge of main 54362f6 (commit 3487ffe) used it this way: base = the
+codemod output of 33c1b08, theirs = the codemod output of 54362f6, both
+completed with the unchanged (goja-free) files of their trees; 104 browser
+files merged, 8 with conflicts.
+
+### Hand-fix patterns (not automated)
+
+1. `goja.DynamicObject` implementations: add `dynLen()` if the type is
+   indexed, and create the object with `c.newDynamic(kind, d, proto)`.
+2. Helpers called from constructors that used `call.This`: add a
+   `this *js.Object` parameter. The codemod leaves `GOJAPORT_CTOR_THIS`
+   placeholders, for example in `htmlConstruct` and `constructEvent`.
+3. `Export().(goja.ArrayBuffer)` and views: use `o.Bytes()` or
+   `arrayBufferBytes`.
+4. `vm.ExportTo(v, &dst)`: use `exportTo`, which supports `*[]string` and
+   `*[][]string`.
+5. Type checks on values:
+   - `.(*goja.Symbol)` becomes `v.IsSymbol()`;
+   - `ExportType()` checks become `v.IsString()` and the like;
+   - `Export().(*goja.Promise)` becomes `v.Object().IsPromise()`;
+   - `o.GetSymbol(sym)` becomes `o.GetAtom(js.SymbolX)`.
+6. Building a call object: `goja.FunctionCall{Arguments: ...}` becomes
+   "pass the `*js.Call` through".
+7. Promise resolvers stored in fields or maps: `func(interface{}) error`
+   becomes `func(js.Value)`.
+8. `switch o := v.(type) { case *goja.Object: ... }` becomes
+   `switch o := v.Object(); { case o != nil: ... }`.
+9. `js.Value(nil)` becomes `js.Undefined`.
+10. `*goja.CompilerSyntaxError`: use `*parser.SyntaxError` from
+    `js.Compile`. `RunScript` throws a SyntaxError `*js.Exception` instead.
+11. One native function object installed on two prototypes: share the Go
+    closure instead.
+12. Files that use goja values without importing goja are not rewritten.
+    Examples are callers of the browser API in agent/ and cmd/ that call
+    `ToBoolean` or `ToInteger`. Fix them by hand.
+13. The goja-era membrane, the `requireNew` wrappers, esbuild lowering and
+    the CommonJS module emulation are gone. Code that relied on them needs
+    the engine-native equivalent: shared objects, `ClassSpec.Call`, native
+    syntax, and `LoadModule` or `import()`.

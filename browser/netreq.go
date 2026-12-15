@@ -16,7 +16,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/dop251/goja"
+	"panda/js"
 )
 
 // The network primitive behind fetch(), XMLHttpRequest and EventSource:
@@ -103,8 +103,8 @@ func decodeBody(res *resourceResponse) ([]byte, bool) {
 	return b, false
 }
 
-func (c *Context) requestResult(res *resourceResponse, err error) goja.Value {
-	vm := c.vm
+func (c *Context) requestResult(res *resourceResponse, err error) js.Value {
+	vm := c.realm
 	o := vm.NewObject()
 	if err != nil {
 		kind := "network"
@@ -114,15 +114,15 @@ func (c *Context) requestResult(res *resourceResponse, err error) goja.Value {
 		case errors.Is(err, context.Canceled):
 			kind = "abort"
 		}
-		_ = o.Set("error", kind)
-		_ = o.Set("message", err.Error())
-		return o
+		_ = o.Set("error", js.Str(kind))
+		_ = o.Set("message", js.Str(err.Error()))
+		return o.Value()
 	}
 	body, bodyErr := decodeBody(res)
-	_ = o.Set("status", res.status)
-	_ = o.Set("statusText", res.statusText)
-	_ = o.Set("url", res.url.String())
-	_ = o.Set("redirected", res.redirected)
+	_ = o.Set("status", js.Int(int64(res.status)))
+	_ = o.Set("statusText", js.Str(res.statusText))
+	_ = o.Set("url", js.Str(res.url.String()))
+	_ = o.Set("redirected", js.Bool(res.redirected))
 	list := res.urlList
 	if len(list) == 0 {
 		list = []string{res.url.String()}
@@ -131,14 +131,14 @@ func (c *Context) requestResult(res *resourceResponse, err error) goja.Value {
 	for i, u := range list {
 		items[i] = u
 	}
-	_ = o.Set("urlList", vm.NewArray(items...))
+	_ = o.Set("urlList", toValue(vm, items).Object().Value())
 	_ = o.Set("headers", c.headerPairs(res.headers))
-	_ = o.Set("body", vm.NewArrayBuffer(body))
-	_ = o.Set("bodyError", bodyErr)
-	return o
+	_ = o.Set("body", toValue(vm, vm.NewArrayBuffer(body)))
+	_ = o.Set("bodyError", js.Bool(bodyErr))
+	return o.Value()
 }
 
-func (c *Context) headerPairs(h http.Header) goja.Value {
+func (c *Context) headerPairs(h http.Header) js.Value {
 	keys := make([]string, 0, len(h))
 	for k := range h {
 		keys = append(keys, k)
@@ -147,30 +147,29 @@ func (c *Context) headerPairs(h http.Header) goja.Value {
 	var pairs []any
 	for _, k := range keys {
 		for _, v := range h[k] {
-			pairs = append(pairs, c.vm.NewArray(strings.ToLower(k), v))
+			pairs = append(pairs, c.realm.NewArray(js.Str(strings.ToLower(k)), js.Str(v)))
 		}
 	}
-	return c.vm.NewArray(pairs...)
+	return toValue(c.realm, pairs).Object().Value()
 }
 
 // buildRequest turns a JS request spec into a resourceRequest.
-func (c *Context) buildRequest(spec *goja.Object) (resourceRequest, time.Duration) {
-	vm := c.vm
+func (c *Context) buildRequest(spec *js.Object) (resourceRequest, time.Duration) {
 	str := func(k, def string) string {
-		v := spec.Get(k)
+		v := jsGet(spec, k)
 		if isNullish(v) {
 			return def
 		}
-		return v.String()
+		return toStr(v)
 	}
 	u, err := url.Parse(str("url", ""))
 	if err != nil || !u.IsAbs() {
 		c.throwType("Failed to fetch: invalid URL")
 	}
 	headers := http.Header{}
-	if arr, ok := spec.Get("headers").(*goja.Object); ok {
+	if arr, ok := asObj(jsGet(spec, "headers")); ok {
 		var pairs [][]string
-		_ = vm.ExportTo(arr, &pairs)
+		_ = exportTo(arr.Value(), &pairs)
 		for _, p := range pairs {
 			if len(p) == 2 {
 				headers.Add(p[0], p[1])
@@ -188,7 +187,7 @@ func (c *Context) buildRequest(spec *goja.Object) (resourceRequest, time.Duratio
 		}
 	}
 	var body []byte
-	if b := spec.Get("body"); !isNullish(b) {
+	if b := jsGet(spec, "body"); !isNullish(b) {
 		body = bytesOf(b)
 	}
 	cross := urlOrigin(u) != c.origin()
@@ -197,8 +196,8 @@ func (c *Context) buildRequest(spec *goja.Object) (resourceRequest, time.Duratio
 	policy := c.referrerPolicy()
 	referrer := referrerFor(policy, source, u)
 	explicitRef := false
-	if r := spec.Get("referrer"); !isNullish(r) {
-		referrer, explicitRef = r.String(), true
+	if r := jsGet(spec, "referrer"); !isNullish(r) {
+		referrer, explicitRef = toStr(r), true
 	}
 	initiator := c.url
 	metadata := metadataTarget(u)
@@ -230,8 +229,8 @@ func (c *Context) buildRequest(spec *goja.Object) (resourceRequest, time.Duratio
 		}
 	}
 	timeout := c.page.b.opts.NavigationTimeout
-	if t := spec.Get("timeout"); !isNullish(t) && t.ToInteger() > 0 {
-		timeout = time.Duration(t.ToInteger()) * time.Millisecond
+	if t := jsGet(spec, "timeout"); !isNullish(t) && toInt(t) > 0 {
+		timeout = time.Duration(toInt(t)) * time.Millisecond
 	}
 	return resourceRequest{
 		url: u, method: str("method", "GET"), headers: headers, body: body,
@@ -304,8 +303,8 @@ func registrable(host string) string {
 	return strings.Join(parts[len(parts)-2:], ".")
 }
 
-func (c *Context) installNetRequest(n *goja.Object) {
-	vm := c.vm
+func (c *Context) installNetRequest(n *js.Object) {
+	vm := c.realm
 	reqs := &netRequests{inflight: map[int]context.CancelFunc{}, onStop: map[int]func(){}}
 	c.onDispose = append(c.onDispose, func() {
 		for id, cancel := range reqs.inflight {
@@ -330,16 +329,16 @@ func (c *Context) installNetRequest(n *goja.Object) {
 		}
 		return ok && !c.disposed
 	}
-	call := func(fn goja.Callable, args ...goja.Value) {
-		if _, err := fn(goja.Undefined(), args...); err != nil {
+	call := func(fn callable, args ...js.Value) {
+		if _, err := fn(js.Undefined, args...); err != nil {
 			c.reportException(err)
 		}
 	}
-	_ = n.Set("request", func(fc goja.FunctionCall) goja.Value {
-		spec := fc.Argument(0).ToObject(vm)
+	_ = n.Set("request", newFn(vm, "request", func(fc *js.Call) (js.Value, error) {
+		spec := toObj(fc.Arg(0))
 		req, timeout := c.buildRequest(spec)
 		p := c.page
-		cb, async := goja.AssertFunction(fc.Argument(1))
+		cb, async := assertFunction(fc.Arg(1))
 		do := func(ctx context.Context) (*resourceResponse, error) {
 			if badPort(req.url) {
 				return nil, errors.New("port blocked: " + req.url.Port())
@@ -350,7 +349,7 @@ func (c *Context) installNetRequest(n *goja.Object) {
 			ctx, cancel := context.WithTimeout(context.Background(), timeout)
 			res, err := do(ctx)
 			cancel()
-			return c.requestResult(res, err)
+			return c.requestResult(res, err), nil
 		}
 		id, ctx := start(timeout)
 		reqs.onStop[id] = func() { call(cb, c.requestResult(nil, context.Canceled)) }
@@ -364,11 +363,11 @@ func (c *Context) installNetRequest(n *goja.Object) {
 				}
 			})
 		}()
-		return vm.ToValue(id)
-	})
+		return js.Int(int64(id)), nil
+	}))
 	// stopRequests ends the requests in flight as aborted, as window.stop()
 	// does (requests their callbacks start are spared).
-	_ = n.Set("stopRequests", func(goja.FunctionCall) goja.Value {
+	_ = n.Set("stopRequests", newFn(vm, "stopRequests", func(*js.Call) (js.Value, error) {
 		ids := make([]int, 0, len(reqs.onStop))
 		for id := range reqs.onStop {
 			ids = append(ids, id)
@@ -384,27 +383,27 @@ func (c *Context) installNetRequest(n *goja.Object) {
 			}
 			stops[i]()
 		}
-		return goja.Undefined()
-	})
-	_ = n.Set("requestAbort", func(fc goja.FunctionCall) goja.Value {
-		id := int(fc.Argument(0).ToInteger())
+		return js.Undefined, nil
+	}))
+	_ = n.Set("requestAbort", newFn(vm, "requestAbort", func(fc *js.Call) (js.Value, error) {
+		id := int(toInt(fc.Arg(0)))
 		delete(reqs.onStop, id)
 		if cancel, ok := reqs.inflight[id]; ok {
 			delete(reqs.inflight, id)
 			cancel()
 		}
-		return goja.Undefined()
-	})
+		return js.Undefined, nil
+	}))
 	// requestStream delivers the response head, then body chunks as they
 	// arrive (EventSource). onEnd(errorKind or null) ends it.
-	_ = n.Set("requestStream", func(fc goja.FunctionCall) goja.Value {
-		spec := fc.Argument(0).ToObject(vm)
+	_ = n.Set("requestStream", newFn(vm, "requestStream", func(fc *js.Call) (js.Value, error) {
+		spec := toObj(fc.Arg(0))
 		req, _ := c.buildRequest(spec)
-		onResponse, _ := goja.AssertFunction(fc.Argument(1))
-		onChunk, _ := goja.AssertFunction(fc.Argument(2))
-		onEnd, _ := goja.AssertFunction(fc.Argument(3))
+		onResponse, _ := assertFunction(fc.Arg(1))
+		onChunk, _ := assertFunction(fc.Arg(2))
+		onEnd, _ := assertFunction(fc.Arg(3))
 		if onResponse == nil || onChunk == nil || onEnd == nil {
-			c.throwType("requestStream: callbacks required")
+			return js.Undefined, js.TypeError("requestStream: callbacks required")
 		}
 		reqs.seq++
 		id := reqs.seq
@@ -416,9 +415,9 @@ func (c *Context) installNetRequest(n *goja.Object) {
 			end := func(kind string) {
 				p.post(func() {
 					if finish(id) {
-						v := goja.Null()
+						v := js.Null
 						if kind != "" {
-							v = vm.ToValue(kind)
+							v = js.Str(kind)
 						}
 						call(onEnd, v)
 					}
@@ -437,10 +436,10 @@ func (c *Context) installNetRequest(n *goja.Object) {
 					return
 				}
 				o := vm.NewObject()
-				_ = o.Set("status", resp.StatusCode)
-				_ = o.Set("url", resp.Request.URL.String())
+				_ = o.Set("status", js.Int(int64(resp.StatusCode)))
+				_ = o.Set("url", js.Str(resp.Request.URL.String()))
 				_ = o.Set("headers", c.headerPairs(resp.Header))
-				call(onResponse, o)
+				call(onResponse, o.Value())
 			})
 			select {
 			case <-head:
@@ -454,7 +453,7 @@ func (c *Context) installNetRequest(n *goja.Object) {
 					chunk := append([]byte(nil), buf[:n]...)
 					p.post(func() {
 						if live() {
-							call(onChunk, vm.ToValue(vm.NewArrayBuffer(chunk)))
+							call(onChunk, vm.NewArrayBuffer(chunk).Value())
 						}
 					})
 				}
@@ -468,8 +467,8 @@ func (c *Context) installNetRequest(n *goja.Object) {
 				}
 			}
 		}()
-		return vm.ToValue(id)
-	})
+		return js.Int(int64(id)), nil
+	}))
 }
 
 // streamRequest performs a request whose body the caller reads as it

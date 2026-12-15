@@ -11,8 +11,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/dop251/goja"
 	"golang.org/x/net/html"
+	"panda/js"
 )
 
 // Page is a browser tab. All document and JavaScript state is owned by the
@@ -55,6 +55,12 @@ type Page struct {
 	loadSeq        int
 	sessionStorage map[string]*storageArea
 	timer          *time.Timer
+	rt             *js.Runtime               // JavaScript agent shared by the page's realms (jsruntime.go)
+	jsDepth        int                       // nesting of Context.guard across the page's realms
+	wrappers       map[*html.Node]*js.Object // node wrappers of every realm (jsruntime.go)
+	globals        map[*js.Object]*Context   // realms' global objects (jsruntime.go)
+	proxyFrames    map[*js.Object]*frame     // WindowProxy objects of every realm
+	classOwner     map[*js.Class]*Context    // the realm of each host class
 
 	viewportW, viewportH int
 	dialogMu             sync.Mutex
@@ -95,7 +101,7 @@ type navRequest struct {
 	initiator     *Context      // the document that started the navigation
 	source        *html.Node    // the link or form submitter that started it
 	formEntries   []formEntry   // a form submission's entries
-	navState      goja.Value    // navigation API state for the new entry
+	navState      js.Value      // navigation API state for the new entry
 	navRealm      *Context      // realm of navState
 }
 
@@ -126,8 +132,8 @@ func (b *Browser) NewPageInContext(browserContextID string) *Page {
 	empty := ""
 	done := make(chan struct{})
 	p.post(func() {
+		defer close(done)
 		p.navigate(&navRequest{url: blank, content: &empty, histIndex: -1, initialBlank: true, browserUI: true})
-		close(done)
 	})
 	<-done
 	return p
@@ -216,7 +222,7 @@ func (p *Page) Do(fn func(c *Context)) error {
 		return ErrPageClosed
 	}
 	if panicVal != nil {
-		if ex, ok := panicVal.(*goja.Exception); ok {
+		if ex, ok := panicVal.(*js.Exception); ok {
 			return ex
 		}
 		if err, ok := panicVal.(error); ok {
@@ -768,10 +774,11 @@ func (p *Page) runTask(fn func()) {
 			stack := string(debug.Stack())
 			p.b.log.Error("panda: panic in page task", "page", p.ID, "panic", r, "stack", stack)
 			c := p.ctx
+			p.jsDepth = 0
 			if c != nil {
 				c.depth = 0
-				if c.vm != nil {
-					c.vm.ClearInterrupt()
+				if c.realm != nil {
+					c.realm.Runtime().ClearInterrupt()
 				}
 			}
 			p.emit(ExceptionEvent{Context: c, Message: fmt.Sprintf("internal error: %v", r), Stack: stack})

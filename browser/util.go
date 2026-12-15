@@ -6,7 +6,7 @@ import (
 	"regexp"
 	"unicode/utf16"
 
-	"github.com/dop251/goja"
+	"panda/js"
 )
 
 func toUTF16(s string) []uint16 { return utf16.Encode([]rune(s)) }
@@ -29,27 +29,27 @@ func toError(r any) error {
 	switch v := r.(type) {
 	case error:
 		return v
-	case *goja.Object:
-		if m := v.Get("message"); m != nil {
-			return errors.New(m.String())
+	case *js.Object:
+		if m := jsGet(v, "message"); !m.IsUndefined() {
+			return errors.New(toStr(m))
 		}
-		return errors.New(v.String())
-	case goja.Value:
-		return errors.New(v.String())
+		return errors.New(toStr(v.Value()))
+	case js.Value:
+		return errors.New(toStr(v))
 	}
 	return fmt.Errorf("%v", r)
 }
 
-func (c *Context) resolvedPromise(v goja.Value) goja.Value {
-	p, resolve, _ := c.vm.NewPromise()
-	_ = resolve(v)
-	return c.vm.ToValue(p)
+func (c *Context) resolvedPromise(v js.Value) js.Value {
+	p, resolve, _ := c.realm.NewPromise()
+	resolve(v)
+	return p.Value()
 }
 
-func (c *Context) rejectedPromise(v goja.Value) goja.Value {
-	p, _, reject := c.vm.NewPromise()
-	_ = reject(v)
-	return c.vm.ToValue(p)
+func (c *Context) rejectedPromise(v js.Value) js.Value {
+	p, _, reject := c.realm.NewPromise()
+	reject(v)
+	return p.Value()
 }
 
 func mustRe(s string) *regexp.Regexp { return regexp.MustCompile(s) }

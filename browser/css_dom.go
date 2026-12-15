@@ -8,8 +8,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/dop251/goja"
 	"golang.org/x/net/html"
+	"panda/js"
 )
 
 var cssRuleTypeNumbers = map[cssRuleKind]int{
@@ -33,28 +33,28 @@ var cssRuleClassNames = map[cssRuleKind]string{
 // ---------------------------------------------------------------------------
 // Wrappers
 
-func (c *Context) cssSheetObject(s *cssSheet) goja.Value {
+func (c *Context) cssSheetObject(s *cssSheet) js.Value {
 	if s == nil {
-		return goja.Null()
+		return js.Null
 	}
 	if s.obj != nil {
-		return s.obj
+		return s.obj.Value()
 	}
 	o := c.classes["CSSStyleSheet"].instance()
 	s.obj = o
 	c.cssState().sheetObjs[o] = s
-	return o
+	return o.Value()
 }
 
-func (c *Context) cssSheetOf(v goja.Value) *cssSheet {
-	o, _ := v.(*goja.Object)
+func (c *Context) cssSheetOf(v js.Value) *cssSheet {
+	o, _ := asObj(v)
 	if o == nil {
 		return nil
 	}
 	return c.cssState().sheetObjs[o]
 }
 
-func (c *Context) cssThisSheet(v goja.Value) *cssSheet {
+func (c *Context) cssThisSheet(v js.Value) *cssSheet {
 	if s := c.cssSheetOf(v); s != nil {
 		return s
 	}
@@ -62,32 +62,31 @@ func (c *Context) cssThisSheet(v goja.Value) *cssSheet {
 	return nil
 }
 
-func (c *Context) cssRuleObject(r *cssRule) goja.Value {
+func (c *Context) cssRuleObject(r *cssRule) js.Value {
 	if r == nil {
-		return goja.Null()
+		return js.Null
 	}
 	if r.obj != nil {
-		return r.obj
+		return r.obj.Value()
 	}
 	name := cssRuleClassNames[r.kind]
 	cl := c.classes[name]
 	if cl == nil {
 		cl = c.classes["CSSRule"]
 	}
-	var o *goja.Object
+	var o *js.Object
 	if r.kind == cssRuleKeyframes {
-		o = c.vm.NewDynamicObject(&cssKeyframesList{c: c, r: r})
-		_ = o.SetPrototype(cl.proto)
+		o = c.newDynamic(dynKindList, &cssKeyframesList{c: c, r: r}, cl.proto)
 	} else {
 		o = cl.instance()
 	}
 	r.obj = o
 	c.cssState().ruleObjs[o] = r
-	return o
+	return o.Value()
 }
 
-func (c *Context) cssThisRule(v goja.Value) *cssRule {
-	o, _ := v.(*goja.Object)
+func (c *Context) cssThisRule(v js.Value) *cssRule {
+	o, _ := asObj(v)
 	if o != nil {
 		if r := c.cssState().ruleObjs[o]; r != nil {
 			return r
@@ -103,17 +102,17 @@ type cssRuleList struct {
 	rules func() []*cssRule
 }
 
-func (l *cssRuleList) Get(key string) goja.Value {
+func (l *cssRuleList) Get(key string) js.Value {
 	if i, err := strconv.Atoi(key); err == nil && strconv.Itoa(i) == key {
 		rs := l.rules()
 		if i >= 0 && i < len(rs) {
 			return l.c.cssRuleObject(rs[i])
 		}
-		return nil
+		return js.Undefined
 	}
-	return nil
+	return js.Undefined
 }
-func (l *cssRuleList) Set(key string, val goja.Value) bool { return false }
+func (l *cssRuleList) Set(key string, val js.Value) bool { return false }
 func (l *cssRuleList) Has(key string) bool {
 	if i, err := strconv.Atoi(key); err == nil && strconv.Itoa(i) == key {
 		return i >= 0 && i < len(l.rules())
@@ -130,23 +129,22 @@ func (l *cssRuleList) Keys() []string {
 	return keys
 }
 
-func (c *Context) cssRuleListObject(holder **goja.Object, rules func() []*cssRule) *goja.Object {
+func (c *Context) cssRuleListObject(holder **js.Object, rules func() []*cssRule) *js.Object {
 	if *holder != nil {
 		return *holder
 	}
 	l := &cssRuleList{c: c, rules: rules}
-	o := c.vm.NewDynamicObject(l)
-	_ = o.SetPrototype(c.classes["CSSRuleList"].proto)
+	o := c.newDynamic(dynKindList, l, c.classes["CSSRuleList"].proto)
 	c.cssState().ruleLists[o] = l
 	*holder = o
 	return o
 }
 
-func (c *Context) cssSheetRules(s *cssSheet) *goja.Object {
+func (c *Context) cssSheetRules(s *cssSheet) *js.Object {
 	return c.cssRuleListObject(&s.rulesObj, func() []*cssRule { return s.rules })
 }
 
-func (c *Context) cssChildRules(r *cssRule) *goja.Object {
+func (c *Context) cssChildRules(r *cssRule) *js.Object {
 	return c.cssRuleListObject(&r.rulesObj, func() []*cssRule { return r.children })
 }
 
@@ -156,15 +154,15 @@ type cssKeyframesList struct {
 	r *cssRule
 }
 
-func (k *cssKeyframesList) Get(key string) goja.Value {
+func (k *cssKeyframesList) Get(key string) js.Value {
 	if i, err := strconv.Atoi(key); err == nil && strconv.Itoa(i) == key {
 		if i >= 0 && i < len(k.r.children) {
 			return k.c.cssRuleObject(k.r.children[i])
 		}
 	}
-	return nil
+	return js.Undefined
 }
-func (k *cssKeyframesList) Set(key string, val goja.Value) bool { return false }
+func (k *cssKeyframesList) Set(key string, val js.Value) bool { return false }
 func (k *cssKeyframesList) Has(key string) bool {
 	if i, err := strconv.Atoi(key); err == nil && strconv.Itoa(i) == key {
 		return i >= 0 && i < len(k.r.children)
@@ -188,16 +186,16 @@ type cssStyleSheetList struct {
 
 func (l *cssStyleSheetList) sheets() []*cssSheet { return l.c.cssOwnerSheets(l.root) }
 
-func (l *cssStyleSheetList) Get(key string) goja.Value {
+func (l *cssStyleSheetList) Get(key string) js.Value {
 	if i, err := strconv.Atoi(key); err == nil && strconv.Itoa(i) == key {
 		ss := l.sheets()
 		if i >= 0 && i < len(ss) {
 			return l.c.cssSheetObject(ss[i])
 		}
 	}
-	return nil
+	return js.Undefined
 }
-func (l *cssStyleSheetList) Set(key string, val goja.Value) bool { return false }
+func (l *cssStyleSheetList) Set(key string, val js.Value) bool { return false }
 func (l *cssStyleSheetList) Has(key string) bool {
 	if i, err := strconv.Atoi(key); err == nil && strconv.Itoa(i) == key {
 		return i >= 0 && i < len(l.sheets())
@@ -214,17 +212,16 @@ func (l *cssStyleSheetList) Keys() []string {
 }
 
 // cssStyleSheets returns the StyleSheetList of a document or shadow root.
-func (c *Context) cssStyleSheets(root *html.Node) goja.Value {
+func (c *Context) cssStyleSheets(root *html.Node) js.Value {
 	st := c.cssState()
 	if o := st.listObjs[root]; o != nil {
-		return o
+		return o.Value()
 	}
 	l := &cssStyleSheetList{c: c, root: root}
-	o := c.vm.NewDynamicObject(l)
-	_ = o.SetPrototype(c.classes["StyleSheetList"].proto)
+	o := c.newDynamic(dynKindList, l, c.classes["StyleSheetList"].proto)
 	st.listObjs[root] = o
 	st.sheetLists[o] = l
-	return o
+	return o.Value()
 }
 
 // cssMediaListObj is the MediaList binding.
@@ -233,15 +230,15 @@ type cssMediaListObj struct {
 	ml *cssMediaList
 }
 
-func (m *cssMediaListObj) Get(key string) goja.Value {
+func (m *cssMediaListObj) Get(key string) js.Value {
 	if i, err := strconv.Atoi(key); err == nil && strconv.Itoa(i) == key {
 		if i >= 0 && i < len(m.ml.queries) {
-			return m.c.vm.ToValue(m.ml.queries[i].text)
+			return js.Str(m.ml.queries[i].text)
 		}
 	}
-	return nil
+	return js.Undefined
 }
-func (m *cssMediaListObj) Set(key string, val goja.Value) bool { return false }
+func (m *cssMediaListObj) Set(key string, val js.Value) bool { return false }
 func (m *cssMediaListObj) Has(key string) bool {
 	if i, err := strconv.Atoi(key); err == nil && strconv.Itoa(i) == key {
 		return i >= 0 && i < len(m.ml.queries)
@@ -257,22 +254,21 @@ func (m *cssMediaListObj) Keys() []string {
 	return keys
 }
 
-func (c *Context) cssMediaObject(ml *cssMediaList) goja.Value {
+func (c *Context) cssMediaObject(ml *cssMediaList) js.Value {
 	if ml == nil {
-		return goja.Null()
+		return js.Null
 	}
 	if ml.obj != nil {
-		return ml.obj
+		return ml.obj.Value()
 	}
-	o := c.vm.NewDynamicObject(&cssMediaListObj{c: c, ml: ml})
-	_ = o.SetPrototype(c.classes["MediaList"].proto)
+	o := c.newDynamic(dynKindList, &cssMediaListObj{c: c, ml: ml}, c.classes["MediaList"].proto)
 	ml.obj = o
 	c.cssState().mediaObjs[o] = ml
-	return o
+	return o.Value()
 }
 
-func (c *Context) cssThisMedia(v goja.Value) *cssMediaList {
-	o, _ := v.(*goja.Object)
+func (c *Context) cssThisMedia(v js.Value) *cssMediaList {
+	o, _ := asObj(v)
 	if o != nil {
 		if ml := c.cssState().mediaObjs[o]; ml != nil {
 			return ml
@@ -408,11 +404,11 @@ func (c *Context) cssReplaceSheet(s *cssSheet, text string) {
 }
 
 // cssArgIndex converts an optional unsigned long argument.
-func cssArgIndex(v goja.Value, def int) int {
-	if v == nil || goja.IsUndefined(v) {
+func cssArgIndex(v js.Value, def int) int {
+	if v.IsUndefined() {
 		return def
 	}
-	f := v.ToFloat()
+	f := toNum(v)
 	if f != f {
 		return 0
 	}
@@ -424,45 +420,46 @@ func cssArgIndex(v goja.Value, def int) int {
 // Installation
 
 func (c *Context) cssInstall() {
-	vm := c.vm
+	vm := c.realm
 	st := c.cssState()
 	_ = st
 
 	// MediaList
 	mlc := c.defineClass("MediaList", nil, nil)
-	mlc.accessor("mediaText", func(this goja.Value) goja.Value {
-		return vm.ToValue(c.cssThisMedia(this).text())
-	}, func(this goja.Value, v goja.Value) {
+	mlc.accessor("mediaText", func(this js.Value) (js.Value, error) {
+		return js.Str(c.cssThisMedia(this).text()), nil
+	}, func(this js.Value, v js.Value) error {
 		ml := c.cssThisMedia(this)
 		s := ""
-		if !goja.IsNull(v) {
-			s = v.String()
+		if !v.IsNull() {
+			s = toStr(v)
 		}
 		ml.setText(s)
 		if ml.onChange != nil {
 			ml.onChange()
 		}
 		c.cssChanged()
+		return nil
 	})
-	mlc.getter("length", func(this goja.Value) goja.Value { return vm.ToValue(len(c.cssThisMedia(this).queries)) })
-	mlc.method("item", func(call goja.FunctionCall) goja.Value {
-		ml := c.cssThisMedia(call.This)
-		i := cssArgIndex(call.Argument(0), 0)
+	mlc.getter("length", func(this js.Value) (js.Value, error) { return js.Int(int64(len(c.cssThisMedia(this).queries))), nil })
+	mlc.method("item", func(call *js.Call) (js.Value, error) {
+		ml := c.cssThisMedia(call.This())
+		i := cssArgIndex(call.Arg(0), 0)
 		if i < 0 || i >= len(ml.queries) {
-			return goja.Null()
+			return js.Null, nil
 		}
-		return vm.ToValue(ml.queries[i].text)
+		return js.Str(ml.queries[i].text), nil
 	})
-	mlc.method("toString", func(call goja.FunctionCall) goja.Value { return vm.ToValue(c.cssThisMedia(call.This).text()) })
-	mlc.method("appendMedium", func(call goja.FunctionCall) goja.Value {
-		ml := c.cssThisMedia(call.This)
-		q := cssParseMQ(cssTrimWS(cssParseComponents(argString(call, 0))))
+	mlc.method("toString", func(call *js.Call) (js.Value, error) { return js.Str(c.cssThisMedia(call.This()).text()), nil })
+	mlc.method("appendMedium", func(call *js.Call) (js.Value, error) {
+		ml := c.cssThisMedia(call.This())
+		q := cssParseMQ(cssTrimWS(cssParseComponents(call.String(0))))
 		if q.invalid {
-			return goja.Undefined()
+			return js.Undefined, nil
 		}
 		for _, x := range ml.queries {
 			if x.text == q.text {
-				return goja.Undefined()
+				return js.Undefined, nil
 			}
 		}
 		ml.queries = append(ml.queries, q)
@@ -470,11 +467,11 @@ func (c *Context) cssInstall() {
 			ml.onChange()
 		}
 		c.cssChanged()
-		return goja.Undefined()
+		return js.Undefined, nil
 	})
-	mlc.method("deleteMedium", func(call goja.FunctionCall) goja.Value {
-		ml := c.cssThisMedia(call.This)
-		q := cssParseMQ(cssTrimWS(cssParseComponents(argString(call, 0))))
+	mlc.method("deleteMedium", func(call *js.Call) (js.Value, error) {
+		ml := c.cssThisMedia(call.This())
+		q := cssParseMQ(cssTrimWS(cssParseComponents(call.String(0))))
 		found := false
 		out := ml.queries[:0]
 		for _, x := range ml.queries {
@@ -486,209 +483,211 @@ func (c *Context) cssInstall() {
 		}
 		ml.queries = out
 		if !found {
-			c.throwDOM("NotFoundError", "Failed to delete the medium.")
+			return js.Undefined, js.DOMException("NotFoundError", "Failed to delete the medium.")
 		}
 		if ml.onChange != nil {
 			ml.onChange()
 		}
 		c.cssChanged()
-		return goja.Undefined()
+		return js.Undefined, nil
 	})
 
 	// StyleSheetList / CSSRuleList
 	ssl := c.defineClass("StyleSheetList", nil, nil)
-	sslThis := func(v goja.Value) *cssStyleSheetList {
-		o, _ := v.(*goja.Object)
+	sslThis := func(v js.Value) *cssStyleSheetList {
+		o, _ := asObj(v)
 		if l := st.sheetLists[o]; l != nil {
 			return l
 		}
 		c.throwType("Illegal invocation")
 		return nil
 	}
-	ssl.getter("length", func(this goja.Value) goja.Value { return vm.ToValue(len(sslThis(this).sheets())) })
-	ssl.method("item", func(call goja.FunctionCall) goja.Value {
-		ss := sslThis(call.This).sheets()
-		i := cssArgIndex(call.Argument(0), 0)
+	ssl.getter("length", func(this js.Value) (js.Value, error) { return js.Int(int64(len(sslThis(this).sheets()))), nil })
+	ssl.method("item", func(call *js.Call) (js.Value, error) {
+		ss := sslThis(call.This()).sheets()
+		i := cssArgIndex(call.Arg(0), 0)
 		if i < 0 || i >= len(ss) {
-			return goja.Null()
+			return js.Null, nil
 		}
-		return c.cssSheetObject(ss[i])
+		return c.cssSheetObject(ss[i]), nil
 	})
 	rl := c.defineClass("CSSRuleList", nil, nil)
-	rlThis := func(v goja.Value) *cssRuleList {
-		o, _ := v.(*goja.Object)
+	rlThis := func(v js.Value) *cssRuleList {
+		o, _ := asObj(v)
 		if l := st.ruleLists[o]; l != nil {
 			return l
 		}
 		c.throwType("Illegal invocation")
 		return nil
 	}
-	rl.getter("length", func(this goja.Value) goja.Value { return vm.ToValue(len(rlThis(this).rules())) })
-	rl.method("item", func(call goja.FunctionCall) goja.Value {
-		rs := rlThis(call.This).rules()
-		i := cssArgIndex(call.Argument(0), 0)
+	rl.getter("length", func(this js.Value) (js.Value, error) { return js.Int(int64(len(rlThis(this).rules()))), nil })
+	rl.method("item", func(call *js.Call) (js.Value, error) {
+		rs := rlThis(call.This()).rules()
+		i := cssArgIndex(call.Arg(0), 0)
 		if i < 0 || i >= len(rs) {
-			return goja.Null()
+			return js.Null, nil
 		}
-		return c.cssRuleObject(rs[i])
+		return c.cssRuleObject(rs[i]), nil
 	})
 
 	// StyleSheet / CSSStyleSheet
 	ss := c.defineClass("StyleSheet", nil, nil)
-	ss.getter("type", func(this goja.Value) goja.Value { c.cssThisSheet(this); return vm.ToValue("text/css") })
-	ss.getter("href", func(this goja.Value) goja.Value {
+	ss.getter("type", func(this js.Value) (js.Value, error) { c.cssThisSheet(this); return js.Str("text/css"), nil })
+	ss.getter("href", func(this js.Value) (js.Value, error) {
 		s := c.cssThisSheet(this)
 		if !s.hasHref {
-			return goja.Null()
+			return js.Null, nil
 		}
-		return vm.ToValue(s.href)
+		return js.Str(s.href), nil
 	})
-	ss.getter("ownerNode", func(this goja.Value) goja.Value {
+	ss.getter("ownerNode", func(this js.Value) (js.Value, error) {
 		s := c.cssThisSheet(this)
 		if s.ownerNode == nil {
-			return goja.Null()
+			return js.Null, nil
 		}
-		return c.wrap(s.ownerNode)
+		return c.wrap(s.ownerNode), nil
 	})
-	ss.getter("parentStyleSheet", func(this goja.Value) goja.Value {
+	ss.getter("parentStyleSheet", func(this js.Value) (js.Value, error) {
 		s := c.cssThisSheet(this)
 		if s.ownerRule == nil || s.ownerRule.sheet == nil {
-			return goja.Null()
+			return js.Null, nil
 		}
-		return c.cssSheetObject(s.ownerRule.sheet)
+		return c.cssSheetObject(s.ownerRule.sheet), nil
 	})
-	ss.getter("title", func(this goja.Value) goja.Value {
+	ss.getter("title", func(this js.Value) (js.Value, error) {
 		s := c.cssThisSheet(this)
 		if s.title == "" {
-			return goja.Null()
+			return js.Null, nil
 		}
-		return vm.ToValue(s.title)
+		return js.Str(s.title), nil
 	})
-	ss.accessor("media", func(this goja.Value) goja.Value {
+	ss.accessor("media", func(this js.Value) (js.Value, error) {
 		s := c.cssThisSheet(this)
 		if s.media == nil {
 			s.media = &cssMediaList{}
 		}
-		return c.cssMediaObject(s.media)
-	}, func(this goja.Value, v goja.Value) {
+		return c.cssMediaObject(s.media), nil
+	}, func(this js.Value, v js.Value) error {
 		s := c.cssThisSheet(this)
 		if s.media == nil {
 			s.media = &cssMediaList{}
 		}
 		txt := ""
-		if !goja.IsNull(v) {
-			txt = v.String()
+		if !v.IsNull() {
+			txt = toStr(v)
 		}
 		s.media.setText(txt)
 		c.cssChanged()
+		return nil
 	})
-	ss.accessor("disabled", func(this goja.Value) goja.Value {
-		return vm.ToValue(c.cssThisSheet(this).disabled)
-	}, func(this goja.Value, v goja.Value) {
+	ss.accessor("disabled", func(this js.Value) (js.Value, error) {
+		return js.Bool(c.cssThisSheet(this).disabled), nil
+	}, func(this js.Value, v js.Value) error {
 		s := c.cssThisSheet(this)
-		if s.disabled != v.ToBoolean() {
-			s.disabled = v.ToBoolean()
+		if s.disabled != v.Truthy() {
+			s.disabled = v.Truthy()
 			c.cssChanged()
 		}
+		return nil
 	})
 
-	css := c.defineClass("CSSStyleSheet", ss, func(call goja.ConstructorCall) *goja.Object {
+	css := c.defineClass("CSSStyleSheet", ss, func(call *js.Call, this *js.Object) (*js.Object, error) {
 		s := &cssSheet{c: c, constructed: true, loaded: true, constructorDoc: c.doc, media: &cssMediaList{}}
 		s.base = c.baseURL()
-		if opts, ok := call.Argument(0).(*goja.Object); ok {
-			if b := opts.Get("baseURL"); b != nil && !goja.IsUndefined(b) {
-				u, err := url.Parse(b.String())
+		if opts, ok := asObj(call.Arg(0)); ok {
+			if b := jsGet(opts, "baseURL"); !b.IsUndefined() {
+				u, err := url.Parse(toStr(b))
 				if err != nil {
-					c.throwDOM("NotAllowedError", "Invalid base URL.")
+					return nil, js.DOMException("NotAllowedError", "Invalid base URL.")
 				}
 				s.base = c.baseURL().ResolveReference(u)
 			}
-			if m := opts.Get("media"); m != nil && !goja.IsUndefined(m) {
+			if m := jsGet(opts, "media"); !m.IsUndefined() {
 				if ml := st.mediaObjs[toObject(m)]; ml != nil {
 					s.media.setText(ml.text())
 				} else {
-					s.media.setText(m.String())
+					s.media.setText(toStr(m))
 				}
 			}
-			if d := opts.Get("disabled"); d != nil {
-				s.disabled = d.ToBoolean()
+			if d := jsGet(opts, "disabled"); !d.IsUndefined() {
+				s.disabled = d.Truthy()
 			}
 		}
-		o := call.This
-		if proto := call.NewTarget; proto != nil {
-			if p, ok := proto.Get("prototype").(*goja.Object); ok {
+		o := this
+		if proto := call.NewTarget(); proto != nil {
+			if p, ok := asObj(jsGet(proto, "prototype")); ok {
 				_ = o.SetPrototype(p)
 			}
 		}
 		s.obj = o
 		st.sheetObjs[o] = s
-		return o
+		return o, nil
 	})
-	css.getter("ownerRule", func(this goja.Value) goja.Value {
+	css.getter("ownerRule", func(this js.Value) (js.Value, error) {
 		s := c.cssThisSheet(this)
 		if s.ownerRule == nil {
-			return goja.Null()
+			return js.Null, nil
 		}
-		return c.cssRuleObject(s.ownerRule)
+		return c.cssRuleObject(s.ownerRule), nil
 	})
-	css.getter("cssRules", func(this goja.Value) goja.Value { return c.cssSheetRules(c.cssThisSheet(this)) })
-	css.getter("rules", func(this goja.Value) goja.Value { return c.cssSheetRules(c.cssThisSheet(this)) })
-	css.method("insertRule", func(call goja.FunctionCall) goja.Value {
-		s := c.cssThisSheet(call.This)
-		if len(call.Arguments) == 0 {
-			c.throwType("Failed to execute 'insertRule' on 'CSSStyleSheet': 1 argument required, but only 0 present.")
+	css.getter("cssRules", func(this js.Value) (js.Value, error) { return c.cssSheetRules(c.cssThisSheet(this)).Value(), nil })
+	css.getter("rules", func(this js.Value) (js.Value, error) { return c.cssSheetRules(c.cssThisSheet(this)).Value(), nil })
+	css.method("insertRule", func(call *js.Call) (js.Value, error) {
+		s := c.cssThisSheet(call.This())
+		if call.Len() == 0 {
+			return js.Undefined, js.TypeError("Failed to execute 'insertRule' on 'CSSStyleSheet': 1 argument required, but only 0 present.")
 		}
-		i := c.cssInsertRule(s, nil, argString(call, 0), cssArgIndex(call.Argument(1), 0), true)
-		return vm.ToValue(i)
+		i := c.cssInsertRule(s, nil, call.String(0), cssArgIndex(call.Arg(1), 0), true)
+		return js.Int(int64(i)), nil
 	})
-	css.method("deleteRule", func(call goja.FunctionCall) goja.Value {
-		s := c.cssThisSheet(call.This)
-		if len(call.Arguments) == 0 {
-			c.throwType("Failed to execute 'deleteRule' on 'CSSStyleSheet': 1 argument required, but only 0 present.")
+	css.method("deleteRule", func(call *js.Call) (js.Value, error) {
+		s := c.cssThisSheet(call.This())
+		if call.Len() == 0 {
+			return js.Undefined, js.TypeError("Failed to execute 'deleteRule' on 'CSSStyleSheet': 1 argument required, but only 0 present.")
 		}
-		c.cssDeleteRule(s, nil, cssArgIndex(call.Argument(0), 0))
-		return goja.Undefined()
+		c.cssDeleteRule(s, nil, cssArgIndex(call.Arg(0), 0))
+		return js.Undefined, nil
 	})
-	css.method("addRule", func(call goja.FunctionCall) goja.Value {
-		s := c.cssThisSheet(call.This)
+	css.method("addRule", func(call *js.Call) (js.Value, error) {
+		s := c.cssThisSheet(call.This())
 		sel := "undefined"
-		if len(call.Arguments) > 0 {
-			sel = call.Argument(0).String()
+		if call.Len() > 0 {
+			sel = call.String(0)
 		}
 		block := "undefined"
-		if len(call.Arguments) > 1 {
-			block = call.Argument(1).String()
+		if call.Len() > 1 {
+			block = call.String(1)
 		}
 		text := sel + " { " + block + " }"
 		if block == "" {
 			text = sel + " { }"
 		}
-		c.cssInsertRule(s, nil, text, cssArgIndex(call.Argument(2), len(s.rules)), true)
-		return vm.ToValue(-1)
+		c.cssInsertRule(s, nil, text, cssArgIndex(call.Arg(2), len(s.rules)), true)
+		return js.Int(-1), nil
 	})
-	css.method("removeRule", func(call goja.FunctionCall) goja.Value {
-		s := c.cssThisSheet(call.This)
-		c.cssDeleteRule(s, nil, cssArgIndex(call.Argument(0), 0))
-		return goja.Undefined()
+	css.method("removeRule", func(call *js.Call) (js.Value, error) {
+		s := c.cssThisSheet(call.This())
+		c.cssDeleteRule(s, nil, cssArgIndex(call.Arg(0), 0))
+		return js.Undefined, nil
 	})
-	css.method("replaceSync", func(call goja.FunctionCall) goja.Value {
-		s := c.cssThisSheet(call.This)
+	css.method("replaceSync", func(call *js.Call) (js.Value, error) {
+		s := c.cssThisSheet(call.This())
 		if !s.constructed {
-			c.throwDOM("NotAllowedError", "Can't call replaceSync on non-constructed CSSStyleSheets.")
+			return js.Undefined, js.DOMException("NotAllowedError", "Can't call replaceSync on non-constructed CSSStyleSheets.")
 		}
-		c.cssReplaceSheet(s, argString(call, 0))
-		return goja.Undefined()
+		c.cssReplaceSheet(s, call.String(0))
+		return js.Undefined, nil
 	})
-	css.method("replace", func(call goja.FunctionCall) goja.Value {
-		s := c.cssThisSheet(call.This)
+	css.method("replace", func(call *js.Call) (js.Value, error) {
+		s := c.cssThisSheet(call.This())
 		if !s.constructed {
-			return c.rejectedPromise(c.domExceptionValue("NotAllowedError", "Can't call replace on non-constructed CSSStyleSheets."))
+			return c.rejectedPromise(c.domExceptionValue("NotAllowedError", "Can't call replace on non-constructed CSSStyleSheets.")), nil
 		}
 		if s.pending > 0 {
-			return c.rejectedPromise(c.domExceptionValue("NotAllowedError", "Can't call replace on a CSSStyleSheet that is being replaced."))
+			return c.rejectedPromise(c.domExceptionValue("NotAllowedError", "Can't call replace on a CSSStyleSheet that is being replaced.")), nil
 		}
-		c.cssReplaceSheet(s, argString(call, 0))
-		return c.resolvedPromise(s.obj)
+		c.cssReplaceSheet(s, call.String(0))
+		return c.resolvedPromise(s.obj.Value()), nil
 	})
 
 	// CSSRule and subclasses
@@ -699,161 +698,172 @@ func (c *Context) cssInstall() {
 		"FONT_FEATURE_VALUES_RULE": 14, "VIEWPORT_RULE": 15, "REGION_STYLE_RULE": 16} {
 		rule.constant(name, v)
 	}
-	rule.getter("type", func(this goja.Value) goja.Value { return vm.ToValue(cssRuleTypeNumbers[c.cssThisRule(this).kind]) })
-	rule.accessor("cssText", func(this goja.Value) goja.Value { return vm.ToValue(c.cssThisRule(this).cssText()) },
-		func(this goja.Value, v goja.Value) {})
-	rule.getter("parentRule", func(this goja.Value) goja.Value {
+	rule.getter("type", func(this js.Value) (js.Value, error) {
+		return js.Int(int64(cssRuleTypeNumbers[c.cssThisRule(this).kind])), nil
+	})
+	rule.accessor("cssText", func(this js.Value) (js.Value, error) { return js.Str(c.cssThisRule(this).cssText()), nil },
+		func(this js.Value, v js.Value) error {
+			return nil
+		})
+	rule.getter("parentRule", func(this js.Value) (js.Value, error) {
 		r := c.cssThisRule(this)
 		if r.parent == nil {
-			return goja.Null()
+			return js.Null, nil
 		}
-		return c.cssRuleObject(r.parent)
+		return c.cssRuleObject(r.parent), nil
 	})
-	rule.getter("parentStyleSheet", func(this goja.Value) goja.Value {
+	rule.getter("parentStyleSheet", func(this js.Value) (js.Value, error) {
 		r := c.cssThisRule(this)
 		if r.sheet == nil {
-			return goja.Null()
+			return js.Null, nil
 		}
-		return c.cssSheetObject(r.sheet)
+		return c.cssSheetObject(r.sheet), nil
 	})
 
 	grouping := c.defineClass("CSSGroupingRule", rule, nil)
 	groupMethods := func(cl *class) {
-		cl.getter("cssRules", func(this goja.Value) goja.Value { return c.cssChildRules(c.cssThisRule(this)) })
-		cl.method("insertRule", func(call goja.FunctionCall) goja.Value {
-			r := c.cssThisRule(call.This)
-			if len(call.Arguments) == 0 {
-				c.throwType("Failed to execute 'insertRule': 1 argument required, but only 0 present.")
+		cl.getter("cssRules", func(this js.Value) (js.Value, error) { return c.cssChildRules(c.cssThisRule(this)).Value(), nil })
+		cl.method("insertRule", func(call *js.Call) (js.Value, error) {
+			r := c.cssThisRule(call.This())
+			if call.Len() == 0 {
+				return js.Undefined, js.TypeError("Failed to execute 'insertRule': 1 argument required, but only 0 present.")
 			}
-			return vm.ToValue(c.cssInsertRule(r.sheet, r, argString(call, 0), cssArgIndex(call.Argument(1), 0), false))
+			return js.Int(int64(c.cssInsertRule(r.sheet, r, call.String(0), cssArgIndex(call.Arg(1), 0), false))), nil
 		})
-		cl.method("deleteRule", func(call goja.FunctionCall) goja.Value {
-			r := c.cssThisRule(call.This)
-			c.cssDeleteRule(r.sheet, r, cssArgIndex(call.Argument(0), 0))
-			return goja.Undefined()
+		cl.method("deleteRule", func(call *js.Call) (js.Value, error) {
+			r := c.cssThisRule(call.This())
+			c.cssDeleteRule(r.sheet, r, cssArgIndex(call.Arg(0), 0))
+			return js.Undefined, nil
 		})
 	}
 	groupMethods(grouping)
 	cond := c.defineClass("CSSConditionRule", grouping, nil)
-	cond.getter("conditionText", func(this goja.Value) goja.Value {
+	cond.getter("conditionText", func(this js.Value) (js.Value, error) {
 		r := c.cssThisRule(this)
 		if r.kind == cssRuleMedia {
-			return vm.ToValue(r.media.text())
+			return js.Str(r.media.text()), nil
 		}
-		return vm.ToValue(r.condition)
+		return js.Str(r.condition), nil
 	})
 	media := c.defineClass("CSSMediaRule", cond, nil)
-	media.accessor("media", func(this goja.Value) goja.Value {
+	media.accessor("media", func(this js.Value) (js.Value, error) {
 		r := c.cssThisRule(this)
-		return c.cssMediaObject(r.media)
-	}, func(this goja.Value, v goja.Value) {
+		return c.cssMediaObject(r.media), nil
+	}, func(this js.Value, v js.Value) error {
 		r := c.cssThisRule(this)
 		s := ""
-		if !goja.IsNull(v) {
-			s = v.String()
+		if !v.IsNull() {
+			s = toStr(v)
 		}
 		r.media.setText(s)
 		c.cssChanged()
+		return nil
 	})
-	media.getter("matches", func(this goja.Value) goja.Value { return vm.ToValue(c.cssMediaMatches(c.cssThisRule(this).media)) })
+	media.getter("matches", func(this js.Value) (js.Value, error) {
+		return js.Bool(c.cssMediaMatches(c.cssThisRule(this).media)), nil
+	})
 	c.defineClass("CSSSupportsRule", cond, nil)
 	container := c.defineClass("CSSContainerRule", cond, nil)
-	container.getter("containerName", func(this goja.Value) goja.Value {
+	container.getter("containerName", func(this js.Value) (js.Value, error) {
 		name, _ := cssSplitContainerPrelude(c.cssThisRule(this).condition)
-		return vm.ToValue(name)
+		return js.Str(name), nil
 	})
-	container.getter("containerQuery", func(this goja.Value) goja.Value {
+	container.getter("containerQuery", func(this js.Value) (js.Value, error) {
 		_, q := cssSplitContainerPrelude(c.cssThisRule(this).condition)
-		return vm.ToValue(q)
+		return js.Str(q), nil
 	})
 
 	styleRule := c.defineClass("CSSStyleRule", grouping, nil)
-	styleRule.accessor("selectorText", func(this goja.Value) goja.Value {
-		return vm.ToValue(c.cssThisRule(this).selText)
-	}, func(this goja.Value, v goja.Value) {
+	styleRule.accessor("selectorText", func(this js.Value) (js.Value, error) {
+		return js.Str(c.cssThisRule(this).selText), nil
+	}, func(this js.Value, v js.Value) error {
 		r := c.cssThisRule(this)
 		nested := r.parent != nil && (r.parent.kind == cssRuleStyle || r.parent.inStyleRule() || r.parent.kind == cssRuleScope)
-		sl, ok := cssParseSelectorList(cssParseComponents(v.String()), nested)
+		sl, ok := cssParseSelectorList(cssParseComponents(toStr(v)), nested)
 		if !ok {
-			return
+			return nil
 		}
 		r.sel = sl
 		r.selText = sl.String()
 		r.resolved, r.resolvedFor = nil, nil
 		c.cssChanged()
+		return nil
 	})
-	styleRule.getter("style", func(this goja.Value) goja.Value { return c.cssRuleStyle(c.cssThisRule(this)) })
+	styleRule.getter("style", func(this js.Value) (js.Value, error) { return c.cssRuleStyle(c.cssThisRule(this)), nil })
 
 	importRule := c.defineClass("CSSImportRule", rule, nil)
-	importRule.getter("href", func(this goja.Value) goja.Value { return vm.ToValue(c.cssThisRule(this).href) })
-	importRule.accessor("media", func(this goja.Value) goja.Value {
+	importRule.getter("href", func(this js.Value) (js.Value, error) { return js.Str(c.cssThisRule(this).href), nil })
+	importRule.accessor("media", func(this js.Value) (js.Value, error) {
 		r := c.cssThisRule(this)
 		if r.media == nil {
 			r.media = &cssMediaList{}
 		}
-		return c.cssMediaObject(r.media)
-	}, func(this goja.Value, v goja.Value) {
+		return c.cssMediaObject(r.media), nil
+	}, func(this js.Value, v js.Value) error {
 		r := c.cssThisRule(this)
 		if r.media == nil {
 			r.media = &cssMediaList{}
 		}
-		r.media.setText(v.String())
+		r.media.setText(toStr(v))
 		c.cssChanged()
+		return nil
 	})
-	importRule.getter("styleSheet", func(this goja.Value) goja.Value {
+	importRule.getter("styleSheet", func(this js.Value) (js.Value, error) {
 		r := c.cssThisRule(this)
 		if r.importSheet == nil {
-			return goja.Null()
+			return js.Null, nil
 		}
-		return c.cssSheetObject(r.importSheet)
+		return c.cssSheetObject(r.importSheet), nil
 	})
-	importRule.getter("layerName", func(this goja.Value) goja.Value {
+	importRule.getter("layerName", func(this js.Value) (js.Value, error) {
 		r := c.cssThisRule(this)
 		if !r.hasLayer {
-			return goja.Null()
+			return js.Null, nil
 		}
-		return vm.ToValue(r.importLayer)
+		return js.Str(r.importLayer), nil
 	})
-	importRule.getter("supportsText", func(this goja.Value) goja.Value {
+	importRule.getter("supportsText", func(this js.Value) (js.Value, error) {
 		r := c.cssThisRule(this)
 		if r.supportsText == "" {
-			return goja.Null()
+			return js.Null, nil
 		}
-		return vm.ToValue(r.supportsText)
+		return js.Str(r.supportsText), nil
 	})
 
-	styleGetter := func(this goja.Value) goja.Value { return c.cssRuleStyle(c.cssThisRule(this)) }
+	styleGetter := func(this js.Value) (js.Value, error) { return c.cssRuleStyle(c.cssThisRule(this)), nil }
 	c.defineClass("CSSFontFaceRule", rule, nil).getter("style", styleGetter)
 	page := c.defineClass("CSSPageRule", grouping, nil)
 	page.getter("style", styleGetter)
-	page.accessor("selectorText", func(this goja.Value) goja.Value { return vm.ToValue(c.cssThisRule(this).prelude) },
-		func(this goja.Value, v goja.Value) {
+	page.accessor("selectorText", func(this js.Value) (js.Value, error) { return js.Str(c.cssThisRule(this).prelude), nil },
+		func(this js.Value, v js.Value) error {
 			r := c.cssThisRule(this)
-			s := strings.TrimSpace(v.String())
+			s := strings.TrimSpace(toStr(v))
 			if s == "" || strings.HasPrefix(s, ":") || cssValidIdentStart(s) {
 				r.prelude = s
 			}
+			return nil
 		})
-	c.defineClass("CSSMarginRule", rule, nil).getter("style", styleGetter).getter("name", func(this goja.Value) goja.Value {
-		return vm.ToValue(c.cssThisRule(this).name)
+	c.defineClass("CSSMarginRule", rule, nil).getter("style", styleGetter).getter("name", func(this js.Value) (js.Value, error) {
+		return js.Str(c.cssThisRule(this).name), nil
 	})
 	nd := c.defineClass("CSSNestedDeclarations", rule, nil)
 	nd.getter("style", styleGetter)
 
 	kfs := c.defineClass("CSSKeyframesRule", rule, nil)
-	kfs.accessor("name", func(this goja.Value) goja.Value { return vm.ToValue(c.cssThisRule(this).name) },
-		func(this goja.Value, v goja.Value) {
-			c.cssThisRule(this).name = v.String()
+	kfs.accessor("name", func(this js.Value) (js.Value, error) { return js.Str(c.cssThisRule(this).name), nil },
+		func(this js.Value, v js.Value) error {
+			c.cssThisRule(this).name = toStr(v)
 			c.cssChanged()
+			return nil
 		})
-	kfs.getter("cssRules", func(this goja.Value) goja.Value { return c.cssChildRules(c.cssThisRule(this)) })
-	kfs.getter("length", func(this goja.Value) goja.Value { return vm.ToValue(len(c.cssThisRule(this).children)) })
-	kfs.method("appendRule", func(call goja.FunctionCall) goja.Value {
-		r := c.cssThisRule(call.This)
+	kfs.getter("cssRules", func(this js.Value) (js.Value, error) { return c.cssChildRules(c.cssThisRule(this)).Value(), nil })
+	kfs.getter("length", func(this js.Value) (js.Value, error) { return js.Int(int64(len(c.cssThisRule(this).children))), nil })
+	kfs.method("appendRule", func(call *js.Call) (js.Value, error) {
+		r := c.cssThisRule(call.This())
 		bc := &cssBuildCtx{c: c, sheet: r.sheet}
-		raws := cssRulesFromValues(cssParseComponents(argString(call, 0)))
+		raws := cssRulesFromValues(cssParseComponents(call.String(0)))
 		if len(raws) != 1 || raws[0].at {
-			return goja.Undefined()
+			return js.Undefined, nil
 		}
 		if k := bc.buildKeyframe(raws[0], r); k != nil {
 			k.parent = r
@@ -861,7 +871,7 @@ func (c *Context) cssInstall() {
 			r.children = append(r.children, k)
 			c.cssChanged()
 		}
-		return goja.Undefined()
+		return js.Undefined, nil
 	})
 	findKey := func(r *cssRule, key string) int {
 		kt, ok := cssParseKeyText(cssParseComponents(key))
@@ -875,112 +885,113 @@ func (c *Context) cssInstall() {
 		}
 		return -1
 	}
-	kfs.method("deleteRule", func(call goja.FunctionCall) goja.Value {
-		r := c.cssThisRule(call.This)
-		if i := findKey(r, argString(call, 0)); i >= 0 {
+	kfs.method("deleteRule", func(call *js.Call) (js.Value, error) {
+		r := c.cssThisRule(call.This())
+		if i := findKey(r, call.String(0)); i >= 0 {
 			r.children[i].parent = nil
 			r.children = append(r.children[:i:i], r.children[i+1:]...)
 			c.cssChanged()
 		}
-		return goja.Undefined()
+		return js.Undefined, nil
 	})
-	kfs.method("findRule", func(call goja.FunctionCall) goja.Value {
-		r := c.cssThisRule(call.This)
-		if i := findKey(r, argString(call, 0)); i >= 0 {
-			return c.cssRuleObject(r.children[i])
+	kfs.method("findRule", func(call *js.Call) (js.Value, error) {
+		r := c.cssThisRule(call.This())
+		if i := findKey(r, call.String(0)); i >= 0 {
+			return c.cssRuleObject(r.children[i]), nil
 		}
-		return goja.Null()
+		return js.Null, nil
 	})
 	kf := c.defineClass("CSSKeyframeRule", rule, nil)
-	kf.accessor("keyText", func(this goja.Value) goja.Value { return vm.ToValue(c.cssThisRule(this).name) },
-		func(this goja.Value, v goja.Value) {
+	kf.accessor("keyText", func(this js.Value) (js.Value, error) { return js.Str(c.cssThisRule(this).name), nil },
+		func(this js.Value, v js.Value) error {
 			r := c.cssThisRule(this)
-			kt, ok := cssParseKeyText(cssParseComponents(v.String()))
+			kt, ok := cssParseKeyText(cssParseComponents(toStr(v)))
 			if !ok {
-				c.throwDOM("SyntaxError", "The key '"+v.String()+"' is invalid and cannot be parsed")
+				return js.DOMException("SyntaxError", "The key '"+toStr(v)+"' is invalid and cannot be parsed")
 			}
 			r.name = kt
 			c.cssChanged()
+			return nil
 		})
 	kf.getter("style", styleGetter)
 
 	ns := c.defineClass("CSSNamespaceRule", rule, nil)
-	ns.getter("namespaceURI", func(this goja.Value) goja.Value { return vm.ToValue(c.cssThisRule(this).href) })
-	ns.getter("prefix", func(this goja.Value) goja.Value { return vm.ToValue(c.cssThisRule(this).nsPrefix) })
+	ns.getter("namespaceURI", func(this js.Value) (js.Value, error) { return js.Str(c.cssThisRule(this).href), nil })
+	ns.getter("prefix", func(this js.Value) (js.Value, error) { return js.Str(c.cssThisRule(this).nsPrefix), nil })
 
 	lb := c.defineClass("CSSLayerBlockRule", grouping, nil)
-	lb.getter("name", func(this goja.Value) goja.Value { return vm.ToValue(c.cssThisRule(this).name) })
+	lb.getter("name", func(this js.Value) (js.Value, error) { return js.Str(c.cssThisRule(this).name), nil })
 	ls := c.defineClass("CSSLayerStatementRule", rule, nil)
-	ls.getter("nameList", func(this goja.Value) goja.Value {
+	ls.getter("nameList", func(this js.Value) (js.Value, error) {
 		r := c.cssThisRule(this)
 		items := make([]any, len(r.layerNames))
 		for i, n := range r.layerNames {
 			items[i] = n
 		}
-		arr := vm.NewArray(items...)
+		arr := toValue(vm, items).Object()
 		c.cssFreeze(arr)
-		return arr
+		return arr.Value(), nil
 	})
 	scope := c.defineClass("CSSScopeRule", grouping, nil)
-	scope.getter("start", func(this goja.Value) goja.Value {
+	scope.getter("start", func(this js.Value) (js.Value, error) {
 		r := c.cssThisRule(this)
 		if r.scopeStart == nil {
-			return goja.Null()
+			return js.Null, nil
 		}
-		return vm.ToValue(r.scopeStartText)
+		return js.Str(r.scopeStartText), nil
 	})
-	scope.getter("end", func(this goja.Value) goja.Value {
+	scope.getter("end", func(this js.Value) (js.Value, error) {
 		r := c.cssThisRule(this)
 		if r.scopeEnd == nil {
-			return goja.Null()
+			return js.Null, nil
 		}
-		return vm.ToValue(r.scopeEndText)
+		return js.Str(r.scopeEndText), nil
 	})
 	c.defineClass("CSSStartingStyleRule", grouping, nil)
 	cs := c.defineClass("CSSCounterStyleRule", rule, nil)
-	cs.getter("name", func(this goja.Value) goja.Value { return vm.ToValue(c.cssThisRule(this).name) })
+	cs.getter("name", func(this js.Value) (js.Value, error) { return js.Str(c.cssThisRule(this).name), nil })
 	for _, d := range []string{"system", "symbols", "additiveSymbols", "negative", "prefix", "suffix", "range", "pad", "speakAs", "fallback"} {
 		desc := cssPropName(d)
-		cs.getter(d, func(this goja.Value) goja.Value {
+		cs.getter(d, func(this js.Value) (js.Value, error) {
 			r := c.cssThisRule(this)
 			if r.decls == nil {
-				return vm.ToValue("")
+				return js.Str(""), nil
 			}
-			return vm.ToValue(r.decls.get(desc))
+			return js.Str(r.decls.get(desc)), nil
 		})
 	}
 	prop := c.defineClass("CSSPropertyRule", rule, nil)
-	prop.getter("name", func(this goja.Value) goja.Value { return vm.ToValue(c.cssThisRule(this).name) })
-	prop.getter("syntax", func(this goja.Value) goja.Value {
+	prop.getter("name", func(this js.Value) (js.Value, error) { return js.Str(c.cssThisRule(this).name), nil })
+	prop.getter("syntax", func(this js.Value) (js.Value, error) {
 		r := c.cssThisRule(this)
 		s := r.decls.get("syntax")
-		return vm.ToValue(strings.Trim(s, "\""))
+		return js.Str(strings.Trim(s, "\"")), nil
 	})
-	prop.getter("inherits", func(this goja.Value) goja.Value {
-		return vm.ToValue(c.cssThisRule(this).decls.get("inherits") == "true")
+	prop.getter("inherits", func(this js.Value) (js.Value, error) {
+		return js.Bool(c.cssThisRule(this).decls.get("inherits") == "true"), nil
 	})
-	prop.getter("initialValue", func(this goja.Value) goja.Value {
+	prop.getter("initialValue", func(this js.Value) (js.Value, error) {
 		r := c.cssThisRule(this)
 		if r.decls.find("initial-value") < 0 {
-			return goja.Null()
+			return js.Null, nil
 		}
-		return vm.ToValue(r.decls.get("initial-value"))
+		return js.Str(r.decls.get("initial-value")), nil
 	})
 	ffv := c.defineClass("CSSFontFeatureValuesRule", rule, nil)
-	ffv.getter("fontFamily", func(this goja.Value) goja.Value { return vm.ToValue(c.cssThisRule(this).prelude) })
+	ffv.getter("fontFamily", func(this js.Value) (js.Value, error) { return js.Str(c.cssThisRule(this).prelude), nil })
 	fpv := c.defineClass("CSSFontPaletteValuesRule", rule, nil)
-	fpv.getter("name", func(this goja.Value) goja.Value { return vm.ToValue(c.cssThisRule(this).name) })
+	fpv.getter("name", func(this js.Value) (js.Value, error) { return js.Str(c.cssThisRule(this).name), nil })
 	c.defineClass("CSSViewTransitionRule", rule, nil)
-	c.defineClass("CSSPositionTryRule", rule, nil).getter("style", styleGetter).getter("name", func(this goja.Value) goja.Value {
-		return vm.ToValue(c.cssThisRule(this).name)
+	c.defineClass("CSSPositionTryRule", rule, nil).getter("style", styleGetter).getter("name", func(this js.Value) (js.Value, error) {
+		return js.Str(c.cssThisRule(this).name), nil
 	})
 
 	c.cssInstallStyleDecl()
-	_ = c.window.DefineDataProperty("__pandaCSS", c.cssNatives(), goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_FALSE)
+	_ = defineData(c.window, "__pandaCSS", c.cssNatives().Value(), true, true, false)
 }
 
-func toObject(v goja.Value) *goja.Object {
-	o, _ := v.(*goja.Object)
+func toObject(v js.Value) *js.Object {
+	o, _ := asObj(v)
 	return o
 }
 
@@ -1002,9 +1013,9 @@ func cssSplitContainerPrelude(cond string) (string, string) {
 	return "", cond
 }
 
-func (c *Context) cssFreeze(o *goja.Object) {
-	if freeze, ok := goja.AssertFunction(c.vm.Get("Object").(*goja.Object).Get("freeze")); ok {
-		_, _ = freeze(goja.Undefined(), o)
+func (c *Context) cssFreeze(o *js.Object) {
+	if freeze, ok := assertFunction(jsGet(jsGet(c.realm.Global(), "Object").Object(), "freeze")); ok {
+		_, _ = freeze(js.Undefined, o.Value())
 	}
 }
 

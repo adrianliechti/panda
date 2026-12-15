@@ -19,9 +19,9 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/dop251/goja"
 	"golang.org/x/net/html"
 	"golang.org/x/net/html/atom"
+	"panda/js"
 )
 
 const (
@@ -1296,7 +1296,7 @@ func attrDOMParts(a html.Attribute, xmlnsNS bool) (ns, prefix string, hasPrefix 
 
 // attrObjectParts returns attrDOMParts for an Attr object attached to an
 // element (ok false for a detached one).
-func (c *Context) attrObjectParts(o *goja.Object) (ns, prefix string, hasPrefix bool, local string, ok bool) {
+func (c *Context) attrObjectParts(o *js.Object) (ns, prefix string, hasPrefix bool, local string, ok bool) {
 	n, name := c.attrOwners[o], c.attrNamesOf[o]
 	if n == nil {
 		return "", "", false, "", false

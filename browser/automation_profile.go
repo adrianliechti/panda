@@ -8,7 +8,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/dop251/goja"
+	"panda/js"
 )
 
 // A Profile is the device panda presents to pages and servers. All of its
@@ -281,75 +281,75 @@ func (c *Context) installUAData(nav *class, prof Profile) {
 	if !prof.Chromium || !potentiallyTrustworthy(c.url) {
 		return
 	}
-	vm := c.vm
+	vm := c.realm
 	cl := c.defineClass("NavigatorUAData", nil, nil)
-	brands := func(bs []Brand) goja.Value {
+	brands := func(bs []Brand) js.Value {
 		arr := make([]any, len(bs))
 		for i, b := range bs {
 			o := vm.NewObject()
-			_ = o.Set("brand", b.Brand)
-			_ = o.Set("version", b.Version)
-			freeze(vm, o)
+			_ = o.Set("brand", js.Str(b.Brand))
+			_ = o.Set("version", js.Str(b.Version))
+			freeze(vm, o.Value())
 			arr[i] = o
 		}
-		a := vm.NewArray(arr...)
-		freeze(vm, a)
-		return a
+		a := toValue(vm, arr).Object()
+		freeze(vm, a.Value())
+		return a.Value()
 	}
 	low := brands(prof.Brands)
-	cl.getter("brands", func(goja.Value) goja.Value { return low })
-	cl.getter("mobile", func(goja.Value) goja.Value { return vm.ToValue(prof.Mobile) })
-	cl.getter("platform", func(goja.Value) goja.Value { return vm.ToValue(prof.UAPlatform) })
-	lowEntropy := func() *goja.Object {
+	cl.getter("brands", func(js.Value) (js.Value, error) { return low, nil })
+	cl.getter("mobile", func(js.Value) (js.Value, error) { return js.Bool(prof.Mobile), nil })
+	cl.getter("platform", func(js.Value) (js.Value, error) { return js.Str(prof.UAPlatform), nil })
+	lowEntropy := func() *js.Object {
 		o := vm.NewObject()
 		_ = o.Set("brands", brands(prof.Brands))
-		_ = o.Set("mobile", prof.Mobile)
-		_ = o.Set("platform", prof.UAPlatform)
+		_ = o.Set("mobile", js.Bool(prof.Mobile))
+		_ = o.Set("platform", js.Str(prof.UAPlatform))
 		return o
 	}
-	cl.method("toJSON", func(goja.FunctionCall) goja.Value { return lowEntropy() })
-	cl.method("getHighEntropyValues", func(call goja.FunctionCall) goja.Value {
+	cl.method("toJSON", func(*js.Call) (js.Value, error) { return lowEntropy().Value(), nil })
+	cl.method("getHighEntropyValues", func(call *js.Call) (js.Value, error) {
 		promise, resolve, reject := vm.NewPromise()
-		hints := call.Argument(0)
+		hints := call.Arg(0)
 		var list []string
-		if err := vm.ExportTo(hints, &list); err != nil || goja.IsUndefined(hints) {
-			_ = reject(vm.NewTypeError("Failed to execute 'getHighEntropyValues' on 'NavigatorUAData': The provided value cannot be converted to a sequence."))
-			return vm.ToValue(promise)
+		if err := exportTo(hints, &list); err != nil || hints.IsUndefined() {
+			reject(newTypeError(vm, "Failed to execute 'getHighEntropyValues' on 'NavigatorUAData': The provided value cannot be converted to a sequence.").Value())
+			return promise.Value(), nil
 		}
 		o := lowEntropy()
 		for _, hnt := range list {
 			switch hnt {
 			case "architecture":
-				_ = o.Set(hnt, prof.Architecture)
+				_ = o.Set(hnt, js.Str(prof.Architecture))
 			case "bitness":
-				_ = o.Set(hnt, prof.Bitness)
+				_ = o.Set(hnt, js.Str(prof.Bitness))
 			case "formFactors":
 				ff := "Desktop"
 				if prof.Mobile {
 					ff = "Mobile"
 				}
-				_ = o.Set(hnt, vm.NewArray(ff))
+				_ = o.Set(hnt, vm.NewArray(js.Str(ff)).Value())
 			case "fullVersionList":
 				_ = o.Set(hnt, brands(prof.FullVersionList))
 			case "model":
-				_ = o.Set(hnt, "")
+				_ = o.Set(hnt, js.Str(""))
 			case "platformVersion":
-				_ = o.Set(hnt, prof.PlatformVersion)
+				_ = o.Set(hnt, js.Str(prof.PlatformVersion))
 			case "uaFullVersion":
-				_ = o.Set(hnt, prof.FullVersion)
+				_ = o.Set(hnt, js.Str(prof.FullVersion))
 			case "wow64":
-				_ = o.Set(hnt, false)
+				_ = o.Set(hnt, js.Bool(false))
 			}
 		}
-		_ = resolve(o)
-		return vm.ToValue(promise)
+		resolve(o.Value())
+		return promise.Value(), nil
 	})
 	data := cl.instance()
-	nav.getter("userAgentData", func(goja.Value) goja.Value { return data })
+	nav.getter("userAgentData", func(js.Value) (js.Value, error) { return data.Value(), nil })
 }
 
-func freeze(vm *goja.Runtime, o goja.Value) {
-	if f, ok := goja.AssertFunction(vm.Get("Object").ToObject(vm).Get("freeze")); ok {
-		_, _ = f(goja.Undefined(), o)
+func freeze(vm *js.Realm, o js.Value) {
+	if f, ok := assertFunction(jsGet(toObj(jsGet(vm.Global(), "Object")), "freeze")); ok {
+		_, _ = f(js.Undefined, o)
 	}
 }

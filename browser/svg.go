@@ -8,26 +8,29 @@ import (
 	_ "embed"
 	"strconv"
 
-	"github.com/dop251/goja"
+	"panda/js"
 )
 
 //go:embed svg.js
 var svgSource string
 
 func (c *Context) installSVGClasses(svg, gfx *class) {
-	vm := c.vm
-	svg.accessor("tabIndex", func(this goja.Value) goja.Value {
+	svg.accessor("tabIndex", func(this js.Value) (js.Value, error) {
 		n := c.thisElement(this)
 		if v, ok := parseHTMLInt(attr(n, "tabindex")); ok {
-			return vm.ToValue(v)
+			return js.Int(v), nil
 		}
-		return vm.ToValue(defaultTabIndex(n))
-	}, func(this goja.Value, v goja.Value) {
+		return js.Int(int64(defaultTabIndex(n))), nil
+	}, func(this js.Value, v js.Value) error {
 		c.setAttribute(c.thisElement(this), "tabindex", strconv.FormatInt(int64(toInt32(v)), 10))
+		return nil
 	})
 	c.reflectBool(svg, "autofocus", "autofocus")
-	svg.accessor("nonce", func(this goja.Value) goja.Value { return vm.ToValue(attr(c.thisElement(this), "nonce")) },
-		func(this goja.Value, v goja.Value) { c.setAttribute(c.thisElement(this), "nonce", v.String()) })
+	svg.accessor("nonce", func(this js.Value) (js.Value, error) { return js.Str(attr(c.thisElement(this), "nonce")), nil },
+		func(this js.Value, v js.Value) error {
+			c.setAttribute(c.thisElement(this), "nonce", toStr(v))
+			return nil
+		})
 
 	def := func(name string, parent *class) *class { return c.defineClass(name, parent, nil) }
 	geom := def("SVGGeometryElement", gfx)

@@ -13,9 +13,9 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/dop251/goja"
 	"golang.org/x/net/html"
 	"golang.org/x/net/html/charset"
+	"panda/js"
 )
 
 // ---------------------------------------------------------------------------
@@ -70,7 +70,7 @@ func isHex(b byte) bool {
 // Native helpers for polyfill.js
 
 func (c *Context) installNetwork() {
-	vm := c.vm
+	vm := c.realm
 	n := vm.NewObject()
 	c.native = n
 
@@ -81,46 +81,46 @@ func (c *Context) installNetwork() {
 	c.installWebCrypto(n)
 	c.installCanvasNatives(n)
 	c.installBlobURLNatives(n) // blob_urls.go
-	_ = n.Set("documentURL", func(goja.FunctionCall) goja.Value { return vm.ToValue(c.baseURL().String()) })
-	_ = n.Set("utf8Encode", func(call goja.FunctionCall) goja.Value {
-		return vm.ToValue(vm.NewArrayBuffer([]byte(argString(call, 0))))
-	})
-	_ = n.Set("decode", func(call goja.FunctionCall) goja.Value {
-		b := bytesOf(call.Argument(0))
-		label := strings.ToLower(argString(call, 1))
-		fatal := call.Argument(2).ToBoolean()
+	_ = n.Set("documentURL", newFn(vm, "documentURL", func(*js.Call) (js.Value, error) { return js.Str(c.baseURL().String()), nil }))
+	_ = n.Set("utf8Encode", newFn(vm, "utf8Encode", func(call *js.Call) (js.Value, error) {
+		return vm.NewArrayBuffer([]byte(call.String(0))).Value(), nil
+	}))
+	_ = n.Set("decode", newFn(vm, "decode", func(call *js.Call) (js.Value, error) {
+		b := bytesOf(call.Arg(0))
+		label := strings.ToLower(call.String(1))
+		fatal := call.Bool(2)
 		if label == "utf-8" || label == "utf8" || label == "" || label == "undefined" {
 			if fatal && !utf8.Valid(b) {
-				c.throwType("The encoded data was not valid for encoding utf-8")
+				return js.Undefined, js.TypeError("The encoded data was not valid for encoding utf-8")
 			}
-			return vm.ToValue(strings.ToValidUTF8(string(b), "�"))
+			return js.Str(strings.ToValidUTF8(string(b), "�")), nil
 		}
 		enc, _ := charset.Lookup(label)
 		if enc == nil {
-			return vm.ToValue(string(b))
+			return js.Str(string(b)), nil
 		}
 		out, err := io.ReadAll(enc.NewDecoder().Reader(bytes.NewReader(b)))
 		if err != nil {
-			return vm.ToValue(string(b))
+			return js.Str(string(b)), nil
 		}
-		return vm.ToValue(string(out))
-	})
-	_ = n.Set("validEncoding", func(call goja.FunctionCall) goja.Value {
-		label := strings.ToLower(strings.TrimSpace(argString(call, 0)))
+		return js.Str(string(out)), nil
+	}))
+	_ = n.Set("validEncoding", newFn(vm, "validEncoding", func(call *js.Call) (js.Value, error) {
+		label := strings.ToLower(strings.TrimSpace(call.String(0)))
 		if label == "utf-8" || label == "utf8" || label == "unicode-1-1-utf-8" {
-			return vm.ToValue("utf-8")
+			return js.Str("utf-8"), nil
 		}
 		if _, name := charset.Lookup(label); name != "" {
-			return vm.ToValue(name)
+			return js.Str(name), nil
 		}
-		return goja.Null()
-	})
-	_ = n.Set("randomBytes", func(call goja.FunctionCall) goja.Value {
-		return vm.ToValue(vm.NewArrayBuffer(randomBytes(int(call.Argument(0).ToInteger()))))
-	})
-	_ = n.Set("digest", func(call goja.FunctionCall) goja.Value {
-		alg := strings.ToUpper(strings.ReplaceAll(argString(call, 0), "-", ""))
-		data := bytesOf(call.Argument(1))
+		return js.Null, nil
+	}))
+	_ = n.Set("randomBytes", newFn(vm, "randomBytes", func(call *js.Call) (js.Value, error) {
+		return vm.NewArrayBuffer(randomBytes(int(toInt(call.Arg(0))))).Value(), nil
+	}))
+	_ = n.Set("digest", newFn(vm, "digest", func(call *js.Call) (js.Value, error) {
+		alg := strings.ToUpper(strings.ReplaceAll(call.String(0), "-", ""))
+		data := bytesOf(call.Arg(1))
 		var sum []byte
 		switch alg {
 		case "SHA1":
@@ -136,95 +136,95 @@ func (c *Context) installNetwork() {
 			s := sha512.Sum512(data)
 			sum = s[:]
 		default:
-			return goja.Null()
+			return js.Null, nil
 		}
-		return vm.ToValue(vm.NewArrayBuffer(sum))
-	})
-	_ = n.Set("formData", func(call goja.FunctionCall) goja.Value {
-		form := c.nodeArg(call.Argument(0))
-		if src, t := c.foreignTarget(call.Argument(0)); form == nil && t != nil && src.native != nil {
+		return vm.NewArrayBuffer(sum).Value(), nil
+	}))
+	_ = n.Set("formData", newFn(vm, "formData", func(call *js.Call) (js.Value, error) {
+		form := c.nodeArg(call.Arg(0))
+		if src, t := c.foreignTarget(call.Arg(0)); t != nil && src.native != nil {
 			// Another realm's form: its entry list is built there (membrane.go).
-			if v, err := c.foreignCall(src, src.native.Get("formData"), call.Arguments); err == nil {
-				return v
+			if v, err := c.foreignCall(src, jsGet(src.native, "formData"), call.Args()); err == nil {
+				return v, nil
 			}
 		}
 		if form == nil || !isTag(form, "form") {
-			c.throwType("Failed to construct 'FormData': parameter 1 is not of type 'HTMLFormElement'.")
+			return js.Undefined, js.TypeError("Failed to construct 'FormData': parameter 1 is not of type 'HTMLFormElement'.")
 		}
-		submitter := c.nodeArg(call.Argument(1))
+		submitter := c.nodeArg(call.Arg(1))
 		var items []any
 		for _, e := range c.formDataSet(form, submitter) {
 			if e.obj != nil {
-				items = append(items, vm.NewArray(e.name, e.obj, false))
+				items = append(items, vm.NewArray(js.Str(e.name), e.obj.Value(), js.Bool(false)))
 				continue
 			}
-			items = append(items, vm.NewArray(e.name, e.value, e.file))
+			items = append(items, vm.NewArray(js.Str(e.name), js.Str(e.value), js.Bool(e.file)))
 		}
-		return vm.NewArray(items...)
-	})
-	_ = n.Set("fetch", c.nativeFetch)
-	_ = n.Set("parseHTMLDocument", func(call goja.FunctionCall) goja.Value {
-		d, err := html.ParseWithOptions(strings.NewReader(argString(call, 0)), html.ParseOptionEnableScripting(false))
+		return toValue(vm, items).Object().Value(), nil
+	}))
+	_ = n.Set("fetch", newFn(vm, "fetch", c.nativeFetch))
+	_ = n.Set("parseHTMLDocument", newFn(vm, "parseHTMLDocument", func(call *js.Call) (js.Value, error) {
+		d, err := html.ParseWithOptions(strings.NewReader(call.String(0)), html.ParseOptionEnableScripting(false))
 		if err != nil {
-			return goja.Null()
+			return js.Null, nil
 		}
 		c.extractTemplates(d)
 		c.markScriptsStarted(d)
-		c.setDocURL(d, call.Argument(1))
-		return c.wrap(d)
-	})
-	_ = n.Set("parseXMLDocument", func(call goja.FunctionCall) goja.Value {
+		c.setDocURL(d, call.Arg(1))
+		return c.wrap(d), nil
+	}))
+	_ = n.Set("parseXMLDocument", newFn(vm, "parseXMLDocument", func(call *js.Call) (js.Value, error) {
 		typ := ""
-		if t := call.Argument(1); !isNullish(t) {
-			typ = t.String()
+		if t := call.Arg(1); !isNullish(t) {
+			typ = toStr(t)
 		}
-		d := c.parseXMLDocument(argString(call, 0), typ)
-		c.setDocURL(d, call.Argument(2))
-		return c.wrap(d)
-	})
-	_ = n.Set("createDocument", func(call goja.FunctionCall) goja.Value {
+		d := c.parseXMLDocument(call.String(0), typ)
+		c.setDocURL(d, call.Arg(2))
+		return c.wrap(d), nil
+	}))
+	_ = n.Set("createDocument", newFn(vm, "createDocument", func(call *js.Call) (js.Value, error) {
 		d := &html.Node{Type: html.DocumentNode}
-		if call.Argument(0).ToBoolean() {
+		if call.Bool(0) {
 			c.xmlDocs[d] = true
-			if t := call.Argument(1); !isNullish(t) {
-				c.setDocContentType(d, t.String())
+			if t := call.Arg(1); !isNullish(t) {
+				c.setDocContentType(d, toStr(t))
 			}
 		}
-		return c.wrap(d)
-	})
-	_ = n.Set("serialize", func(call goja.FunctionCall) goja.Value {
-		nd := c.nodeArg(call.Argument(0))
+		return c.wrap(d), nil
+	}))
+	_ = n.Set("serialize", newFn(vm, "serialize", func(call *js.Call) (js.Value, error) {
+		nd := c.nodeArg(call.Arg(0))
 		if nd == nil {
-			c.throwType("Failed to execute 'serializeToString' on 'XMLSerializer': parameter 1 is not of type 'Node'.")
+			return js.Undefined, js.TypeError("Failed to execute 'serializeToString' on 'XMLSerializer': parameter 1 is not of type 'Node'.")
 		}
 		out, err := c.xmlSerialize(nd, false)
 		if err != nil {
-			c.throwDOM("InvalidStateError", err.Error())
+			return js.Undefined, js.DOMException("InvalidStateError", err.Error())
 		}
-		return vm.ToValue(out)
-	})
-	_ = n.Set("setHelpers", func(call goja.FunctionCall) goja.Value {
-		o := call.Argument(0).ToObject(vm)
-		fn := func(k string) goja.Callable { f, _ := goja.AssertFunction(o.Get(k)); return f }
+		return js.Str(out), nil
+	}))
+	_ = n.Set("setHelpers", newFn(vm, "setHelpers", func(call *js.Call) (js.Value, error) {
+		o := toObj(call.Arg(0))
+		fn := func(k string) callable { f, _ := assertFunction(jsGet(o, k)); return f }
 		c.helpers.queueMicrotask = fn("queueMicrotask")
 		c.helpers.domException = fn("domException")
 		c.helpers.structuredClone = fn("structuredClone")
-		return goja.Undefined()
-	})
-	_ = n.Set("isNode", func(call goja.FunctionCall) goja.Value { return vm.ToValue(c.nodeArg(call.Argument(0)) != nil) })
-	_ = n.Set("textOf", func(call goja.FunctionCall) goja.Value {
-		nd := c.nodeArg(call.Argument(0))
+		return js.Undefined, nil
+	}))
+	_ = n.Set("isNode", newFn(vm, "isNode", func(call *js.Call) (js.Value, error) { return js.Bool(c.nodeArg(call.Arg(0)) != nil), nil }))
+	_ = n.Set("textOf", newFn(vm, "textOf", func(call *js.Call) (js.Value, error) {
+		nd := c.nodeArg(call.Arg(0))
 		if nd == nil {
-			return vm.ToValue("")
+			return js.Str(""), nil
 		}
-		return vm.ToValue(textContent(nd))
-	})
-	_ = n.Set("visible", func(call goja.FunctionCall) goja.Value {
-		nd := c.nodeArg(call.Argument(0))
-		return vm.ToValue(nd != nil && c.isRendered(nd))
-	})
-	_ = n.Set("evalMedia", func(call goja.FunctionCall) goja.Value { return vm.ToValue(c.evalMediaQuery(argString(call, 0))) })
-	_ = n.Set("now", func(goja.FunctionCall) goja.Value { return vm.ToValue(c.now()) })
+		return js.Str(textContent(nd)), nil
+	}))
+	_ = n.Set("visible", newFn(vm, "visible", func(call *js.Call) (js.Value, error) {
+		nd := c.nodeArg(call.Arg(0))
+		return js.Bool(nd != nil && c.isRendered(nd)), nil
+	}))
+	_ = n.Set("evalMedia", newFn(vm, "evalMedia", func(call *js.Call) (js.Value, error) { return js.Bool(c.evalMediaQuery(call.String(0))), nil }))
+	_ = n.Set("now", newFn(vm, "now", func(*js.Call) (js.Value, error) { return js.Number(c.now()), nil }))
 
 	c.installCodec(n)
 	c.installNetRequest(n)
@@ -243,43 +243,34 @@ func (c *Context) submittableElements(form *html.Node) []*html.Node {
 	})
 }
 
-func bytesOf(v goja.Value) []byte {
+func bytesOf(v js.Value) []byte {
 	if isNullish(v) {
 		return nil
 	}
-	switch x := v.Export().(type) {
-	case goja.ArrayBuffer:
-		return x.Bytes()
-	case []byte:
-		return x
-	case string:
-		return []byte(x)
+	if v.IsString() {
+		s, _ := v.AsString()
+		return []byte(s)
 	}
-	if o, ok := v.(*goja.Object); ok {
-		if buf, ok := o.Get("buffer").Export().(goja.ArrayBuffer); ok {
-			off := int(o.Get("byteOffset").ToInteger())
-			l := int(o.Get("byteLength").ToInteger())
-			b := buf.Bytes()
-			if off+l <= len(b) {
-				return b[off : off+l]
-			}
+	if o, ok := asObj(v); ok {
+		if b, ok := o.Bytes(); ok {
+			return b
 		}
 	}
-	return []byte(v.String())
+	return []byte(toStr(v))
 }
 
 // nativeFetch(method, url, headers [[k,v]], body ArrayBuffer|string|null, redirect) -> Promise
-func (c *Context) nativeFetch(call goja.FunctionCall) goja.Value {
-	vm := c.vm
-	method := strings.ToUpper(argString(call, 0))
-	u, err := c.resolve(argString(call, 1))
+func (c *Context) nativeFetch(call *js.Call) (js.Value, error) {
+	vm := c.realm
+	method := strings.ToUpper(call.String(0))
+	u, err := c.resolve(call.String(1))
 	if err != nil {
-		c.throwType("Failed to fetch: invalid URL")
+		return js.Undefined, js.TypeError("Failed to fetch: invalid URL")
 	}
 	headers := http.Header{}
-	if arr, ok := call.Argument(2).(*goja.Object); ok {
+	if arr, ok := asObj(call.Arg(2)); ok {
 		var pairs [][]string
-		_ = vm.ExportTo(arr, &pairs)
+		_ = exportTo(arr.Value(), &pairs)
 		for _, p := range pairs {
 			if len(p) == 2 {
 				headers.Add(p[0], p[1])
@@ -287,16 +278,16 @@ func (c *Context) nativeFetch(call goja.FunctionCall) goja.Value {
 		}
 	}
 	var body []byte
-	if b := call.Argument(3); !isNullish(b) {
+	if b := call.Arg(3); !isNullish(b) {
 		body = bytesOf(b)
 	}
 	redirect := "follow"
-	if r := call.Argument(4); !isNullish(r) {
-		redirect = r.String()
+	if r := call.Arg(4); !isNullish(r) {
+		redirect = toStr(r)
 	}
 	typ := "Fetch"
-	if t := call.Argument(5); !isNullish(t) {
-		typ = t.String()
+	if t := call.Arg(5); !isNullish(t) {
+		typ = toStr(t)
 	}
 	if headers.Get("Accept") == "" {
 		headers.Set("Accept", "*/*")
@@ -316,27 +307,27 @@ func (c *Context) nativeFetch(call goja.FunctionCall) goja.Value {
 				return
 			}
 			if err != nil {
-				te := vm.NewTypeError("Failed to fetch")
-				_ = reject(te)
+				te := newTypeError(vm, "Failed to fetch")
+				reject(te.Value())
 				return
 			}
 			o := vm.NewObject()
-			_ = o.Set("status", res.status)
-			_ = o.Set("statusText", res.statusText)
-			_ = o.Set("url", res.url.String())
-			_ = o.Set("redirected", res.redirected)
+			_ = o.Set("status", js.Int(int64(res.status)))
+			_ = o.Set("statusText", js.Str(res.statusText))
+			_ = o.Set("url", js.Str(res.url.String()))
+			_ = o.Set("redirected", js.Bool(res.redirected))
 			var hs []any
 			for k, vs := range res.headers {
 				for _, v := range vs {
-					hs = append(hs, vm.NewArray(strings.ToLower(k), v))
+					hs = append(hs, vm.NewArray(js.Str(strings.ToLower(k)), js.Str(v)))
 				}
 			}
-			_ = o.Set("headers", vm.NewArray(hs...))
-			_ = o.Set("body", vm.NewArrayBuffer(res.body))
-			_ = resolve(o)
+			_ = o.Set("headers", toValue(vm, hs).Object().Value())
+			_ = o.Set("body", toValue(vm, vm.NewArrayBuffer(res.body)))
+			resolve(o.Value())
 		})
 	}()
-	return vm.ToValue(promise)
+	return promise.Value(), nil
 }
 
 func sortStrings(s []string) {

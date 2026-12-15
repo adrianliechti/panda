@@ -16,7 +16,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/dop251/goja"
+	"panda/js"
 )
 
 // WebSocket client (RFC 6455) behind net.js. The opening handshake goes
@@ -137,8 +137,8 @@ func wsAcceptKey(key string) string {
 // ("open", protocol, extensions), ("text", s), ("binary", ArrayBuffer),
 // ("sent", n), ("close", code, reason, wasClean) or ("fail") — the
 // connection failed or dropped without a closing handshake.
-func (c *Context) installWebSocket(n *goja.Object) {
-	vm := c.vm
+func (c *Context) installWebSocket(n *js.Object) {
+	vm := c.realm
 	sockets := map[int]*wsSocket{}
 	seq := 0
 	c.onDispose = append(c.onDispose, func() {
@@ -148,18 +148,18 @@ func (c *Context) installWebSocket(n *goja.Object) {
 			s.shutdown()
 		}
 	})
-	_ = n.Set("wsConnect", func(fc goja.FunctionCall) goja.Value {
-		u, err := url.Parse(argString(fc, 0))
+	_ = n.Set("wsConnect", newFn(vm, "wsConnect", func(fc *js.Call) (js.Value, error) {
+		u, err := url.Parse(fc.String(0))
 		if err != nil {
-			c.throwType("Failed to construct 'WebSocket': invalid URL")
+			return js.Undefined, js.TypeError("Failed to construct 'WebSocket': invalid URL")
 		}
 		var protocols []string
-		if arr, ok := fc.Argument(1).(*goja.Object); ok {
-			_ = vm.ExportTo(arr, &protocols)
+		if arr, ok := asObj(fc.Arg(1)); ok {
+			_ = exportTo(arr.Value(), &protocols)
 		}
-		cb, ok := goja.AssertFunction(fc.Argument(2))
+		cb, ok := assertFunction(fc.Arg(2))
 		if !ok {
-			c.throwType("wsConnect: callback required")
+			return js.Undefined, js.TypeError("wsConnect: callback required")
 		}
 		seq++
 		id := seq
@@ -174,52 +174,52 @@ func (c *Context) installWebSocket(n *goja.Object) {
 				if s.dead || c.disposed {
 					return
 				}
-				vals := make([]goja.Value, len(args))
+				vals := make([]js.Value, len(args))
 				for i, a := range args {
 					if b, ok := a.([]byte); ok {
-						vals[i] = vm.ToValue(vm.NewArrayBuffer(b))
+						vals[i] = vm.NewArrayBuffer(b).Value()
 					} else {
-						vals[i] = vm.ToValue(a)
+						vals[i] = toValue(vm, a)
 					}
 				}
 				if t, _ := args[0].(string); t == "close" || t == "fail" {
 					s.dead = true
 					delete(sockets, id)
 				}
-				if _, err := cb(goja.Undefined(), vals...); err != nil {
+				if _, err := cb(js.Undefined, vals...); err != nil {
 					c.reportException(err)
 				}
 			})
 		}
 		origin := c.origin()
 		go c.page.wsRun(ctx, s, u, protocols, origin, deliver)
-		return vm.ToValue(id)
-	})
-	_ = n.Set("wsSend", func(fc goja.FunctionCall) goja.Value {
-		s := sockets[int(fc.Argument(0).ToInteger())]
+		return js.Int(int64(id)), nil
+	}))
+	_ = n.Set("wsSend", newFn(vm, "wsSend", func(fc *js.Call) (js.Value, error) {
+		s := sockets[int(toInt(fc.Arg(0)))]
 		if s == nil {
-			return goja.Undefined()
+			return js.Undefined, nil
 		}
 		op := byte(wsOpBinary)
 		var data []byte
-		if fc.Argument(1).ToBoolean() {
+		if fc.Bool(1) {
 			op = wsOpText
-			data = []byte(fc.Argument(2).String())
+			data = []byte(fc.String(2))
 		} else {
-			data = bytesOf(fc.Argument(2))
+			data = bytesOf(fc.Arg(2))
 		}
 		s.enqueue(wsFrame(op, data), len(data))
-		return goja.Undefined()
-	})
-	_ = n.Set("wsClose", func(fc goja.FunctionCall) goja.Value {
-		s := sockets[int(fc.Argument(0).ToInteger())]
+		return js.Undefined, nil
+	}))
+	_ = n.Set("wsClose", newFn(vm, "wsClose", func(fc *js.Call) (js.Value, error) {
+		s := sockets[int(toInt(fc.Arg(0)))]
 		if s == nil {
-			return goja.Undefined()
+			return js.Undefined, nil
 		}
 		var payload []byte
-		if code := fc.Argument(1); !isNullish(code) {
-			payload = binary.BigEndian.AppendUint16(nil, uint16(code.ToInteger()))
-			payload = append(payload, fc.Argument(2).String()...)
+		if code := fc.Arg(1); !isNullish(code) {
+			payload = binary.BigEndian.AppendUint16(nil, uint16(toInt(code)))
+			payload = append(payload, fc.String(2)...)
 		}
 		s.mu.Lock()
 		already := s.closeSent
@@ -228,17 +228,17 @@ func (c *Context) installWebSocket(n *goja.Object) {
 		if !already {
 			s.enqueue(wsFrame(wsOpClose, payload), 0)
 		}
-		return goja.Undefined()
-	})
-	_ = n.Set("wsAbort", func(fc goja.FunctionCall) goja.Value {
-		id := int(fc.Argument(0).ToInteger())
+		return js.Undefined, nil
+	}))
+	_ = n.Set("wsAbort", newFn(vm, "wsAbort", func(fc *js.Call) (js.Value, error) {
+		id := int(toInt(fc.Arg(0)))
 		if s := sockets[id]; s != nil {
 			delete(sockets, id)
 			s.dead = true
 			s.shutdown()
 		}
-		return goja.Undefined()
-	})
+		return js.Undefined, nil
+	}))
 }
 
 func (s *wsSocket) enqueue(frame []byte, n int) {

@@ -3,8 +3,8 @@ package cdp
 import (
 	"strings"
 
-	"github.com/dop251/goja"
 	"golang.org/x/net/html"
+	"panda/js"
 
 	"panda/browser"
 )
@@ -527,19 +527,19 @@ func domJSOp(fn string, names ...string) handler {
 			return nil, err
 		}
 		var ref nodeRef
-		_ = r.decode(&ref)
+		r.decode(&ref)
 		return r.s.onPage(func(c *browser.Context) (any, error) {
 			n, err := r.s.resolveNodeRef(c, ref)
 			if err != nil {
 				return nil, err
 			}
 			vm := c.VM()
-			args := make([]goja.Value, 0, len(names))
+			args := make([]js.Value, 0, len(names))
 			for _, k := range names {
 				if v, ok := raw[k]; ok {
-					args = append(args, vm.ToValue(v))
+					args = append(args, toValue(vm, v))
 				} else {
-					args = append(args, goja.Undefined())
+					args = append(args, js.Undefined)
 				}
 			}
 			if _, err := c.CallFunction(fn, c.Wrap(n), args...); err != nil {
@@ -584,10 +584,10 @@ func domPerformSearch(r *request) (any, error) {
 				const out = []; for (let i = 0; i < r.snapshotLength; i++) out.push(r.snapshotItem(i));
 				return out;
 			} catch (e) { return null; }
-		}`, goja.Undefined(), c.VM().ToValue(p.Query)); err == nil && v != nil && !goja.IsNull(v) {
-			arr := v.(*goja.Object)
-			for _, k := range arr.Keys() {
-				if n := c.NodeOf(arr.Get(k)); n != nil {
+		}`, js.Undefined, js.Str(p.Query)); err == nil && !v.IsUndefined() && !v.IsNull() {
+			arr := v.Object()
+			for _, k := range keysOf(arr) {
+				if n := c.NodeOf(jsGet(arr, k)); n != nil {
 					found = append(found, n)
 				}
 			}

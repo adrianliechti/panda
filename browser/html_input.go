@@ -11,8 +11,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/dop251/goja"
 	"golang.org/x/net/html"
+	"panda/js"
 )
 
 var validFloatRe = regexp.MustCompile(`^-?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$`)
@@ -251,7 +251,7 @@ func floorDiv64(a, b int64) int64 {
 }
 
 // jsNumber formats f as JavaScript's Number::toString does.
-func (c *Context) jsNumber(f float64) string { return c.vm.ToValue(f).String() }
+func (c *Context) jsNumber(f float64) string { return toStr(js.Number(f)) }
 
 // stepInfo is the allowed value step of an input with the step scale
 // factor applied, its step base, and its minimum and maximum.
@@ -484,7 +484,7 @@ func (c *Context) sanitizeRange(n *html.Node, v string) string {
 }
 
 // stepInput implements stepUp() and stepDown().
-func (c *Context) stepInput(n *html.Node, dir float64, nv goja.Value) {
+func (c *Context) stepInput(n *html.Node, dir float64, nv js.Value) {
 	t := inputType(n)
 	if !numericInput(t) {
 		c.throwDOM("InvalidStateError", "This form element is not steppable.")
@@ -494,7 +494,7 @@ func (c *Context) stepInput(n *html.Node, dir float64, nv goja.Value) {
 		c.throwDOM("InvalidStateError", "This form element does not have an allowed value step.")
 	}
 	k := 1.0
-	if !goja.IsUndefined(nv) {
+	if !nv.IsUndefined() {
 		k = float64(toInt32(nv))
 	}
 	// stepDown(n) is stepUp(-n), negated without overflow (as Blink does).
@@ -627,9 +627,9 @@ func (c *Context) inputValidity(n *html.Node, v *validity) {
 // patternValid reports whether a pattern attribute compiles with the v
 // flag (an invalid pattern is ignored).
 func (c *Context) patternValid(p string) bool {
-	_, err := c.vm.New(c.vm.Get("RegExp"), c.vm.ToValue("^(?:"+p+")$"), c.vm.ToValue("v"))
+	_, err := jsConstruct(jsGet(c.realm.Global(), "RegExp"), js.Str("^(?:"+p+")$"), js.Str("v"))
 	if err != nil {
-		_, err = c.vm.New(c.vm.Get("RegExp"), c.vm.ToValue("^(?:"+p+")$"), c.vm.ToValue("u"))
+		_, err = jsConstruct(jsGet(c.realm.Global(), "RegExp"), js.Str("^(?:"+p+")$"), js.Str("u"))
 	}
 	return err == nil
 }
@@ -645,77 +645,79 @@ func (c *Context) patternMatches(p, s string) bool {
 }
 
 func (c *Context) installInputValueAs(input *class) {
-	vm := c.vm
-	input.accessor("valueAsNumber", func(this goja.Value) goja.Value {
+	vm := c.realm
+	input.accessor("valueAsNumber", func(this js.Value) (js.Value, error) {
 		n := c.thisElement(this)
 		t := inputType(n)
 		if !numericInput(t) {
-			return vm.ToValue(math.NaN())
+			return js.Number(math.NaN()), nil
 		}
 		if f, ok := inputToNumber(t, c.controlValue(n)); ok {
-			return vm.ToValue(f)
+			return js.Number(f), nil
 		}
-		return vm.ToValue(math.NaN())
-	}, func(this goja.Value, v goja.Value) {
+		return js.Number(math.NaN()), nil
+	}, func(this js.Value, v js.Value) error {
 		n := c.thisElement(this)
 		t := inputType(n)
-		f := v.ToFloat()
+		f := toNum(v)
 		if math.IsInf(f, 0) {
-			c.throwType("Failed to set the 'valueAsNumber' property on 'HTMLInputElement': The value provided is infinite.")
+			return js.TypeError("Failed to set the 'valueAsNumber' property on 'HTMLInputElement': The value provided is infinite.")
 		}
 		if !numericInput(t) {
-			c.throwDOM("InvalidStateError", "This input element does not support Number values.")
+			return js.DOMException("InvalidStateError", "This input element does not support Number values.")
 		}
 		if math.IsNaN(f) {
 			c.setControlValue(n, "")
-			return
+			return nil
 		}
 		c.setControlValue(n, c.numberToInput(t, f))
+		return nil
 	})
-	input.accessor("valueAsDate", func(this goja.Value) goja.Value {
+	input.accessor("valueAsDate", func(this js.Value) (js.Value, error) {
 		n := c.thisElement(this)
 		t := inputType(n)
 		if !dateInput(t) {
-			return goja.Null()
+			return js.Null, nil
 		}
 		f, ok := inputToNumber(t, c.controlValue(n))
 		if !ok {
-			return goja.Null()
+			return js.Null, nil
 		}
 		if t == "month" {
 			m := int(f)
 			f = float64(time.Date(1970+floorDiv(m, 12), time.Month(m-floorDiv(m, 12)*12+1), 1, 0, 0, 0, 0, time.UTC).Unix()) * 1000
 		}
-		d, err := vm.New(vm.Get("Date"), vm.ToValue(f))
+		d, err := jsConstruct(jsGet(vm.Global(), "Date"), js.Number(f))
 		if err != nil {
-			return goja.Null()
+			return js.Null, nil
 		}
-		return d
-	}, func(this goja.Value, v goja.Value) {
+		return d.Value(), nil
+	}, func(this js.Value, v js.Value) error {
 		n := c.thisElement(this)
 		t := inputType(n)
-		if !goja.IsNull(v) {
-			o, ok := v.(*goja.Object)
+		if !v.IsNull() {
+			o, ok := asObj(v)
 			if !ok || o.ClassName() != "Date" {
-				c.throwType("Failed to set the 'valueAsDate' property on 'HTMLInputElement': The provided value is not a Date.")
+				return js.TypeError("Failed to set the 'valueAsDate' property on 'HTMLInputElement': The provided value is not a Date.")
 			}
 		}
 		if !dateInput(t) {
-			c.throwDOM("InvalidStateError", "This input element does not support Date values.")
+			return js.DOMException("InvalidStateError", "This input element does not support Date values.")
 		}
-		if goja.IsNull(v) {
+		if v.IsNull() {
 			c.setControlValue(n, "")
-			return
+			return nil
 		}
-		f := v.ToFloat()
+		f := toNum(v)
 		if math.IsNaN(f) {
 			c.setControlValue(n, "")
-			return
+			return nil
 		}
 		if t == "month" {
 			tm := time.UnixMilli(int64(f)).UTC()
 			f = float64((tm.Year()-1970)*12 + int(tm.Month()) - 1)
 		}
 		c.setControlValue(n, c.numberToInput(t, f))
+		return nil
 	})
 }

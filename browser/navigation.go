@@ -9,8 +9,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/dop251/goja"
 	"golang.org/x/net/html"
+	"panda/js"
 )
 
 // Session history (HTML "session history", "History interface") and the
@@ -34,10 +34,10 @@ var navigationSource string
 // historyEntry is a session history entry.
 type historyEntry struct {
 	url        *url.URL
-	emptyFrag  bool       // the URL ends with an empty fragment ("#")
-	state      goja.Value // classic history API state (a structured clone), nil: null
+	emptyFrag  bool     // the URL ends with an empty fragment ("#")
+	state      js.Value // classic history API state (a structured clone), nil: null
 	stateRealm *Context
-	navState   goja.Value // navigation API state (a structured clone), nil: undefined
+	navState   js.Value // navigation API state (a structured clone), nil: undefined
 	navRealm   *Context
 	key, id    string
 	ctx        *Context // the entry's document
@@ -248,14 +248,14 @@ func (p *Page) commitHistory(req *navRequest, c *Context, u *url.URL) string {
 	if req.reload && cur != nil {
 		cur.ctx = c
 		cur.url = u
-		if req.navState != nil {
+		if !req.navState.IsUndefined() {
 			cur.navState, cur.navRealm = req.navState, req.navRealm
 		}
 		return "reload"
 	}
 	e := newHistoryEntry(u, c)
 	e.initial = req.initialBlank
-	if req.navState != nil {
+	if !req.navState.IsUndefined() {
 		e.navState, e.navRealm = req.navState, req.navRealm
 	}
 	if req.replace || cur == nil || cur.initial {
@@ -268,13 +268,13 @@ func (p *Page) commitHistory(req *navRequest, c *Context, u *url.URL) string {
 
 // restoreClassicState is "restore the history object state": history.state
 // becomes a fresh deserialization of the entry's classic state.
-func (c *Context) restoreClassicState(e *historyEntry) goja.Value {
-	if e == nil || e.state == nil {
-		return goja.Null()
+func (c *Context) restoreClassicState(e *historyEntry) js.Value {
+	if e == nil || e.state.IsUndefined() {
+		return js.Null
 	}
 	v := c.adoptValue(e.stateRealm, e.state)
 	if c.helpers.structuredClone != nil {
-		if cl, err := c.helpers.structuredClone(goja.Undefined(), v); err == nil {
+		if cl, err := c.helpers.structuredClone(js.Undefined, v); err == nil {
 			return cl
 		}
 	}
@@ -283,14 +283,14 @@ func (c *Context) restoreClassicState(e *historyEntry) goja.Value {
 
 // adoptValue copies a structured-clone value of realm src into c's realm
 // (primitives, arrays, plain objects and dates).
-func (c *Context) adoptValue(src *Context, v goja.Value) goja.Value {
-	if v == nil || src == nil || src == c {
+func (c *Context) adoptValue(src *Context, v js.Value) js.Value {
+	if v.IsUndefined() || src == nil || src == c {
 		return v
 	}
-	seen := map[*goja.Object]goja.Value{}
-	var walk func(v goja.Value) goja.Value
-	walk = func(v goja.Value) goja.Value {
-		o, ok := v.(*goja.Object)
+	seen := map[*js.Object]js.Value{}
+	var walk func(v js.Value) js.Value
+	walk = func(v js.Value) js.Value {
+		o, ok := asObj(v)
 		if !ok {
 			return v
 		}
@@ -299,24 +299,24 @@ func (c *Context) adoptValue(src *Context, v goja.Value) goja.Value {
 		}
 		switch o.ClassName() {
 		case "Array":
-			n := int(o.Get("length").ToInteger())
-			arr := c.vm.NewArray()
-			seen[o] = arr
+			n := int(toInt(jsGet(o, "length")))
+			arr := c.realm.NewArray()
+			seen[o] = arr.Value()
 			for i := 0; i < n; i++ {
-				_ = arr.Set(strconv.Itoa(i), walk(o.Get(strconv.Itoa(i))))
+				_ = arr.Set(strconv.Itoa(i), walk(jsGet(o, strconv.Itoa(i))))
 			}
-			return arr
+			return arr.Value()
 		case "Date":
-			r := c.vm.ToValue(o.Export())
+			r := toValue(c.realm, exportValue(o.Value()))
 			seen[o] = r
 			return r
 		}
-		out := c.vm.NewObject()
-		seen[o] = out
-		for _, k := range o.Keys() {
-			_ = out.Set(k, walk(o.Get(k)))
+		out := c.realm.NewObject()
+		seen[o] = out.Value()
+		for _, k := range keysOf(o) {
+			_ = out.Set(k, walk(jsGet(o, k)))
 		}
-		return out
+		return out.Value()
 	}
 	return walk(v)
 }
@@ -371,7 +371,7 @@ func isFetchScheme(s string) bool {
 // document and documents with an opaque origin have no Navigation API
 // entries and fire no navigate events.
 func (c *Context) navDisabled() bool {
-	return c.disposed || c.vm == nil || c.worker != nil || (c.fr != nil && c.fr.initialBlank) || c.origin() == "null"
+	return c.disposed || c.realm == nil || c.worker != nil || (c.fr != nil && c.fr.initialBlank) || c.origin() == "null"
 }
 
 // navEntries returns the entries the Navigation API exposes: the contiguous
@@ -420,7 +420,7 @@ type navFire struct {
 	emptyFrag    bool
 	sameDocument bool
 	dest         *historyEntry // traverse: the destination entry
-	navState     goja.Value    // destination's navigation API state, nil: undefined
+	navState     js.Value      // destination's navigation API state, nil: undefined
 	navRealm     *Context
 	classic      bool // pushState/replaceState: never a hashChange
 	cancelable   bool
@@ -440,21 +440,21 @@ func (c *Context) fireNavigate(f navFire) bool {
 	if c.navDisabled() || c.native == nil {
 		return true
 	}
-	fn, ok := goja.AssertFunction(c.native.Get("navFire"))
+	fn, ok := assertFunction(jsGet(c.native, "navFire"))
 	if !ok {
 		return true
 	}
-	vm := c.vm
+	vm := c.realm
 	o := vm.NewObject()
-	_ = o.Set("type", f.typ)
-	_ = o.Set("url", hrefOf(f.url, f.emptyFrag))
-	_ = o.Set("sameDocument", f.sameDocument)
+	_ = o.Set("type", js.Str(f.typ))
+	_ = o.Set("url", js.Str(hrefOf(f.url, f.emptyFrag)))
+	_ = o.Set("sameDocument", js.Bool(f.sameDocument))
 	if f.dest != nil {
-		_ = o.Set("destId", f.dest.id)
+		_ = o.Set("destId", js.Str(f.dest.id))
 	}
-	if f.navState != nil {
+	if !f.navState.IsUndefined() {
 		_ = o.Set("state", c.adoptValue(f.navRealm, f.navState))
-		_ = o.Set("hasState", true)
+		_ = o.Set("hasState", js.Bool(true))
 	}
 	hash := false
 	if f.sameDocument && !f.classic && sameDocumentURL(f.url, c.url) {
@@ -462,9 +462,9 @@ func (c *Context) fireNavigate(f navFire) bool {
 		b, bh := fragmentOf(c.url, c.emptyFragment)
 		hash = a != b || ah != bh
 	}
-	_ = o.Set("hashChange", hash)
-	_ = o.Set("cancelable", f.cancelable)
-	_ = o.Set("canIntercept", f.canIntercept)
+	_ = o.Set("hashChange", js.Bool(hash))
+	_ = o.Set("cancelable", js.Bool(f.cancelable))
+	_ = o.Set("canIntercept", js.Bool(f.canIntercept))
 	if f.source != nil {
 		_ = o.Set("source", c.wrap(f.source))
 	}
@@ -475,20 +475,20 @@ func (c *Context) fireNavigate(f navFire) bool {
 			if e.obj != nil {
 				v = e.obj
 			}
-			list = append(list, vm.NewArray(e.name, v))
+			list = append(list, vm.NewArray(js.Str(e.name), toValue(vm, v)))
 		}
-		_ = o.Set("formData", vm.NewArray(list...))
+		_ = o.Set("formData", toValue(vm, list).Object().Value())
 	}
 	if f.commit != nil {
 		commit := f.commit
-		_ = o.Set("commit", func(goja.FunctionCall) goja.Value { commit(); return goja.Undefined() })
+		_ = o.Set("commit", newFn(vm, "commit", func(*js.Call) (js.Value, error) { commit(); return js.Undefined, nil }))
 	}
-	v, err := fn(goja.Undefined(), o)
+	v, err := fn(js.Undefined, o.Value())
 	if err != nil {
 		c.reportException(err)
 		return true
 	}
-	return v.ToBoolean()
+	return v.Truthy()
 }
 
 // navEntriesChanged is "update the navigation API entries for a
@@ -498,7 +498,7 @@ func (c *Context) navEntriesChanged(typ string, from *historyEntry, disposed []*
 	if c.navDisabled() || c.native == nil {
 		return
 	}
-	fn, ok := goja.AssertFunction(c.native.Get("navEntriesChanged"))
+	fn, ok := assertFunction(jsGet(c.native, "navEntriesChanged"))
 	if !ok {
 		return
 	}
@@ -506,11 +506,11 @@ func (c *Context) navEntriesChanged(typ string, from *historyEntry, disposed []*
 	for _, e := range disposed {
 		ids = append(ids, e.id)
 	}
-	var fromInfo goja.Value = goja.Null()
+	var fromInfo js.Value = js.Null
 	if from != nil {
 		fromInfo = c.navEntryInfo(from)
 	}
-	if _, err := fn(goja.Undefined(), c.vm.ToValue(typ), fromInfo, c.vm.NewArray(ids...)); err != nil {
+	if _, err := fn(js.Undefined, js.Str(typ), fromInfo, toValue(c.realm, ids).Object().Value()); err != nil {
 		c.reportException(err)
 	}
 }
@@ -521,20 +521,20 @@ func (c *Context) navAbortOngoing() {
 	if c.navDisabled() || c.native == nil {
 		return
 	}
-	if fn, ok := goja.AssertFunction(c.native.Get("navAbortOngoing")); ok {
-		if _, err := fn(goja.Undefined()); err != nil {
+	if fn, ok := assertFunction(jsGet(c.native, "navAbortOngoing")); ok {
+		if _, err := fn(js.Undefined); err != nil {
 			c.reportException(err)
 		}
 	}
 }
 
-func (c *Context) navEntryInfo(e *historyEntry) goja.Value {
-	o := c.vm.NewObject()
-	_ = o.Set("id", e.id)
-	_ = o.Set("key", e.key)
-	_ = o.Set("url", e.href())
-	_ = o.Set("sameDocument", e.ctx == c)
-	return o
+func (c *Context) navEntryInfo(e *historyEntry) js.Value {
+	o := c.realm.NewObject()
+	_ = o.Set("id", js.Str(e.id))
+	_ = o.Set("key", js.Str(e.key))
+	_ = o.Set("url", js.Str(e.href()))
+	_ = o.Set("sameDocument", js.Bool(e.ctx == c))
+	return o.Value()
 }
 
 // ---------------------------------------------------------------------------
@@ -628,19 +628,19 @@ func (c *Context) queueJavascriptURL(req *navRequest) {
 	}
 	raw := strings.TrimPrefix(req.url.String(), req.url.Scheme+":")
 	code := percentDecode(raw)
-	c.addTimer(c.vm.ToValue(func(goja.FunctionCall) goja.Value {
+	c.addTimer(newFn(c.realm, "", func(*js.Call) (js.Value, error) {
 		if !c.fullyActive() {
-			return goja.Undefined()
+			return js.Undefined, nil
 		}
 		v, err := c.runScriptSource(code, "javascript:")
-		if err != nil || v == nil {
-			return goja.Undefined()
+		if err != nil || v.IsUndefined() {
+			return js.Undefined, nil
 		}
-		if s, ok := v.Export().(string); ok && c.isTopTraversable() && c.page.ctx == c {
+		if s, ok := exportValue(v).(string); ok && c.isTopTraversable() && c.page.ctx == c {
 			u := *c.url
 			c.page.pendingNav = &navRequest{url: &u, content: &s, replace: true, histIndex: -1}
 		}
-		return goja.Undefined()
+		return js.Undefined, nil
 	}), 0, false, nil)
 }
 
@@ -685,7 +685,7 @@ func (c *Context) navigateFragment(req *navRequest) {
 	u := *req.url
 	replace := req.replace
 	navState, navRealm := req.navState, req.navRealm
-	if navState == nil && cur != nil {
+	if navState.IsUndefined() && cur != nil {
 		navState, navRealm = cur.navState, cur.navRealm
 	}
 	typ := "push"
@@ -714,14 +714,14 @@ func (c *Context) navigateFragment(req *navRequest) {
 	}
 	c.url = e.url
 	c.emptyFragment = empty
-	c.historyState = goja.Null()
+	c.historyState = js.Null
 	if c == c.page.ctx {
 		c.page.emit(NavigatedEvent{URL: c.href(), LoaderID: c.loaderID, Context: c, SameDocument: true})
 	}
 	c.updateTarget()
 	c.navEntriesChanged(typ, cur, disposed)
 	newFrag, newHas := fragmentOf(c.url, empty)
-	c.fireHistoryEvents(goja.Null(), oldHref, c.href(), oldFrag != newFrag || oldHas != newHas)
+	c.fireHistoryEvents(js.Null, oldHref, c.href(), oldFrag != newFrag || oldHas != newHas)
 }
 
 // updateTarget makes the element the URL's fragment names the document's
@@ -739,14 +739,14 @@ func (c *Context) updateTarget() {
 // (pushState/replaceState and intercepted navigations). hasState: state is
 // the new classic history state (nil: null); otherwise the entry keeps the
 // current one.
-func (c *Context) urlAndHistoryUpdate(u *url.URL, emptyFrag bool, state *goja.Value, replace bool, navState goja.Value, navRealm *Context) {
+func (c *Context) urlAndHistoryUpdate(u *url.URL, emptyFrag bool, state *js.Value, replace bool, navState js.Value, navRealm *Context) {
 	h := c.histFor()
 	cur := h.current()
 	e := newHistoryEntry(u, c)
 	e.emptyFrag = emptyFrag
 	e.navState, e.navRealm = navState, navRealm
 	if state != nil {
-		if !goja.IsNull(*state) && !goja.IsUndefined(*state) {
+		if !(*state).IsNull() && !(*state).IsUndefined() {
 			e.state, e.stateRealm = *state, c
 		}
 	} else if cur != nil {
@@ -844,7 +844,7 @@ func (c *Context) applyTraversal(h *sessionHistory, i int) {
 
 // pushOrReplaceState is history.pushState/replaceState ("shared history
 // push/replace state steps").
-func (c *Context) pushOrReplaceState(call goja.FunctionCall, replace bool) {
+func (c *Context) pushOrReplaceState(call *js.Call, replace bool) {
 	method := "pushState"
 	if replace {
 		method = "replaceState"
@@ -852,18 +852,18 @@ func (c *Context) pushOrReplaceState(call goja.FunctionCall, replace bool) {
 	if !c.fullyActive() {
 		c.throwDOM("SecurityError", "Failed to execute '"+method+"' on 'History': May not use a History object associated with a Document that is not fully active")
 	}
-	state := call.Argument(0)
+	state := call.Arg(0)
 	if c.helpers.structuredClone != nil {
-		v, err := c.helpers.structuredClone(goja.Undefined(), state)
+		v, err := c.helpers.structuredClone(js.Undefined, state)
 		if err != nil {
-			panic(err)
+			throwErr(err)
 		}
 		state = v
 	}
 	nu := *c.url
 	emptyFrag := c.emptyFragment
-	if raw := call.Argument(2); !isNullish(raw) {
-		s := raw.String()
+	if raw := call.Arg(2); !isNullish(raw) {
+		s := toStr(raw)
 		u, err := c.resolve(s)
 		if err != nil {
 			c.throwDOM("SecurityError", "Failed to execute '"+method+"' on 'History': A history state object with URL '"+s+"' cannot be created in a document with origin '"+c.origin()+"'.")
@@ -878,7 +878,7 @@ func (c *Context) pushOrReplaceState(call goja.FunctionCall, replace bool) {
 	if replace {
 		typ = "replace"
 	}
-	commit := func() { c.urlAndHistoryUpdate(&nu, emptyFrag, &state, replace, nil, nil) }
+	commit := func() { c.urlAndHistoryUpdate(&nu, emptyFrag, &state, replace, js.Undefined, nil) }
 	if !c.fireNavigate(navFire{typ: typ, url: &nu, emptyFrag: emptyFrag, sameDocument: true, classic: true,
 		cancelable: true, canIntercept: true, commit: commit}) {
 		return
@@ -941,9 +941,9 @@ func (c *Context) stopLoading() {
 		}
 	}
 	if c.native != nil {
-		if fn, ok := goja.AssertFunction(c.native.Get("stopRequests")); ok { // netreq.go
-			if _, err := fn(goja.Undefined()); err != nil {
-				panic(err)
+		if fn, ok := assertFunction(jsGet(c.native, "stopRequests")); ok { // netreq.go
+			if _, err := fn(js.Undefined); err != nil {
+				throwErr(err)
 			}
 		}
 	}
@@ -952,128 +952,128 @@ func (c *Context) stopLoading() {
 // ---------------------------------------------------------------------------
 // Natives for navigation.js
 
-func (c *Context) installNavigationNatives(n *goja.Object) {
+func (c *Context) installNavigationNatives(n *js.Object) {
 	if c.worker != nil {
 		return
 	}
-	vm := c.vm
+	vm := c.realm
 	find := func(id string) *historyEntry {
 		if c.disposed {
 			return nil
 		}
 		return c.histFor().byID(id)
 	}
-	_ = n.Set("navEntries", func(goja.FunctionCall) goja.Value {
+	_ = n.Set("navEntries", newFn(vm, "navEntries", func(*js.Call) (js.Value, error) {
 		list, _ := c.navEntries()
 		out := make([]any, len(list))
 		for i, e := range list {
 			out[i] = c.navEntryInfo(e)
 		}
-		return vm.NewArray(out...)
-	})
-	_ = n.Set("navEntry", func(call goja.FunctionCall) goja.Value {
-		if e := find(argString(call, 0)); e != nil {
-			return c.navEntryInfo(e)
+		return toValue(vm, out).Object().Value(), nil
+	}))
+	_ = n.Set("navEntry", newFn(vm, "navEntry", func(call *js.Call) (js.Value, error) {
+		if e := find(call.String(0)); e != nil {
+			return c.navEntryInfo(e), nil
 		}
-		return goja.Null()
-	})
-	_ = n.Set("navIndexOf", func(call goja.FunctionCall) goja.Value {
-		id := argString(call, 0)
+		return js.Null, nil
+	}))
+	_ = n.Set("navIndexOf", newFn(vm, "navIndexOf", func(call *js.Call) (js.Value, error) {
+		id := call.String(0)
 		list, _ := c.navEntries()
 		for i, e := range list {
 			if e.id == id {
-				return vm.ToValue(i)
+				return js.Int(int64(i)), nil
 			}
 		}
-		return vm.ToValue(-1)
-	})
-	_ = n.Set("navCurrentId", func(goja.FunctionCall) goja.Value {
+		return js.Int(-1), nil
+	}))
+	_ = n.Set("navCurrentId", newFn(vm, "navCurrentId", func(*js.Call) (js.Value, error) {
 		if e := c.navCurrent(); e != nil {
-			return vm.ToValue(e.id)
+			return js.Str(e.id), nil
 		}
-		return goja.Null()
-	})
+		return js.Null, nil
+	}))
 	// navCanGo(delta): canGoBack (-1) and canGoForward (1).
-	_ = n.Set("navCanGo", func(call goja.FunctionCall) goja.Value {
+	_ = n.Set("navCanGo", newFn(vm, "navCanGo", func(call *js.Call) (js.Value, error) {
 		e := c.navCurrent()
 		if e == nil {
-			return vm.ToValue(false)
+			return js.Bool(false), nil
 		}
 		h := c.histFor()
-		i := h.idx + int(call.Argument(0).ToInteger())
-		return vm.ToValue(i >= 0 && i < len(h.entries) && h.entries[i].origin() == c.origin())
-	})
-	_ = n.Set("navGetState", func(call goja.FunctionCall) goja.Value {
-		e := find(argString(call, 0))
-		if e == nil || e.navState == nil {
-			return goja.Undefined()
+		i := h.idx + int(toInt(call.Arg(0)))
+		return js.Bool(i >= 0 && i < len(h.entries) && h.entries[i].origin() == c.origin()), nil
+	}))
+	_ = n.Set("navGetState", newFn(vm, "navGetState", func(call *js.Call) (js.Value, error) {
+		e := find(call.String(0))
+		if e == nil || e.navState.IsUndefined() {
+			return js.Undefined, nil
 		}
-		return c.adoptValue(e.navRealm, e.navState)
-	})
-	_ = n.Set("navSetState", func(call goja.FunctionCall) goja.Value {
-		if e := find(argString(call, 0)); e != nil {
-			e.navState, e.navRealm = call.Argument(1), c
+		return c.adoptValue(e.navRealm, e.navState), nil
+	}))
+	_ = n.Set("navSetState", newFn(vm, "navSetState", func(call *js.Call) (js.Value, error) {
+		if e := find(call.String(0)); e != nil {
+			e.navState, e.navRealm = call.Arg(1), c
 		}
-		return goja.Undefined()
-	})
-	_ = n.Set("navActive", func(goja.FunctionCall) goja.Value { return vm.ToValue(c.fullyActive()) })
-	_ = n.Set("navLoadType", func(goja.FunctionCall) goja.Value {
+		return js.Undefined, nil
+	}))
+	_ = n.Set("navActive", newFn(vm, "navActive", func(*js.Call) (js.Value, error) { return js.Bool(c.fullyActive()), nil }))
+	_ = n.Set("navLoadType", newFn(vm, "navLoadType", func(*js.Call) (js.Value, error) {
 		if c.page.ctx == c && c.page.loadType != "" {
-			return vm.ToValue(c.page.loadType)
+			return js.Str(c.page.loadType), nil
 		}
-		return vm.ToValue("push")
-	})
+		return js.Str("push"), nil
+	}))
 	// navNavigate(url, history, state, hasState): navigation.navigate().
-	_ = n.Set("navNavigate", func(call goja.FunctionCall) goja.Value {
-		raw := argString(call, 0)
+	_ = n.Set("navNavigate", newFn(vm, "navNavigate", func(call *js.Call) (js.Value, error) {
+		raw := call.String(0)
 		u, err := c.resolve(raw)
 		if err != nil {
-			c.throwDOM("SyntaxError", "Failed to execute 'navigate' on 'Navigation': Invalid URL '"+raw+"'.")
+			return js.Undefined, js.DOMException("SyntaxError", "Failed to execute 'navigate' on 'Navigation': Invalid URL '"+raw+"'.")
 		}
-		mode := argString(call, 1)
+		mode := call.String(1)
 		req := &navRequest{url: u, method: http.MethodGet, referrer: c.url.String(), histIndex: -1,
 			replace: mode == "replace", push: mode == "push", initiator: c,
 			emptyFragment: u.Fragment == "" && strings.HasSuffix(raw, "#")}
-		if call.Argument(3).ToBoolean() {
-			req.navState, req.navRealm = call.Argument(2), c
+		if call.Bool(3) {
+			req.navState, req.navRealm = call.Arg(2), c
 		}
 		c.requestNavigation(req)
-		return goja.Undefined()
-	})
+		return js.Undefined, nil
+	}))
 	// navReload(state, hasState): navigation.reload().
-	_ = n.Set("navReload", func(call goja.FunctionCall) goja.Value {
+	_ = n.Set("navReload", newFn(vm, "navReload", func(call *js.Call) (js.Value, error) {
 		u := *c.url
 		req := &navRequest{url: &u, method: http.MethodGet, histIndex: -1, reload: true, replace: true, initiator: c,
 			emptyFragment: c.emptyFragment}
-		if call.Argument(1).ToBoolean() {
-			req.navState, req.navRealm = call.Argument(0), c
-		} else if cur := c.histFor().current(); cur != nil && cur.navState != nil {
+		if call.Bool(1) {
+			req.navState, req.navRealm = call.Arg(0), c
+		} else if cur := c.histFor().current(); cur != nil && !cur.navState.IsUndefined() {
 			req.navState, req.navRealm = cur.navState, cur.navRealm
 		}
 		c.requestNavigation(req)
-		return goja.Undefined()
-	})
+		return js.Undefined, nil
+	}))
 	// navTraverseTo(key): navigation.traverseTo() once the key is known to
 	// be another entry of the list.
-	_ = n.Set("navTraverseTo", func(call goja.FunctionCall) goja.Value {
-		key := argString(call, 0)
+	_ = n.Set("navTraverseTo", newFn(vm, "navTraverseTo", func(call *js.Call) (js.Value, error) {
+		key := call.String(0)
 		list, _ := c.navEntries()
 		for _, e := range list {
 			if e.key == key {
 				c.traverseTo(c.histFor(), e, false)
-				return vm.ToValue(true)
+				return js.Bool(true), nil
 			}
 		}
-		return vm.ToValue(false)
-	})
+		return js.Bool(false), nil
+	}))
 	// navCancelEvent(event) sets an event's canceled flag ("abort the
 	// ongoing navigation" while it is dispatched).
-	_ = n.Set("navCancelEvent", func(call goja.FunctionCall) goja.Value {
-		if o, ok := call.Argument(0).(*goja.Object); ok {
+	_ = n.Set("navCancelEvent", newFn(vm, "navCancelEvent", func(call *js.Call) (js.Value, error) {
+		if o, ok := asObj(call.Arg(0)); ok {
 			if es := c.events[o]; es != nil {
 				es.defaultPrevented = true
 			}
 		}
-		return goja.Undefined()
-	})
+		return js.Undefined, nil
+	}))
 }
