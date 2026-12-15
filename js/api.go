@@ -113,8 +113,11 @@ func (r *Runtime) inRealm(re *realm, fn func()) {
 // Run runs a compiled script in the realm.
 func (re *Realm) Run(s *Script) (v Value, err error) {
 	r := re.rt
-	ci := r.scriptInst(s)
-	err = r.enter(re.in(), func() { v = r.runProgramInst(s.fc, ci, r.globalThis()) })
+	si, err := r.scriptInst(s)
+	if err != nil {
+		return Undefined, err
+	}
+	err = r.enter(re.in(), func() { v = r.runProgramInst(si.fc, si.ci, r.globalThis()) })
 	return v, err
 }
 
@@ -455,6 +458,8 @@ func (r *Runtime) Call(fn Value, this Value, args ...Value) (Value, error) {
 type Script struct {
 	name string
 	fc   *funcCode
+	// names are the global atoms the code uses beyond the predefined ones
+	names []Atom
 }
 
 // Compile parses and compiles a classic script.
@@ -471,23 +476,48 @@ func Compile(name, src string) (s *Script, err error) {
 		}
 		return nil, err
 	}
-	markShared(fc)
-	return &Script{name: name, fc: fc}, nil
+	markShared(c, fc)
+	s = &Script{name: name, fc: fc}
+	for a := range c.gnames {
+		s.names = append(s.names, a)
+	}
+	return s, nil
 }
 
 // Name returns the script name.
 func (s *Script) Name() string { return s.name }
 
-func (r *Runtime) scriptInst(s *Script) *codeInst {
-	if ci := r.scriptCache[s]; ci != nil {
-		return ci
+// scriptInstance is a runtime's instance of a compiled script.
+type scriptInstance struct {
+	fc *funcCode
+	ci *codeInst
+}
+
+// scriptInst returns the runtime's instance of s. A runtime that created a
+// local atom for a name before Compile made the name global cannot run the
+// shared bytecode (its objects are keyed by the local atom): it gets its
+// own compilation of the source.
+func (r *Runtime) scriptInst(s *Script) (*scriptInstance, error) {
+	if si := r.scriptCache[s]; si != nil {
+		return si, nil
 	}
 	if r.scriptCache == nil {
-		r.scriptCache = map[*Script]*codeInst{}
+		r.scriptCache = map[*Script]*scriptInstance{}
 	}
-	ci := newCodeInst(s.fc)
-	r.scriptCache[s] = ci
-	return ci
+	si := &scriptInstance{fc: s.fc}
+	for _, a := range s.names {
+		if la, ok := r.atoms.m[gatoms.entry(a).key()]; ok && la != a {
+			fc, err := r.compileScript(s.name, s.fc.source.src, false)
+			if err != nil {
+				return nil, err
+			}
+			si.fc = fc
+			break
+		}
+	}
+	si.ci = newCodeInst(si.fc)
+	r.scriptCache[s] = si
+	return si, nil
 }
 
 // RunCompiled runs a compiled script in the main realm.

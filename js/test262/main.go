@@ -11,12 +11,15 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -65,10 +68,15 @@ func main() {
 	flag.DurationVar(&timeout, "timeout", 10*time.Second, "per-test timeout")
 	out := flag.String("out", "", "write JSON results to this file")
 	clusters := flag.Int("clusters", 40, "failure clusters to print")
+	worker := flag.Bool("worker", false, "internal: run test paths read from stdin")
 	flag.Parse()
 	if root == "" {
 		fmt.Fprintln(os.Stderr, "test262: -dir or TEST262_DIR required")
 		os.Exit(2)
+	}
+	if *worker {
+		runWorker()
+		return
 	}
 	prefixes := flag.Args()
 	if len(prefixes) == 0 {
@@ -96,12 +104,28 @@ func main() {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			var wk *workerProc
+			defer func() { wk.stop() }()
 			for {
 				i := int(next.Add(1) - 1)
 				if i >= len(paths) {
 					return
 				}
-				results[i] = runFile(paths[i])
+				if wk == nil {
+					wk = startWorker()
+				}
+				rs, err := wk.run(paths[i])
+				if err != nil {
+					rel, _ := filepath.Rel(root, paths[i])
+					status := "crash"
+					if errors.Is(err, errHung) {
+						status = "timeout"
+					}
+					rs = []Result{{Path: rel, Status: status, Message: err.Error()}}
+					wk.stop()
+					wk = nil
+				}
+				results[i] = rs
 				if n := done.Add(1); n%2000 == 0 {
 					fmt.Fprintf(os.Stderr, "%d/%d files, %v\n", n, len(paths), time.Since(start).Round(time.Second))
 				}
@@ -120,6 +144,83 @@ func main() {
 		}
 	}
 	report(all, *clusters, time.Since(start))
+}
+
+// ---------------------------------------------------------------------------
+// worker processes: a Go fatal error (stack overflow) or a hang outside
+// JavaScript only loses the worker, which is restarted
+
+var errHung = errors.New("hung (not interruptible)")
+
+type workerProc struct {
+	cmd    *exec.Cmd
+	in     *bufio.Writer
+	out    *bufio.Reader
+	stderr *bytes.Buffer
+}
+
+func startWorker() *workerProc {
+	cmd := exec.Command(os.Args[0], "-worker", "-dir", root, "-timeout", timeout.String())
+	stdin, _ := cmd.StdinPipe()
+	stdout, _ := cmd.StdoutPipe()
+	w := &workerProc{cmd: cmd, in: bufio.NewWriter(stdin), out: bufio.NewReaderSize(stdout, 1<<20), stderr: &bytes.Buffer{}}
+	cmd.Stderr = w.stderr
+	if err := cmd.Start(); err != nil {
+		fmt.Fprintln(os.Stderr, "test262: worker:", err)
+		os.Exit(1)
+	}
+	return w
+}
+
+func (w *workerProc) stop() {
+	if w == nil {
+		return
+	}
+	w.cmd.Process.Kill()
+	w.cmd.Wait()
+}
+
+func (w *workerProc) run(path string) ([]Result, error) {
+	fmt.Fprintln(w.in, path)
+	w.in.Flush()
+	type reply struct {
+		line []byte
+		err  error
+	}
+	ch := make(chan reply, 1)
+	go func() {
+		line, err := w.out.ReadBytes('\n')
+		ch <- reply{line, err}
+	}()
+	select {
+	case r := <-ch:
+		if r.err != nil {
+			w.cmd.Wait()
+			msg := w.stderr.String()
+			if i := strings.Index(msg, "fatal error:"); i >= 0 {
+				msg = msg[i:]
+			}
+			return nil, errors.New("worker died: " + firstLine(msg))
+		}
+		var rs []Result
+		if err := json.Unmarshal(r.line, &rs); err != nil {
+			return nil, err
+		}
+		return rs, nil
+	case <-time.After(2*timeout + 10*time.Second):
+		return nil, errHung
+	}
+}
+
+func runWorker() {
+	in := bufio.NewScanner(os.Stdin)
+	out := bufio.NewWriter(os.Stdout)
+	for in.Scan() {
+		b, _ := json.Marshal(runFile(in.Text()))
+		out.Write(b)
+		out.WriteByte('\n')
+		out.Flush()
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -226,25 +327,14 @@ func runFile(abs string) []Result {
 }
 
 func runWithWatchdog(t *test, mode string) (status, msg string) {
-	type sm struct{ s, m string }
-	ch := make(chan sm, 1)
-	go func() {
-		defer func() {
-			if p := recover(); p != nil {
-				buf := make([]byte, 4096)
-				buf = buf[:runtime.Stack(buf, false)]
-				ch <- sm{"crash", fmt.Sprintf("panic: %v\n%s", p, buf)}
-			}
-		}()
-		s, m := runTest(t, mode)
-		ch <- sm{s, m}
+	defer func() {
+		if p := recover(); p != nil {
+			buf := make([]byte, 2048)
+			buf = buf[:runtime.Stack(buf, false)]
+			status, msg = "crash", fmt.Sprintf("panic: %v %s", p, bytes.ReplaceAll(buf, []byte("\n"), []byte(" | ")))
+		}
 	}()
-	select {
-	case r := <-ch:
-		return r.s, r.m
-	case <-time.After(timeout + 5*time.Second):
-		return "timeout", "hung outside JavaScript (not interruptible)"
-	}
+	return runTest(t, mode)
 }
 
 var harnessCache sync.Map // file name -> *js.Script

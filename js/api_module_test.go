@@ -696,3 +696,28 @@ func TestSetCallbacksEnabled(t *testing.T) {
 		t.Errorf("dead realm callbacks ran: %s", got)
 	}
 }
+
+func TestCompileAfterLocalAtom(t *testing.T) {
+	rt := New()
+	re := rt.Realm()
+	// the name becomes a local atom of rt first ...
+	mustRun(t, re, `var zzLocalThenGlobal1 = 5; globalThis.obj = {zzLocalThenGlobal2: 7}`)
+	// ... and a global atom when shared code is compiled later
+	s, err := Compile("shared.js", `zzLocalThenGlobal1 + obj.zzLocalThenGlobal2 + obj["zzLocalThenGlobal2"] + Math.max(1, 2)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, err := re.Run(s)
+	if err != nil || v.String() != "21" {
+		t.Fatalf("got %v, %v", v, err)
+	}
+	// a fresh runtime shares the bytecode
+	re2 := New().Realm()
+	mustRun(t, re2, `var zzLocalThenGlobal1 = 1; globalThis.obj = {zzLocalThenGlobal2: 2}`)
+	if v, err := re2.Run(s); err != nil || v.String() != "7" {
+		t.Fatalf("fresh runtime: %v, %v", v, err)
+	}
+	if si, _ := re2.rt.scriptInst(s); si.fc != s.fc {
+		t.Error("fresh runtime did not share the bytecode")
+	}
+}

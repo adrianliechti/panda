@@ -10,16 +10,19 @@ type proxyData struct {
 
 type proxyExotic struct{}
 
-func (r *Runtime) proxyCheck(o *Object) *proxyData {
+// proxyCheck returns the proxy's target and handler. It is a copy: a trap
+// may revoke the proxy, and the invariant checks after it use the target
+// read before (§10.5).
+func (r *Runtime) proxyCheck(o *Object) proxyData {
 	pd := o.internal.(*proxyData)
 	if pd.handler == nil {
 		panic(r.newTypeError("cannot perform operation on a revoked proxy"))
 	}
-	return pd
+	return *pd
 }
 
 // proxyTrap returns the trap method or Undefined.
-func (r *Runtime) proxyTrap(pd *proxyData, name string) Value {
+func (r *Runtime) proxyTrap(pd proxyData, name string) Value {
 	return r.getMethod(objVal(pd.handler), r.atoms.internGo(name))
 }
 
@@ -353,8 +356,8 @@ func (proxyExotic) ownKeys(r *Runtime, o *Object) []Atom {
 }
 
 // §10.5.12 [[Call]]
-func (r *Runtime) proxyCall(f *Object, pd *proxyData, this Value, args []Value) Value {
-	r.proxyCheck(f)
+func (r *Runtime) proxyCall(f *Object, _ *proxyData, this Value, args []Value) Value {
+	pd := r.proxyCheck(f)
 	trap := r.proxyTrap(pd, "apply")
 	if trap.k == KindUndefined {
 		return r.call(objVal(pd.target), this, args...)
@@ -364,8 +367,8 @@ func (r *Runtime) proxyCall(f *Object, pd *proxyData, this Value, args []Value) 
 }
 
 // §10.5.13 [[Construct]]
-func (r *Runtime) proxyConstruct(f *Object, pd *proxyData, args []Value, newTarget *Object) Value {
-	r.proxyCheck(f)
+func (r *Runtime) proxyConstruct(f *Object, _ *proxyData, args []Value, newTarget *Object) Value {
+	pd := r.proxyCheck(f)
 	trap := r.proxyTrap(pd, "construct")
 	if trap.k == KindUndefined {
 		return r.construct(pd.target, args, newTarget)

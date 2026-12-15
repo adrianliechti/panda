@@ -292,6 +292,22 @@ func (g *globalAtomTable) intern(key string) Atom {
 type atomTable struct {
 	m       map[string]Atom // local atoms and cached global lookups
 	entries []atomEntry     // local atoms
+	// builtins > 0 while builtins are created: their names go to the
+	// global table, so that shared code (Compile) using them later finds
+	// the same atoms
+	builtins int
+}
+
+// key returns the table key (WTF-8) of a string atom.
+func (e *atomEntry) key() string {
+	if e.str == nil {
+		return ""
+	}
+	e.str.flatten()
+	if e.str.u == nil {
+		return e.str.a
+	}
+	return e.str.WTF8()
 }
 
 func newAtomTable() *atomTable {
@@ -417,6 +433,9 @@ func (t *atomTable) internGo(s string) Atom {
 	}
 	if a, ok := gatoms.lookup(s); ok {
 		return a
+	}
+	if t.builtins > 0 {
+		return gatoms.intern(s) // builtin names: a finite set
 	}
 	return t.intern(NewString(s))
 }

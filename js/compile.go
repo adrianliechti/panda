@@ -258,6 +258,8 @@ type compiler struct {
 	lines      []int
 	evalOuter  *evalScope
 	module     *moduleInfo
+	// gnames collects the dynamic global atoms of shareable code (r == nil)
+	gnames map[Atom]bool
 }
 
 func newCompiler(r *Runtime, prog *parser.Program, src *sourceInfo) *compiler {
@@ -512,22 +514,35 @@ func (fs *funcState) emitNumber(f float64) {
 
 func (fs *funcState) atom(name string) int32 {
 	if fs.c.r == nil {
-		return int32(gatoms.intern(name))
+		return int32(fs.c.globalAtom(name))
 	}
 	return int32(fs.c.r.atoms.internGo(name))
+}
+
+// globalAtom interns a name of shareable code in the global table and
+// records it (Script.names).
+func (c *compiler) globalAtom(name string) Atom {
+	a := gatoms.intern(name)
+	if a >= atomFirstDynamic && !a.isIndex() {
+		if c.gnames == nil {
+			c.gnames = map[Atom]bool{}
+		}
+		c.gnames[a] = true
+	}
+	return a
 }
 
 // markShared prepares code compiled without a runtime for sharing: every
 // string reachable from it is flagged shared (so no runtime caches a local
 // atom in it) and short string constants get their global atom.
-func markShared(fc *funcCode) {
+func markShared(c *compiler, fc *funcCode) {
 	markStr := func(s *String) {
 		if s == nil || s.shared {
 			return
 		}
 		s.flatten()
 		if s.u == nil && s.n <= 32 && s.atom == 0 {
-			if a := gatoms.intern(s.a); !a.isIndex() {
+			if a := c.globalAtom(s.a); !a.isIndex() {
 				s.atom = a
 			}
 		}
@@ -558,7 +573,7 @@ func markShared(fc *funcCode) {
 	}
 	markStr(fc.nameStr)
 	for _, f := range fc.funcs {
-		markShared(f)
+		markShared(c, f)
 	}
 }
 

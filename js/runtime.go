@@ -170,7 +170,7 @@ type Runtime struct {
 	callPool       [][]Call
 	nativeFrames   [][]frame
 	freeFrames     []*frame
-	scriptCache    map[*Script]*codeInst
+	scriptCache    map[*Script]*scriptInstance
 	reMachine      *regexp.Machine // reused by every regexp match
 	deadlineMu     sync.Mutex
 	deadline       *time.Timer
@@ -277,7 +277,8 @@ func (r *Runtime) newRealm() *realm {
 	}
 	prev := r.realm
 	r.realm = re
-	defer func() { r.realm = prev }()
+	r.atoms.builtins++
+	defer func() { r.realm = prev; r.atoms.builtins-- }()
 	r.initBuiltins()
 	return re
 }

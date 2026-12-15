@@ -96,7 +96,8 @@ func (r *Runtime) realizeLazy(re *realm, g lazyGroup) {
 	re.lazyDone[g] = true
 	prev := r.realm
 	r.realm = re
-	defer func() { r.realm = prev }()
+	r.atoms.builtins++
+	defer func() { r.realm = prev; r.atoms.builtins-- }()
 	re.realizing++
 	r.initLazyGroup(g)
 	re.realizing--
