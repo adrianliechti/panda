@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"panda/js/regexp"
+	"reflect"
 	"runtime/debug"
 	"strings"
 	"sync"
@@ -167,6 +168,7 @@ type Runtime struct {
 	joinStack      []*Object
 	keptAlive      []*Object
 	pendingFin     *pendingFinalizers
+	inbox          *runtimeInbox
 	callPool       [][]Call
 	nativeFrames   [][]frame
 	freeFrames     []*frame
@@ -190,6 +192,8 @@ type realm struct {
 	// callbacksDisabled drops promise reactions and microtasks whose
 	// callback is a script function of the realm (SetCallbacksEnabled)
 	callbacksDisabled bool
+	// legacyRE holds the legacy RegExp static properties (RegExp.$1, …)
+	legacyRE legacyRegExp
 	// moduleAliases maps (referrer, specifier) to loaded modules;
 	// moduleFetches holds in-flight fetches (api_module.go).
 	moduleAliases map[modKey]*moduleRecord
@@ -246,6 +250,7 @@ func New() *Runtime {
 		maxDepth:       2000,
 		startTime:      time.Now(),
 		pendingFin:     &pendingFinalizers{},
+		inbox:          &runtimeInbox{},
 	}
 	r.rootShape = &Shape{rt: r}
 	r.checkFn = r.checkInterrupt
@@ -1012,7 +1017,40 @@ func (r *Runtime) getPrototypeFromConstructor(newTarget *Object, def *Object) *O
 	if p.k == KindObject {
 		return p.obj()
 	}
+	if re := realmOf(newTarget); re != nil && re != r.realm && def != nil {
+		if o := r.intrinsicIn(re, def); o != nil {
+			return o // the default of the constructor's realm
+		}
+	}
 	return def
+}
+
+// intrinsicIn returns re's counterpart of an intrinsic of the current
+// realm (nil if def is not one). Only cross-realm construction with a
+// non-object newTarget.prototype gets here.
+func (r *Runtime) intrinsicIn(re *realm, def *Object) *Object {
+	for g := range lazyGroup(numLazyGroups) {
+		r.need(g)
+		r.realizeLazy(re, g)
+	}
+	cur, other := reflect.ValueOf(r.realm).Elem(), reflect.ValueOf(re).Elem()
+	objType := reflect.TypeFor[*Object]()
+	for i := range cur.NumField() {
+		f := cur.Field(i)
+		switch {
+		case f.Type() == objType:
+			if (*Object)(f.UnsafePointer()) == def && f.UnsafePointer() != nil {
+				return (*Object)(other.Field(i).UnsafePointer())
+			}
+		case f.Kind() == reflect.Array && f.Type().Elem() == objType:
+			for j := range f.Len() {
+				if (*Object)(f.Index(j).UnsafePointer()) == def {
+					return (*Object)(other.Field(i).Index(j).UnsafePointer())
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func (r *Runtime) constructClosure(f *Object, c *closure, args []Value, newTarget *Object) Value {
@@ -1141,6 +1179,34 @@ type job struct {
 }
 
 // enqueueJob queues a job that runs in the current realm.
+// runtimeInbox holds work posted from other goroutines (Atomics.waitAsync
+// notifications and timeouts); the job loop moves it to the job queue.
+type runtimeInbox struct {
+	mu  sync.Mutex
+	fns []job
+}
+
+// post queues fn as a job of realm re; safe from any goroutine.
+func (r *Runtime) post(re *realm, fn func()) {
+	r.inbox.mu.Lock()
+	r.inbox.fns = append(r.inbox.fns, job{fn, re})
+	r.inbox.mu.Unlock()
+}
+
+func (r *Runtime) inboxPending() bool {
+	r.inbox.mu.Lock()
+	defer r.inbox.mu.Unlock()
+	return len(r.inbox.fns) > 0
+}
+
+func (r *Runtime) drainInbox() {
+	r.inbox.mu.Lock()
+	fns := r.inbox.fns
+	r.inbox.fns = nil
+	r.inbox.mu.Unlock()
+	r.jobs = append(r.jobs, fns...)
+}
+
 func (r *Runtime) enqueueJob(fn func()) {
 	r.jobs = append(r.jobs, job{fn, r.realm})
 }
@@ -1215,7 +1281,12 @@ func (r *Runtime) runJobs(report func(error)) (err error) {
 	r.inJobs = true
 	defer func() { r.inJobs = false }()
 	r.runFinalizers()
-	for len(r.jobs) > 0 {
+	r.drainInbox()
+	for len(r.jobs) > 0 || r.inboxPending() {
+		if len(r.jobs) == 0 {
+			r.drainInbox()
+			continue
+		}
 		j := r.jobs[0]
 		r.jobs[0] = job{}
 		r.jobs = r.jobs[1:]
@@ -1240,8 +1311,9 @@ func (r *Runtime) runJobs(report func(error)) (err error) {
 	return nil
 }
 
-// HasPendingJobs reports whether microtasks are queued.
-func (r *Runtime) HasPendingJobs() bool { return len(r.jobs) > 0 }
+// HasPendingJobs reports whether microtasks are queued (including
+// Atomics.waitAsync settlements posted from timers or other agents).
+func (r *Runtime) HasPendingJobs() bool { return len(r.jobs) > 0 || r.inboxPending() }
 
 // try runs fn, converting JavaScript exceptions and interrupts into errors.
 func (r *Runtime) try(fn func()) (err error) {

@@ -73,7 +73,7 @@ func TestSessionHistoryPushReplace(t *testing.T) {
 func TestHistoryAndNavigationAPI(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
-		w.Write([]byte(`<!DOCTYPE html><body><script>
+		w.Write([]byte(`<!DOCTYPE html><body><div style="height:2000px"></div><script>
 window.log = [];
 addEventListener('popstate', (e) => log.push('pop:' + JSON.stringify(e.state)));
 navigation.addEventListener('navigate', (e) => {

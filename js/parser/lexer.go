@@ -872,6 +872,17 @@ func (l *Lexer) scanTemplate(start int) Token {
 		}
 		if c == '\\' {
 			l.pos++
+			if l.pos < len(l.src) && l.src[l.pos] == '\r' {
+				// line continuation: CR and CRLF are LF in the raw value
+				raw.WriteString(l.src[rawStart:l.pos])
+				raw.WriteByte('\n')
+				l.pos++
+				if l.pos < len(l.src) && l.src[l.pos] == '\n' {
+					l.pos++
+				}
+				rawStart = l.pos
+				continue
+			}
 			save := l.pos
 			ok, _ := l.scanEscape(&cooked, true)
 			if !ok {

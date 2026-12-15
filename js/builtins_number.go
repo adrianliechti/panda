@@ -790,6 +790,9 @@ func (r *Runtime) initBigInt() {
 		if bitsN == 0 {
 			return bigVal(big.NewInt(0))
 		}
+		if int64(b.BitLen()) < bitsN {
+			return bigVal(b) // fits: -2^(n-1) <= b < 2^(n-1)
+		}
 		mod := new(big.Int).Lsh(big.NewInt(1), uint(bitsN))
 		m := new(big.Int).Mod(b, mod)
 		half := new(big.Int).Lsh(big.NewInt(1), uint(bitsN-1))
@@ -801,6 +804,12 @@ func (r *Runtime) initBigInt() {
 	r.defineFunc(ctor, "asUintN", 2, func(r *Runtime, this Value, args []Value) Value {
 		bitsN := r.toIndex(arg(args, 0))
 		b := r.toBigInt(arg(args, 1))
+		if b.Sign() >= 0 && int64(b.BitLen()) <= bitsN {
+			return bigVal(b)
+		}
+		if bitsN > 1<<30 {
+			panic(r.newRangeError("maximum BigInt size exceeded"))
+		}
 		mod := new(big.Int).Lsh(big.NewInt(1), uint(bitsN))
 		return bigVal(new(big.Int).Mod(b, mod))
 	})

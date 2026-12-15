@@ -258,6 +258,9 @@ type compiler struct {
 	lines      []int
 	evalOuter  *evalScope
 	module     *moduleInfo
+	// annexB: block-level function declarations hoisted to a var binding
+	// (Annex B.3.2)
+	annexB map[*parser.FuncDecl]bool
 	// gnames collects the dynamic global atoms of shareable code (r == nil)
 	gnames map[Atom]bool
 }
@@ -266,6 +269,7 @@ func newCompiler(r *Runtime, prog *parser.Program, src *sourceInfo) *compiler {
 	return &compiler{
 		r: r, prog: prog, src: src,
 		scopes:     map[any]*scope{},
+		annexB:     map[*parser.FuncDecl]bool{},
 		funcStates: map[*parser.Func]*funcState{},
 		classInit:  map[*parser.ClassDef][2]*parser.Func{},
 		defCtors:   map[*parser.ClassDef]*parser.Func{},
@@ -908,6 +912,7 @@ func (c *compiler) compileProgram(kind int, ev *evalContext) (fc *funcCode, err 
 		}, func(fd *parser.FuncDecl) {
 			if !fs.strict && !fd.F.IsAsync && !fd.F.IsGenerator {
 				gd.vars = append(gd.vars, Atom(fs.atom(fd.F.Name.Name)))
+				c.annexB[fd] = true
 			}
 		})
 		for _, st := range prog.Body {
@@ -1026,6 +1031,18 @@ func (fs *funcState) programPrologue(top *scope) {
 		fs.emit(OpObject, 1, 0)
 		fs.emitInitVar(top.varObj)
 	}
+	if fs.module {
+		// InitializeEnvironment instantiates the function declarations at
+		// link time: the module code called with this == true does only
+		// that (initModuleEnvironment); the evaluation skips it.
+		fs.op(OpThisRaw)
+		skip := fs.newLabel()
+		fs.jump(OpJmpFalse, skip, 0)
+		fs.hoistFunctions(top)
+		fs.op(OpReturnUndef)
+		fs.bind(skip)
+		return
+	}
 	fs.hoistFunctions(top)
 }
 
@@ -1065,6 +1082,11 @@ func (fs *funcState) enterScopeVars(sc *scope, isFuncScope bool) {
 // hoistFunctions instantiates the function declarations of sc.
 func (fs *funcState) hoistFunctions(sc *scope) {
 	for _, fd := range sc.funcDecls {
+		if fd.F.Name == nil { // export default function () {}
+			fs.emitFunction(fd.F, "default")
+			fs.emitInitName(defaultExportName, sc)
+			continue
+		}
 		fs.emitFunction(fd.F, "")
 		if fs.program && sc == fs.scope && !fs.isEvalLocal(fd.F.Name.Name) {
 			fs.emitPutName(fd.F.Name.Name, sc)
@@ -1295,12 +1317,29 @@ func (fs *funcState) functionBody(f *parser.Func) {
 		// initializer has run
 		fs.inParams = !fs.isArrow
 		defer func() { fs.inParams = false }()
-		for _, p := range f.Params {
+		var tdz []*variable
+		for i, p := range f.Params {
+			if id, ok := p.(*parser.Identifier); ok {
+				if v := sc.vars[id.Name]; v != nil && v.kind == vkParam && v.allocated && !v.isCell && v.idx == i {
+					// keep the argument register intact: the binding gets
+					// its own (uninitialized) register
+					v.idx = fs.newReg()
+				}
+			}
 			parser.WalkPatternNames(p, func(id *parser.Identifier) {
 				if v := sc.vars[id.Name]; v != nil && v.sc == sc && v.kind == vkParam {
 					fs.allocVar(v)
 					if v.isCell {
 						fs.emit(OpNewCell, int32(v.idx), 0)
+					} else {
+						fs.op(OpUninit)
+						fs.emitInitVar(v)
+					}
+					if !v.tdz {
+						// checked while the initializers run (closures
+						// created there are compiled now, with the checks)
+						v.tdz = true
+						tdz = append(tdz, v)
 					}
 				}
 			})
@@ -1318,6 +1357,9 @@ func (fs *funcState) functionBody(f *parser.Func) {
 				fs.emit(OpGetLoc, int32(i), 0)
 				fs.emitBindingInit(p, sc, true)
 			}
+		}
+		for _, v := range tdz {
+			v.tdz = false
 		}
 	} else if len(f.Params) > 0 {
 		if rest, ok := f.Params[len(f.Params)-1].(*parser.RestElement); ok {
@@ -1562,11 +1604,7 @@ func (fs *funcState) isAnnexBBlockFunc(n *parser.FuncDecl, sc *scope) bool {
 	if sc.kind == scFunc && sc == fs.scope {
 		return false
 	}
-	vs := fs.annexBVarScope(n, sc)
-	if vs == nil {
-		return false
-	}
-	return vs.annexB[n.F.Name.Name] || (fs.program && vs == fs.scope)
+	return fs.c.annexB[n] && fs.annexBVarScope(n, sc) != nil
 }
 
 func (fs *funcState) annexBVarScope(n *parser.FuncDecl, sc *scope) *scope {

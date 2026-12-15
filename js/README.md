@@ -16,7 +16,9 @@ page, an HTML event loop, ES modules). It is documented in [doc.go](doc.go)
 | Path | Contents |
 |---|---|
 | `parser/` | lexer, recursive-descent parser, AST, number literals |
-| `regexp/` | regular expressions: parser (`syntax.go`), compiler and backtracking VM (`vm.go`), prefilters and `Machine` (`match.go`), Unicode sets (`charset.go`) |
+| `regexp/` | regular expressions: parser (`syntax.go`), compiler and backtracking VM (`vm.go`), prefilters and `Machine` (`match.go`), Unicode sets (`charset.go`), generated Unicode property tables (`ucd_tables.go`, generator in `internal/ucdgen`) |
+| `internal/uni/` | Unicode normalization (UAX #15) and full case mapping (SpecialCasing, Final_Sigma) with generated tables |
+| `test262/` | test262 runner (`go run ./js/test262 -dir <checkout>`) |
 | `compile*.go`, `scope.go`, `bytecode.go` | AST → bytecode, scope analysis, closure capture, opcode definitions and disassembler |
 | `vm.go` | interpreter loop, inline caches, calls |
 | `runtime.go` | `Runtime`, realms, frames and frame pooling, jobs, stack traces |
@@ -37,21 +39,30 @@ page, an HTML event loop, ES modules). It is documented in [doc.go](doc.go)
   `for await`, optional chaining, `??=`, BigInt, labelled statements, getters
   and setters, tagged templates, `using` / `await using`, top-level await.
 - Modules: static and dynamic `import`, `import.meta`, cyclic graphs, TLA,
-  synchronous or asynchronous host fetchers.
+  synchronous or asynchronous host fetchers, JSON modules
+  (`import data from "./x.json" with { type: "json" }`, also via `import()`).
 - Builtins: Object, Function, Array (including change-array-by-copy), String
   (including `isWellFormed`/`toWellFormed`), Number, Math, BigInt, Symbol,
   Boolean, Date, RegExp, JSON, Map/Set (with set methods), WeakMap/WeakSet,
   WeakRef, FinalizationRegistry, Promise (`withResolvers`, `try`), Proxy and
   Reflect, ArrayBuffer (resizable, transfer), SharedArrayBuffer and Atomics
   (wait/notify across worker goroutines; `wait` throws unless the runtime
-  may block, as on a browser main thread), typed arrays,
-  DataView, iterator helpers, `Array.fromAsync`, Error types (including
+  may block, as on a browser main thread; `waitAsync`), typed arrays,
+  DataView, iterator helpers and iterator sequencing (`Iterator.concat`,
+  `zip`, `zipKeyed`, `chunks`, `windows`, `includes`), `Array.fromAsync`,
+  `String.prototype.normalize` (all four forms), Error types (including
   AggregateError and SuppressedError, `cause`), DisposableStack,
   AsyncDisposableStack, globalThis, URI functions, `structuredClone`-ready
   hooks, `queueMicrotask`, `atob`/`btoa`, DOMException.
 - RegExp: all flags including `d`, `s`, `u`, `v` (set notation and string
   properties), `y`; named groups (duplicates in different alternatives),
-  lookbehind, modifiers `(?i:...)`, Unicode property escapes, Annex B syntax.
+  lookbehind, modifiers `(?i:...)`, Unicode property escapes (all of
+  ECMAScript's General_Category, Script, Script_Extensions, binary and
+  emoji properties, and the properties of strings), Annex B syntax and the
+  legacy static properties (`RegExp.$1`, `lastMatch`, …).
+- Annex B: sloppy-mode `f.caller` / `f.arguments`, block-level function
+  hoisting with the B.3.2 conditions, `f() = x` as a runtime ReferenceError,
+  HTML comment syntax, `escape`/`unescape`, string HTML methods.
 - Errors follow V8:
   - `stack` is formatted as `"TypeError: msg\n    at fn (url:line:col)"`.
     Method frames read `Type.method`, constructor frames `new C`, top-level
@@ -64,8 +75,10 @@ page, an HTML event loop, ES modules). It is documented in [doc.go](doc.go)
     and `Error.stackTraceLimit` are supported.
   - Error constructors omit their own frames.
 - Not implemented: `Intl` (`toLocale*String` use a fixed en-US format),
-  `Atomics.waitAsync`, tail calls, `Function.prototype.caller`,
-  WebAssembly.
+  Temporal, tail calls, WebAssembly.
+- Unicode data (Go's `unicode` tables plus the generated ones) is version
+  17.0.0. The generated tables add about 120 KB to a binary and are covered
+  by LICENSE-UNICODE next to them.
 
 ## Engine design
 

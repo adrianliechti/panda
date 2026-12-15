@@ -12,6 +12,7 @@
 //	html          the DOM serialized as HTML, after scripts ran
 //	state         what an AI agent sees: content plus interactive [id]s
 //	eval          evaluate a JavaScript expression in the page: panda eval URL 'document.title'
+//	screenshot    render the page to PNG or JPEG: panda screenshot URL -o page.png [-full] [-selector X] [-scale 2]
 //
 // The page can be a URL (https:// is added when the scheme is missing), a
 // local HTML file, or - to read HTML from stdin. Flags may come before or
@@ -50,6 +51,7 @@ commands:
   html           the DOM serialized as HTML, after scripts ran
   state          what an AI agent sees: content plus interactive [id]s
   eval           evaluate JavaScript in the page: panda eval URL 'document.title'
+  screenshot     render the page to an image: panda screenshot URL -o page.png
 
 The page is a URL (https:// is added if missing), a local HTML file, or -
 for HTML on stdin. Reading commands snapshot the page shortly after
@@ -61,6 +63,7 @@ examples:
   panda md -selector main -images https://go.dev/doc/
   panda state -wait-for '#results' https://duckduckgo.com/html/?q=panda
   panda eval https://example.com 'document.querySelectorAll("a").length'
+  panda screenshot -full -scale 2 -o go.png https://go.dev
   curl -s https://example.com | panda text -
 
 flags:
@@ -68,9 +71,11 @@ flags:
 
 type options struct {
 	selector, waitFor, until, userAgent, viewport, logLevel, cpuProfile string
-	links, images, verbose, noJS                                        bool
+	out                                                                 string
+	links, images, verbose, noJS, full                                  bool
 	wait, timeout                                                       time.Duration
-	max                                                                 int
+	max, quality                                                        int
+	scale                                                               float64
 }
 
 func main() {
@@ -86,7 +91,7 @@ func main() {
 	switch cmd {
 	case "md":
 		cmd = "markdown"
-	case "markdown", "text", "html", "state", "eval":
+	case "markdown", "text", "html", "state", "eval", "screenshot":
 	default:
 		fatalf("unknown command %q (run \"panda help\")", cmd)
 	}
@@ -96,6 +101,15 @@ func main() {
 	pos, err := parseInterleaved(fs, os.Args[2:])
 	if err != nil {
 		os.Exit(2)
+	}
+	if cmd == "screenshot" {
+		// screenshots wait for the load event (images, late layout) unless
+		// told otherwise
+		set := false
+		fs.Visit(func(f *flag.Flag) { set = set || f.Name == "until" })
+		if !set {
+			o.until = "load"
+		}
 	}
 	want := 1
 	if cmd == "eval" {
@@ -136,7 +150,11 @@ func main() {
 func newFlags(o *options) *flag.FlagSet {
 	fs := flag.NewFlagSet("panda", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
-	fs.StringVar(&o.selector, "selector", "", "only this element (CSS selector): markdown, text, html")
+	fs.StringVar(&o.selector, "selector", "", "only this element (CSS selector): markdown, text, html, screenshot")
+	fs.StringVar(&o.out, "o", "screenshot.png", "screenshot: output file (.png, .jpg or .jpeg; - for stdout)")
+	fs.BoolVar(&o.full, "full", false, "screenshot: the whole page, not just the viewport")
+	fs.Float64Var(&o.scale, "scale", 1, "screenshot: device scale factor, e.g. 2 for retina")
+	fs.IntVar(&o.quality, "quality", 85, "screenshot: JPEG quality (1-100)")
 	fs.BoolVar(&o.links, "links", true, "markdown: include link URLs")
 	fs.BoolVar(&o.images, "images", false, "markdown: include images")
 	fs.IntVar(&o.max, "max", 0, "state: character budget (default 6000)")
@@ -234,8 +252,35 @@ func run(ctx context.Context, cmd string, pos []string, o options) (string, erro
 		v, res, err := s.Eval(ctx, pos[1], o.timeout)
 		report(o, res)
 		return v, err
+	case "screenshot":
+		return screenshot(ctx, t.Page, o)
 	}
 	return "", nil
+}
+
+// screenshot renders the page into o.out.
+func screenshot(ctx context.Context, p *browser.Page, o options) (string, error) {
+	format := "png"
+	if ext := strings.ToLower(filepath.Ext(o.out)); ext == ".jpg" || ext == ".jpeg" {
+		format = "jpeg"
+	}
+	t0 := time.Now()
+	data, err := p.Screenshot(ctx, browser.ScreenshotOptions{Format: format, Quality: o.quality, FullPage: o.full,
+		Selector: o.selector, Scale: o.scale})
+	if err != nil {
+		return "", err
+	}
+	if o.out == "-" {
+		_, err := os.Stdout.Write(data)
+		return "", err
+	}
+	if err := os.WriteFile(o.out, data, 0o644); err != nil {
+		return "", err
+	}
+	if o.verbose {
+		fmt.Fprintf(os.Stderr, "panda: rendered in %.0fms\n", time.Since(t0).Seconds()*1000)
+	}
+	return fmt.Sprintf("wrote %s (%d bytes)", o.out, len(data)), nil
 }
 
 // open loads the page and waits as the flags ask.

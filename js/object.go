@@ -953,6 +953,11 @@ func (r *Runtime) get(o *Object, key Atom, receiver Value) Value {
 				if g == nil {
 					return Undefined
 				}
+				if g == r.throwTypeErrorFn {
+					if v, ok := r.sloppyFuncProp(receiver, key); ok {
+						return v
+					}
+				}
 				return r.call(objVal(g), receiver)
 			}
 			return v
@@ -1035,6 +1040,7 @@ func (r *Runtime) set(o *Object, key Atom, v Value, receiver Value) bool {
 				o.slots[i] = v
 				return true
 			}
+			return r.ordinarySet(o, key, v, receiver) // own accessor
 		}
 		// walk the prototype chain looking for setters/readonly
 		for p := o.proto; p != nil; p = p.proto {

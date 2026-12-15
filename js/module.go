@@ -14,6 +14,51 @@ type ModuleLoader func(specifier, referrer string) (name, source string, err err
 // SetModuleLoader installs the host hook used to load imported modules.
 func (r *Runtime) SetModuleLoader(l ModuleLoader) { r.moduleLoader = l }
 
+// A module request is the specifier, plus NUL and the type attribute for
+// non-JavaScript modules (import … with { type: "json" }). The host hooks
+// see only the specifier; JSON modules are keyed by name + "\x00json".
+func moduleRequestKey(specifier, typ string) string {
+	if typ == "" {
+		return specifier
+	}
+	return specifier + "\x00" + typ
+}
+
+// splitModuleRequest returns the specifier and type of a module request,
+// or an error for an unsupported type.
+func (r *Runtime) splitModuleRequest(req string) (spec, typ string, err error) {
+	spec, typ, _ = strings.Cut(req, "\x00")
+	if typ != "" && typ != "json" {
+		return spec, typ, r.newTypeError("cannot load module '%s': unsupported module type '%s'", spec, typ)
+	}
+	return spec, typ, nil
+}
+
+// moduleFromSource creates the module record for a loaded source: a JSON
+// module (CreateDefaultExportSyntheticModule of the parsed JSON) or a
+// JavaScript module. key is the module map key.
+func (r *Runtime) moduleFromSource(name, src, typ string) (m *moduleRecord, key string, err error) {
+	if typ != "json" {
+		m, err = r.parseModule(name, src)
+		return m, name, err
+	}
+	key = name + "\x00json"
+	var v Value
+	if exc := r.tryCall(func() {
+		p := &jsonParser{r: r, s: NewString(src).U16()}
+		p.skipWS()
+		v = p.parseValue()
+		p.skipWS()
+		if p.i < len(p.s) {
+			p.fail()
+		}
+	}); exc != nil {
+		return nil, key, exc
+	}
+	m = &moduleRecord{name: name, synthetic: map[string]*Cell{"default": {v: v}}, status: modEvaluated}
+	return m, key, nil
+}
+
 const (
 	modUnlinked = iota
 	modLinking
@@ -81,25 +126,33 @@ func (r *Runtime) loadModule(specifier, referrer string) *moduleRecord {
 	if r.moduleLoader == nil {
 		panic(r.newTypeError("cannot load module '%s': no module loader", specifier))
 	}
-	name, src, err := r.moduleLoader(specifier, referrer)
+	spec, typ, err := r.splitModuleRequest(specifier)
+	if err != nil {
+		panic(err)
+	}
+	name, src, err := r.moduleLoader(spec, referrer)
 	if err != nil {
 		if e, ok := err.(*Exception); ok {
 			panic(e)
 		}
-		panic(r.newTypeError("cannot load module '%s': %s", specifier, err.Error()))
+		panic(r.newTypeError("cannot load module '%s': %s", spec, err.Error()))
 	}
 	if r.moduleAliases == nil {
 		r.moduleAliases = map[modKey]*moduleRecord{}
 	}
-	if m, ok := r.modules[name]; ok {
+	key := name
+	if typ != "" {
+		key = moduleRequestKey(name, typ)
+	}
+	if m, ok := r.modules[key]; ok {
 		r.moduleAliases[modKey{referrer, specifier}] = m
 		return m
 	}
-	m, err := r.parseModule(name, src)
+	m, key, err := r.moduleFromSource(name, src, typ)
 	if err != nil {
 		panic(err.(*Exception))
 	}
-	r.modules[name] = m
+	r.modules[key] = m
 	r.moduleAliases[modKey{referrer, specifier}] = m
 	return m
 }
@@ -130,7 +183,28 @@ func (r *Runtime) linkModule(m *moduleRecord) {
 		}
 		m.cells[im.slot] = cell
 	}
+	// indirect exports must resolve too (InitializeEnvironment step 1)
+	for _, e := range m.info.exports {
+		if e.slot < 0 && e.importName != "*" && r.resolveExport(m, e.name, nil) == nil {
+			panic(r.newSyntaxError("module '%s' does not provide an export named '%s'", e.source, e.importName))
+		}
+	}
 	m.status = modLinked
+	r.initModuleEnvironment(m)
+}
+
+// initModuleEnvironment instantiates the module's function declarations
+// (InitializeEnvironment), so that modules of a cycle can call them before
+// the module is evaluated.
+func (r *Runtime) initModuleEnvironment(m *moduleRecord) {
+	fnObj := r.newClosure(m.code, newCodeInst(m.code), m.cells)
+	fr := r.newFrame(fnObj, fnObj.internal.(*closure), Bool(true), nil, nil)
+	fr.module = m
+	if m.code.isAsync {
+		r.startCoroutine(fr)
+	} else {
+		r.exec(fr)
+	}
 }
 
 type resolveKey struct {
@@ -353,7 +427,7 @@ func (r *Runtime) dynamicImport(fr *frame, specifier, options Value) Value {
 		referrer = fr.code.source.file
 	}
 	exc := r.tryCall(func() {
-		spec := r.toString(specifier).String()
+		spec := moduleRequestKey(r.toString(specifier).String(), r.importType(options))
 		if s := r.importScheduler; s != nil {
 			re := r.realm
 			s((*Realm)(re), func() {
@@ -367,6 +441,42 @@ func (r *Runtime) dynamicImport(fr *frame, specifier, options Value) Value {
 		cap.doReject(r, exc.val)
 	}
 	return cap.promise
+}
+
+// importType validates the options of import(specifier, options)
+// (EvaluateImportCall) and returns the type attribute.
+func (r *Runtime) importType(options Value) string {
+	if options.k == KindUndefined {
+		return ""
+	}
+	if options.k != KindObject {
+		panic(r.newTypeError("the second argument of import() must be an object"))
+	}
+	with := r.get(options.obj(), r.atoms.internGo("with"), options)
+	if with.k == KindUndefined {
+		return ""
+	}
+	if with.k != KindObject {
+		panic(r.newTypeError("the 'with' option of import() must be an object"))
+	}
+	typ := ""
+	o := with.obj()
+	for _, k := range r.ownPropertyKeys(o) {
+		if r.atoms.isSymbol(k) {
+			continue
+		}
+		if d, ok := r.getOwnProperty(o, k); !ok || !d.Enumerable {
+			continue
+		}
+		v := r.get(o, k, with)
+		if v.k != KindString {
+			panic(r.newTypeError("import attribute values must be strings"))
+		}
+		if r.atoms.goString(k) == "type" {
+			typ = r.toString(v).String()
+		}
+	}
+	return typ
 }
 
 // importMetaFor returns import.meta for the running function's

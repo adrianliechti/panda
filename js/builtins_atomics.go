@@ -86,8 +86,9 @@ func (r *Runtime) validateIntegerTA(v Value, waitable bool) *typedArray {
 // validateAtomicAccess implements §25.4.3.2 ValidateAtomicAccess and
 // returns the element index.
 func (r *Runtime) validateAtomicAccess(ta *typedArray, idx Value) int {
+	n := ta.length(r) // read before the index is converted
 	i := r.toIndex(idx)
-	if i >= int64(ta.length(r)) {
+	if i >= int64(n) {
 		panic(r.newRangeError("Atomics access index out of range"))
 	}
 	return int(i)
@@ -262,8 +263,24 @@ type waitKey struct {
 	off  int            // byte offset of the element
 }
 
+// waiter is a blocked Atomics.wait (ch) or a pending Atomics.waitAsync
+// (settle, which posts to the waiting runtime).
 type waiter struct {
-	ch chan struct{}
+	ch     chan struct{}
+	settle func(outcome string)
+	timer  *time.Timer
+}
+
+// wake resolves the waiter; called with waiters locked.
+func (w *waiter) wake() {
+	if w.settle != nil {
+		if w.timer != nil {
+			w.timer.Stop()
+		}
+		w.settle("ok")
+		return
+	}
+	close(w.ch)
 }
 
 var waiters struct {
@@ -278,6 +295,65 @@ func waitKeyOf(ta *typedArray, i int) waitKey {
 		p = unsafe.Pointer(unsafe.SliceData(ab.data))
 	}
 	return waitKey{p, ta.offset + i*taSizes[ta.kind]}
+}
+
+// atomicsWaitAsync implements DoWait in async mode (Atomics.waitAsync):
+// the result is {async, value}, value a string or a promise settled by
+// Atomics.notify or the timeout.
+func (r *Runtime) atomicsWaitAsync(args []Value) Value {
+	ta := r.validateIntegerTA(arg(args, 0), true)
+	if !ta.ab().shared {
+		panic(r.newTypeError("Atomics.waitAsync requires a shared typed array"))
+	}
+	i := r.validateAtomicAccess(ta, arg(args, 1))
+	expect, _ := r.atomicsOperand(ta, arg(args, 2))
+	if ta.kind == taInt32 {
+		expect = uint64(uint32(expect))
+	}
+	timeout := math.Inf(1)
+	if t := arg(args, 3); t.k != KindUndefined {
+		timeout = r.toNumber(t)
+		if math.IsNaN(timeout) {
+			timeout = math.Inf(1)
+		} else if timeout < 0 {
+			timeout = 0
+		}
+	}
+	result := func(async bool, v Value) Value {
+		o := r.NewObject()
+		r.createDataPropertyOrThrow(o, r.atoms.internGo("async"), Bool(async))
+		r.createDataPropertyOrThrow(o, r.atoms.internGo("value"), v)
+		return objVal(o)
+	}
+	key := waitKeyOf(ta, i)
+	waiters.Lock()
+	defer waiters.Unlock()
+	if atomicLoad(ta, i) != expect {
+		return result(false, StringValue("not-equal"))
+	}
+	if timeout == 0 {
+		return result(false, StringValue("timed-out"))
+	}
+	cap := r.newNativeCapability()
+	re := r.realm
+	w := &waiter{}
+	w.settle = func(outcome string) {
+		r.post(re, func() { cap.doResolve(r, StringValue(outcome)) })
+	}
+	if waiters.m == nil {
+		waiters.m = map[waitKey][]*waiter{}
+	}
+	waiters.m[key] = append(waiters.m[key], w)
+	if !math.IsInf(timeout, 1) {
+		w.timer = time.AfterFunc(time.Duration(timeout*float64(time.Millisecond)), func() {
+			waiters.Lock()
+			defer waiters.Unlock()
+			if removeWaiter(key, w) {
+				w.settle("timed-out")
+			}
+		})
+	}
+	return result(true, cap.promise)
 }
 
 // atomicsWait implements §25.4.3.14 DoWait (synchronous mode).
@@ -377,7 +453,7 @@ func (r *Runtime) atomicsNotify(args []Value) Value {
 	ws := waiters.m[key]
 	n := 0
 	for len(ws) > 0 && float64(n) < count {
-		close(ws[0].ch)
+		ws[0].wake()
 		ws = ws[1:]
 		n++
 	}
@@ -440,6 +516,9 @@ func (r *Runtime) initAtomics() {
 	rmw("sub", atomicsSub)
 	r.defineFunc(at, "wait", 4, func(r *Runtime, this Value, args []Value) Value {
 		return r.atomicsWait(args)
+	})
+	r.defineFunc(at, "waitAsync", 4, func(r *Runtime, this Value, args []Value) Value {
+		return r.atomicsWaitAsync(args)
 	})
 	r.defineFunc(at, "notify", 3, func(r *Runtime, this Value, args []Value) Value {
 		return r.atomicsNotify(args)

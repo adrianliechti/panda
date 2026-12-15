@@ -25,6 +25,25 @@ func (r *Runtime) initIterators() {
 	r.defineFuncSym(r.asyncIteratorProto, symAsyncIterator, "[Symbol.asyncIterator]", 0, func(r *Runtime, this Value, args []Value) Value {
 		return this
 	})
+	// %AsyncIteratorPrototype%[@@asyncDispose] (explicit resource management)
+	r.defineFuncSym(r.asyncIteratorProto, symAsyncDispose, "[Symbol.asyncDispose]", 0, func(r *Runtime, this Value, args []Value) Value {
+		cap := r.newPromiseCapability(objVal(r.promiseCtor))
+		exc := r.tryCall(func() {
+			m := r.getMethod(this, atomReturn)
+			if m.k == KindUndefined {
+				cap.doResolve(r, Undefined)
+				return
+			}
+			res := r.call(m, this, Undefined)
+			p := r.promiseResolve(r.promiseCtor, res)
+			onOK := r.newNativeFunc("", 1, func(r *Runtime, _ Value, _ []Value) Value { return Undefined })
+			r.performPromiseThen(p.obj(), objVal(onOK), Undefined, cap)
+		})
+		if exc != nil {
+			cap.doReject(r, exc.val)
+		}
+		return cap.promise
+	})
 	// %ArrayIteratorPrototype%
 	aip := r.newObjectProto(ip, classObject)
 	r.arrayIteratorProto = aip
@@ -120,23 +139,42 @@ func (r *Runtime) initIterators() {
 	afsMethod("throw", resumeThrow)
 
 	// Iterator constructor
-	ctor := r.newNativeCtor("Iterator", 0, nil, func(r *Runtime, args []Value, nt *Object) Value {
-		if nt == nil || nt == r.iteratorCtorObj() {
+	var ctor *Object
+	ctor = r.newNativeCtor("Iterator", 0, nil, func(r *Runtime, args []Value, nt *Object) Value {
+		if nt == nil || nt == ctor {
 			panic(r.newTypeError("Iterator cannot be constructed directly"))
 		}
 		return objVal(r.ordinaryCreateFromConstructor(nt, r.iteratorProto, classObject))
 	}, ip)
 	r.setOwn(r.global, r.atoms.internGo("Iterator"), objVal(ctor), propHidden)
+	// SetterThatIgnoresPrototypeProperties (§27.1.3.2.1.1)
+	setter := func(key Atom) nativeFn {
+		return func(r *Runtime, this Value, args []Value) Value {
+			if this.k != KindObject {
+				panic(r.newTypeError("not an object"))
+			}
+			o := this.obj()
+			if o == ip {
+				panic(r.newTypeError("cannot set %s on Iterator.prototype", r.atoms.goString(key)))
+			}
+			if _, has := r.getOwnProperty(o, key); !has {
+				r.createDataPropertyOrThrow(o, key, arg(args, 0))
+			} else if !r.set(o, key, arg(args, 0), this) {
+				r.throwReadOnly(o, key)
+			}
+			return Undefined
+		}
+	}
 	r.defineGetter(ip, symToStringTag, "[Symbol.toStringTag]", func(r *Runtime, this Value, args []Value) Value {
 		return StringValue("Iterator")
-	}, func(r *Runtime, this Value, args []Value) Value {
-		if this.k != KindObject {
-			panic(r.newTypeError("not an object"))
+	}, setter(symToStringTag))
+	r.defineGetter(ip, atomConstructor, "constructor", func(r *Runtime, this Value, args []Value) Value {
+		return objVal(ctor)
+	}, setter(atomConstructor))
+	r.defineFuncSym(ip, symDispose, "[Symbol.dispose]", 0, func(r *Runtime, this Value, args []Value) Value {
+		if m := r.getMethod(this, atomReturn); m.k != KindUndefined {
+			r.call(m, this)
 		}
-		if this.obj() == r.iteratorProto {
-			panic(r.newTypeError("cannot set toStringTag on Iterator.prototype"))
-		}
-		r.createDataPropertyOrThrow(this.obj(), symToStringTag, arg(args, 0))
 		return Undefined
 	})
 }
@@ -202,6 +240,10 @@ type iterHelper struct {
 	next       func() (Value, bool) // returns value, done
 	done       bool
 	running    bool
+	// onReturn replaces closing underlying in return() (helpers with
+	// several or changing underlying iterators)
+	onReturn func()
+	started  bool // left suspended-start
 }
 
 func (r *Runtime) initIteratorHelpers() {
@@ -226,6 +268,7 @@ func (r *Runtime) initIteratorHelpers() {
 			return objVal(r.createIterResult(Undefined, true))
 		}
 		h.running = true
+		h.started = true
 		var v Value
 		var done bool
 		exc := r.tryCall(func() { v, done = h.next() })
@@ -246,8 +289,23 @@ func (r *Runtime) initIteratorHelpers() {
 			panic(r.newTypeError("iterator helper is already running"))
 		}
 		if !h.done {
+			if !h.started {
+				h.done = true // completed before the iterators are closed
+			} else {
+				h.running = true // executing: re-entrant calls throw
+			}
+			exc := r.tryCall(func() {
+				if h.onReturn != nil {
+					h.onReturn()
+				} else if h.underlying != nil {
+					r.iteratorClose(h.underlying)
+				}
+			})
+			h.running = false
 			h.done = true
-			r.iteratorClose(h.underlying)
+			if exc != nil {
+				panic(exc)
+			}
 		}
 		return objVal(r.createIterResult(Undefined, true))
 	})
@@ -262,12 +320,16 @@ func (r *Runtime) initIteratorHelpers() {
 		o.internal = &iterHelper{underlying: u, next: next}
 		return objVal(o)
 	}
+	argError := func(this Value, exc *Exception) {
+		r.iteratorCloseQuiet(&iterRecord{iter: this.obj()})
+		panic(exc)
+	}
 	checkFn := func(this Value, f Value) {
 		if this.k != KindObject {
 			panic(r.newTypeError("Iterator helper called on non-object"))
 		}
 		if !f.isCallable() {
-			panic(r.newTypeError("callback is not a function"))
+			argError(this, r.newTypeError("callback is not a function"))
 		}
 	}
 	callClose := func(u *iterRecord, f Value, args ...Value) (res Value) {
@@ -315,13 +377,16 @@ func (r *Runtime) initIteratorHelpers() {
 		if this.k != KindObject {
 			panic(r.newTypeError("Iterator helper called on non-object"))
 		}
-		n := r.toNumber(v)
+		var n float64
+		if exc := r.tryCall(func() { n = r.toNumber(v) }); exc != nil {
+			argError(this, exc)
+		}
 		if n != n {
-			panic(r.newRangeError("invalid limit"))
+			argError(this, r.newRangeError("invalid limit"))
 		}
 		l := r.toIntegerOrInfinity(Number(n))
-		if l < 0 {
-			panic(r.newRangeError("invalid limit"))
+		if l < 0 || l > 1<<53-1 && l != posInf {
+			argError(this, r.newRangeError("invalid limit"))
 		}
 		return l
 	}
@@ -353,7 +418,7 @@ func (r *Runtime) initIteratorHelpers() {
 				if remaining != posInf {
 					remaining--
 				}
-				if _, ok := r.iterStep(u); !ok {
+				if !r.iterStepNoValue(u) {
 					return Undefined, true
 				}
 			}
@@ -370,7 +435,7 @@ func (r *Runtime) initIteratorHelpers() {
 		u := getDirect(this)
 		n := 0
 		var inner *iterRecord
-		return newHelper(u, func() (Value, bool) {
+		o := newHelper(u, func() (Value, bool) {
 			for {
 				if inner != nil {
 					var v Value
@@ -390,12 +455,23 @@ func (r *Runtime) initIteratorHelpers() {
 				}
 				mapped := callClose(u, f, v, Number(float64(n)))
 				n++
-				if exc := r.tryCall(func() { inner = r.getIteratorFlattenable(mapped) }); exc != nil {
+				if exc := r.tryCall(func() { inner = r.flattenableNoStrings(mapped) }); exc != nil {
 					r.iteratorCloseQuiet(u)
 					panic(exc)
 				}
 			}
 		})
+		o.obj().internal.(*iterHelper).onReturn = func() {
+			if in := inner; in != nil {
+				inner = nil
+				if exc := r.tryCall(func() { r.iteratorClose(in) }); exc != nil {
+					r.iteratorCloseQuiet(u)
+					panic(exc)
+				}
+			}
+			r.iteratorClose(u)
+		}
+		return o
 	})
 	reduceLike := func(name string, body func(u *iterRecord, f Value, args []Value) Value) {
 		r.defineFunc(ip, name, 1, func(r *Runtime, this Value, args []Value) Value {
@@ -497,12 +573,20 @@ func (r *Runtime) initIteratorHelpers() {
 	ctor := r.iteratorCtorObj()
 	wp := r.newObjectProto(ip, classObject)
 	r.wrapForValidIteratorProto = wp
+	thisWrapped := func(this Value) *iterRecord {
+		if this.k == KindObject {
+			if w, ok := this.obj().internal.(wrappedIter); ok {
+				return w.iterRecord
+			}
+		}
+		panic(r.newTypeError("not a wrapped iterator"))
+	}
 	r.defineFunc(wp, "next", 0, func(r *Runtime, this Value, args []Value) Value {
-		it := this.obj().internal.(*iterRecord)
+		it := thisWrapped(this)
 		return r.call(it.next, objVal(it.iter))
 	})
 	r.defineFunc(wp, "return", 0, func(r *Runtime, this Value, args []Value) Value {
-		it := this.obj().internal.(*iterRecord)
+		it := thisWrapped(this)
 		m := r.getMethod(objVal(it.iter), atomReturn)
 		if m.k == KindUndefined {
 			return objVal(r.createIterResult(Undefined, true))
@@ -522,10 +606,15 @@ func (r *Runtime) initIteratorHelpers() {
 			return objVal(it.iter)
 		}
 		w := r.newObjectProto(wp, classObject)
-		w.internal = it
+		w.internal = wrappedIter{it}
 		return objVal(w)
 	})
+	r.initIteratorExtras(ip, ctor)
 }
+
+// wrappedIter is the [[Iterated]] slot of %WrapForValidIteratorPrototype%
+// objects (Iterator.from).
+type wrappedIter struct{ *iterRecord }
 
 // getIteratorFlattenable implements §7.4.13 GetIteratorFlattenable.
 func (r *Runtime) getIteratorFlattenable(v Value) *iterRecord {

@@ -1,0 +1,1236 @@
+package browser
+
+import (
+	"image/color"
+	"math"
+	"strconv"
+	"strings"
+
+	"golang.org/x/net/html"
+
+	"panda/layout"
+)
+
+// The bridge to panda/layout: computed styles mapped to layout.Style (cached
+// per element style: an element's entry is reused while the cascade keeps
+// its cssElemStyle), the flat tree, generated content and scroll offsets.
+
+type lyEntry struct {
+	es *cssElemStyle
+	ls *layout.Style // nil: no box
+}
+
+// lyStyler implements layout.Styler, FlatTree, PseudoStyler and Scroller
+// for one layout pass.
+type lyStyler struct {
+	c              *Context
+	st             *cssState
+	old, styles    map[*html.Node]lyEntry // the previous layout's entries, this one's
+	oldPseudo      map[cssStyleKey]lyEntry
+	pseudo         map[cssStyleKey]lyEntry
+}
+
+func (s *lyStyler) Style(n *html.Node) *layout.Style {
+	if n == nil || n.Type != html.ElementNode {
+		return nil
+	}
+	if e, ok := s.styles[n]; ok {
+		return e.ls
+	}
+	es := s.c.cssStyleOf(n, "")
+	if e, ok := s.old[n]; ok && e.es == es {
+		if e.ls != nil && lyHasState(n) {
+			// a control's value or an image's size changes without its
+			// style changing
+			cp := *e.ls
+			s.replaced(&cp, n)
+			e.ls = &cp
+		}
+		s.styles[n] = e
+		return e.ls
+	}
+	var ls *layout.Style
+	if s.c.renderedSelfIn(n, true, s.st) {
+		ls = s.compute(es, n, "")
+	}
+	s.styles[n] = lyEntry{es, ls}
+	return ls
+}
+
+// lyHasState reports whether n's layout style depends on state outside
+// the cascade (replaced() data).
+func lyHasState(n *html.Node) bool {
+	if n.Namespace != "" {
+		return false
+	}
+	switch n.Data {
+	case "img", "input", "textarea", "select":
+		return true
+	}
+	return false
+}
+
+func (s *lyStyler) PseudoStyle(n *html.Node, pseudo string) *layout.Style {
+	if n.Type != html.ElementNode {
+		return nil
+	}
+	k := cssStyleKey{n, pseudo}
+	if e, ok := s.pseudo[k]; ok {
+		return e.ls
+	}
+	es := s.c.cssStyleOf(n, pseudo)
+	if e, ok := s.oldPseudo[k]; ok && e.es == es {
+		s.pseudo[k] = e
+		return e.ls
+	}
+	var ls *layout.Style
+	if len(es.matched) > 0 || pseudo == "marker" {
+		content := s.c.cssGet(es, "content")
+		if txt, ok := s.content(n, content); ok {
+			ls = s.compute(es, n, pseudo)
+			if ls != nil {
+				ls.Content = txt
+			}
+		}
+	}
+	s.pseudo[k] = lyEntry{es, ls}
+	return ls
+}
+
+// content evaluates a computed content value: strings, attr(), quotes;
+// ok false for none/normal (no box).
+func (s *lyStyler) content(n *html.Node, v string) (string, bool) {
+	switch v {
+	case "", "none", "normal":
+		return "", false
+	}
+	var sb strings.Builder
+	for _, x := range cssParseComponents(v) {
+		switch {
+		case x.isToken(tkString):
+			sb.WriteString(x.tok.value)
+		case x.fn && strings.EqualFold(x.tok.value, "attr"):
+			args := cssTrimWS(x.children)
+			if len(args) > 0 && args[0].isToken(tkIdent) {
+				sb.WriteString(attr(n, strings.ToLower(args[0].tok.value)))
+			}
+		case x.fn && (strings.EqualFold(x.tok.value, "counter") || strings.EqualFold(x.tok.value, "counters")):
+			args := cssTrimWS(x.children)
+			if len(args) > 0 && args[0].isIdent("list-item") {
+				sb.WriteString(strconv.Itoa(listIndex(n)))
+			}
+		case x.isIdent("open-quote"):
+			sb.WriteString("“")
+		case x.isIdent("close-quote"):
+			sb.WriteString("”")
+		}
+	}
+	return sb.String(), true
+}
+
+// listIndex returns the ordinal of a list item among its siblings.
+func listIndex(n *html.Node) int {
+	i := 1
+	for p := n.PrevSibling; p != nil; p = p.PrevSibling {
+		if isTag(p, "li") {
+			i++
+		}
+	}
+	return i
+}
+
+func (s *lyStyler) Children(n *html.Node, buf []*html.Node) []*html.Node {
+	c := s.c
+	add := func(p *html.Node) {
+		for ch := p.FirstChild; ch != nil; ch = ch.NextSibling {
+			buf = append(buf, ch)
+		}
+	}
+	if root := c.shadowRoots[n]; root != nil {
+		add(root)
+		return buf
+	}
+	if isSlot(n) && c.shadowHosts[rootOf(n)] != nil {
+		if assigned := c.slottables(n); len(assigned) > 0 {
+			return append(buf, assigned...)
+		}
+	}
+	if isTag(n, "template") {
+		return buf
+	}
+	add(n)
+	return buf
+}
+
+func (s *lyStyler) ScrollOffset(n *html.Node) (float64, float64) {
+	if ly := s.c.ly; ly != nil {
+		if o, ok := ly.scroll[n]; ok {
+			return o[0], o[1]
+		}
+	}
+	return 0, 0
+}
+
+// ---------------------------------------------------------------------------
+// Mapping computed values
+
+var lyDisplays = map[string]layout.Display{
+	"none": layout.DisplayNone, "inline": layout.DisplayInline, "block": layout.DisplayBlock,
+	"inline-block": layout.DisplayInlineBlock, "list-item": layout.DisplayListItem, "flow-root": layout.DisplayFlowRoot,
+	"contents": layout.DisplayContents, "flex": layout.DisplayFlex, "inline-flex": layout.DisplayInlineFlex,
+	"grid": layout.DisplayGrid, "inline-grid": layout.DisplayInlineGrid, "table": layout.DisplayTable,
+	"inline-table": layout.DisplayInlineTable, "table-row-group": layout.DisplayTableRowGroup,
+	"table-header-group": layout.DisplayTableHeaderGroup, "table-footer-group": layout.DisplayTableFooterGroup,
+	"table-row": layout.DisplayTableRow, "table-cell": layout.DisplayTableCell,
+	"table-column-group": layout.DisplayTableColumnGroup, "table-column": layout.DisplayTableColumn,
+	"table-caption": layout.DisplayTableCaption,
+	"block flow-root": layout.DisplayFlowRoot, "inline flow-root": layout.DisplayInlineBlock,
+	"block flex": layout.DisplayFlex, "inline flex": layout.DisplayInlineFlex, "block grid": layout.DisplayGrid,
+	"inline grid": layout.DisplayInlineGrid, "block flow": layout.DisplayBlock, "inline flow": layout.DisplayInline,
+	"block list-item": layout.DisplayListItem, "list-item block": layout.DisplayListItem, "block table": layout.DisplayTable,
+	"inline table": layout.DisplayInlineTable, "-webkit-box": layout.DisplayBlock, "-webkit-inline-box": layout.DisplayInlineBlock,
+	"ruby": layout.DisplayInline, "ruby-text": layout.DisplayInline, "math": layout.DisplayInline, "block math": layout.DisplayBlock,
+	"inline-list-item": layout.DisplayInline, "inline list-item": layout.DisplayInline,
+}
+
+func lyDisplay(v string) layout.Display {
+	if d, ok := lyDisplays[v]; ok {
+		return d
+	}
+	switch {
+	case strings.Contains(v, "flex"):
+		if strings.Contains(v, "inline") {
+			return layout.DisplayInlineFlex
+		}
+		return layout.DisplayFlex
+	case strings.Contains(v, "grid"):
+		if strings.Contains(v, "inline") {
+			return layout.DisplayInlineGrid
+		}
+		return layout.DisplayGrid
+	case strings.Contains(v, "list-item"):
+		return layout.DisplayListItem
+	case strings.HasPrefix(v, "inline"):
+		return layout.DisplayInline
+	}
+	return layout.DisplayBlock
+}
+
+var lyBorderStyles = map[string]layout.BorderStyle{"none": layout.BorderNone, "hidden": layout.BorderHidden,
+	"solid": layout.BorderSolid, "dotted": layout.BorderDotted, "dashed": layout.BorderDashed, "double": layout.BorderDouble,
+	"groove": layout.BorderGroove, "ridge": layout.BorderRidge, "inset": layout.BorderInset, "outset": layout.BorderOutset}
+
+var lyOverflows = map[string]layout.Overflow{"visible": layout.OverflowVisible, "hidden": layout.OverflowHidden,
+	"clip": layout.OverflowClip, "scroll": layout.OverflowScroll, "auto": layout.OverflowAuto, "overlay": layout.OverflowAuto}
+
+var lyAligns = map[string]layout.Align{
+	"normal": layout.AlignNormal, "stretch": layout.AlignStretch, "start": layout.AlignStart, "flex-start": layout.AlignStart,
+	"self-start": layout.AlignStart, "end": layout.AlignEnd, "flex-end": layout.AlignEnd, "self-end": layout.AlignEnd,
+	"center": layout.AlignCenter, "baseline": layout.AlignBaseline, "first baseline": layout.AlignBaseline,
+	"last baseline": layout.AlignLastBaseline, "space-between": layout.AlignSpaceBetween, "space-around": layout.AlignSpaceAround,
+	"space-evenly": layout.AlignSpaceEvenly, "left": layout.AlignLeft, "right": layout.AlignRight, "auto": layout.AlignAuto,
+	"legacy": layout.AlignNormal,
+}
+
+func lyAlign(v string, def layout.Align) layout.Align {
+	v = strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(v, "safe "), "unsafe "))
+	v = strings.TrimPrefix(v, "legacy ")
+	if a, ok := lyAligns[v]; ok {
+		return a
+	}
+	if f := strings.Fields(v); len(f) > 1 {
+		if a, ok := lyAligns[f[len(f)-1]]; ok {
+			return a
+		}
+	}
+	return def
+}
+
+// compute maps the computed style es of element n (or its pseudo-element)
+// to a layout style.
+func (s *lyStyler) compute(es *cssElemStyle, n *html.Node, pseudo string) *layout.Style {
+	c := s.c
+	get := func(p string) string { return c.cssGet(es, p) }
+	st := layout.NewStyle()
+	st.Display = lyDisplay(get("display"))
+	if st.Display == layout.DisplayNone {
+		return nil
+	}
+	fs := c.cssFontSize(es)
+	st.FontSize = fs
+	length := func(p string) layout.Length { return s.length(es, get(p), fs) }
+
+	switch get("position") {
+	case "relative":
+		st.Position = layout.PositionRelative
+	case "absolute":
+		st.Position = layout.PositionAbsolute
+	case "fixed":
+		st.Position = layout.PositionFixed
+	case "sticky", "-webkit-sticky":
+		st.Position = layout.PositionSticky
+	}
+	switch get("float") {
+	case "left", "inline-start":
+		st.Float = layout.FloatLeft
+	case "right", "inline-end":
+		st.Float = layout.FloatRight
+	}
+	switch get("clear") {
+	case "left", "inline-start":
+		st.Clear = layout.ClearLeft
+	case "right", "inline-end":
+		st.Clear = layout.ClearRight
+	case "both":
+		st.Clear = layout.ClearBoth
+	}
+	for i, p := range [4]string{"top", "right", "bottom", "left"} {
+		st.Inset[i] = length(p)
+	}
+	if z := get("z-index"); z != "auto" {
+		if v, err := strconv.Atoi(z); err == nil {
+			st.ZIndex, st.ZAuto = v, false
+		}
+	}
+	if get("box-sizing") == "border-box" {
+		st.BoxSizing = layout.BorderBox
+	}
+	st.Width = s.size(es, "width", fs)
+	st.Height = s.size(es, "height", fs)
+	st.MinWidth = length("min-width")
+	st.MinHeight = length("min-height")
+	st.MaxWidth = length("max-width")
+	st.MaxHeight = length("max-height")
+	for i, side := range [4]string{"top", "right", "bottom", "left"} {
+		st.Margin[i] = length("margin-" + side)
+		st.Padding[i] = length("padding-" + side)
+		bs := lyBorderStyles[get("border-"+side+"-style")]
+		st.BorderSt[i] = bs
+		if bs > layout.BorderHidden {
+			st.Border[i] = s.px(es, get("border-"+side+"-width"), fs)
+		}
+		st.BorderCol[i] = lyColor(get("border-" + side + "-color"))
+	}
+	for i, corner := range [4]string{"top-left", "top-right", "bottom-right", "bottom-left"} {
+		v := get("border-" + corner + "-radius")
+		if v == "" || v == "0px" {
+			continue
+		}
+		parts := lyFields(v)
+		st.Radius[i].X = s.length(es, parts[0], fs)
+		st.Radius[i].Y = st.Radius[i].X
+		if len(parts) > 1 {
+			st.Radius[i].Y = s.length(es, parts[1], fs)
+		}
+	}
+	st.OverflowX = lyOverflows[get("overflow-x")]
+	st.OverflowY = lyOverflows[get("overflow-y")]
+	if st.OverflowX == layout.OverflowVisible && st.OverflowY != layout.OverflowVisible && st.OverflowY != layout.OverflowClip {
+		st.OverflowX = layout.OverflowAuto
+	}
+	if st.OverflowY == layout.OverflowVisible && st.OverflowX != layout.OverflowVisible && st.OverflowX != layout.OverflowClip {
+		st.OverflowY = layout.OverflowAuto
+	}
+	switch get("visibility") {
+	case "hidden":
+		st.Visibility = layout.Hidden
+	case "collapse":
+		st.Visibility = layout.Collapse
+	}
+	if v, err := strconv.ParseFloat(get("opacity"), 64); err == nil {
+		st.Opacity = v
+	}
+	if ar := get("aspect-ratio"); ar != "" && ar != "auto" {
+		st.AspectRatio = lyRatio(ar)
+	}
+
+	// text
+	st.FontFamily = lyFamilies(get("font-family"))
+	if w, err := strconv.Atoi(get("font-weight")); err == nil {
+		st.FontWeight = w
+	}
+	if fst := get("font-style"); fst == "italic" || strings.HasPrefix(fst, "oblique") {
+		st.Italic = true
+	}
+	switch lh := get("line-height"); {
+	case lh == "normal" || lh == "":
+	case strings.HasSuffix(lh, "px"):
+		st.LineHeight = s.px(es, lh, fs)
+	default:
+		if f, err := strconv.ParseFloat(lh, 64); err == nil {
+			st.LineHeightNum = f
+		} else if l := s.length(es, lh, fs); l.Kind == layout.LengthFixed {
+			st.LineHeight = l.Px + l.Pct*fs/100
+		}
+	}
+	if v := get("letter-spacing"); v != "normal" {
+		st.LetterSpacing = s.px(es, v, fs)
+	}
+	if v := get("word-spacing"); v != "normal" {
+		st.WordSpacing = s.px(es, v, fs)
+	}
+	switch get("text-transform") {
+	case "uppercase":
+		st.TextTransform = layout.TextTransformUppercase
+	case "lowercase":
+		st.TextTransform = layout.TextTransformLowercase
+	case "capitalize":
+		st.TextTransform = layout.TextTransformCapitalize
+	}
+	collapse, wrap := get("white-space-collapse"), get("text-wrap-mode")
+	switch {
+	case collapse == "break-spaces":
+		st.WhiteSpace = layout.WhiteSpaceBreakSpaces
+	case collapse == "preserve" && wrap == "nowrap":
+		st.WhiteSpace = layout.WhiteSpacePre
+	case collapse == "preserve" || collapse == "preserve-spaces":
+		st.WhiteSpace = layout.WhiteSpacePreWrap
+	case collapse == "preserve-breaks":
+		st.WhiteSpace = layout.WhiteSpacePreLine
+	case wrap == "nowrap":
+		st.WhiteSpace = layout.WhiteSpaceNowrap
+	}
+	switch get("word-break") {
+	case "break-all":
+		st.WordBreak = layout.WordBreakBreakAll
+	case "keep-all":
+		st.WordBreak = layout.WordBreakKeepAll
+	case "break-word":
+		st.WordBreak = layout.WordBreakBreakWord
+	}
+	switch get("overflow-wrap") {
+	case "break-word":
+		st.OverflowWrap = layout.OverflowWrapBreakWord
+	case "anywhere":
+		st.OverflowWrap = layout.OverflowWrapAnywhere
+	}
+	st.RTL = get("direction") == "rtl"
+	switch get("text-align") {
+	case "left", "-webkit-left":
+		st.TextAlign = layout.TextAlignLeft
+	case "right", "-webkit-right":
+		st.TextAlign = layout.TextAlignRight
+	case "center", "-webkit-center":
+		st.TextAlign = layout.TextAlignCenter
+	case "justify":
+		st.TextAlign = layout.TextAlignJustify
+	case "end":
+		st.TextAlign = layout.TextAlignEnd
+	}
+	st.TextIndent = length("text-indent")
+	switch va := get("vertical-align"); va {
+	case "baseline":
+	case "middle":
+		st.VerticalAlign = layout.VAMiddle
+	case "sub":
+		st.VerticalAlign = layout.VASub
+	case "super":
+		st.VerticalAlign = layout.VASuper
+	case "text-top":
+		st.VerticalAlign = layout.VATextTop
+	case "text-bottom":
+		st.VerticalAlign = layout.VATextBottom
+	case "top":
+		st.VerticalAlign = layout.VATop
+	case "bottom":
+		st.VerticalAlign = layout.VABottom
+	default:
+		st.VerticalAlign = layout.VALength
+		st.VerticalLen = s.length(es, va, fs)
+	}
+	if get("text-overflow") == "ellipsis" {
+		st.TextOverflow = 1
+	}
+	st.Color = lyColor(get("color"))
+	if ts, err := strconv.ParseFloat(get("tab-size"), 64); err == nil {
+		st.TabSize = ts
+	}
+	st.PointerEvents = get("pointer-events") != "none"
+	// text decorations propagate to in-flow descendants
+	for _, d := range strings.Fields(get("text-decoration-line")) {
+		switch d {
+		case "underline":
+			st.Decoration |= layout.DecoUnderline
+		case "overline":
+			st.Decoration |= layout.DecoOverline
+		case "line-through":
+			st.Decoration |= layout.DecoLineThrough
+		}
+	}
+	if st.Decoration != 0 {
+		st.DecoColor = lyColor(get("text-decoration-color"))
+	}
+	atomic := st.Display != layout.DisplayInline && st.Display != layout.DisplayContents
+	if pseudo == "" && (!atomic || st.Display == layout.DisplayBlock || st.Display == layout.DisplayListItem) &&
+		st.Float == layout.FloatNone && st.Position != layout.PositionAbsolute && st.Position != layout.PositionFixed {
+		if p := c.cssInheritParent(n); p != nil && p.Type == html.ElementNode {
+			if ps := s.Style(p); ps != nil && ps.Decoration != 0 {
+				if st.Decoration == 0 {
+					st.DecoColor = ps.DecoColor
+				}
+				st.Decoration |= ps.Decoration
+			}
+		}
+	} else if pseudo != "" {
+		if ps := s.Style(n); ps != nil && ps.Decoration != 0 {
+			if st.Decoration == 0 {
+				st.DecoColor = ps.DecoColor
+			}
+			st.Decoration |= ps.Decoration
+		}
+	}
+
+	// backgrounds
+	st.BgColor = lyColor(get("background-color"))
+	if img := get("background-image"); img != "" && img != "none" {
+		st.BgLayers = s.backgrounds(es, img, fs)
+	}
+
+	// lists
+	st.ListStyleType = get("list-style-type")
+	if get("list-style-position") == "inside" {
+		st.ListStylePosition = layout.ListInside
+	}
+	if li := get("list-style-image"); strings.HasPrefix(li, "url(") {
+		st.ListStyleImage = lyURL(li)
+	}
+
+	// flex and grid
+	switch get("flex-direction") {
+	case "row-reverse":
+		st.FlexDirection = layout.FlexRowReverse
+	case "column":
+		st.FlexDirection = layout.FlexColumn
+	case "column-reverse":
+		st.FlexDirection = layout.FlexColumnReverse
+	}
+	switch get("flex-wrap") {
+	case "wrap":
+		st.FlexWrap = layout.FlexWrapOn
+	case "wrap-reverse":
+		st.FlexWrap = layout.FlexWrapReverse
+	}
+	if v, err := strconv.ParseFloat(get("flex-grow"), 64); err == nil {
+		st.FlexGrow = v
+	}
+	if v, err := strconv.ParseFloat(get("flex-shrink"), 64); err == nil {
+		st.FlexShrink = v
+	}
+	if fb := get("flex-basis"); fb == "content" {
+		st.FlexBasis = layout.Length{Kind: layout.LengthContent}
+	} else {
+		st.FlexBasis = s.length(es, fb, fs)
+	}
+	if v, err := strconv.Atoi(get("order")); err == nil {
+		st.Order = v
+	}
+	st.JustifyContent = lyAlign(get("justify-content"), layout.AlignNormal)
+	st.AlignItems = lyAlign(get("align-items"), layout.AlignNormal)
+	st.AlignSelf = lyAlign(get("align-self"), layout.AlignAuto)
+	st.AlignContent = lyAlign(get("align-content"), layout.AlignNormal)
+	st.JustifyItems = lyAlign(get("justify-items"), layout.AlignNormal)
+	st.JustifySelf = lyAlign(get("justify-self"), layout.AlignAuto)
+	if g := get("row-gap"); g != "normal" {
+		st.RowGap = s.length(es, g, fs)
+	} else {
+		st.RowGap = layout.Auto
+	}
+	if g := get("column-gap"); g != "normal" {
+		st.ColumnGap = s.length(es, g, fs)
+	} else {
+		st.ColumnGap = layout.Auto
+	}
+	if st.Display == layout.DisplayGrid || st.Display == layout.DisplayInlineGrid {
+		st.GridTemplateColumns = s.tracks(es, get("grid-template-columns"), fs)
+		st.GridTemplateRows = s.tracks(es, get("grid-template-rows"), fs)
+		st.GridAutoColumns = s.autoTracks(es, get("grid-auto-columns"), fs)
+		st.GridAutoRows = s.autoTracks(es, get("grid-auto-rows"), fs)
+		af := get("grid-auto-flow")
+		switch {
+		case strings.Contains(af, "column") && strings.Contains(af, "dense"):
+			st.GridAutoFlow = layout.FlowColumnDense
+		case strings.Contains(af, "column"):
+			st.GridAutoFlow = layout.FlowColumn
+		case strings.Contains(af, "dense"):
+			st.GridAutoFlow = layout.FlowRowDense
+		}
+		if areas := get("grid-template-areas"); areas != "none" && areas != "" {
+			for _, x := range cssParseComponents(areas) {
+				if x.isToken(tkString) {
+					st.GridAreas = append(st.GridAreas, strings.Fields(x.tok.value))
+				}
+			}
+		}
+	}
+	st.GridColumnStart = lyGridLine(get("grid-column-start"))
+	st.GridColumnEnd = lyGridLine(get("grid-column-end"))
+	st.GridRowStart = lyGridLine(get("grid-row-start"))
+	st.GridRowEnd = lyGridLine(get("grid-row-end"))
+
+	// tables
+	st.BorderCollapse = get("border-collapse") == "collapse"
+	if bsp := lyFields(get("border-spacing")); len(bsp) > 0 {
+		st.BorderSpacingX = s.px(es, bsp[0], fs)
+		st.BorderSpacingY = st.BorderSpacingX
+		if len(bsp) > 1 {
+			st.BorderSpacingY = s.px(es, bsp[1], fs)
+		}
+	}
+	st.TableFixed = get("table-layout") == "fixed"
+	st.CaptionBottom = get("caption-side") == "bottom"
+
+	if tr := get("transform"); tr != "none" && tr != "" {
+		st.Transform = &layout.Transform{A: 1, D: 1}
+	}
+	if pseudo == "" && (n.Namespace == "" || n.Namespace == "svg" && n.Data == "svg") {
+		switch get("object-fit") {
+		case "contain":
+			st.ObjectFit = layout.ObjectContain
+		case "cover":
+			st.ObjectFit = layout.ObjectCover
+		case "none":
+			st.ObjectFit = layout.ObjectNone
+		case "scale-down":
+			st.ObjectFit = layout.ObjectScaleDown
+		}
+		if op := lyFields(get("object-position")); len(op) == 2 {
+			st.ObjectPosition = [2]layout.Length{s.position(es, op[0], fs), s.position(es, op[1], fs)}
+		}
+		if n.Namespace == "" {
+			s.replaced(st, n)
+		}
+	}
+	return st
+}
+
+// size returns width or height without layout (the computed value).
+func (s *lyStyler) size(es *cssElemStyle, prop string, fs float64) layout.Length {
+	spec, _, inherit := s.c.cssSpecified(es, prop)
+	if inherit {
+		if ps := s.c.cssParentStyle(es); ps != nil {
+			return s.size(ps, prop, s.c.cssFontSize(ps))
+		}
+		return layout.Auto
+	}
+	if spec == "" {
+		return layout.Auto
+	}
+	spec = strings.ToLower(strings.TrimSpace(spec))
+	switch spec {
+	case "initial", "unset", "revert", "revert-layer":
+		return layout.Auto
+	case "-webkit-fill-available", "stretch", "-moz-available":
+		return layout.Auto
+	}
+	return s.length(es, spec, fs)
+}
+
+// replaced fills in the data of replaced elements and controls.
+func (s *lyStyler) replaced(st *layout.Style, n *html.Node) {
+	c := s.c
+	st.HasNatural, st.NaturalW, st.NaturalH = false, 0, 0
+	st.ControlText, st.ControlPlaceholder = "", false
+	switch n.Data {
+	case "img":
+		if is := c.hstate().img[n]; is != nil && !is.broken && is.natW > 0 && is.natH > 0 {
+			st.HasNatural, st.NaturalW, st.NaturalH = true, float64(is.natW), float64(is.natH)
+			return
+		}
+		if ly := c.ly; ly != nil && ly.images != nil {
+			if is := c.hstate().img[n]; is != nil && is.url != "" {
+				if im := ly.images[is.url]; im != nil {
+					b := im.Bounds()
+					st.HasNatural, st.NaturalW, st.NaturalH = true, float64(b.Dx()), float64(b.Dy())
+				}
+			}
+		}
+	case "input":
+		t := inputType(n)
+		switch t {
+		case "submit", "reset", "button":
+			v, ok := getAttr(n, "value")
+			if !ok {
+				switch t {
+				case "submit":
+					v = "Submit"
+				case "reset":
+					v = "Reset"
+				}
+			}
+			st.ControlText = v
+		case "checkbox", "radio", "range", "color", "file", "hidden", "image":
+		default:
+			v := c.controlValue(n)
+			if v == "" {
+				if ph, ok := getAttr(n, "placeholder"); ok {
+					st.ControlText, st.ControlPlaceholder = strings.ReplaceAll(ph, "\n", ""), true
+				}
+				return
+			}
+			st.ControlText = v
+		}
+	case "textarea":
+		v := c.controlValue(n)
+		if v == "" {
+			if ph, ok := getAttr(n, "placeholder"); ok {
+				st.ControlText, st.ControlPlaceholder = ph, true
+			}
+			return
+		}
+		st.ControlText = v
+	case "select":
+		opts := c.selectOptions(n)
+		if i := c.selectedIndex(n); i >= 0 && i < len(opts) {
+			st.ControlText = strings.Join(strings.Fields(textContent(opts[i])), " ")
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Values
+
+func lyFields(v string) []string {
+	var out []string
+	depth := 0
+	start := -1
+	for i := 0; i < len(v); i++ {
+		switch ch := v[i]; {
+		case ch == '(':
+			depth++
+		case ch == ')':
+			depth--
+		case ch == ' ' && depth == 0:
+			if start >= 0 {
+				out = append(out, v[start:i])
+				start = -1
+			}
+			continue
+		}
+		if start < 0 {
+			start = i
+		}
+	}
+	if start >= 0 {
+		out = append(out, v[start:])
+	}
+	if len(out) == 0 {
+		out = []string{""}
+	}
+	return out
+}
+
+// lySplitComma splits a list at top-level commas.
+func lySplitComma(v string) []string {
+	var out []string
+	depth, start := 0, 0
+	var quote byte
+	for i := 0; i < len(v); i++ {
+		ch := v[i]
+		switch {
+		case quote != 0:
+			if ch == '\\' {
+				i++
+			} else if ch == quote {
+				quote = 0
+			}
+		case ch == '"' || ch == '\'':
+			quote = ch
+		case ch == '(':
+			depth++
+		case ch == ')':
+			depth--
+		case ch == ',' && depth == 0:
+			out = append(out, strings.TrimSpace(v[start:i]))
+			start = i + 1
+		}
+	}
+	return append(out, strings.TrimSpace(v[start:]))
+}
+
+// length parses a computed length-percentage or keyword.
+func (s *lyStyler) length(es *cssElemStyle, v string, fs float64) layout.Length {
+	switch v {
+	case "auto", "":
+		return layout.Auto
+	case "none":
+		return layout.None
+	case "min-content", "-webkit-min-content":
+		return layout.MinContent
+	case "max-content", "-webkit-max-content":
+		return layout.MaxContent
+	case "fit-content", "-webkit-fit-content":
+		return layout.FitContent
+	case "0px", "0":
+		return layout.Px(0)
+	}
+	if strings.HasSuffix(v, "px") {
+		if f, err := strconv.ParseFloat(v[:len(v)-2], 64); err == nil {
+			return layout.Px(f)
+		}
+	}
+	vals := cssTrimWS(cssParseComponents(v))
+	if len(vals) != 1 {
+		return layout.Auto
+	}
+	l, ok := s.lengthVal(es, &vals[0], fs)
+	if !ok {
+		return layout.Auto
+	}
+	return l
+}
+
+func (s *lyStyler) lengthVal(es *cssElemStyle, v *cssValue, fs float64) (layout.Length, bool) {
+	switch {
+	case v.isToken(tkPercentage):
+		return layout.Pct(v.tok.num), true
+	case v.isToken(tkNumber):
+		return layout.Px(v.tok.num), true
+	case v.fn:
+		name := strings.ToLower(v.tok.value)
+		if name == "fit-content" {
+			return layout.FitContent, true
+		}
+		cl, ok := cssParseCalc(v)
+		if !ok || cl.opaque != "" {
+			// min()/max()/clamp() of percentages: resolve them against 0
+			if px, ok := s.c.cssLengthPx(es, v, fs, 0); ok {
+				return layout.Px(px), true
+			}
+			return layout.Length{}, false
+		}
+		var l layout.Length
+		for u, x := range cl.terms {
+			switch u {
+			case "%":
+				l.Pct += x
+			case "":
+				if x != 0 {
+					return layout.Length{}, false
+				}
+			default:
+				d := cssValue{tok: cssTk{typ: tkDimension, num: x, value: u}}
+				px, ok := s.c.cssLengthPx(es, &d, fs, -1)
+				if !ok {
+					return layout.Length{}, false
+				}
+				l.Px += px
+			}
+		}
+		return l, true
+	}
+	px, ok := s.c.cssLengthPx(es, v, fs, -1)
+	return layout.Px(px), ok
+}
+
+// px parses a computed length in px.
+func (s *lyStyler) px(es *cssElemStyle, v string, fs float64) float64 {
+	l := s.length(es, v, fs)
+	if l.Kind != layout.LengthFixed {
+		return 0
+	}
+	return l.Px
+}
+
+func lyColor(v string) color.NRGBA {
+	switch v {
+	case "", "transparent", "rgba(0, 0, 0, 0)":
+		return color.NRGBA{}
+	case "rgb(0, 0, 0)":
+		return color.NRGBA{A: 255}
+	case "rgb(255, 255, 255)":
+		return color.NRGBA{255, 255, 255, 255}
+	}
+	vals := cssTrimWS(cssParseComponents(v))
+	if len(vals) != 1 {
+		return color.NRGBA{}
+	}
+	c, _, ok := cssParseColor(&vals[0])
+	if !ok {
+		return color.NRGBA{}
+	}
+	cl := func(f float64) uint8 { return uint8(math.Max(0, math.Min(255, math.Round(f)))) }
+	return color.NRGBA{cl(c.r), cl(c.g), cl(c.b), cl(c.a * 255)}
+}
+
+func lyFamilies(v string) []string {
+	var out []string
+	for _, f := range lySplitComma(v) {
+		f = strings.TrimSpace(f)
+		if len(f) >= 2 && (f[0] == '"' || f[0] == '\'') && f[len(f)-1] == f[0] {
+			f = f[1 : len(f)-1]
+		}
+		if f != "" {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+func lyRatio(v string) float64 {
+	v = strings.TrimSpace(strings.TrimPrefix(v, "auto "))
+	a, b, ok := strings.Cut(v, "/")
+	x, err := strconv.ParseFloat(strings.TrimSpace(a), 64)
+	if err != nil {
+		return 0
+	}
+	if !ok {
+		return x
+	}
+	y, err := strconv.ParseFloat(strings.TrimSpace(b), 64)
+	if err != nil || y == 0 {
+		return 0
+	}
+	return x / y
+}
+
+func lyGridLine(v string) layout.GridLine {
+	v = strings.TrimSpace(v)
+	if v == "" || v == "auto" {
+		return layout.GridLine{Auto: true}
+	}
+	var g layout.GridLine
+	for _, p := range strings.Fields(v) {
+		if p == "span" {
+			if g.Span == 0 {
+				g.Span = 1
+			}
+			continue
+		}
+		if n, err := strconv.Atoi(p); err == nil {
+			if strings.Contains(v, "span") {
+				g.Span = n
+			} else {
+				g.Line = n
+			}
+			continue
+		}
+		g.Name = p
+	}
+	return g
+}
+
+// tracks parses grid-template-rows/columns.
+func (s *lyStyler) tracks(es *cssElemStyle, v string, fs float64) []layout.TrackEntry {
+	if v == "none" || v == "" || strings.HasPrefix(v, "subgrid") || v == "masonry" {
+		return nil
+	}
+	var out []layout.TrackEntry
+	var names []string
+	for _, tok := range lyFields(v) {
+		if tok == "" {
+			continue
+		}
+		if tok[0] == '[' {
+			names = append(names, strings.Fields(strings.Trim(tok, "[]"))...)
+			continue
+		}
+		if strings.HasPrefix(tok, "repeat(") {
+			inner := tok[7 : len(tok)-1]
+			cnt, list, _ := strings.Cut(inner, ",")
+			e := layout.TrackEntry{Count: 1}
+			switch strings.TrimSpace(cnt) {
+			case "auto-fill":
+				e.Repeat = layout.RepeatAutoFill
+			case "auto-fit":
+				e.Repeat = layout.RepeatAutoFit
+			default:
+				e.Count, _ = strconv.Atoi(strings.TrimSpace(cnt))
+				if e.Count < 1 {
+					e.Count = 1
+				}
+			}
+			for _, sub := range s.tracks(es, strings.TrimSpace(list), fs) {
+				e.Sizes = append(e.Sizes, sub.Sizes...)
+			}
+			if len(names) > 0 {
+				e.Names = [][]string{names}
+				for len(e.Names) <= len(e.Sizes) {
+					e.Names = append(e.Names, nil)
+				}
+				names = nil
+			}
+			out = append(out, e)
+			continue
+		}
+		e := layout.TrackEntry{Count: 1, Sizes: []layout.TrackSize{s.trackSize(es, tok, fs)}}
+		if len(names) > 0 {
+			e.Names = [][]string{names, nil}
+			names = nil
+		}
+		out = append(out, e)
+	}
+	if len(names) > 0 && len(out) > 0 {
+		last := &out[len(out)-1]
+		for len(last.Names) < len(last.Sizes) {
+			last.Names = append(last.Names, nil)
+		}
+		if len(last.Names) > len(last.Sizes) {
+			last.Names[len(last.Sizes)] = append(last.Names[len(last.Sizes)], names...)
+		} else {
+			last.Names = append(last.Names, names)
+		}
+	}
+	return out
+}
+
+func (s *lyStyler) autoTracks(es *cssElemStyle, v string, fs float64) []layout.TrackSize {
+	if v == "" || v == "auto" {
+		return nil
+	}
+	var out []layout.TrackSize
+	for _, tok := range lyFields(v) {
+		out = append(out, s.trackSize(es, tok, fs))
+	}
+	return out
+}
+
+func (s *lyStyler) breadth(es *cssElemStyle, t string, fs float64) layout.TrackBreadth {
+	t = strings.TrimSpace(t)
+	switch t {
+	case "auto":
+		return layout.TrackBreadth{Kind: layout.TrackAuto}
+	case "min-content":
+		return layout.TrackBreadth{Kind: layout.TrackMinContent}
+	case "max-content":
+		return layout.TrackBreadth{Kind: layout.TrackMaxContent}
+	}
+	if strings.HasSuffix(t, "fr") {
+		f, _ := strconv.ParseFloat(strings.TrimSuffix(t, "fr"), 64)
+		return layout.TrackBreadth{Kind: layout.TrackFr, Fr: f}
+	}
+	return layout.TrackBreadth{Kind: layout.TrackLength, Len: s.length(es, t, fs)}
+}
+
+func (s *lyStyler) trackSize(es *cssElemStyle, t string, fs float64) layout.TrackSize {
+	if strings.HasPrefix(t, "minmax(") && strings.HasSuffix(t, ")") {
+		a, b, _ := strings.Cut(t[7:len(t)-1], ",")
+		return layout.TrackSize{Min: s.breadth(es, a, fs), Max: s.breadth(es, b, fs)}
+	}
+	if strings.HasPrefix(t, "fit-content(") && strings.HasSuffix(t, ")") {
+		return layout.Track(layout.TrackBreadth{Kind: layout.TrackFitContent, Len: s.length(es, strings.TrimSpace(t[12:len(t)-1]), fs)})
+	}
+	return layout.Track(s.breadth(es, t, fs))
+}
+
+// lyURL extracts the URL of a computed url("...") value.
+func lyURL(v string) string {
+	vals := cssTrimWS(cssParseComponents(v))
+	if len(vals) == 0 {
+		return ""
+	}
+	x := vals[0]
+	if x.isToken(tkURL) {
+		return x.tok.value
+	}
+	if x.fn && strings.EqualFold(x.tok.value, "url") {
+		for _, a := range x.children {
+			if a.isToken(tkString) {
+				return a.tok.value
+			}
+		}
+	}
+	return ""
+}
+
+// backgrounds maps the background-* lists to layers (top layer first).
+func (s *lyStyler) backgrounds(es *cssElemStyle, images string, fs float64) []layout.BackgroundLayer {
+	get := func(p string) []string { return lySplitComma(s.c.cssGet(es, p)) }
+	imgs := lySplitComma(images)
+	sizes, posX, posY := get("background-size"), get("background-position-x"), get("background-position-y")
+	repeats, clips, origins := get("background-repeat"), get("background-clip"), get("background-origin")
+	at := func(l []string, i int) string {
+		if len(l) == 0 {
+			return ""
+		}
+		return l[i%len(l)]
+	}
+	area := func(v string) uint8 {
+		switch v {
+		case "padding-box":
+			return layout.AreaPadding
+		case "content-box":
+			return layout.AreaContent
+		}
+		return layout.AreaBorder
+	}
+	var out []layout.BackgroundLayer
+	for i, im := range imgs {
+		var l layout.BackgroundLayer
+		switch {
+		case im == "none" || im == "":
+			continue
+		case strings.HasPrefix(im, "url("):
+			l.URL = lyURL(im)
+			if l.URL == "" {
+				continue
+			}
+		case strings.Contains(im, "gradient("):
+			l.Gradient = s.gradient(im)
+			if l.Gradient == nil {
+				continue
+			}
+		default:
+			continue
+		}
+		switch sz := at(sizes, i); sz {
+		case "", "auto", "auto auto":
+		case "cover":
+			l.SizeKind = layout.SizeCover
+		case "contain":
+			l.SizeKind = layout.SizeContain
+		default:
+			l.SizeKind = layout.SizeExplicit
+			f := lyFields(sz)
+			l.W = s.length(es, f[0], fs)
+			l.H = layout.Auto
+			if len(f) > 1 {
+				l.H = s.length(es, f[1], fs)
+			}
+		}
+		l.X = s.position(es, at(posX, i), fs)
+		l.Y = s.position(es, at(posY, i), fs)
+		rx, ry := true, true
+		switch rep := strings.Fields(at(repeats, i)); {
+		case len(rep) == 1 && rep[0] == "repeat-x":
+			ry = false
+		case len(rep) == 1 && rep[0] == "repeat-y":
+			rx = false
+		case len(rep) == 1:
+			rx = rep[0] != "no-repeat"
+			ry = rx
+		case len(rep) == 2:
+			rx, ry = rep[0] != "no-repeat", rep[1] != "no-repeat"
+		}
+		l.RepeatX, l.RepeatY = rx, ry
+		l.Clip = area(at(clips, i))
+		l.Origin = layout.AreaPadding
+		if o := at(origins, i); o != "" {
+			l.Origin = area(o)
+		}
+		out = append(out, l)
+	}
+	return out
+}
+
+// position parses a background-position-x/y value.
+func (s *lyStyler) position(es *cssElemStyle, v string, fs float64) layout.Length {
+	switch v {
+	case "", "left", "top":
+		return layout.Pct(0)
+	case "center":
+		return layout.Pct(50)
+	case "right", "bottom":
+		return layout.Pct(100)
+	}
+	f := strings.Fields(v)
+	if len(f) == 2 {
+		off := s.length(es, f[1], fs)
+		switch f[0] {
+		case "right", "bottom":
+			return layout.Length{Px: -off.Px, Pct: 100 - off.Pct}
+		case "center":
+			return layout.Length{Px: off.Px, Pct: 50 + off.Pct}
+		}
+		return off
+	}
+	l := s.length(es, v, fs)
+	if l.Kind != layout.LengthFixed {
+		return layout.Pct(0)
+	}
+	return l
+}
+
+// gradient parses a computed linear or radial gradient.
+func (s *lyStyler) gradient(v string) *layout.Gradient {
+	vals := cssTrimWS(cssParseComponents(v))
+	if len(vals) != 1 || !vals[0].fn {
+		return nil
+	}
+	name := strings.ToLower(strings.TrimPrefix(vals[0].tok.value, "-webkit-"))
+	g := &layout.Gradient{Angle: 180}
+	switch name {
+	case "linear-gradient":
+	case "repeating-linear-gradient":
+		g.Repeating = true
+	case "radial-gradient":
+		g.Radial = true
+	case "repeating-radial-gradient":
+		g.Radial, g.Repeating = true, true
+	default:
+		return nil
+	}
+	inner := v[strings.IndexByte(v, '(')+1 : strings.LastIndexByte(v, ')')]
+	args := lySplitComma(inner)
+	for i, a := range args {
+		f := lyFields(a)
+		if i == 0 && !lyIsColor(f[0]) {
+			if !g.Radial {
+				g.Angle = lyGradientAngle(f)
+			}
+			continue
+		}
+		col := lyColor(f[0])
+		if !lyIsColor(f[0]) {
+			continue
+		}
+		stop := layout.GradientStop{Color: col, Pos: -1}
+		if len(f) > 1 {
+			stop.Pos = lyStopPos(f[1])
+		}
+		g.Stops = append(g.Stops, stop)
+		if len(f) > 2 {
+			g.Stops = append(g.Stops, layout.GradientStop{Color: col, Pos: lyStopPos(f[2])})
+		}
+	}
+	if len(g.Stops) == 0 {
+		return nil
+	}
+	return g
+}
+
+func lyIsColor(v string) bool {
+	if v == "transparent" {
+		return true
+	}
+	vals := cssTrimWS(cssParseComponents(v))
+	if len(vals) != 1 {
+		return false
+	}
+	_, _, ok := cssParseColor(&vals[0])
+	return ok
+}
+
+func lyStopPos(v string) float64 {
+	if strings.HasSuffix(v, "%") {
+		if f, err := strconv.ParseFloat(strings.TrimSuffix(v, "%"), 64); err == nil {
+			return f / 100
+		}
+	}
+	return -1
+}
+
+func lyGradientAngle(f []string) float64 {
+	if len(f) > 0 && f[0] == "to" {
+		var x, y float64
+		for _, d := range f[1:] {
+			switch d {
+			case "top":
+				y = -1
+			case "bottom":
+				y = 1
+			case "left":
+				x = -1
+			case "right":
+				x = 1
+			}
+		}
+		return math.Mod(math.Atan2(x, -y)*180/math.Pi+360, 360)
+	}
+	vals := cssTrimWS(cssParseComponents(f[0]))
+	if len(vals) == 1 {
+		if deg, ok := cssAngleDeg(&vals[0]); ok {
+			return deg
+		}
+	}
+	return 180
+}

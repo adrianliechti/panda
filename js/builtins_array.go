@@ -230,6 +230,10 @@ func (r *Runtime) initArray() {
 		return objVal(a)
 	})
 
+	r.defineFunc(ctor, "fromAsync", 1, func(r *Runtime, this Value, args []Value) Value {
+		return r.arrayFromAsync(this, args)
+	})
+
 	r.defineFunc(proto, "at", 1, func(r *Runtime, this Value, args []Value) Value {
 		o := r.toObject(this)
 		n := r.lengthOf(o)

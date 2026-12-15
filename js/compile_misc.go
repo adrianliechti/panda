@@ -169,9 +169,20 @@ func (c *compiler) declareEvalVars(fs *funcState, ev *evalContext, rs *resolver)
 		fs.evalVarDefs = append(fs.evalVarDefs, name)
 	}
 	collectVarNames(c.prog.Body, func(id *parser.Identifier) { add(id.Name) }, func(fd *parser.FuncDecl) {
-		if !fd.F.IsAsync && !fd.F.IsGenerator {
-			add(fd.F.Name.Name)
+		if fd.F.IsAsync || fd.F.IsGenerator {
+			return
 		}
+		// B.3.2.3: not if a lexical binding of the caller would conflict
+		for s := top.parent; s != nil; s = s.parent {
+			if v, ok := s.vars[fd.F.Name.Name]; ok {
+				if !v.inVarScope {
+					return
+				}
+				break
+			}
+		}
+		add(fd.F.Name.Name)
+		c.annexB[fd] = true
 	})
 	for _, st := range c.prog.Body {
 		if fd, ok := st.(*parser.FuncDecl); ok {
@@ -238,6 +249,17 @@ func (c *compiler) declareModuleScope(fs *funcState, rs *resolver) {
 	top := fs.scope
 	mi := &moduleInfo{}
 	c.module = mi
+	// module requests carry their type attribute (import … with {type: …})
+	for _, st := range c.prog.Body {
+		switch n := st.(type) {
+		case *parser.ImportDecl:
+			n.Source = moduleRequestKey(n.Source, n.Attrs["type"])
+		case *parser.ExportNamed:
+			n.Source = moduleRequestKey(n.Source, n.Attrs["type"])
+		case *parser.ExportAll:
+			n.Source = moduleRequestKey(n.Source, n.Attrs["type"])
+		}
+	}
 	addReq := func(src string) {
 		for _, r := range mi.requests {
 			if r == src {
@@ -263,20 +285,36 @@ func (c *compiler) declareModuleScope(fs *funcState, rs *resolver) {
 			c.syntaxErrorAt(pos, "redeclaration of '"+name+"'")
 		}
 	}
+	// [[RequestedModules]] in source order (evaluation order)
+	for _, st := range c.prog.Body {
+		switch n := st.(type) {
+		case *parser.ImportDecl:
+			addReq(n.Source)
+		case *parser.ExportNamed:
+			if n.HasSrc {
+				addReq(n.Source)
+			}
+		case *parser.ExportAll:
+			addReq(n.Source)
+		}
+	}
 	// imports first (they are hoisted)
 	for _, st := range c.prog.Body {
 		if d, ok := st.(*parser.ImportDecl); ok {
 			addReq(d.Source)
 			if d.Default != "" {
+				checkRedecl(d.Default, d.Pos())
 				v := newSlot(d.Default, vkImport)
 				v.tdz = true
 				mi.imports = append(mi.imports, moduleImport{d.Source, "default", v.cloIdx})
 			}
 			if d.Namespace != "" {
+				checkRedecl(d.Namespace, d.Pos())
 				v := newSlot(d.Namespace, vkImport)
 				mi.imports = append(mi.imports, moduleImport{d.Source, "*", v.cloIdx})
 			}
 			for _, sp := range d.Specs {
+				checkRedecl(sp.Local, d.Pos())
 				v := newSlot(sp.Local, vkImport)
 				v.tdz = true
 				mi.imports = append(mi.imports, moduleImport{d.Source, sp.Imported, v.cloIdx})
@@ -402,6 +440,14 @@ func (c *compiler) declareModuleScope(fs *funcState, rs *resolver) {
 				mi.starExports = append(mi.starExports, n.Source)
 			}
 		}
+	}
+	// early error: duplicate exported names (§16.2.1.1)
+	seen := map[string]bool{}
+	for _, e := range mi.exports {
+		if seen[e.name] {
+			c.syntaxErrorAt(0, "duplicate export of '"+e.name+"'")
+		}
+		seen[e.name] = true
 	}
 	// module code is strict and has no var object
 	fs.strict = true

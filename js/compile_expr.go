@@ -111,7 +111,11 @@ func (fs *funcState) emitExprNamed(e parser.Expr, sc *scope, name string) {
 		fs.emitTaggedTemplate(n, sc)
 	case *parser.RegExpLit:
 		fs.setPos(n)
-		fs.emit(OpRegExp, fs.constIdx(StringValue(n.Pattern)), fs.constIdx(StringValue(n.Flags)))
+		pat := StringValue(n.Pattern)
+		if re, msg := cachedRegExp(pat.str(), n.Flags); re == nil {
+			fs.c.syntaxErrorAt(n.Pos(), msg) // early error (§13.2.7.2)
+		}
+		fs.emit(OpRegExp, fs.constIdx(pat), fs.constIdx(StringValue(n.Flags)))
 	case *parser.ArrayLit:
 		fs.emitArrayLit(n, sc)
 	case *parser.ObjectLit:
@@ -831,7 +835,7 @@ func (fs *funcState) emitAssign(n *parser.AssignExpr, sc *scope, needValue bool)
 		}
 		fs.emitPutName(t.Name, sc)
 	case *parser.MemberExpr:
-		fs.emitMemberRef(t, sc)
+		fs.emitMemberRef(t, sc, false)
 		fs.emitRefDup(t)
 		fs.emitRefGet(t)
 		fs.emitExpr(n.Value, sc)
@@ -858,7 +862,9 @@ func (fs *funcState) emitAssign(n *parser.AssignExpr, sc *scope, needValue bool)
 // member reference helpers: a reference occupies 2 (obj name), 3 (obj key)
 // or 3 (this home key) / (obj sym) stack slots.
 
-func (fs *funcState) emitMemberRef(t *parser.MemberExpr, sc *scope) {
+// emitMemberRef emits a member reference; set selects the error message
+// for a null or undefined object (assignment rather than read).
+func (fs *funcState) emitMemberRef(t *parser.MemberExpr, sc *scope, set bool) {
 	if _, ok := t.Obj.(*parser.SuperExpr); ok {
 		fs.emitThis(sc)
 		fs.emitPseudo("<home>", sc)
@@ -877,7 +883,11 @@ func (fs *funcState) emitMemberRef(t *parser.MemberExpr, sc *scope) {
 	}
 	if t.Computed {
 		fs.emitExpr(t.Prop, sc)
-		fs.op(OpToPropKey)
+		a := int32(0)
+		if set {
+			a = 1
+		}
+		fs.emit(OpToPropKeyRef, a, 0)
 	}
 }
 
@@ -971,7 +981,7 @@ func (fs *funcState) emitSimpleAssign(target, value parser.Expr, sc *scope, need
 		}
 		fs.emitPutName(t.Name, sc)
 	case *parser.MemberExpr:
-		fs.emitMemberRef(t, sc)
+		fs.emitMemberRef(t, sc, true)
 		fs.emitExpr(value, sc)
 		fs.setPos(t)
 		fs.emitRefPut(t, needValue)
@@ -1014,7 +1024,7 @@ func (fs *funcState) emitLogicalAssign(n *parser.AssignExpr, sc *scope, needValu
 		fs.bind(end)
 	case *parser.MemberExpr:
 		size := refSize(t)
-		fs.emitMemberRef(t, sc)
+		fs.emitMemberRef(t, sc, false)
 		fs.emitRefDup(t)
 		fs.emitRefGet(t)
 		skip := fs.newLabel()
@@ -1063,7 +1073,7 @@ func (fs *funcState) emitUpdate(n *parser.UpdateExpr, sc *scope, needValue bool)
 		}
 		fs.emitPutName(t.Name, sc)
 	case *parser.MemberExpr:
-		fs.emitMemberRef(t, sc)
+		fs.emitMemberRef(t, sc, false)
 		fs.emitRefDup(t)
 		fs.emitRefGet(t)
 		if n.Prefix {
@@ -1121,7 +1131,7 @@ func (fs *funcState) emitPattern(target parser.Expr, sc *scope, decl bool) {
 		// value is on the stack; evaluate the reference then swap
 		tmp := fs.newReg()
 		fs.emit(OpPutLoc, int32(tmp), 0)
-		fs.emitMemberRef(t, sc)
+		fs.emitMemberRef(t, sc, true)
 		fs.emit(OpGetLoc, int32(tmp), 0)
 		fs.emitRefPut(t, false)
 	case *parser.AssignPattern:
@@ -1145,6 +1155,12 @@ func (fs *funcState) emitPattern(target parser.Expr, sc *scope, decl bool) {
 		fs.emitArrayPattern(t, sc, decl)
 	case *parser.RestElement:
 		fs.emitPattern(t.Target, sc, decl)
+	case *parser.CallExpr:
+		// Annex B: for (f() in o) is a runtime ReferenceError (sloppy)
+		fs.op(OpPop)
+		fs.emitExpr(t, sc)
+		fs.op(OpPop)
+		fs.emit(OpThrowError, errReference, fs.constIdx(StringValue("invalid assignment target")))
 	default:
 		fs.c.syntaxErrorAt(target.Pos(), "invalid destructuring target")
 	}
@@ -1210,7 +1226,7 @@ func (fs *funcState) emitArrayPattern(t *parser.ArrayPattern, sc *scope, decl bo
 			target, def = ap.Target, ap.Default
 		}
 		if m, ok := target.(*parser.MemberExpr); ok && !decl {
-			fs.emitMemberRef(m, sc)
+			fs.emitMemberRef(m, sc, true)
 			fs.emit(OpIterStep, int32(iter), 0)
 			if def != nil {
 				fs.emitDefault(def, sc, "")
@@ -1234,7 +1250,7 @@ func (fs *funcState) emitArrayPattern(t *parser.ArrayPattern, sc *scope, decl bo
 			target = r.Target
 		}
 		if m, ok := target.(*parser.MemberExpr); ok && !decl {
-			fs.emitMemberRef(m, sc)
+			fs.emitMemberRef(m, sc, true)
 			fs.emit(OpIterRest, int32(iter), 0)
 			fs.emitRefPut(m, false)
 		} else {

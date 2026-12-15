@@ -51,6 +51,7 @@ type cssState struct {
 	validMut   int  // mutationVersion at the last validation
 	formState  bool // a compiled selector reads form state (cssFormFingerprint)
 	layoutSize int  // elements in the last layout (layout.go)
+	pinned     bool // validated for a layout pass (layout.go)
 	candBuf    []int
 
 	ruleSeq    int
@@ -360,6 +361,9 @@ type cssScope struct {
 }
 
 func (c *Context) cssValidateCache() *cssState {
+	if c.css != nil && c.css.pinned {
+		return c.css // a layout pass: nothing changes meanwhile
+	}
 	c.cssSettle()
 	st := c.cssState()
 	vw, vh := c.viewport()

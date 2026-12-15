@@ -279,6 +279,18 @@
 // top-level await. js.ModuleRequests(src) lists a module's static import
 // specifiers, for prefetching.
 //
+// JSON modules (import x from "./d.json" with { type: "json" }, or
+// import("./d.json", { with: { type: "json" } })) go through the same hooks
+// with the plain specifier; the engine parses the source as JSON and keys
+// the module apart from a JavaScript module of the same name. Other type
+// values fail the import with a TypeError; other attribute keys are
+// ignored.
+//
+// Atomics.waitAsync settles its promise from Atomics.notify, from a timer,
+// or from another runtime's goroutine by posting to the waiting runtime's
+// job queue: the settlement runs at the next job checkpoint
+// (HasPendingJobs reports it).
+//
 //	rt.SetImportMeta(func(name string, meta *js.Object) { ... }) // url is preset
 //
 // Each realm has its own module map.

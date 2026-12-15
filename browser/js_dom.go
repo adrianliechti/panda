@@ -1478,45 +1478,7 @@ func (c *Context) installElement(elem *class) {
 	})
 	c.selSetLength(elem.proto, "closest", 1)
 
-	// Geometry (synthetic, see layout.go)
-	elem.method("getBoundingClientRect", func(call *js.Call) (js.Value, error) {
-		return c.domRect(c.box(c.thisElement(call.This()))), nil
-	})
-	elem.method("getClientRects", func(call *js.Call) (js.Value, error) {
-		b := c.box(c.thisElement(call.This()))
-		if b.w == 0 && b.h == 0 {
-			return vm.NewArray().Value(), nil
-		}
-		return vm.NewArray(c.domRect(b)).Value(), nil
-	})
-	elem.method("checkVisibility", func(call *js.Call) (js.Value, error) {
-		return js.Bool(c.cssCheckVisibility(c.thisElement(call.This()), call.Arg(0))), nil
-	})
-	for _, name := range []string{"clientTop", "clientLeft", "scrollTop", "scrollLeft"} {
-		elem.accessor(name, func(this js.Value) (js.Value, error) { return js.Int(0), nil }, func(js.Value, js.Value) error {
-			return nil
-		})
-	}
-	elem.getter("clientWidth", func(this js.Value) (js.Value, error) {
-		w, _ := c.boxSize(c.thisElement(this))
-		return js.Number(w), nil
-	})
-	elem.getter("clientHeight", func(this js.Value) (js.Value, error) {
-		_, h := c.boxSize(c.thisElement(this))
-		return js.Number(h), nil
-	})
-	elem.getter("scrollWidth", func(this js.Value) (js.Value, error) {
-		w, _ := c.boxSize(c.thisElement(this))
-		return js.Number(w), nil
-	})
-	elem.getter("scrollHeight", func(this js.Value) (js.Value, error) {
-		_, h := c.boxSize(c.thisElement(this))
-		return js.Number(h), nil
-	})
-	noop := func(call *js.Call) (js.Value, error) { return js.Undefined, nil }
-	for _, name := range []string{"scrollIntoView", "scrollIntoViewIfNeeded", "scroll", "scrollTo", "scrollBy"} {
-		elem.method(name, noop)
-	}
+	c.installElementGeometry(elem) // geometry.go
 	c.installPointerCapture(elem) // events_ui.go
 	elem.method("getAnimations", func(call *js.Call) (js.Value, error) { return vm.NewArray().Value(), nil })
 	elem.method("requestFullscreen", func(call *js.Call) (js.Value, error) { return c.resolvedPromise(js.Undefined), nil })
@@ -1526,6 +1488,20 @@ func (c *Context) installElement(elem *class) {
 }
 
 func (c *Context) installShadowRoot(shadow *class) {
+	shadow.method("elementFromPoint", func(call *js.Call) (js.Value, error) {
+		l := c.elementsFromPoint(c.thisNode(call.This()), call.Float(0), call.Float(1), true)
+		if len(l) == 0 {
+			return js.Null, nil
+		}
+		return c.wrap(l[0]), nil
+	})
+	shadow.method("elementsFromPoint", func(call *js.Call) (js.Value, error) {
+		var out []js.Value
+		for _, n := range c.elementsFromPoint(c.thisNode(call.This()), call.Float(0), call.Float(1), false) {
+			out = append(out, c.wrap(n))
+		}
+		return c.array(out).Value(), nil
+	})
 	shadow.accessor("innerHTML", func(this js.Value) (js.Value, error) {
 		return js.Str(c.InnerHTML(c.thisNode(this))), nil
 	}, func(this js.Value, v js.Value) error {
@@ -2321,12 +2297,15 @@ func (c *Context) installDocument(document *class) {
 		}), nil
 	})
 	document.method("elementFromPoint", func(call *js.Call) (js.Value, error) {
-		return c.wrap(c.hitTest(call.Float(0), call.Float(1))), nil
+		l := c.elementsFromPoint(docOf(call.This()), call.Float(0), call.Float(1), true)
+		if len(l) == 0 {
+			return js.Null, nil
+		}
+		return c.wrap(l[0]), nil
 	})
 	document.method("elementsFromPoint", func(call *js.Call) (js.Value, error) {
-		n := c.hitTest(call.Float(0), call.Float(1))
 		var out []js.Value
-		for ; n != nil && n.Type == html.ElementNode; n = n.Parent {
+		for _, n := range c.elementsFromPoint(docOf(call.This()), call.Float(0), call.Float(1), false) {
 			out = append(out, c.wrap(n))
 		}
 		return c.array(out).Value(), nil

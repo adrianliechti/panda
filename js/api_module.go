@@ -190,21 +190,30 @@ func (g *graphLoad) request(referrer, specifier string, then func(*moduleRecord)
 	}
 	f = &modFetch{waiters: []func(){cont}}
 	re.moduleFetches[key] = f
-	g.r.fetchModule((*Realm)(re), specifier, referrer, func(name, src string, err error) {
+	spec, typ, terr := g.r.splitModuleRequest(specifier)
+	fetch := g.r.fetchModule
+	if terr != nil {
+		fetch = func(_ *Realm, _, _ string, done func(name, src string, err error)) { done("", "", terr) }
+	}
+	fetch((*Realm)(re), spec, referrer, func(name, src string, err error) {
 		if f.done {
 			return
 		}
 		f.done = true
 		delete(re.moduleFetches, key)
 		if err == nil {
-			m := re.modules[name]
+			mkey := name
+			if typ != "" {
+				mkey = moduleRequestKey(name, typ)
+			}
+			m := re.modules[mkey]
 			if m == nil {
 				var perr error
-				g.r.inRealm(re, func() { m, perr = g.r.parseModule(name, src) })
+				g.r.inRealm(re, func() { m, mkey, perr = g.r.moduleFromSource(name, src, typ) })
 				if perr != nil {
 					err = perr
 				} else {
-					re.modules[name] = m
+					re.modules[mkey] = m
 				}
 			}
 			if err == nil {

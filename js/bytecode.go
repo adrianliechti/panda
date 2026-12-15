@@ -87,6 +87,9 @@ const (
 	OpHasPrivate  // sym obj -> bool
 	OpPrivateSym  // A=atom: -> sym
 	OpToPropKey   // key -> key'
+	// OpToPropKeyRef: obj key -> obj key' (a member reference: a null or
+	// undefined obj throws before the key is converted)
+	OpToPropKeyRef
 
 	OpObject
 	OpArray            // A=count: v... -> arr
@@ -209,7 +212,7 @@ var opNames = [...]string{
 	"get_global", "get_global_typeof", "put_global", "delete_var", "throw_const", "throw_if_init", "check_this_init", "global_decl",
 	"with_get", "with_get_ref", "with_put", "with_delete",
 	"get_field", "get_field2", "put_field", "get_elem", "get_elem2", "put_elem", "delete_field", "delete_elem",
-	"get_super", "get_super2", "put_super", "get_private", "get_private2", "put_private", "def_private", "has_private", "private_sym", "to_prop_key",
+	"get_super", "get_super2", "put_super", "get_private", "get_private2", "put_private", "def_private", "has_private", "private_sym", "to_prop_key", "to_prop_key_ref",
 	"object", "array", "array_push", "array_hole", "array_spread", "define_field", "define_elem", "define_method", "define_method_e",
 	"set_proto", "copy_data_props", "set_func_name", "set_home", "set_private_method", "define_var_obj",
 	"closure", "class", "set_field_init", "init_fields", "call", "new", "apply", "super_call", "eval", "return", "return_undef", "derived_return",
@@ -249,7 +252,7 @@ var opStack = map[Op][2]int{
 	OpGetPrivate: {2, 1}, OpGetPrivate2: {2, 2}, OpPutPrivate: {3, 0}, OpHasPrivate: {2, 1},
 	OpWithGet: {1, 0}, OpWithGetRef: {1, 0}, OpWithPut: {1, 0}, OpWithDelete: {1, 0},
 	OpSetHome: {2, 1}, OpSetPrivateMethod: {2, 0}, OpDefineVarObj: {1, 0}, OpAsyncIterClose: {0, 1},
-	OpPrivateSym: {0, 1}, OpToPropKey: {1, 1},
+	OpPrivateSym: {0, 1}, OpToPropKey: {1, 1}, OpToPropKeyRef: {1, 1},
 	OpObject: {0, 1}, OpArrayPush: {2, 1}, OpArrayHole: {1, 1}, OpArraySpread: {2, 1}, OpDefineField: {2, 1},
 	OpDefineElem: {3, 1}, OpDefineMethod: {2, 1}, OpDefineMethodE: {3, 1}, OpSetProto: {2, 1}, OpSetFuncName: {2, 2},
 	OpClosure: {0, 1}, OpSetFieldInit: {2, 1}, OpInitFields: {2, 0}, OpApply: {3, 1},

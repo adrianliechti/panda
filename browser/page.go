@@ -63,6 +63,7 @@ type Page struct {
 	classOwner     map[*js.Class]*Context    // the realm of each host class
 
 	viewportW, viewportH int
+	deviceScale          float64 // screenshots' device scale factor (0: 1)
 	dialogMu             sync.Mutex
 	dialogAccepts        bool
 	dialogText           string

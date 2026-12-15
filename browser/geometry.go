@@ -1,0 +1,441 @@
+package browser
+
+import (
+	"math"
+
+	"golang.org/x/net/html"
+
+	"panda/js"
+	"panda/layout"
+)
+
+// CSSOM View geometry of elements: offset*, client*, scroll* and element
+// scrolling, from the layout (layout.go).
+
+// isRootScroller reports whether n's scroll position is the viewport's:
+// the root element (and the body in quirks mode).
+func (c *Context) isRootScroller(n *html.Node) bool {
+	if n == documentElement(c.doc) {
+		return true
+	}
+	return isTag(n, "body") && n.Parent == documentElement(c.doc) && c.quirksMode()
+}
+
+func (c *Context) quirksMode() bool {
+	return c.doc != nil && c.doc.FirstChild != nil && !hasDoctype(c.doc)
+}
+
+func hasDoctype(doc *html.Node) bool {
+	for ch := doc.FirstChild; ch != nil; ch = ch.NextSibling {
+		if ch.Type == html.DoctypeNode {
+			return true
+		}
+	}
+	return false
+}
+
+// offsetRect returns offsetLeft, offsetTop, offsetWidth and offsetHeight.
+func (c *Context) offsetRect(n *html.Node) (x, y, w, h float64) {
+	b := c.lyBox(n)
+	if b == nil {
+		return 0, 0, 0, 0
+	}
+	t := c.layoutTree()
+	br := t.BoundingRect(n)
+	w, h = br.W, br.H
+	first := b.BorderBox()
+	if b.IsInline() && len(b.Frags) > 0 {
+		first = b.Frags[0].Rect
+	}
+	x, y = first.X, first.Y
+	// undo the scrolling of ancestor scroll containers up to the
+	// offsetParent: offsets do not change with scrolling
+	p := c.cssOffsetParent(n)
+	var pb *layout.Box
+	if p != nil && !isTag(p, "body") {
+		pb = t.Box(p)
+	}
+	for a := b.Parent; a != nil; a = a.Parent {
+		if a.IsScrollContainer() {
+			sx, sy := a.ScrollOffset()
+			x, y = x+sx, y+sy
+		}
+		if a == pb {
+			break
+		}
+	}
+	if pb != nil {
+		pr := pb.PaddingBox()
+		x -= pr.X
+		y -= pr.Y
+	}
+	return x, y, w, h
+}
+
+// clientRect returns clientLeft, clientTop, clientWidth and clientHeight.
+func (c *Context) clientRect(n *html.Node) (l, t, w, h float64) {
+	if n == documentElement(c.doc) && c.isConnected(n) {
+		vw, vh := c.viewport()
+		return 0, 0, vw, vh
+	}
+	b := c.lyBox(n)
+	if b == nil || b.IsInline() && !b.IsReplaced() {
+		return 0, 0, 0, 0
+	}
+	if isTag(n, "body") && c.quirksMode() && n.Parent == documentElement(c.doc) {
+		vw, vh := c.viewport()
+		return 0, 0, vw, vh
+	}
+	pr := b.PaddingBox()
+	return b.Border[layout.Left], b.Border[layout.Top], pr.W, pr.H
+}
+
+// scrollSize returns scrollWidth and scrollHeight.
+func (c *Context) scrollSize(n *html.Node) (float64, float64) {
+	if c.isRootScroller(n) && c.isConnected(n) {
+		t := c.layoutTree()
+		vw, vh := c.viewport()
+		if t == nil {
+			return vw, vh
+		}
+		return math.Max(vw, t.Width), math.Max(vh, t.Height)
+	}
+	b := c.lyBox(n)
+	if b == nil || b.IsInline() && !b.IsReplaced() {
+		return 0, 0
+	}
+	return b.ScrollW, b.ScrollH
+}
+
+// elementScroll returns scrollLeft and scrollTop.
+func (c *Context) elementScroll(n *html.Node) (float64, float64) {
+	if c.isRootScroller(n) {
+		return c.windowScroll()
+	}
+	if ly := c.ly; ly != nil {
+		if o, ok := ly.scroll[n]; ok {
+			return o[0], o[1]
+		}
+	}
+	return 0, 0
+}
+
+// maxScroll returns the furthest scroll position of a scroll container.
+func (c *Context) maxScroll(n *html.Node) (float64, float64, bool) {
+	if c.isRootScroller(n) {
+		sw, sh := c.scrollSize(documentElement(c.doc))
+		vw, vh := c.viewport()
+		return math.Max(0, sw-vw), math.Max(0, sh-vh), true
+	}
+	b := c.lyBox(n)
+	if b == nil || !b.IsScrollContainer() {
+		return 0, 0, false
+	}
+	pr := b.PaddingBox()
+	return math.Max(0, b.ScrollW-pr.W), math.Max(0, b.ScrollH-pr.H), true
+}
+
+// setElementScroll scrolls an element (the viewport for the root).
+func (c *Context) setElementScroll(n *html.Node, x, y float64) {
+	if c.isRootScroller(n) {
+		c.scrollViewportTo(x, y)
+		return
+	}
+	mx, my, ok := c.maxScroll(n)
+	if !ok {
+		return
+	}
+	clamp := func(v, hi float64) float64 {
+		if math.IsNaN(v) || v < 0 {
+			return 0
+		}
+		return math.Min(v, hi)
+	}
+	x, y = clamp(x, mx), clamp(y, my)
+	ly := c.lyState()
+	if o := ly.scroll[n]; o[0] == x && o[1] == y {
+		return
+	}
+	ly.scroll[n] = [2]float64{x, y}
+	c.layoutChanged()
+	c.addTimer(newFn(c.realm, "", func(*js.Call) (js.Value, error) {
+		if c.isConnected(n) {
+			c.dispatchSimple(c.wrap(n), "scroll", false, false)
+		}
+		return js.Undefined, nil
+	}), 0, false, nil)
+}
+
+// scrollIntoView scrolls the viewport (and scroll containers) so that n is
+// visible, aligned as block and inline say ("start", "center", "end",
+// "nearest").
+func (c *Context) scrollIntoView(n *html.Node, block, inline string) {
+	t := c.layoutTree()
+	b := t.Box(n)
+	if b == nil {
+		return
+	}
+	align := func(pos, size, viewStart, viewSize float64, how string) float64 {
+		switch how {
+		case "center":
+			return pos + size/2 - viewSize/2
+		case "end":
+			return pos + size - viewSize
+		case "nearest":
+			if pos >= viewStart && pos+size <= viewStart+viewSize {
+				return viewStart
+			}
+			if pos < viewStart || size > viewSize {
+				return pos
+			}
+			return pos + size - viewSize
+		}
+		return pos
+	}
+	// scroll containers between n and the viewport
+	r := t.BoundingRect(n)
+	for a := b.Parent; a != nil; a = a.Parent {
+		if !a.IsScrollContainer() || a.Node == nil || c.isRootScroller(a.Node) {
+			continue
+		}
+		pr := a.PaddingBox()
+		sx, sy := a.ScrollOffset()
+		nx := align(r.X-pr.X+sx, r.W, sx, pr.W, inline)
+		ny := align(r.Y-pr.Y+sy, r.H, sy, pr.H, block)
+		c.setElementScroll(a.Node, nx, ny)
+		t = c.layoutTree()
+		r = t.BoundingRect(n)
+	}
+	if b.Fixed() {
+		return
+	}
+	vw, vh := c.viewport()
+	sx, sy := c.windowScroll()
+	c.scrollViewportTo(align(r.X, r.W, sx, vw, inline), align(r.Y, r.H, sy, vh, block))
+}
+
+// ScrollIntoView scrolls n into view if needed (CDP
+// DOM.scrollIntoViewIfNeeded, before clicks).
+func (c *Context) ScrollIntoView(n *html.Node) {
+	if n != nil && n.Type == html.TextNode {
+		n = n.Parent
+	}
+	if n == nil || n.Type != html.ElementNode {
+		return
+	}
+	c.scrollIntoView(n, "center", "nearest")
+	if r := c.box(n); r.w > 0 || r.h > 0 {
+		vw, vh := c.viewport()
+		if r.x >= 0 && r.y >= 0 && r.x+r.w <= vw && r.y+r.h <= vh {
+			return
+		}
+	}
+}
+
+// installElementGeometry defines the CSSOM View members of Element.
+func (c *Context) installElementGeometry(elem *class) {
+	vm := c.realm
+	elem.method("getBoundingClientRect", func(call *js.Call) (js.Value, error) {
+		return c.domRect(c.box(c.thisElement(call.This()))), nil
+	})
+	elem.method("getClientRects", func(call *js.Call) (js.Value, error) {
+		return c.rectList(c.clientRects(c.thisElement(call.This()))), nil
+	})
+	elem.method("checkVisibility", func(call *js.Call) (js.Value, error) {
+		return js.Bool(c.cssCheckVisibility(c.thisElement(call.This()), call.Arg(0))), nil
+	})
+	num := func(v float64) js.Value { return js.Number(math.Round(v)) }
+	elem.getter("clientTop", func(this js.Value) (js.Value, error) {
+		_, t, _, _ := c.clientRect(c.thisElement(this))
+		return num(t), nil
+	})
+	elem.getter("clientLeft", func(this js.Value) (js.Value, error) {
+		l, _, _, _ := c.clientRect(c.thisElement(this))
+		return num(l), nil
+	})
+	elem.getter("clientWidth", func(this js.Value) (js.Value, error) {
+		_, _, w, _ := c.clientRect(c.thisElement(this))
+		return num(w), nil
+	})
+	elem.getter("clientHeight", func(this js.Value) (js.Value, error) {
+		_, _, _, h := c.clientRect(c.thisElement(this))
+		return num(h), nil
+	})
+	elem.getter("scrollWidth", func(this js.Value) (js.Value, error) {
+		w, _ := c.scrollSize(c.thisElement(this))
+		return num(w), nil
+	})
+	elem.getter("scrollHeight", func(this js.Value) (js.Value, error) {
+		_, h := c.scrollSize(c.thisElement(this))
+		return num(h), nil
+	})
+	finite := func(v js.Value) float64 {
+		f := toNum(v)
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return 0
+		}
+		return f
+	}
+	elem.accessor("scrollTop", func(this js.Value) (js.Value, error) {
+		_, y := c.elementScroll(c.thisElement(this))
+		return js.Number(y), nil
+	}, func(this js.Value, v js.Value) error {
+		n := c.thisElement(this)
+		x, _ := c.elementScroll(n)
+		c.setElementScroll(n, x, finite(v))
+		return nil
+	})
+	elem.accessor("scrollLeft", func(this js.Value) (js.Value, error) {
+		x, _ := c.elementScroll(c.thisElement(this))
+		return js.Number(x), nil
+	}, func(this js.Value, v js.Value) error {
+		n := c.thisElement(this)
+		_, y := c.elementScroll(n)
+		c.setElementScroll(n, finite(v), y)
+		return nil
+	})
+	scrollArgs := func(call *js.Call, name string, rel bool) (float64, float64, bool) {
+		n := c.thisElement(call.This())
+		x, y := c.elementScroll(n)
+		if call.Len() >= 2 {
+			dx, dy := finite(call.Args()[0]), finite(call.Args()[1])
+			if rel {
+				return x + dx, y + dy, true
+			}
+			return dx, dy, true
+		}
+		opt := call.Arg(0)
+		if isNullish(opt) {
+			return x, y, true
+		}
+		o, ok := asObj(opt)
+		if !ok {
+			c.throwType("Failed to execute '" + name + "' on 'Element': The provided value is not of type 'ScrollToOptions'.")
+		}
+		nx, ny := x, y
+		if v := jsGet(o, "left"); !v.IsUndefined() {
+			nx = finite(v)
+			if rel {
+				nx += x
+			}
+		}
+		if v := jsGet(o, "top"); !v.IsUndefined() {
+			ny = finite(v)
+			if rel {
+				ny += y
+			}
+		}
+		return nx, ny, true
+	}
+	for _, name := range []string{"scroll", "scrollTo", "scrollBy"} {
+		name := name
+		elem.method(name, func(call *js.Call) (js.Value, error) {
+			if x, y, ok := scrollArgs(call, name, name == "scrollBy"); ok {
+				c.setElementScroll(c.thisElement(call.This()), x, y)
+			}
+			return js.Undefined, nil
+		})
+	}
+	elem.method("scrollIntoView", func(call *js.Call) (js.Value, error) {
+		block, inline := "start", "nearest"
+		arg := call.Arg(0)
+		if o, ok := asObj(arg); ok {
+			if v := jsGet(o, "block"); !v.IsUndefined() {
+				block = toStr(v)
+			}
+			if v := jsGet(o, "inline"); !v.IsUndefined() {
+				inline = toStr(v)
+			}
+		} else if !arg.IsUndefined() && !arg.Truthy() {
+			block = "end"
+		}
+		c.scrollIntoView(c.thisElement(call.This()), block, inline)
+		return js.Undefined, nil
+	})
+	elem.method("scrollIntoViewIfNeeded", func(call *js.Call) (js.Value, error) {
+		n := c.thisElement(call.This())
+		center := call.Len() == 0 || call.Arg(0).Truthy()
+		r := c.box(n)
+		vw, vh := c.viewport()
+		if r.x >= 0 && r.y >= 0 && r.x+r.w <= vw && r.y+r.h <= vh {
+			return js.Undefined, nil
+		}
+		if center {
+			c.scrollIntoView(n, "center", "center")
+		} else {
+			c.scrollIntoView(n, "nearest", "nearest")
+		}
+		return js.Undefined, nil
+	})
+	_ = vm
+}
+
+// installOffsetGeometry defines HTMLElement's offset* attributes.
+func (c *Context) installOffsetGeometry(he *class) {
+	num := func(v float64) js.Value { return js.Number(math.Round(v)) }
+	he.getter("offsetTop", func(this js.Value) (js.Value, error) {
+		_, y, _, _ := c.offsetRect(c.thisElement(this))
+		return num(y), nil
+	})
+	he.getter("offsetLeft", func(this js.Value) (js.Value, error) {
+		x, _, _, _ := c.offsetRect(c.thisElement(this))
+		return num(x), nil
+	})
+	he.getter("offsetWidth", func(this js.Value) (js.Value, error) {
+		_, _, w, _ := c.offsetRect(c.thisElement(this))
+		return num(w), nil
+	})
+	he.getter("offsetHeight", func(this js.Value) (js.Value, error) {
+		_, _, _, h := c.offsetRect(c.thisElement(this))
+		return num(h), nil
+	})
+}
+
+// elementsFromPoint returns the elements at a viewport point, topmost
+// first, retargeted against scope (a document or shadow root); first
+// stops at the first one.
+func (c *Context) elementsFromPoint(scope *html.Node, x, y float64, first bool) []*html.Node {
+	if scope == nil || scope != c.doc && c.shadowHosts[scope] == nil {
+		return nil
+	}
+	hits := c.hitTestAll(x, y, false)
+	var out []*html.Node
+	seen := map[*html.Node]bool{}
+	for _, n := range hits {
+		n = c.retargetNode(n, scope)
+		if n == nil || seen[n] {
+			continue
+		}
+		seen[n] = true
+		out = append(out, n)
+		if first {
+			break
+		}
+	}
+	return out
+}
+
+// retargetNode retargets n against scope: while n is in a shadow tree that
+// does not contain scope, n becomes its host.
+func (c *Context) retargetNode(n, scope *html.Node) *html.Node {
+	for n != nil {
+		r := rootOf(n)
+		host := c.shadowHosts[r]
+		if host == nil {
+			return n // in a document tree
+		}
+		// is r a shadow-including inclusive ancestor of scope?
+		for s := scope; s != nil; {
+			if s == r {
+				return n
+			}
+			h := c.shadowHosts[s]
+			if h == nil {
+				break
+			}
+			s = rootOf(h)
+		}
+		n = host
+	}
+	return n
+}

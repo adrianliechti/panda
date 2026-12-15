@@ -771,13 +771,12 @@ func (c *Context) contextualFragment(r *liveRange, markup string) *html.Node {
 // Geometry (synthetic, see layout.go)
 
 // rangeRects returns the client rects of r: the boxes of the elements it
-// selects whose parent it doesn't, and one per (partly) selected text.
+// selects whose parent it doesn't, and one per line of (partly) selected
+// text.
 func (c *Context) rangeRects(r *liveRange) []rect {
 	var out []rect
 	text := func(t *html.Node, from, to int) {
-		if b, ok := c.textRect(t, from, to); ok {
-			out = append(out, b)
-		}
+		out = append(out, c.textRects(t, from, to)...)
 	}
 	s, e := r.start, r.end
 	if s.node == e.node && s.node.Type == html.TextNode {
@@ -796,9 +795,7 @@ func (c *Context) rangeRects(r *liveRange) []rect {
 		switch n.Type {
 		case html.ElementNode:
 			if !selected[n.Parent] {
-				if b := c.box(n); b.w > 0 || b.h > 0 {
-					out = append(out, b)
-				}
+				out = append(out, c.clientRects(n)...)
 			}
 		case html.TextNode:
 			text(n, 0, nodeLength(n))
@@ -811,103 +808,41 @@ func (c *Context) rangeRects(r *liveRange) []rect {
 	return out
 }
 
-// textRect returns the box of code units [from, to) of Text node t. There
-// is no font metrics: every character advances half the font size, lines
-// are 1.2 font sizes high, and text wraps at spaces in the definite width of
-// its block container.
-func (c *Context) textRect(t *html.Node, from, to int) (rect, bool) {
-	p := t.Parent
-	if p != nil && p.Parent == nil {
-		if host := c.shadowHosts[p]; host != nil {
-			p = host
-		}
+// textRects returns the boxes of code units [from, to) of Text node t, one
+// per line fragment, in viewport coordinates.
+func (c *Context) textRects(t *html.Node, from, to int) []rect {
+	if !c.isConnected(t) {
+		return nil
 	}
-	if p == nil || p.Type != html.ElementNode || !c.isRendered(p) || isTag(p, "textarea") {
-		return rect{}, false
+	tree := c.layoutTree()
+	b := tree.Box(t)
+	if b == nil {
+		return nil
 	}
-	collapse := c.cssWhiteSpaceCollapse(p) == "collapse"
-	if collapse && strings.Trim(t.Data, " \t\n\r\f") == "" {
-		return rect{}, false
+	var out []rect
+	for _, r := range tree.TextRects(t, byteOffset16(t.Data, from), byteOffset16(t.Data, to)) {
+		out = append(out, c.toViewport(b, r))
 	}
-	box := p
-	for box != nil && box.Type == html.ElementNode && c.cssDisplay(box) == "contents" && !isTag(box, "html") {
-		box = c.cssLayoutParent(box)
-	}
-	if box == nil {
-		box = p
-	}
-	b := c.box(box)
-	x := b.x + pxValue(c.cssProp(box, "padding-left"), 0) + pxValue(c.cssProp(box, "border-left-width"), 0)
-	y := b.y + pxValue(c.cssProp(box, "padding-top"), 0) + pxValue(c.cssProp(box, "border-top-width"), 0)
-	fs := pxValue(c.cssProp(p, "font-size"), 16)
-	lh := fs * 1.2
-	if v := c.cssProp(p, "line-height"); strings.HasSuffix(v, "px") {
-		lh = pxValue(v, lh)
-	}
-	avail := -1.0
-	if c.cssProp(p, "text-wrap-mode") != "nowrap" {
-		avail = c.containerWidth(p)
-	}
-	w, lines := textExtent(substr16(t.Data, from, to), collapse, avail, fs/2)
-	if from > 0 && lines <= 1 {
-		pre, _ := textExtent(substr16(t.Data, 0, from), collapse, -1, fs/2)
-		x += pre
-	}
-	return rect{x: x, y: y, w: w, h: float64(lines) * lh}, true
+	return out
 }
 
-// containerWidth returns the definite width of the block container text in
-// n lays out in, or -1.
-func (c *Context) containerWidth(n *html.Node) float64 {
-	for x := n; x != nil && x.Type == html.ElementNode; x = c.cssLayoutParent(x) {
-		switch c.cssDisplay(x) {
-		case "inline", "contents", "", "none":
-			continue
-		}
-		es := c.cssStyleOf(x, "")
-		spec, _, _ := c.cssSpecified(es, "width")
-		if vals := cssTrimWS(cssParseComponents(spec)); len(vals) == 1 {
-			if px, ok := c.cssLengthPx(es, &vals[0], c.cssFontSize(es), -1); ok {
-				return px
-			}
-		}
-		return -1
+// byteOffset16 converts an offset in UTF-16 code units to a byte offset.
+func byteOffset16(s string, off int) int {
+	if off <= 0 {
+		return 0
 	}
-	return -1
-}
-
-// textExtent lays out s in lines at most avail px wide (avail < 0: no
-// limit), breaking at spaces, and returns the widest line and the count.
-func textExtent(s string, collapse bool, avail, adv float64) (float64, int) {
-	var lines []string
-	if collapse {
-		lines = []string{strings.Join(strings.FieldsFunc(s, cssIsCollapsibleSpace), " ")}
-	} else {
-		lines = strings.Split(s, "\n")
-	}
-	width, count := 0.0, 0
-	for _, line := range lines {
-		if avail < 0 || !collapse {
-			width = max(width, float64(len([]rune(line)))*adv)
-			count++
-			continue
+	n := 0
+	for i, r := range s {
+		if n >= off {
+			return i
 		}
-		cur := -1.0
-		for _, word := range strings.Split(line, " ") {
-			ww := float64(len([]rune(word))) * adv
-			if cur >= 0 && cur+adv+ww <= avail {
-				cur += adv + ww
-				continue
-			}
-			if cur >= 0 {
-				width = max(width, cur)
-			}
-			cur = ww
-			count++
+		if r >= 0x10000 {
+			n += 2
+		} else {
+			n++
 		}
-		width = max(width, cur)
 	}
-	return width, max(count, 1)
+	return len(s)
 }
 
 // pxValue parses a computed length in px.

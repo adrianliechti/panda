@@ -73,21 +73,6 @@ func TestComparePoints(t *testing.T) {
 	}
 }
 
-func TestTextExtent(t *testing.T) {
-	if w, n := textExtent("abc ab", true, 2, 8); w != 24 || n != 2 {
-		t.Errorf("wrapped = %v, %d; want 24, 2", w, n)
-	}
-	if w, n := textExtent("abc ab", true, -1, 8); w != 48 || n != 1 {
-		t.Errorf("unwrapped = %v, %d; want 48, 1", w, n)
-	}
-	if w, n := textExtent("  a \n b  ", true, -1, 8); w != 24 || n != 1 {
-		t.Errorf("collapsed = %v, %d; want 24, 1", w, n)
-	}
-	if w, n := textExtent("ab\nabcd", false, -1, 8); w != 32 || n != 2 {
-		t.Errorf("preserved = %v, %d; want 32, 2", w, n)
-	}
-}
-
 func TestLiveRangeMutations(t *testing.T) {
 	p := rangeTestPage(t, `<div id=d></div>`)
 	checkEvals(t, p, [][2]string{
@@ -192,7 +177,7 @@ func TestRangeRects(t *testing.T) {
 	p := rangeTestPage(t, `<div id=d style="width:20px">abc ab</div><div id=e>   </div>`)
 	checkEvals(t, p, [][2]string{
 		{`(() => { const r = new Range(); r.selectNodeContents(d); const b = r.getBoundingClientRect(), e = d.getBoundingClientRect();
-			return [b.x === e.x, b.y === e.y, b.width, b.height > 0].join() })()`, "true,true,24,true"},
+			return [b.x === e.x, b.y === e.y, b.width, b.height].join() })()`, "true,true,22.203125,35"},
 		{`(() => { const r = new Range(); r.selectNodeContents(e); return r.getClientRects().length })()`, "0"},
 		{`(() => { const r = new Range(); return r.getClientRects().length + ',' + r.getBoundingClientRect().width })()`, "0,0"},
 	})

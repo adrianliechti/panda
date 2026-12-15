@@ -465,12 +465,14 @@ type (
 		Specs  []*ExportSpec
 		Source string // "" when not a re-export
 		HasSrc bool
+		Attrs  map[string]string
 	}
 	// ExportAll: export * from "src"; export * as ns from "src"
 	ExportAll struct {
 		pos
 		Exported string // "" for plain export *
 		Source   string
+		Attrs    map[string]string
 	}
 	// ExportDefault: export default expr / function / class
 	ExportDefault struct {

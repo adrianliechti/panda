@@ -176,6 +176,7 @@ type Context struct {
 	shadowHosts     map[*html.Node]*html.Node
 	mutationVersion int
 	layoutCache     *layoutState
+	ly              *lyState // layout inputs and caches (layout.go)
 	// css is the style sheet and cascade state (css_cascade.go).
 	css          *cssState
 	hs           *htmlState    // per-document HTML element state (html_elements.go)

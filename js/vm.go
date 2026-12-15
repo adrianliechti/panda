@@ -323,7 +323,7 @@ func (r *Runtime) runInner(fr *frame) (ret Value, susp bool, exc *Exception) {
 					} else if o.proto == c.proto && c.epoch == r.protoEpoch {
 						v := c.holder.slots[c.idx]
 						if v.k == kindAccessor {
-							v = r.callGetter(v, obj)
+							v = r.callGetter(v, obj, Atom(in.a))
 						}
 						stack[sp-1] = v
 						continue
@@ -343,7 +343,7 @@ func (r *Runtime) runInner(fr *frame) (ret Value, susp bool, exc *Exception) {
 				} else if o.shape == c.shape && c.holder != nil && o.proto == c.proto && c.epoch == r.protoEpoch {
 					v := c.holder.slots[c.idx]
 					if v.k == kindAccessor {
-						v = r.callGetter(v, obj)
+						v = r.callGetter(v, obj, Atom(in.a))
 					}
 					stack[sp] = v
 				} else {
@@ -433,6 +433,14 @@ func (r *Runtime) runInner(fr *frame) (ret Value, susp bool, exc *Exception) {
 			stack[sp] = r.newPrivateSymbol(Atom(in.a))
 			sp++
 		case OpToPropKey:
+			stack[sp-1] = r.toPropertyKeyValue(stack[sp-1])
+		case OpToPropKeyRef:
+			if obj := stack[sp-2]; obj.IsNullish() {
+				if in.a == 1 {
+					panic(r.newTypeError("Cannot set properties of %s (setting '%s')", r.typeofString(obj), r.keyForMessage(stack[sp-1])))
+				}
+				panic(r.newTypeError("Cannot read properties of %s (reading '%s')", r.typeofString(obj), r.keyForMessage(stack[sp-1])))
+			}
 			stack[sp-1] = r.toPropertyKeyValue(stack[sp-1])
 
 		case OpObject:
@@ -1102,7 +1110,7 @@ func (r *Runtime) getFieldCached(o *Object, key Atom, c *propCache) Value {
 			c.next = nil
 			v := p.slots[i]
 			if v.k == kindAccessor {
-				return r.callGetter(v, objVal(o))
+				return r.callGetter(v, objVal(o), key)
 			}
 			return v
 		}
@@ -1140,12 +1148,55 @@ func (r *Runtime) protoLookup(o *Object, key Atom) (*Object, int) {
 	return nil, -1
 }
 
-func (r *Runtime) callGetter(v Value, receiver Value) Value {
+func (r *Runtime) callGetter(v Value, receiver Value, key Atom) Value {
 	g := v.accessor().get
 	if g == nil {
 		return Undefined
 	}
+	if g == r.throwTypeErrorFn {
+		if v, ok := r.sloppyFuncProp(receiver, key); ok {
+			return v
+		}
+	}
 	return r.callObj(g, receiver, nil)
+}
+
+// sloppyFuncProp implements the caller and arguments properties of
+// non-strict functions that browsers provide (a permitted extension,
+// §17.1): Function.prototype's %ThrowTypeError% accessors answer for
+// them instead of throwing. caller is the calling function (null for a
+// strict or top-level caller), arguments a copy of the arguments of the
+// function's newest active call (null when it is not running).
+func (r *Runtime) sloppyFuncProp(receiver Value, key Atom) (Value, bool) {
+	if receiver.k != KindObject || key != atomCaller && key != atomArguments {
+		return Undefined, false
+	}
+	f := receiver.obj()
+	c, ok := f.internal.(*closure)
+	if !ok || c.code.strict || !isConstructorCode(c.code) {
+		return Undefined, false
+	}
+	for i := len(r.frames) - 1; i >= 0; i-- {
+		fr := r.frames[i]
+		if fr.fnObj != f || fr.code == nil {
+			continue
+		}
+		if key == atomArguments {
+			return objVal(r.createArguments(fr, false)), true
+		}
+		for j := i - 1; j >= 0; j-- {
+			cf := r.frames[j]
+			if cf.code == nil {
+				continue // builtins (Array.prototype.map, …) are skipped
+			}
+			if cf.code.strict || cf.code.isProgram || cf.code.isEvalCode || cf.code.isModule || cf.fnObj == nil {
+				return Null, true
+			}
+			return objVal(cf.fnObj), true
+		}
+		return Null, true
+	}
+	return Null, true
 }
 
 // putFieldCached performs o.key = v and fills the inline cache.
@@ -1251,8 +1302,8 @@ func (r *Runtime) getElem(obj, key Value) Value {
 		}
 	}
 	if obj.IsNullish() {
-		k := r.toPropertyKey(key)
-		panic(r.newTypeError("Cannot read properties of %s (reading '%s')", r.typeofString(obj), r.atoms.goString(k)))
+		// ToObject(base) throws before the key is converted
+		panic(r.newTypeError("Cannot read properties of %s (reading '%s')", r.typeofString(obj), r.keyForMessage(key)))
 	}
 	return r.getV(obj, r.toPropertyKey(key))
 }
@@ -1306,10 +1357,18 @@ func (r *Runtime) putElem(obj, key, v Value, strict bool) {
 		return
 	}
 	if obj.IsNullish() {
-		k := r.toPropertyKey(key)
-		panic(r.newTypeError("Cannot set properties of %s (setting '%s')", r.typeofString(obj), r.atoms.goString(k)))
+		panic(r.newTypeError("Cannot set properties of %s (setting '%s')", r.typeofString(obj), r.keyForMessage(key)))
 	}
 	r.putPrimitive(obj, r.toPropertyKey(key), v, strict)
+}
+
+// keyForMessage names a property key in an error message without calling
+// user code (objects are not converted).
+func (r *Runtime) keyForMessage(key Value) string {
+	if key.k == KindObject {
+		return "[object]"
+	}
+	return r.atoms.goString(r.toPropertyKey(key))
 }
 
 func (r *Runtime) deleteRef(obj Value, key Atom, strict bool) bool {

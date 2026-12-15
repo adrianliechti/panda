@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -69,10 +70,14 @@ func main() {
 	out := flag.String("out", "", "write JSON results to this file")
 	clusters := flag.Int("clusters", 40, "failure clusters to print")
 	worker := flag.Bool("worker", false, "internal: run test paths read from stdin")
+	proposals := flag.Bool("proposals", false, "run tests of stage 3 proposals too")
 	flag.Parse()
 	if root == "" {
 		fmt.Fprintln(os.Stderr, "test262: -dir or TEST262_DIR required")
 		os.Exit(2)
+	}
+	if !*proposals {
+		loadProposals()
 	}
 	if *worker {
 		runWorker()
@@ -160,7 +165,7 @@ type workerProc struct {
 }
 
 func startWorker() *workerProc {
-	cmd := exec.Command(os.Args[0], "-worker", "-dir", root, "-timeout", timeout.String())
+	cmd := exec.Command(os.Args[0], "-worker", "-dir", root, "-timeout", timeout.String(), "-proposals="+fmt.Sprint(len(unsupported) == 1))
 	stdin, _ := cmd.StdinPipe()
 	stdout, _ := cmd.StdoutPipe()
 	w := &workerProc{cmd: cmd, in: bufio.NewWriter(stdin), out: bufio.NewReaderSize(stdout, 1<<20), stderr: &bytes.Buffer{}}
@@ -281,9 +286,32 @@ func parseMeta(src string) meta {
 // ---------------------------------------------------------------------------
 // running
 
-// unsupported features are reported as skipped.
+// unsupported features are reported as skipped: proper tail calls (not
+// implemented by browsers other than Safari) and, unless -proposals is
+// given, stage 3 proposals (features.txt), except the legacy RegExp
+// features that web pages use.
 var unsupported = map[string]bool{
-	"tail-call-optimization": true, // deep recursion by design
+	"tail-call-optimization": true,
+}
+
+func loadProposals() {
+	b, err := os.ReadFile(filepath.Join(root, "features.txt"))
+	if err != nil {
+		return
+	}
+	in := false
+	for _, line := range strings.Split(string(b), "\n") {
+		line = strings.TrimSpace(line)
+		switch {
+		case strings.HasPrefix(line, "## Proposed"):
+			in = true
+		case strings.HasPrefix(line, "## Standard"):
+			in = false
+		case in && line != "" && !strings.HasPrefix(line, "#") && line != "legacy-regexp":
+			f, _, _ := strings.Cut(line, " ")
+			unsupported[f] = true
+		}
+	}
 }
 
 func runFile(abs string) []Result {
@@ -437,18 +465,18 @@ func runTest(t *test, mode string) (status, msg string) {
 		}
 	}
 
+	dir := filepath.Dir(t.abs)
+	rt.SetModuleLoader(func(spec, referrer string) (string, string, error) {
+		base := dir
+		if referrer != "" && filepath.IsAbs(referrer) {
+			base = filepath.Dir(referrer)
+		}
+		p := filepath.Clean(filepath.Join(base, spec))
+		b, err := os.ReadFile(p)
+		return p, string(b), err
+	})
 	var err error
 	if mode == "module" {
-		dir := filepath.Dir(t.abs)
-		rt.SetModuleLoader(func(spec, referrer string) (string, string, error) {
-			base := dir
-			if referrer != "" && filepath.IsAbs(referrer) {
-				base = filepath.Dir(referrer)
-			}
-			p := filepath.Clean(filepath.Join(base, spec))
-			b, err := os.ReadFile(p)
-			return p, string(b), err
-		})
 		_, err = re.RunModule(t.abs, src)
 	} else {
 		_, err = re.RunScript(t.path, src)
@@ -586,7 +614,19 @@ func report(all []Result, nclusters int, elapsed time.Duration) {
 		}
 		return 100 * float64(c.pass) / float64(c.pass+c.fail)
 	}
-	fmt.Printf("test262: %d runs in %v: %d pass, %d fail, %d skipped (%.1f%%)\n\n", len(all), elapsed.Round(time.Second), total.pass, total.fail, total.skip, pct(&total))
+	fmt.Printf("test262: %d runs in %v: %d pass, %d fail, %d skipped (%.1f%%)\n", len(all), elapsed.Round(time.Second), total.pass, total.fail, total.skip, pct(&total))
+	var core count
+	for _, r := range all {
+		if strings.HasPrefix(r.Path, "test/intl402") || slices.Contains(r.Features, "Temporal") || r.Status == "skip" {
+			continue
+		}
+		if r.Status == "pass" {
+			core.pass++
+		} else {
+			core.fail++
+		}
+	}
+	fmt.Printf("excluding intl402 and Temporal: %d/%d (%.1f%%)\n\n", core.pass, core.pass+core.fail, pct(&core))
 	print := func(title string, m map[string]*count) {
 		fmt.Println(title)
 		keys := make([]string, 0, len(m))

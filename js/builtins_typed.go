@@ -823,6 +823,9 @@ func (r *Runtime) constructTypedArray(kind taKind, args []Value, nt *Object) *Ob
 		}
 	} else {
 		n := r.lengthOf(fo)
+		if n > 1<<32 {
+			panic(r.newRangeError("invalid typed array length: %d", n))
+		}
 		vals = make([]Value, n)
 		for i := int64(0); i < n; i++ {
 			vals[i] = r.getIdx(fo, i)
@@ -1292,7 +1295,8 @@ func (r *Runtime) initTypedArrayMethods(tap *Object) {
 			if i == int(idx) {
 				r.taSet(ata, i, v)
 			} else {
-				r.taSet(ata, i, get(ta, i))
+				// the source may have shrunk: Get gives undefined
+				r.taSet(ata, i, r.toNumericForKind(ta.kind, get(ta, i)))
 			}
 		}
 		return objVal(a)
@@ -1391,14 +1395,14 @@ func (r *Runtime) initDataView() {
 	r.defineGetter(dvp, r.atoms.internGo("byteLength"), "byteLength", func(r *Runtime, this Value, args []Value) Value {
 		dv := thisDV(this, "byteLength")
 		if dv.outOfBounds() {
-			panic(r.newTypeError("DataView is detached or out of bounds"))
+			return Int(0) // IsViewOutOfBounds: +0
 		}
 		return Number(float64(dv.viewLen()))
 	}, nil)
 	r.defineGetter(dvp, r.atoms.internGo("byteOffset"), "byteOffset", func(r *Runtime, this Value, args []Value) Value {
 		dv := thisDV(this, "byteOffset")
 		if dv.outOfBounds() {
-			panic(r.newTypeError("DataView is detached or out of bounds"))
+			return Int(0) // IsViewOutOfBounds: +0
 		}
 		return Number(float64(dv.offset))
 	}, nil)

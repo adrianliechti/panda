@@ -1,80 +1,87 @@
 package browser
 
 import (
+	"image"
 	"math"
 	"strings"
 
 	"golang.org/x/net/html"
+
 	"panda/js"
+	"panda/layout"
 )
 
-// There is no CSS layout. To let automation clients use coordinates (CDP's
-// DOM.getContentQuads followed by Input.dispatchMouseEvent), every rendered
-// element gets a distinct cellSize x cellSize box laid out in a grid the size
-// of the viewport; hit testing maps a point back to its element. <html> and
-// <body> span the whole viewport. Cells are larger than 1x1 because clients
-// such as Puppeteer discard quads with an area <= 1 as not clickable.
+// Geometry comes from panda/layout (layout_style.go maps computed styles):
+// the layout is computed on demand, when a script or client asks for
+// geometry, and cached until the DOM, the styles, the viewport or other
+// inputs (image sizes, element scrolling) change.
 
 type rect struct{ x, y, w, h float64 }
 
-const cellSize = 4
-
+// layoutState is a computed layout and what it was computed from.
 type layoutState struct {
-	version int
-	shadows int // shadow roots (attaching one changes the flat tree)
-	index   map[*html.Node]int
-	order   []*html.Node
+	mut    int
+	key    cssCacheKey
+	epoch  int
+	vw, vh float64
+	tree   *layout.Tree
 }
 
-func (c *Context) layout() *layoutState {
-	if c.layoutCache != nil && c.layoutCache.version == c.mutationVersion && c.layoutCache.shadows == len(c.shadowRoots) {
-		return c.layoutCache
+// lyState is a document's layout inputs and caches beyond the DOM and CSS.
+type lyState struct {
+	epoch  int                      // bumped when an input changes (scroll offsets, image sizes)
+	scroll map[*html.Node][2]float64 // element scroll offsets
+	images map[string]image.Image    // decoded images (screenshots)
+	styles map[*html.Node]lyEntry
+	pseudo map[cssStyleKey]lyEntry
+}
+
+func (c *Context) lyState() *lyState {
+	if c.ly == nil {
+		c.ly = &lyState{scroll: map[*html.Node][2]float64{}}
 	}
-	st := c.cssValidateCache() // once for the walk
-	size := 64
-	if st.layoutSize > size {
-		size = st.layoutSize + st.layoutSize/8 // (no growth while walking)
+	return c.ly
+}
+
+// layoutChanged invalidates the layout after a change of its inputs.
+func (c *Context) layoutChanged() {
+	c.lyState().epoch++
+}
+
+// layoutTree returns the document's layout, computing it when stale.
+func (c *Context) layoutTree() *layout.Tree {
+	if c.doc == nil {
+		return nil
 	}
-	ls := &layoutState{version: c.mutationVersion, shadows: len(c.shadowRoots), index: make(map[*html.Node]int, size),
-		order: make([]*html.Node, 0, size)}
-	// The walk follows the flat tree: a shadow host's shadow tree instead
-	// of its children, which are rendered where their slots are; a slot's
-	// children are fallback content, rendered when nothing is assigned.
-	var walk func(n *html.Node)
-	visit := func(ch *html.Node) {
-		// the walk only reaches connected elements of rendered parents
-		if ch.Type != html.ElementNode || !c.renderedSelfIn(ch, true, st) {
-			return
-		}
-		if !isTag(ch, "html", "body") {
-			ls.index[ch] = len(ls.order)
-			ls.order = append(ls.order, ch)
-		}
-		walk(ch)
+	st := c.cssValidateCache()
+	vw, vh := c.viewport()
+	ly := c.lyState()
+	if lc := c.layoutCache; lc != nil && lc.mut == c.mutationVersion && lc.key == st.cacheKey && lc.epoch == ly.epoch &&
+		lc.vw == vw && lc.vh == vh {
+		return lc.tree
 	}
-	walk = func(n *html.Node) {
-		if root := c.shadowRoots[n]; root != nil {
-			for ch := root.FirstChild; ch != nil; ch = ch.NextSibling {
-				visit(ch)
-			}
-			return
-		}
-		if isSlot(n) && c.shadowHosts[rootOf(n)] != nil {
-			if assigned := c.slottables(n); len(assigned) > 0 {
-				for _, a := range assigned {
-					visit(a)
-				}
-				return
-			}
-		}
-		for ch := n.FirstChild; ch != nil; ch = ch.NextSibling {
-			visit(ch)
-		}
+	root := documentElement(c.doc)
+	var tree *layout.Tree
+	if root != nil {
+		s := &lyStyler{c: c, st: st, old: ly.styles, oldPseudo: ly.pseudo,
+			styles: make(map[*html.Node]lyEntry, len(ly.styles)+16), pseudo: map[cssStyleKey]lyEntry{}}
+		st.pinned = true
+		func() {
+			defer func() { st.pinned = false }()
+			tree = layout.Layout(root, s, layout.Options{ViewportWidth: vw, ViewportHeight: vh})
+		}()
+		ly.styles, ly.pseudo = s.styles, s.pseudo
 	}
-	walk(c.doc)
-	c.layoutCache = ls
-	st.layoutSize = len(ls.order)
-	return ls
+	c.layoutCache = &layoutState{mut: c.mutationVersion, key: st.cacheKey, epoch: ly.epoch, vw: vw, vh: vh, tree: tree}
+	return tree
+}
+
+// lyBox returns the principal box of n, nil if it has none.
+func (c *Context) lyBox(n *html.Node) *layout.Box {
+	if n == nil || !c.isConnected(n) {
+		return nil
+	}
+	return c.layoutTree().Box(n)
 }
 
 func (c *Context) viewport() (float64, float64) {
@@ -89,69 +96,176 @@ func (c *Context) viewport() (float64, float64) {
 	return float64(w), float64(h)
 }
 
-// boxSize returns the size of n's box. Unlike its position, it doesn't need
-// the layout of the whole document: every rendered element is a cell, and
-// <html> and <body> span the viewport.
+// toViewport converts a document rectangle of box b to viewport
+// coordinates (fixed boxes do not scroll).
+func (c *Context) toViewport(b *layout.Box, r layout.Rect) rect {
+	if b == nil || !b.Fixed() {
+		sx, sy := c.windowScroll()
+		r.X -= sx
+		r.Y -= sy
+	}
+	return rect{r.X, r.Y, r.W, r.H}
+}
+
+// boxSize returns the size of n's border box (the bounding box of an
+// inline's fragments).
 func (c *Context) boxSize(n *html.Node) (w, h float64) {
-	if n == nil || !c.isRendered(n) {
-		return 0, 0
-	}
-	if isTag(n, "html", "body") {
-		return c.viewport()
-	}
-	return cellSize, cellSize
+	b := c.box(n)
+	return b.w, b.h
 }
 
+// box returns the bounding border box of n in viewport coordinates
+// (getBoundingClientRect).
 func (c *Context) box(n *html.Node) rect {
-	if n == nil || !c.isRendered(n) {
+	if n == nil || n.Type != html.ElementNode || !c.isConnected(n) {
 		return rect{}
 	}
-	vw, vh := c.viewport()
-	if isTag(n, "html", "body") {
-		return rect{0, 0, vw, vh}
-	}
-	i, ok := c.layout().index[n]
-	if !ok {
+	t := c.layoutTree()
+	b := t.Box(n)
+	if b == nil {
+		// an SVG element: its svg root's box
+		if n.Namespace == "svg" {
+			for p := n.Parent; p != nil; p = p.Parent {
+				if p.Type == html.ElementNode && p.Namespace == "svg" && p.Data == "svg" {
+					if pb := t.Box(p); pb != nil {
+						return c.toViewport(pb, pb.BorderBox())
+					}
+				}
+			}
+		}
 		return rect{}
 	}
-	cols := int(vw) / cellSize
-	if cols < 1 {
-		cols = 1
-	}
-	return rect{x: float64(i%cols) * cellSize, y: float64(i/cols) * cellSize, w: cellSize, h: cellSize}
+	return c.toViewport(b, t.BoundingRect(n))
 }
 
-// Box returns the synthetic bounding box of n: x, y, width, height.
+// clientRects returns the border boxes of n's boxes (getClientRects): one
+// per line fragment for inline elements.
+func (c *Context) clientRects(n *html.Node) []rect {
+	if n == nil || n.Type != html.ElementNode || !c.isConnected(n) {
+		return nil
+	}
+	t := c.layoutTree()
+	var out []rect
+	for _, b := range t.Boxes(n) {
+		for _, r := range b.Rects() {
+			out = append(out, c.toViewport(b, r))
+		}
+	}
+	if len(out) == 0 && n.Namespace == "svg" {
+		if r := c.box(n); r.w > 0 || r.h > 0 {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// Box returns the bounding box of n in viewport coordinates: x, y, width,
+// height.
 func (c *Context) Box(n *html.Node) (x, y, w, h float64) {
 	b := c.box(n)
 	return b.x, b.y, b.w, b.h
 }
 
+// BoxModel returns n's content, padding, border and margin boxes in
+// viewport coordinates; ok false when n has no box.
+func (c *Context) BoxModel(n *html.Node) (content, padding, border, margin [4]float64, ok bool) {
+	b := c.lyBox(n)
+	if b == nil {
+		return
+	}
+	conv := func(r layout.Rect) [4]float64 {
+		v := c.toViewport(b, r)
+		return [4]float64{v.x, v.y, v.w, v.h}
+	}
+	if b.IsInline() {
+		r := conv(c.layoutTree().BoundingRect(n))
+		return r, r, r, r, true
+	}
+	return conv(b.ContentBox()), conv(b.PaddingBox()), conv(b.BorderBox()), conv(b.MarginBox()), true
+}
+
+// ContentQuads returns the border boxes of n's fragments in viewport
+// coordinates.
+func (c *Context) ContentQuads(n *html.Node) [][4]float64 {
+	var out [][4]float64
+	for _, r := range c.clientRects(n) {
+		if r.w > 0 || r.h > 0 {
+			out = append(out, [4]float64{r.x, r.y, r.w, r.h})
+		}
+	}
+	return out
+}
+
+// hitTest returns the element at a viewport point: the topmost rendered
+// element there, the root element where there is none, nil outside the
+// viewport.
 func (c *Context) hitTest(x, y float64) *html.Node {
+	if l := c.hitTestAll(x, y, true); len(l) > 0 {
+		return l[0]
+	}
+	return nil
+}
+
+func (c *Context) hitTestAll(x, y float64, first bool) []*html.Node {
 	vw, vh := c.viewport()
 	if x < 0 || y < 0 || x >= vw || y >= vh || math.IsNaN(x) || math.IsNaN(y) {
 		return nil
 	}
-	ls := c.layout()
-	cols := int(vw) / cellSize
-	if cols < 1 {
-		cols = 1
+	t := c.layoutTree()
+	if t == nil {
+		return nil
 	}
-	col := int(math.Floor(x)) / cellSize
-	if col >= cols {
-		col = cols - 1
+	sx, sy := c.windowScroll()
+	var out []*html.Node
+	seen := map[*html.Node]bool{}
+	for _, b := range t.HitTestAll(x, y, sx, sy) {
+		n := c.hitElement(b)
+		if n == nil || seen[n] {
+			continue
+		}
+		seen[n] = true
+		out = append(out, n)
+		if first {
+			return out
+		}
 	}
-	i := (int(math.Floor(y))/cellSize)*cols + col
-	if i >= 0 && i < len(ls.order) {
-		return ls.order[i]
+	if root := documentElement(c.doc); root != nil && !seen[root] && c.isRendered(root) {
+		out = append(out, root)
 	}
-	if b := docBody(c.doc); b != nil {
-		return b
-	}
-	return documentElement(c.doc)
+	return out
 }
 
-// HitTest returns the element at a point of the synthetic layout.
+// hitElement returns the element a hit box belongs to, skipping inert
+// elements.
+func (c *Context) hitElement(b *layout.Box) *html.Node {
+	for ; b != nil; b = b.Parent {
+		n := b.Node
+		if n == nil || n.Type != html.ElementNode {
+			if n != nil && n.Type == html.TextNode && n.Parent != nil && n.Parent.Type == html.ElementNode && b.Parent == nil {
+				return n.Parent
+			}
+			continue
+		}
+		if c.isInert(n) {
+			return nil
+		}
+		return n
+	}
+	return nil
+}
+
+// isInert reports whether n is inert: inside an inert subtree, or outside
+// the topmost modal dialog.
+func (c *Context) isInert(n *html.Node) bool {
+	for p := n; p != nil; p = c.cssInheritParent(p) {
+		if p.Type == html.ElementNode && hasAttr(p, "inert") {
+			return true
+		}
+	}
+	return false
+}
+
+// HitTest returns the element at a viewport point.
 func (c *Context) HitTest(x, y float64) *html.Node { return c.hitTest(x, y) }
 
 // isRendered reports whether n and all its ancestors produce boxes.

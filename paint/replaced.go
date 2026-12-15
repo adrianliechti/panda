@@ -42,7 +42,7 @@ func (p *painter) replaced(dst *image.RGBA, b *layout.Box) {
 	cr := p.frect(b, cb)
 	if p.opt.Image != nil {
 		if img := p.opt.Image(n); img != nil && !img.Bounds().Empty() {
-			p.drawImage(dst, img, cr)
+			p.drawFitted(dst, img, cr, b.Style)
 			return
 		}
 	}
@@ -62,8 +62,52 @@ func (p *painter) replaced(dst *image.RGBA, b *layout.Box) {
 	}
 }
 
+// drawFitted draws a replaced element's image in its content box as
+// object-fit and object-position say.
+func (p *painter) drawFitted(dst *image.RGBA, img image.Image, r frect, st *layout.Style) {
+	ib := img.Bounds()
+	iw, ih := float64(ib.Dx()), float64(ib.Dy())
+	if sv, ok := img.(*SVG); ok {
+		iw, ih = sv.IntrinsicSize()
+	}
+	iw, ih = iw*p.s, ih*p.s
+	if st.ObjectFit == layout.ObjectFill || iw <= 0 || ih <= 0 || r.empty() {
+		p.drawImage(dst, img, r)
+		return
+	}
+	w, h := iw, ih
+	sx, sy := r.w()/iw, r.h()/ih
+	switch st.ObjectFit {
+	case layout.ObjectContain:
+		f := math.Min(sx, sy)
+		w, h = iw*f, ih*f
+	case layout.ObjectCover:
+		f := math.Max(sx, sy)
+		w, h = iw*f, ih*f
+	case layout.ObjectScaleDown:
+		if f := math.Min(sx, sy); f < 1 {
+			w, h = iw*f, ih*f
+		}
+	}
+	px, py := st.ObjectPosition[0], st.ObjectPosition[1]
+	x := r.x0 + px.Px*p.s + px.Pct/100*(r.w()-w)
+	y := r.y0 + py.Px*p.s + py.Pct/100*(r.h()-h)
+	clip := r.snap().Intersect(dst.Bounds())
+	if clip.Empty() {
+		return
+	}
+	p.drawImage(dst.SubImage(clip).(*image.RGBA), img, frect{x, y, x + w, y + h})
+}
+
 // drawImage draws an image scaled to fill a rectangle.
 func (p *painter) drawImage(dst *image.RGBA, img image.Image, r frect) {
+	if sv, ok := img.(*SVG); ok {
+		dr := r.snap()
+		if dr.Empty() || !dr.Overlaps(dst.Bounds()) {
+			return
+		}
+		img = sv.Render(dr.Dx(), dr.Dy())
+	}
 	dr := r.snap()
 	if dr.Empty() || !dr.Overlaps(dst.Bounds()) {
 		return

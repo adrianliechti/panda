@@ -1,6 +1,8 @@
 package regexp
 
 import (
+	"encoding/binary"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -177,63 +179,78 @@ func setFromTables(ts ...*unicode.RangeTable) *charSet {
 	return s
 }
 
-var categoryAliases = map[string]string{
-	"Letter": "L", "Cased_Letter": "LC", "Uppercase_Letter": "Lu", "Lowercase_Letter": "Ll", "Titlecase_Letter": "Lt",
-	"Modifier_Letter": "Lm", "Other_Letter": "Lo", "Mark": "M", "Combining_Mark": "M", "Nonspacing_Mark": "Mn",
-	"Spacing_Mark": "Mc", "Enclosing_Mark": "Me", "Number": "N", "Decimal_Number": "Nd", "digit": "Nd",
-	"Letter_Number": "Nl", "Other_Number": "No", "Punctuation": "P", "punct": "P", "Connector_Punctuation": "Pc",
-	"Dash_Punctuation": "Pd", "Open_Punctuation": "Ps", "Close_Punctuation": "Pe", "Initial_Punctuation": "Pi",
-	"Final_Punctuation": "Pf", "Other_Punctuation": "Po", "Symbol": "S", "Math_Symbol": "Sm", "Currency_Symbol": "Sc",
-	"Modifier_Symbol": "Sk", "Other_Symbol": "So", "Separator": "Z", "Space_Separator": "Zs", "Line_Separator": "Zl",
-	"Paragraph_Separator": "Zp", "Other": "C", "Control": "Cc", "cntrl": "Cc", "Format": "Cf", "Surrogate": "Cs",
-	"Private_Use": "Co", "Unassigned": "Cn",
+// Unicode property data beyond unicode.Categories / Scripts / Properties
+// comes from ucd_tables.go (generated, same Unicode version).
+
+var ucdCache sync.Map // encoded table -> []rng or [][]rune
+
+// decodeRanges decodes an encodeRanges table (ucdgen).
+func decodeRanges(enc string) []rng {
+	if v, ok := ucdCache.Load(enc); ok {
+		return v.([]rng)
+	}
+	var out []rng
+	prev := rune(-1)
+	b := []byte(enc)
+	for len(b) > 0 {
+		gap, n := binary.Uvarint(b)
+		b = b[n:]
+		l, m := binary.Uvarint(b)
+		b = b[m:]
+		lo := prev + 1 + rune(gap)
+		out = append(out, rng{lo, lo + rune(l)})
+		prev = lo + rune(l)
+	}
+	ucdCache.Store(enc, out)
+	return out
 }
 
-var scriptAliases = map[string]string{
-	"Adlm": "Adlam", "Arab": "Arabic", "Armn": "Armenian", "Bali": "Balinese", "Beng": "Bengali", "Bopo": "Bopomofo",
-	"Brai": "Braille", "Cher": "Cherokee", "Copt": "Coptic", "Qaac": "Coptic", "Cyrl": "Cyrillic", "Deva": "Devanagari",
-	"Ethi": "Ethiopic", "Geor": "Georgian", "Glag": "Glagolitic", "Goth": "Gothic", "Grek": "Greek", "Gujr": "Gujarati",
-	"Guru": "Gurmukhi", "Hang": "Hangul", "Hani": "Han", "Hebr": "Hebrew", "Hira": "Hiragana", "Kana": "Katakana",
-	"Khmr": "Khmer", "Knda": "Kannada", "Laoo": "Lao", "Latn": "Latin", "Mlym": "Malayalam", "Mong": "Mongolian",
-	"Mymr": "Myanmar", "Orya": "Oriya", "Runr": "Runic", "Sinh": "Sinhala", "Syrc": "Syriac", "Taml": "Tamil",
-	"Telu": "Telugu", "Thaa": "Thaana", "Thai": "Thai", "Tibt": "Tibetan", "Zinh": "Inherited", "Qaai": "Inherited",
-	"Zyyy": "Common", "Zzzz": "Unknown", "Ogam": "Ogham", "Linb": "Linear_B", "Ital": "Old_Italic", "Dsrt": "Deseret",
+// decodeStrings decodes an encodeStrings table (ucdgen).
+func decodeStrings(enc string) [][]rune {
+	if v, ok := ucdCache.Load(enc); ok {
+		return v.([][]rune)
+	}
+	var out [][]rune
+	b := []byte(enc)
+	for len(b) > 0 {
+		l, n := binary.Uvarint(b)
+		b = b[n:]
+		s := make([]rune, l)
+		for i := range s {
+			c, m := binary.Uvarint(b)
+			b = b[m:]
+			s[i] = rune(c)
+		}
+		out = append(out, s)
+	}
+	ucdCache.Store(enc, out)
+	return out
 }
 
-var binaryAliases = map[string]string{
-	"Alpha": "Alphabetic", "WSpace": "White_Space", "space": "White_Space", "Upper": "Uppercase", "Lower": "Lowercase",
-	"Hex": "Hex_Digit", "AHex": "ASCII_Hex_Digit", "IDS": "ID_Start", "IDC": "ID_Continue", "Dash": "Dash",
-	"Ideo": "Ideographic", "QMark": "Quotation_Mark", "Term": "Terminal_Punctuation", "STerm": "Sentence_Terminal",
-	"Dia": "Diacritic", "Ext": "Extender", "Math": "Math", "NChar": "Noncharacter_Code_Point", "VS": "Variation_Selector",
-	"Join_C": "Join_Control", "Bidi_C": "Bidi_Control", "DI": "Default_Ignorable_Code_Point", "RI": "Regional_Indicator",
-	"Pat_Syn": "Pattern_Syntax", "Pat_WS": "Pattern_White_Space", "XIDS": "XID_Start", "XIDC": "XID_Continue",
-	"CI": "Case_Ignorable", "Cased": "Cased", "SD": "Soft_Dotted", "Dep": "Deprecated", "UIdeo": "Unified_Ideograph",
-	"EPres": "Emoji_Presentation", "EMod": "Emoji_Modifier", "EBase": "Emoji_Modifier_Base", "EComp": "Emoji_Component",
-	"ExtPict": "Extended_Pictographic",
+func setFromRanges(rs []rng) *charSet {
+	return &charSet{ranges: slices.Clone(rs)}
 }
 
-// lookupProperty resolves \p{...} bodies; strs reports a property of
-// strings (v-mode only; unsupported ones return nil).
+// lookupProperty resolves \p{...} bodies (§22.2.2.9 UnicodeMatchProperty:
+// exact names and aliases only). strs reports a property of strings
+// (v-mode only).
 func lookupProperty(body string, vmode bool) (*charSet, bool) {
 	name, value, hasEq := strings.Cut(body, "=")
 	if hasEq {
 		switch name {
 		case "General_Category", "gc":
 			return generalCategory(value), false
-		case "Script", "sc", "Script_Extensions", "scx":
-			if a, ok := scriptAliases[value]; ok {
-				value = a
-			}
-			if t, ok := unicode.Scripts[value]; ok {
-				return setFromTables(t), false
-			}
+		case "Script", "sc":
+			return script(value), false
+		case "Script_Extensions", "scx":
+			return scriptExtensions(value), false
 		}
 		return nil, false
 	}
 	if s := generalCategory(body); s != nil {
 		return s, false
 	}
-	if a, ok := binaryAliases[body]; ok {
+	if a, ok := ucdBinaryAliases[body]; ok {
 		body = a
 	}
 	switch body {
@@ -243,58 +260,105 @@ func lookupProperty(body string, vmode bool) (*charSet, bool) {
 		return &charSet{ranges: []rng{{0, 0x7f}}}, false
 	case "Assigned":
 		return generalCategory("Cn").complement(), false
-	case "Alphabetic":
-		return setFromTables(unicode.L, unicode.Nl, unicode.Other_Alphabetic), false
-	case "Uppercase":
-		return setFromTables(unicode.Lu, unicode.Other_Uppercase), false
-	case "Lowercase":
-		return setFromTables(unicode.Ll, unicode.Other_Lowercase), false
-	case "ID_Start":
-		s := setFromTables(unicode.L, unicode.Nl, unicode.Other_ID_Start)
-		return s.subtract(setFromTables(unicode.Pattern_Syntax, unicode.Pattern_White_Space)), false
-	case "ID_Continue":
-		s := setFromTables(unicode.L, unicode.Nl, unicode.Other_ID_Start, unicode.Mn, unicode.Mc, unicode.Nd, unicode.Pc, unicode.Other_ID_Continue)
-		return s.subtract(setFromTables(unicode.Pattern_Syntax, unicode.Pattern_White_Space)), false
-	case "Cased":
-		return setFromTables(unicode.Lu, unicode.Ll, unicode.Lt, unicode.Other_Uppercase, unicode.Other_Lowercase), false
-	case "Math":
-		return setFromTables(unicode.Sm, unicode.Other_Math), false
-	case "Default_Ignorable_Code_Point":
-		return setFromTables(unicode.Other_Default_Ignorable_Code_Point, unicode.Variation_Selector), false
 	}
-	if t, ok := unicode.Properties[body]; ok {
-		return setFromTables(t), false
+	if enc, ok := ucdBinary[body]; ok {
+		return setFromRanges(decodeRanges(enc)), false
 	}
-	if vmode {
-		switch body {
-		case "RGI_Emoji", "Basic_Emoji", "Emoji_Keycap_Sequence", "RGI_Emoji_Flag_Sequence",
-			"RGI_Emoji_Modifier_Sequence", "RGI_Emoji_Tag_Sequence", "RGI_Emoji_ZWJ_Sequence":
-			return nil, true
+	if slices.Contains(ucdBinaryFromGo, body) {
+		return setFromTables(unicode.Properties[body]), false
+	}
+	if !vmode {
+		return nil, false
+	}
+	var encs []string
+	if body == "RGI_Emoji" {
+		for _, enc := range ucdStrings {
+			encs = append(encs, enc)
+		}
+	} else if enc, ok := ucdStrings[body]; ok {
+		encs = append(encs, enc)
+	}
+	if encs == nil {
+		return nil, false
+	}
+	s := &charSet{}
+	for _, enc := range encs {
+		for _, seq := range decodeStrings(enc) {
+			if len(seq) == 1 {
+				s.addRange(seq[0], seq[0])
+			} else {
+				s.strs = append(s.strs, seq)
+			}
 		}
 	}
-	return nil, false
+	s.normalize()
+	return s, true
+}
+
+func script(v string) *charSet {
+	if a, ok := ucdScriptAliases[v]; ok {
+		v = a
+	}
+	if v == "Unknown" {
+		all := &charSet{}
+		for _, t := range unicode.Scripts {
+			all.ranges = append(all.ranges, tableRanges(t)...)
+		}
+		all.normalize()
+		return all.complement()
+	}
+	if t, ok := unicode.Scripts[v]; ok {
+		return setFromTables(t)
+	}
+	return nil
+}
+
+// scriptExtensions: the script's code points without Script_Extensions,
+// plus those whose extensions include it.
+func scriptExtensions(v string) *charSet {
+	s := script(v)
+	if s == nil {
+		return nil
+	}
+	if a, ok := ucdScriptAliases[v]; ok {
+		v = a
+	}
+	s = s.subtract(setFromRanges(decodeRanges(ucdScxListed)))
+	if enc, ok := ucdScx[v]; ok {
+		s.ranges = append(s.ranges, decodeRanges(enc)...)
+		s.normalize()
+	}
+	return s
 }
 
 func generalCategory(v string) *charSet {
-	if a, ok := categoryAliases[v]; ok {
+	if a, ok := ucdCategoryAliases[v]; ok {
 		v = a
 	}
 	switch v {
 	case "LC":
 		return setFromTables(unicode.Lu, unicode.Ll, unicode.Lt)
 	case "Cn":
-		// unassigned: complement of all categories
+		if t, ok := unicode.Categories["Cn"]; ok {
+			return setFromTables(t)
+		}
+		// unassigned: complement of the other categories
 		all := &charSet{}
-		for _, t := range unicode.Categories {
-			all.ranges = append(all.ranges, tableRanges(t)...)
+		for n, t := range unicode.Categories {
+			if len(n) == 2 {
+				all.ranges = append(all.ranges, tableRanges(t)...)
+			}
 		}
 		all.normalize()
 		return all.complement()
 	case "C":
-		s := setFromTables(unicode.Cc, unicode.Cf, unicode.Cs, unicode.Co)
+		s := setFromTables(unicode.Cc, unicode.Cf, unicode.Cs, unicode.Co) // C may lack Cn
 		s.addSet(generalCategory("Cn"))
 		s.normalize()
 		return s
+	}
+	if len(v) > 2 {
+		return nil // long names were mapped by the aliases
 	}
 	if t, ok := unicode.Categories[v]; ok {
 		return setFromTables(t)

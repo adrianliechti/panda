@@ -118,6 +118,8 @@ func (c *Context) cssComputedValue(n *html.Node, pseudo, name string) string {
 		}
 	case "transform":
 		return c.cssTransformMatrix(es, v)
+	case "width", "height":
+		return c.cssResolvedSize(es, name, v)
 	}
 	return v
 }
@@ -1237,18 +1239,32 @@ func (c *Context) cssComputeSize(es *cssElemStyle, prop, spec string) string {
 			return cssPx(px)
 		}
 	}
-	if c.cssGet(es, "display") == "none" || !c.isRendered(es.n) {
-		return spec
+	return c.cssComputeLengths(es, spec, false)
+}
+
+// cssResolvedSize is the resolved value of width or height
+// (getComputedStyle): the used size of a rendered box, except for inline
+// boxes.
+func (c *Context) cssResolvedSize(es *cssElemStyle, prop, computed string) string {
+	if es.pseudo != "" || !c.isRendered(es.n) {
+		return computed
 	}
 	disp := c.cssGet(es, "display")
-	if disp == "inline" || disp == "contents" {
+	if disp == "none" || disp == "contents" {
+		return computed
+	}
+	b := c.lyBox(es.n)
+	if b == nil || b.IsInline() && !b.IsReplaced() {
 		return "auto"
 	}
-	w, h := c.boxSize(es.n)
-	if prop == "width" {
-		return cssPx(w)
+	r := b.ContentBox()
+	if c.cssGet(es, "box-sizing") == "border-box" {
+		r = b.BorderBox()
 	}
-	return cssPx(h)
+	if prop == "width" {
+		return cssPx(r.W)
+	}
+	return cssPx(r.H)
 }
 
 // ---------------------------------------------------------------------------

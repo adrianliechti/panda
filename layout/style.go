@@ -583,8 +583,10 @@ type Style struct {
 	// or the like, when known (HasNatural).
 	HasNatural            bool
 	NaturalW, NaturalH    float64
-	ControlText           string // the text shown in a form control (its value or placeholder)
-	ControlPlaceholder    bool   // ControlText is a placeholder
+	ObjectFit             ObjectFit
+	ObjectPosition        [2]Length // object-position x, y
+	ControlText           string    // the text shown in a form control (its value or placeholder)
+	ControlPlaceholder    bool      // ControlText is a placeholder
 	Transform             *Transform
 	transformOriginIgnore bool
 }
@@ -683,3 +685,14 @@ func (s *Style) clips() bool { return s.OverflowX != OverflowVisible || s.Overfl
 func (s *Style) Font() (*font.Font, bool) {
 	return font.Lookup(s.FontFamily, s.FontWeight, s.Italic)
 }
+
+// ObjectFit is the object-fit property of replaced elements (painting).
+type ObjectFit uint8
+
+const (
+	ObjectFill ObjectFit = iota
+	ObjectContain
+	ObjectCover
+	ObjectNone
+	ObjectScaleDown
+)

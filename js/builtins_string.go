@@ -3,8 +3,9 @@ package js
 import (
 	"math"
 	"strings"
-	"unicode"
 	"unicode/utf16"
+
+	"panda/js/internal/uni"
 )
 
 // String builtins (§22.1) and String exotic objects (§10.4.3).
@@ -306,7 +307,7 @@ func (r *Runtime) initString() {
 	})
 	def("localeCompare", 1, func(s *String, args []Value) Value {
 		t := r.toString(arg(args, 0))
-		return Int(int64(localeCompare(s.String(), t.String())))
+		return Int(int64(localeCompare(normalizeString(s, "NFC").String(), normalizeString(t, "NFC").String())))
 	})
 	def("normalize", 0, func(s *String, args []Value) Value {
 		f := "NFC"
@@ -421,7 +422,7 @@ func (r *Runtime) initString() {
 	r.defineFunc(proto, "split", 2, func(r *Runtime, this Value, args []Value) Value {
 		r.requireObjectCoercible(this)
 		sep, limit := arg(args, 0), arg(args, 1)
-		if !sep.IsNullish() {
+		if sep.k == KindObject { // only objects are asked for Symbol.split
 			if m := r.getMethod(sep, symSplit); m.k != KindUndefined {
 				return r.call(m, sep, this, limit)
 			}
@@ -472,7 +473,7 @@ func (r *Runtime) initString() {
 	r.defineFunc(proto, "replace", 2, func(r *Runtime, this Value, args []Value) Value {
 		r.requireObjectCoercible(this)
 		sv, rv := arg(args, 0), arg(args, 1)
-		if !sv.IsNullish() {
+		if sv.k == KindObject {
 			if m := r.getMethod(sv, symReplace); m.k != KindUndefined {
 				return r.call(m, sv, this, rv)
 			}
@@ -499,7 +500,7 @@ func (r *Runtime) initString() {
 	r.defineFunc(proto, "replaceAll", 2, func(r *Runtime, this Value, args []Value) Value {
 		r.requireObjectCoercible(this)
 		sv, rv := arg(args, 0), arg(args, 1)
-		if !sv.IsNullish() {
+		if sv.k == KindObject {
 			if isRegExp(r, sv) {
 				flags := r.get(sv.obj(), atomFlags, sv)
 				r.requireObjectCoercible(flags)
@@ -548,7 +549,7 @@ func (r *Runtime) initString() {
 		r.defineFunc(proto, name, 1, func(r *Runtime, this Value, args []Value) Value {
 			r.requireObjectCoercible(this)
 			rx := arg(args, 0)
-			if !rx.IsNullish() {
+			if rx.k == KindObject {
 				if name == "matchAll" && isRegExp(r, rx) {
 					fl := r.get(rx.obj(), atomFlags, rx)
 					r.requireObjectCoercible(fl)
@@ -610,7 +611,11 @@ func (r *Runtime) initString() {
 	})
 	// Annex B HTML methods
 	html := func(name, tag, attr string) {
-		r.defineFunc(proto, name, len(attr)&1, func(r *Runtime, this Value, args []Value) Value {
+		n := 0
+		if attr != "" {
+			n = 1
+		}
+		r.defineFunc(proto, name, n, func(r *Runtime, this Value, args []Value) Value {
 			s := r.thisStr(this, name)
 			var b stringBuilder
 			b.writeASCII("<" + tag)
@@ -748,101 +753,31 @@ func (r *Runtime) caseConvert(s *String, upper bool) *String {
 		}
 		return asciiString(t)
 	}
-	u := s.u
+	runes := u16Runes(s.u)
+	if upper {
+		runes = uni.ToUpper(runes)
+	} else {
+		runes = uni.ToLower(runes)
+	}
 	var b stringBuilder
+	for _, c := range runes {
+		b.writeRune(c)
+	}
+	return b.String()
+}
+
+// u16Runes decodes UTF-16, keeping lone surrogates as code points.
+func u16Runes(u []uint16) []rune {
+	out := make([]rune, 0, len(u))
 	for i := 0; i < len(u); i++ {
 		c := rune(u[i])
 		if c >= 0xd800 && c <= 0xdbff && i+1 < len(u) && u[i+1] >= 0xdc00 && u[i+1] <= 0xdfff {
 			c = 0x10000 + (c-0xd800)<<10 + rune(u[i+1]-0xdc00)
 			i++
 		}
-		if upper {
-			switch c {
-			case 0xdf:
-				b.writeASCII("SS")
-				continue
-			case 0x149:
-				b.writeRune(0x2bc)
-				b.writeRune('N')
-				continue
-			case 0x1f0:
-				b.writeRune('J')
-				b.writeRune(0x30c)
-				continue
-			case 0xfb00:
-				b.writeASCII("FF")
-				continue
-			case 0xfb01:
-				b.writeASCII("FI")
-				continue
-			case 0xfb02:
-				b.writeASCII("FL")
-				continue
-			case 0xfb03:
-				b.writeASCII("FFI")
-				continue
-			case 0xfb04:
-				b.writeASCII("FFL")
-				continue
-			case 0x390:
-				b.writeRune(0x399)
-				b.writeRune(0x308)
-				b.writeRune(0x301)
-				continue
-			case 0x3b0:
-				b.writeRune(0x3a5)
-				b.writeRune(0x308)
-				b.writeRune(0x301)
-				continue
-			case 0x587:
-				b.writeRune(0x535)
-				b.writeRune(0x552)
-				continue
-			}
-			b.writeRune(unicode.ToUpper(c))
-		} else {
-			switch c {
-			case 0x130:
-				b.writeRune('i')
-				b.writeRune(0x307)
-				continue
-			case 0x3a3:
-				// final sigma
-				if isFinalSigma(u, i) {
-					b.writeRune(0x3c2)
-				} else {
-					b.writeRune(0x3c3)
-				}
-				continue
-			}
-			b.writeRune(unicode.ToLower(c))
-		}
+		out = append(out, c)
 	}
-	return b.String()
-}
-
-func isFinalSigma(u []uint16, i int) bool {
-	// preceded by a cased letter and not followed by one
-	before := false
-	for j := i - 1; j >= 0; j-- {
-		c := rune(u[j])
-		if unicode.Is(unicode.Mn, c) || c == '\'' || c == 0xad || c == 0x2019 {
-			continue
-		}
-		before = unicode.IsLetter(c) && (unicode.IsUpper(c) || unicode.IsLower(c) || unicode.IsTitle(c))
-		break
-	}
-	if !before {
-		return false
-	}
-	for j := i + 1; j < len(u); j++ {
-		c := rune(u[j])
-		if unicode.Is(unicode.Mn, c) || c == '\'' || c == 0xad || c == 0x2019 {
-			continue
-		}
-		return !(unicode.IsLetter(c) && (unicode.IsUpper(c) || unicode.IsLower(c) || unicode.IsTitle(c)))
-	}
-	return true
+	return out
 }
 
 func localeCompare(a, b string) int {
@@ -874,9 +809,7 @@ func localeCompare(a, b string) int {
 	return 0
 }
 
-// normalizeString implements String.prototype.normalize for the forms
-// supported by the built-in tables (canonical composition/decomposition of
-// Latin letters with common diacritics). Other text is returned unchanged.
+// normalizeString implements String.prototype.normalize (UAX #15).
 func normalizeString(s *String, form string) *String {
 	u := s.U16()
 	ascii := true
@@ -889,50 +822,9 @@ func normalizeString(s *String, form string) *String {
 	if ascii {
 		return s
 	}
-	runes := []rune(string(utf16.Decode(u)))
-	// decompose
-	var dec []rune
-	for _, c := range runes {
-		if d, ok := decompTable[c]; ok {
-			dec = append(dec, d[0], d[1])
-		} else {
-			dec = append(dec, c)
-		}
+	var b stringBuilder
+	for _, c := range uni.Normalize(u16Runes(u), form) {
+		b.writeRune(c)
 	}
-	if form == "NFD" || form == "NFKD" {
-		return NewString(string(dec))
-	}
-	var out []rune
-	for i := 0; i < len(dec); i++ {
-		c := dec[i]
-		if i+1 < len(dec) {
-			if comp, ok := compTable[[2]rune{c, dec[i+1]}]; ok {
-				out = append(out, comp)
-				i++
-				continue
-			}
-		}
-		out = append(out, c)
-	}
-	return NewString(string(out))
-}
-
-var decompTable = map[rune][2]rune{}
-var compTable = map[[2]rune]rune{}
-
-func init() {
-	// Latin-1 Supplement and Latin Extended-A canonical decompositions
-	bases := "AAAAAA_CEEEEIIII_NOOOOO__UUUUY__aaaaaa_ceeeeiiii_nooooo__uuuuy_y"
-	marks := []rune{0x300, 0x301, 0x302, 0x303, 0x308, 0x30a, 0, 0x327, 0x300, 0x301, 0x302, 0x308, 0x300, 0x301, 0x302, 0x308,
-		0, 0x303, 0x300, 0x301, 0x302, 0x303, 0x308, 0, 0, 0x300, 0x301, 0x302, 0x308, 0x301, 0, 0,
-		0x300, 0x301, 0x302, 0x303, 0x308, 0x30a, 0, 0x327, 0x300, 0x301, 0x302, 0x308, 0x300, 0x301, 0x302, 0x308,
-		0, 0x303, 0x300, 0x301, 0x302, 0x303, 0x308, 0, 0, 0x300, 0x301, 0x302, 0x308, 0x301, 0, 0x308}
-	for i, m := range marks {
-		if m == 0 || bases[i] == '_' {
-			continue
-		}
-		c := rune(0xc0 + i)
-		decompTable[c] = [2]rune{rune(bases[i]), m}
-		compTable[[2]rune{rune(bases[i]), m}] = c
-	}
+	return b.String()
 }

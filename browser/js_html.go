@@ -342,16 +342,7 @@ func (c *Context) installHTMLClasses() {
 		}
 		return js.Null, nil
 	})
-	he.getter("offsetTop", func(this js.Value) (js.Value, error) { return js.Number(c.box(c.thisElement(this)).y), nil })
-	he.getter("offsetLeft", func(this js.Value) (js.Value, error) { return js.Number(c.box(c.thisElement(this)).x), nil })
-	he.getter("offsetWidth", func(this js.Value) (js.Value, error) {
-		w, _ := c.boxSize(c.thisElement(this))
-		return js.Number(w), nil
-	})
-	he.getter("offsetHeight", func(this js.Value) (js.Value, error) {
-		_, h := c.boxSize(c.thisElement(this))
-		return js.Number(h), nil
-	})
+	c.installOffsetGeometry(he) // geometry.go
 	he.method("click", func(call *js.Call) (js.Value, error) {
 		c.clickFromScript(c.thisElement(call.This()))
 		return js.Undefined, nil

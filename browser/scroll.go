@@ -8,8 +8,8 @@ import (
 )
 
 // Window scrolling (CSSOM View "scroll", "scrollTo", "scrollBy", scrollX/Y)
-// and its events. Without a real layout the viewport can scroll anywhere
-// from 0 on. A scroll that moves the viewport queues a scroll event (one per
+// and its events. The viewport scrolls between 0 and the end of the
+// document. A scroll that moves the viewport queues a scroll event (one per
 // frame, whatever the number of moves) and a scrollend event once a frame
 // passed without moving it ("run the scroll steps").
 
@@ -61,6 +61,11 @@ func (c *Context) scrollViewportTo(x, y float64) {
 		return v
 	}
 	x, y = clamp(x), clamp(y)
+	if root := documentElement(c.doc); root != nil {
+		// not beyond the document's end
+		mx, my, _ := c.maxScroll(root)
+		x, y = math.Min(x, mx), math.Min(y, my)
+	}
 	s := c.scrollState()
 	if x == s.x && y == s.y {
 		return // no movement, no event

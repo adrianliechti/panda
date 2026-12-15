@@ -326,8 +326,8 @@ func (r *Runtime) boundFunctionCreate(target *Object, this Value, args []Value) 
 				l = posInf
 			} else if tl.n != negInf {
 				l = r.toIntegerOrInfinity(tl) - float64(len(args))
-				if l < 0 {
-					l = 0
+				if l <= 0 {
+					l = 0 // also -0
 				}
 			}
 		}

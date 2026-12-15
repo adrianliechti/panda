@@ -16,6 +16,119 @@ type regexpData struct {
 	flags  string
 	// parsed flags
 	global, sticky, fullUnicode, hasIndices bool
+	// realm and [[LegacyFeaturesEnabled]] (Annex B legacy RegExp
+	// features: created by the realm's own %RegExp%, not a subclass)
+	realm  *realm
+	legacy bool
+}
+
+// legacyRegExp holds the legacy static properties of a realm's %RegExp%
+// (RegExp.$1, lastMatch, …): the last successful match of a RegExp of the
+// realm, its substrings computed on access.
+type legacyRegExp struct {
+	input   *String // [[RegExpInput]] (settable)
+	s       *String // matched string
+	caps    []int
+	invalid bool // after a match of a subclass instance: getters throw
+}
+
+// legacyUpdate implements UpdateLegacyRegExpStaticProperties and
+// InvalidateLegacyRegExpStaticProperties after a successful match.
+func (r *Runtime) legacyUpdate(d *regexpData, s *String, caps []int) {
+	if d.realm != r.realm {
+		return
+	}
+	l := &r.realm.legacyRE
+	if !d.legacy {
+		l.invalid = true
+		return
+	}
+	l.invalid = false
+	l.input, l.s = s, s
+	l.caps = append(l.caps[:0], caps...)
+}
+
+// initLegacyRegExp defines the legacy accessors on the RegExp constructor.
+func (r *Runtime) initLegacyRegExp(ctor *Object) {
+	re := r.realm
+	check := func(this Value) *legacyRegExp {
+		if this.k != KindObject || this.obj() != re.regexpCtor {
+			panic(r.newTypeError("RegExp legacy static property accessed on an incompatible receiver"))
+		}
+		if re.legacyRE.invalid {
+			panic(r.newTypeError("RegExp legacy static properties are not available after a subclass match"))
+		}
+		return &re.legacyRE
+	}
+	part := func(l *legacyRegExp, i, j int) Value {
+		if l.s == nil || i < 0 {
+			return strVal(emptyString)
+		}
+		return strVal(r.substr(l.s, i, j))
+	}
+	group := func(l *legacyRegExp, n int) Value {
+		if 2*n+1 >= len(l.caps) {
+			return strVal(emptyString)
+		}
+		return part(l, l.caps[2*n], l.caps[2*n+1])
+	}
+	input := func(r *Runtime, this Value, args []Value) Value {
+		l := check(this)
+		if l.input == nil {
+			return strVal(emptyString)
+		}
+		return strVal(l.input)
+	}
+	setInput := func(r *Runtime, this Value, args []Value) Value {
+		if this.k != KindObject || this.obj() != re.regexpCtor {
+			panic(r.newTypeError("RegExp legacy static property accessed on an incompatible receiver"))
+		}
+		re.legacyRE.input = r.toString(arg(args, 0))
+		return Undefined
+	}
+	lastMatch := func(r *Runtime, this Value, args []Value) Value { return group(check(this), 0) }
+	lastParen := func(r *Runtime, this Value, args []Value) Value {
+		l := check(this)
+		if n := len(l.caps)/2 - 1; n > 0 {
+			return group(l, n)
+		}
+		return strVal(emptyString)
+	}
+	left := func(r *Runtime, this Value, args []Value) Value {
+		l := check(this)
+		if len(l.caps) == 0 {
+			return strVal(emptyString)
+		}
+		return part(l, 0, l.caps[0])
+	}
+	right := func(r *Runtime, this Value, args []Value) Value {
+		l := check(this)
+		if len(l.caps) == 0 {
+			return strVal(emptyString)
+		}
+		return part(l, l.caps[1], l.s.Len())
+	}
+	for _, p := range []struct {
+		names    [2]string
+		get, set nativeFn
+	}{
+		{[2]string{"input", "$_"}, input, setInput},
+		{[2]string{"lastMatch", "$&"}, lastMatch, nil},
+		{[2]string{"lastParen", "$+"}, lastParen, nil},
+		{[2]string{"leftContext", "$`"}, left, nil},
+		{[2]string{"rightContext", "$'"}, right, nil},
+	} {
+		for _, name := range p.names {
+			r.defineGetter(ctor, r.atoms.internGo(name), name, p.get, p.set)
+		}
+	}
+	for i := 1; i <= 9; i++ {
+		n := i
+		name := "$" + string(rune('0'+i))
+		r.defineGetter(ctor, r.atoms.internGo(name), name, func(r *Runtime, this Value, args []Value) Value {
+			return group(check(this), n)
+		}, nil)
+	}
 }
 
 func newRegexpData(re *regexp.Regexp, source *String, flags string) *regexpData {
@@ -54,33 +167,45 @@ func makeRegexpCacheKey(pattern *String, flags string) regexpCacheKey {
 }
 
 func (r *Runtime) compileRegExp(pattern *String, flags string) *regexp.Regexp {
+	re, msg := cachedRegExp(pattern, flags)
+	if re == nil {
+		panic(r.newSyntaxError("%s", msg))
+	}
+	return re
+}
+
+// cachedRegExp compiles a regular expression through the process-wide
+// cache; on error it returns nil and the SyntaxError message. The compiler
+// uses it for the early errors of regular expression literals.
+func cachedRegExp(pattern *String, flags string) (*regexp.Regexp, string) {
 	key := makeRegexpCacheKey(pattern, flags)
 	if re, ok := regexpCache.Load(key); ok {
-		return re.(*regexp.Regexp)
+		return re.(*regexp.Regexp), ""
 	}
 	re, err := regexp.Compile(pattern.U16(), flags)
 	if err != nil {
 		msg := err.Error()
 		if strings.Contains(msg, "flags") {
-			panic(r.newSyntaxError("invalid regular expression flags"))
+			return nil, "invalid regular expression flags"
 		}
 		if !strings.Contains(msg, "regular expression") {
 			msg += " in regular expression"
 		}
-		panic(r.newSyntaxError("%s", msg))
+		return nil, msg
 	}
 	if regexpCacheCount.Load() < regexpCacheMax {
 		if _, loaded := regexpCache.LoadOrStore(key, re); !loaded {
 			regexpCacheCount.Add(1)
 		}
 	}
-	return re
+	return re, ""
 }
 
 // regexpAlloc / regexpInitialize implement §22.2.3.1-2.
 func (r *Runtime) regexpAlloc(nt *Object) *Object {
 	o := r.ordinaryCreateFromConstructor(nt, r.regexpProto, classRegExp)
 	r.addProp(o, atomLastIndex, Number(0), propWritable)
+	o.internal = &regexpData{realm: r.realm, legacy: nt == r.regexpCtor}
 	return o
 }
 
@@ -94,7 +219,11 @@ func (r *Runtime) regexpInitialize(o *Object, pattern, flags Value) *Object {
 		f = r.toString(flags).String()
 	}
 	re := r.compileRegExp(p, f)
-	o.internal = newRegexpData(re, p, f)
+	nd := newRegexpData(re, p, f)
+	if od, ok := o.internal.(*regexpData); ok {
+		nd.realm, nd.legacy = od.realm, od.legacy
+	}
+	o.internal = nd
 	if !r.set(o, atomLastIndex, Number(0), objVal(o)) {
 		r.throwReadOnly(o, atomLastIndex)
 	}
@@ -112,7 +241,9 @@ func (r *Runtime) newRegExpFromLiteral(pattern, flags *String) *Object {
 	o := r.newObjectProto(r.regexpProto, classRegExp)
 	r.addProp(o, atomLastIndex, Number(0), propWritable)
 	re := r.compileRegExp(pattern, flags.String())
-	o.internal = newRegexpData(re, pattern, flags.String())
+	d := newRegexpData(re, pattern, flags.String())
+	d.realm, d.legacy = r.realm, true
+	o.internal = d
 	return o
 }
 
@@ -136,6 +267,7 @@ func (r *Runtime) initRegExp() {
 	r.regexpCtor = ctor
 	r.defineGlobalBuiltin(r.atoms.internGo("RegExp"), objVal(ctor))
 	r.defineSpecies(ctor)
+	r.initLegacyRegExp(ctor)
 	r.defineFunc(ctor, "escape", 1, func(r *Runtime, this Value, args []Value) Value {
 		v := arg(args, 0)
 		if v.k != KindString {
@@ -174,7 +306,10 @@ func (r *Runtime) initRegExp() {
 		return strVal(b.String())
 	})
 	r.defineFunc(proto, "compile", 2, func(r *Runtime, this Value, args []Value) Value {
-		o, _ := r.thisRegExp(this, "compile")
+		o, od := r.thisRegExp(this, "compile")
+		if od.realm != r.realm || !od.legacy {
+			panic(r.newTypeError("RegExp.prototype.compile called on a RegExp of another realm or a subclass"))
+		}
 		p, f := arg(args, 0), arg(args, 1)
 		if p.k == KindObject {
 			if pd, ok := p.obj().internal.(*regexpData); ok {
@@ -427,6 +562,9 @@ func (r *Runtime) fastExec(rx *Object, d *regexpData, s *String) []int {
 			rx.slots[0] = Number(float64(caps[1]))
 		}
 	}
+	if caps != nil {
+		r.legacyUpdate(d, s, caps)
+	}
 	return caps
 }
 
@@ -541,6 +679,7 @@ func (r *Runtime) regexpBuiltinExec(rx *Object, s *String) Value {
 	if global || sticky {
 		r.setLastIndex(rx, int64(caps[1]))
 	}
+	r.legacyUpdate(d, s, caps)
 	n := d.re.NumGroups()
 	vals := make([]Value, n+1)
 	for i := 0; i <= n; i++ {
@@ -989,7 +1128,8 @@ func (r *Runtime) fastSplit(d *regexpData, s *String, lim uint32) Value {
 	size := s.Len()
 	var vals []Value
 	if size == 0 {
-		if r.regexpMatch(d.re, s, 0, true) != nil {
+		if caps := r.regexpMatch(d.re, s, 0, true); caps != nil {
+			r.legacyUpdate(d, s, caps)
 			return objVal(r.newArrayFrom([]Value{}))
 		}
 		return objVal(r.newArrayFrom([]Value{strVal(s)}))
@@ -1001,6 +1141,7 @@ func (r *Runtime) fastSplit(d *regexpData, s *String, lim uint32) Value {
 		if caps == nil || caps[0] >= size {
 			break
 		}
+		r.legacyUpdate(d, s, caps)
 		q = caps[0]
 		e := min(caps[1], size)
 		if e == p {
