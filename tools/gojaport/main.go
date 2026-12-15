@@ -1,3 +1,5 @@
+//go:build ignore
+
 // Command gojaport translates panda's Go code from the goja JavaScript
 // engine to panda/js. It type-checks goja-era sources and rewrites the
 // repetitive patterns (see browser/ENGINE.md for the list and for the
@@ -1395,6 +1397,21 @@ func (r *fileRW) errExpr(e ast.Expr) (string, bool) {
 	return "", false
 }
 
+// isGoErrorType reports a concrete Go error type of the program (not a
+// goja type, not an interface): its panics are not JS exceptions.
+func isGoErrorType(t types.Type) bool {
+	if t == nil || isValue(t) || isObj(t) || types.IsInterface(t) {
+		return false
+	}
+	if p, ok := t.(*types.Pointer); ok {
+		t = p.Elem()
+	}
+	if n, ok := t.(*types.Named); ok && n.Obj().Pkg() != nil && strings.Contains(n.Obj().Pkg().Path(), "goja") {
+		return false
+	}
+	return true
+}
+
 func errorIface() *types.Interface {
 	return types.Universe.Lookup("error").Type().Underlying().(*types.Interface)
 }
@@ -1428,7 +1445,10 @@ func (r *fileRW) visitExprStmt(n *ast.ExprStmt) {
 			r.dropNextReturn(n)
 			return
 		}
-		if ok {
+		if t := r.typeOf(call.Args[0]); ok && !isGoErrorType(t) {
+			// A thrown JS value or error interface value (a goja exception
+			// returned by a call). A concrete Go error type panics on, as
+			// in goja, where only goja values are exceptions.
 			r.set(n, "throwErr("+errText+")", "panic -> throwErr")
 			return
 		}

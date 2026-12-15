@@ -133,7 +133,7 @@ throw through `*hostThrow`. Use them only inside bindings, or defer
 The codemod type-checks goja-era sources with go/types and rewrites the
 patterns that repeat. Run it from a goja-era tree:
 
-    go build -o gojaport ./tools/gojaport
+    go build -o gojaport tools/gojaport/main.go   # //go:build ignore: not part of ./...
     ./gojaport -src <goja-era root> -dst <out root> [-stats] browser cdp agent ax
 
 It handles the following patterns:

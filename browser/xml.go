@@ -147,7 +147,7 @@ func (p *xmlParser) failAt(pos int, format string, args ...any) {
 	line := 1 + strings.Count(src[:pos], "\n")
 	ls := strings.LastIndexByte(src[:pos], '\n') + 1
 	col := 1 + utf8.RuneCountInString(src[ls:pos])
-	throwErr(&xmlSyntaxError{msg: fmt.Sprintf(format, args...), pos: pos, line: line, col: col})
+	panic(&xmlSyntaxError{msg: fmt.Sprintf(format, args...), pos: pos, line: line, col: col})
 }
 
 func (p *xmlParser) eof() bool { return p.pos >= len(p.s) }
