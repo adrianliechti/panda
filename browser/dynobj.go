@@ -36,6 +36,7 @@ const (
 	dynSetNamed                       // named setter (Set) and deleter (Delete)
 	dynOverride                       // [LegacyOverrideBuiltIns]: names shadow the prototype chain
 	dynEnumerable                     // named properties are enumerable
+	dynWritable                       // named properties are writable data properties without a named setter (a write lands on the receiver)
 )
 
 // Kinds of the dynamic objects.
@@ -44,7 +45,7 @@ const (
 	dynKindOptions = dynIndexed | dynSetItem | dynSetNamed                 // HTMLOptionsCollection
 	dynKindDecl    = dynIndexed | dynSetItem | dynSetNamed | dynEnumerable // CSSStyleDeclaration
 	dynKindForm    = dynIndexed | dynOverride                              // a form's or select's own named/indexed properties
-	dynKindNamed   = dynOverride                                           // document and window named properties
+	dynKindNamed   = dynOverride | dynWritable                             // document and window named properties
 	dynKindMap     = dynSetNamed | dynOverride | dynEnumerable             // DOMStringMap
 	dynKindStorage = dynSetNamed | dynEnumerable                           // Storage
 )
@@ -118,6 +119,12 @@ func dynClass(k dynKind) *js.Class {
 			defer dynRecover(o)
 			return dynOf(o).Delete(name)
 		}
+	}
+	if k&(dynSetNamed|dynWritable) == dynWritable {
+		// WebIDL named properties objects report named properties as
+		// writable, so that window.foo = 1 defines an own property on the
+		// window even when an element is named foo.
+		x.SetNamed = func(*js.Object, string, js.Value) error { return js.NotHandled }
 	}
 	cl := js.NewClass(js.ClassSpec{Name: "DynamicObject", Exotic: x, NoToStringTag: true})
 	if dynClasses.m == nil {
