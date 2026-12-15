@@ -223,6 +223,17 @@ func (c *Context) forwardThis(call goja.FunctionCall, name string) (goja.Value, 
 	return c.importValue(src, res), true
 }
 
+// promiseThen returns c's Promise.prototype.then.
+func (c *Context) promiseThen() *goja.Object {
+	if pc, ok := c.vm.Get("Promise").(*goja.Object); ok {
+		if proto, ok := pc.Get("prototype").(*goja.Object); ok {
+			then, _ := proto.Get("then").(*goja.Object)
+			return then
+		}
+	}
+	return nil
+}
+
 func (c *Context) makeProxy(src *Context, o *goja.Object) goja.Value {
 	if _, isFn := goja.AssertFunction(o); isFn {
 		return c.makeFuncProxy(src, o)
@@ -231,7 +242,14 @@ func (c *Context) makeProxy(src *Context, o *goja.Object) goja.Value {
 	isArray, isPromise := false, false
 	c.callIn(src, func() {
 		isArray = o.ClassName() == "Array"
-		isPromise = o.ClassName() == "Promise"
+		// goja's promises have class "Object" (o.Export() would convert
+		// any other object deeply, so it's only tried for a dead realm's
+		// values). A dead realm's promises are imported as local ones.
+		if !isPromise && src.disposed && o.ClassName() == "Object" {
+			if p, ok := o.Get("then").(*goja.Object); ok && p == src.promiseThen() {
+				_, isPromise = o.Export().(*goja.Promise)
+			}
+		}
 		if isArray || isPromise {
 			return
 		}

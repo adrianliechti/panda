@@ -89,7 +89,9 @@ func (e *DOMExceptionError) JSValue(re *Realm) Value {
 
 // DOMException returns an error that throws a DOMException with the given
 // name ("NotFoundError", "SyntaxError", ...) and message.
-func DOMException(name, message string) error { return &DOMExceptionError{Name: name, Message: message} }
+func DOMException(name, message string) error {
+	return &DOMExceptionError{Name: name, Message: message}
+}
 
 // goErrorData is stored on Error objects created from arbitrary Go errors.
 type goErrorData struct{ err error }

@@ -2,7 +2,6 @@ package browser
 
 import (
 	"bytes"
-	"context"
 	"crypto/sha256"
 	"fmt"
 	"net/http"
@@ -78,7 +77,7 @@ func transformScript(src, name string, module bool) (string, error) {
 	}
 	if module {
 		opts.Format = api.FormatCommonJS
-		opts.Define = map[string]string{"import.meta": "__panda_import_meta"}
+		opts.Define = map[string]string{"import.meta": "__panda_import_meta.meta"}
 	}
 	res := api.Transform(src, opts)
 	if len(res.Errors) > 0 {
@@ -213,10 +212,11 @@ func (c *Context) startFetch(u *url.URL) *scriptFetch {
 	p := c.page
 	p.requestStarted()
 	referrer := c.url.String()
+	ctx, untrack := c.stoppableLoad() // window.stop() aborts it (navigation.go)
 	go func() {
 		defer close(f.done)
-		defer p.post(p.requestFinished)
-		res, err := p.doRequest(context.Background(), resourceRequest{url: u, typ: "Script", loaderID: c.loaderID, referrer: referrer,
+		defer p.post(func() { untrack(); p.requestFinished() })
+		res, err := p.doRequest(ctx, resourceRequest{url: u, typ: "Script", loaderID: c.loaderID, referrer: referrer,
 			headers: http.Header{"Accept": {"*/*"}}})
 		if err != nil {
 			f.err = err
@@ -244,8 +244,15 @@ func (c *Context) resolve(ref string) (*url.URL, error) {
 func (c *Context) baseURL() *url.URL {
 	fallback := c.fallbackBaseURL() // about:blank/srcdoc: the creator's base
 	if b := findFirst(c.doc, func(n *html.Node) bool { return isTag(n, "base") && hasAttr(n, "href") }); b != nil {
-		if r, err := url.Parse(attr(b, "href")); err == nil {
-			return fallback.ResolveReference(r)
+		href := strings.TrimFunc(attr(b, "href"), func(r rune) bool { return r <= ' ' })
+		href = strings.NewReplacer("\t", "", "\n", "", "\r", "").Replace(href)
+		if r, err := url.Parse(href); err == nil {
+			u := fallback.ResolveReference(r)
+			// HTML "set the frozen base URL": data: and javascript: URLs
+			// can't be base URLs.
+			if u.Scheme != "data" && u.Scheme != "javascript" {
+				return u
+			}
 		}
 	}
 	return fallback
@@ -404,7 +411,13 @@ func (c *Context) load() {
 // its module graph) has downloaded; the event loop runs (async scripts,
 // timers) while waiting.
 func (c *Context) runDeferred(list []*scriptRun, then func()) {
-	if c.disposed {
+	c.runDeferredGen(list, then, c.parseGen)
+}
+
+// runDeferredGen stops when document.open() aborted the parser (parseGen
+// changed): the remaining deferred scripts and "the end" are dropped.
+func (c *Context) runDeferredGen(list []*scriptRun, then func(), gen int) {
+	if c.disposed || c.parseGen != gen {
 		return
 	}
 	if len(list) == 0 || c.page.pendingNav != nil {
@@ -413,11 +426,11 @@ func (c *Context) runDeferred(list []*scriptRun, then func()) {
 	}
 	r := list[0]
 	c.whenScriptReady(r, func() {
-		if c.disposed {
+		if c.disposed || c.parseGen != gen {
 			return
 		}
 		c.executeScript(r)
-		c.runDeferred(list[1:], then)
+		c.runDeferredGen(list[1:], then, gen)
 	})
 }
 
@@ -484,8 +497,10 @@ func (c *Context) afterParsing() {
 	// Async and ordered scripts, and child frames still loading, delay the
 	// load event (frames.go).
 	c.finishLoad(func() {
+		c.firingLoad++
+		defer func() { c.firingLoad-- }()
 		c.setReadyState("complete")
-		c.dispatchSimple(c.window, "load", false, false)
+		c.dispatchWithTargetOverride(c.newEventObject("Event", "load", false, false)) // target: the document
 		ev := c.newEventObject("PageTransitionEvent", "pageshow", false, false)
 		c.setEventField(ev, "persisted", false)
 		c.dispatch(c.window, ev)
@@ -838,6 +853,10 @@ func (c *Context) executeScript(r *scriptRun) {
 		}
 	}
 	prev := c.currentScript
+	if r.external || r.kind == scriptModule {
+		c.ignoreDestructiveWrites++
+		defer func() { c.ignoreDestructiveWrites-- }()
+	}
 	if r.kind == scriptClassic {
 		c.currentScript = n
 		if c.shadowHosts[c.shadowIncludingRootOnly(n)] != nil {
@@ -851,9 +870,6 @@ func (c *Context) executeScript(r *scriptRun) {
 		p := code
 		if !sourceURLRe.MatchString(code) {
 			p = c.positioned(n, code)
-		}
-		if p != code {
-			p = strings.TrimPrefix(p, "\n")
 		}
 		c.runScriptSource("(function () {'use strict';"+p+"\n}).call(undefined)", name)
 	} else {

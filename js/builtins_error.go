@@ -291,7 +291,9 @@ func (r *Runtime) initCallSite() {
 	})
 	get("isNative", func(cs *callSiteInfo) Value { return Bool(cs.native) })
 	get("isToplevel", func(cs *callSiteInfo) Value { return Bool(cs.code != nil && cs.code.isProgram) })
-	get("isEval", func(cs *callSiteInfo) Value { return Bool(cs.code != nil && cs.code.isProgram && cs.fileName() == "<input>") })
+	get("isEval", func(cs *callSiteInfo) Value {
+		return Bool(cs.code != nil && cs.code.isProgram && cs.fileName() == "<input>")
+	})
 	get("isConstructor", func(cs *callSiteInfo) Value { return False })
 	get("isAsync", func(cs *callSiteInfo) Value { return Bool(cs.code != nil && cs.code.isAsync) })
 	get("isPromiseAll", func(cs *callSiteInfo) Value { return False })

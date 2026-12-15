@@ -309,3 +309,50 @@ func (c *Context) constructEventExtras(class string, es *eventState, init *goja.
 		}
 	}
 }
+
+// installPointerCapture defines Element's pointer capture methods (Pointer
+// Events §10.1). The only pointer is the mouse (pointerId 1, always active);
+// capture can be set only while one of its buttons is down, and is released
+// implicitly when it goes up.
+func (c *Context) installPointerCapture(elem *class) {
+	const mousePointer = 1
+	pointerID := func(call goja.FunctionCall, method string) int64 {
+		if len(call.Arguments) < 1 {
+			panic(c.vm.NewTypeError("Failed to execute '" + method + "' on 'Element': 1 argument required, but only 0 present."))
+		}
+		id := int64(int32(call.Argument(0).ToInteger()))
+		if id != mousePointer {
+			c.throwDOM("NotFoundError", "Failed to execute '"+method+"' on 'Element': No active pointer with the given id is found.")
+		}
+		return id
+	}
+	captured := func(n *html.Node) bool {
+		return c.pressed != nil && c.evr.pointerCapture == n
+	}
+	elem.method("setPointerCapture", func(call goja.FunctionCall) goja.Value {
+		n := c.thisElement(call.This)
+		pointerID(call, "setPointerCapture")
+		if !c.isConnected(n) {
+			c.throwDOM("InvalidStateError", "Failed to execute 'setPointerCapture' on 'Element': InvalidStateError")
+		}
+		if c.pressed != nil { // the pointer is in the active buttons state
+			c.evr.pointerCapture = n
+		}
+		return goja.Undefined()
+	})
+	elem.method("releasePointerCapture", func(call goja.FunctionCall) goja.Value {
+		n := c.thisElement(call.This)
+		pointerID(call, "releasePointerCapture")
+		if captured(n) {
+			c.evr.pointerCapture = nil
+		}
+		return goja.Undefined()
+	})
+	elem.method("hasPointerCapture", func(call goja.FunctionCall) goja.Value {
+		n := c.thisElement(call.This)
+		if len(call.Arguments) < 1 {
+			panic(c.vm.NewTypeError("Failed to execute 'hasPointerCapture' on 'Element': 1 argument required, but only 0 present."))
+		}
+		return c.vm.ToValue(call.Argument(0).ToInteger() == mousePointer && captured(n))
+	})
+}

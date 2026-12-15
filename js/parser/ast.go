@@ -324,7 +324,7 @@ type ClassMember struct {
 	Computed bool
 	Private  bool
 	Func     *Func // methods, accessors, constructor, static blocks
-	Value    Expr      // field initializer (may be nil)
+	Value    Expr  // field initializer (may be nil)
 	// ValueStart/ValueEnd delimit the source of a field initializer.
 }
 

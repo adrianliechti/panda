@@ -69,10 +69,12 @@
       if (init !== undefined && init !== null && !isObject(init)) throw new TypeError("Failed to construct 'VideoColorSpace': The provided value is not of type 'VideoColorSpaceInit'.");
       const o = init || {};
       const s = { fullRange: null, matrix: null, primaries: null, transfer: null };
-      if (o.fullRange !== undefined && o.fullRange !== null) s.fullRange = !!o.fullRange;
+      const fr = o.fullRange;
+      if (fr !== undefined && fr !== null) s.fullRange = !!fr;
       for (const k of ['matrix', 'primaries', 'transfer']) {
-        if (o[k] === undefined || o[k] === null) continue;
-        const v = String(o[k]);
+        const raw = o[k];
+        if (raw === undefined || raw === null) continue;
+        const v = String(raw);
         if (!enums[k].includes(v)) throw new TypeError(`Failed to construct 'VideoColorSpace': The provided value '${v}' is not a valid enum value.`);
         s[k] = v;
       }
@@ -86,6 +88,517 @@
   }
   tag(VideoColorSpace, 'VideoColorSpace');
   defineGlobal('VideoColorSpace', VideoColorSpace);
+
+  // ---------------------------------------------------------------- WebCodecs (no codec is supported)
+  // EncodedAudioChunk/EncodedVideoChunk and the AudioDecoder, VideoDecoder,
+  // AudioEncoder and VideoEncoder state machines (configure, control message
+  // queue, flush, reset, close). Every configuration is reported unsupported,
+  // so a configured codec closes with NotSupportedError once its configure
+  // message runs, as in browsers without that codec.
+  if (typeof G.EventTarget === 'function' && !('AudioDecoder' in G)) {
+    const KEY = {};
+    const setTimeoutRef = G.setTimeout;
+    const queueTask = (fn) => setTimeoutRef(fn, 0);
+    const fireTrusted = (target, ev) => (typeof N.dispatchTrusted === 'function' ? N.dispatchTrusted(target, ev) : target.dispatchEvent(ev));
+    // Intrinsic accessors: page code can't intercept them with own properties.
+    const desc = (o, k) => Object.getOwnPropertyDescriptor(o, k);
+    const TA = Object.getPrototypeOf(Uint8Array.prototype);
+    const TA_BUFFER = desc(TA, 'buffer').get, TA_OFFSET = desc(TA, 'byteOffset').get, TA_LENGTH = desc(TA, 'byteLength').get;
+    const DV_BUFFER = desc(DataView.prototype, 'buffer').get, DV_OFFSET = desc(DataView.prototype, 'byteOffset').get, DV_LENGTH = desc(DataView.prototype, 'byteLength').get;
+    const AB_DETACHED = (desc(ArrayBuffer.prototype, 'detached') || {}).get;
+    const AB_LENGTH = desc(ArrayBuffer.prototype, 'byteLength').get;
+    const AB_TRANSFER = ArrayBuffer.prototype.transfer;
+    const SAB = G.SharedArrayBuffer;
+    // goja's byteLength getter throws on a detached buffer: brand-check
+    // through the detached getter when there is one.
+    const isAB = (v) => { try { (AB_DETACHED || AB_LENGTH).call(v); return true; } catch { return false; } };
+    const isSAB = (v) => typeof SAB === 'function' && v instanceof SAB;
+    const isBufferSource = (v) => ArrayBuffer.isView(v) || isAB(v) || isSAB(v);
+    // { buffer, offset, length } of a BufferSource, read through intrinsics.
+    const region = (v) => {
+      if (ArrayBuffer.isView(v)) {
+        let buffer, ta = true;
+        try { buffer = TA_BUFFER.call(v); } catch { buffer = DV_BUFFER.call(v); ta = false; }
+        if (isDetached(buffer)) return { buffer, offset: 0, length: 0 };
+        return ta ? { buffer, offset: TA_OFFSET.call(v), length: TA_LENGTH.call(v) } : { buffer, offset: DV_OFFSET.call(v), length: DV_LENGTH.call(v) };
+      }
+      if (isAB(v)) return { buffer: v, offset: 0, length: isDetached(v) ? 0 : AB_LENGTH.call(v) };
+      return { buffer: v, offset: 0, length: v.byteLength };
+    };
+    const isDetached = (buf) => (AB_DETACHED && isAB(buf) ? AB_DETACHED.call(buf) : false);
+    const copyBytes = (v) => {
+      const r = region(v);
+      if (isDetached(r.buffer)) return new Uint8Array(0);
+      return new Uint8Array(r.buffer, r.offset, r.length).slice();
+    };
+    const enforceInt = (v, min, max, what) => {
+      let n = Number(v);
+      if (!Number.isFinite(n) || (n = Math.trunc(n)) < min || n > max) throw new TypeError(`${what}: Value is outside the '${min < 0 ? 'long long' : 'unsigned long long'}' value range.`);
+      return n === 0 ? 0 : n;
+    };
+    const toULong = (v) => { const n = Number(v); return Number.isFinite(n) ? Math.trunc(n) >>> 0 : 0; };
+
+    // ---- encoded chunks
+    const CHUNKS = new WeakMap();
+    const chunkSlot = (o) => { const c = CHUNKS.get(o); if (!c) throw new TypeError('Illegal invocation'); return c; };
+    const makeChunkClass = (iface) => {
+      const fail = (msg) => new TypeError(`Failed to construct '${iface}': ${msg}`);
+      const cls = {
+        [iface]: class {
+          constructor(init) {
+            if (arguments.length < 1) throw fail('1 argument required, but only 0 present.');
+            if (!isObject(init)) throw fail(`The provided value is not of type '${iface}Init'.`);
+            // Dictionary members are read in lexicographic order.
+            const data = init.data;
+            if (data === undefined) throw fail(`Failed to read the 'data' property from '${iface}Init': Required member is undefined.`);
+            if (!isBufferSource(data)) throw fail(`Failed to read the 'data' property from '${iface}Init': The provided value is not of type '(ArrayBuffer or ArrayBufferView)'.`);
+            const dv = init.duration;
+            const duration = dv === undefined ? null : enforceInt(dv, 0, Number.MAX_SAFE_INTEGER, `Failed to construct '${iface}'`);
+            const tv = init.timestamp;
+            if (tv === undefined) throw fail(`Failed to read the 'timestamp' property from '${iface}Init': Required member is undefined.`);
+            const timestamp = enforceInt(tv, -Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER, `Failed to construct '${iface}'`);
+            const xv = init.transfer;
+            let transfer = [];
+            if (xv !== undefined) {
+              if (!isObject(xv) || typeof xv[Symbol.iterator] !== 'function') throw fail("Failed to read the 'transfer' property: The provided value cannot be converted to a sequence.");
+              transfer = Array.from(xv);
+              for (const b of transfer) if (!isAB(b)) throw fail("Failed to read the 'transfer' property: The provided value is not of type 'ArrayBuffer'.");
+            }
+            const ty = init.type;
+            if (ty === undefined) throw fail(`Failed to read the 'type' property from '${iface}Init': Required member is undefined.`);
+            const type = String(ty);
+            if (type !== 'key' && type !== 'delta') throw fail(`Failed to read the 'type' property from '${iface}Init': The provided value '${type}' is not a valid enum value of type EncodedAudioChunkType.`);
+            if (new Set(transfer).size !== transfer.length) throw new DOMException(`Failed to construct '${iface}': Duplicate ArrayBuffers in transfer.`, 'DataCloneError');
+            for (const b of transfer) if (isDetached(b)) throw new DOMException(`Failed to construct '${iface}': An ArrayBuffer in transfer is detached.`, 'DataCloneError');
+            const bytes = copyBytes(data);
+            if (AB_TRANSFER) for (const b of transfer) AB_TRANSFER.call(b);
+            CHUNKS.set(this, { type, timestamp, duration, bytes });
+          }
+          get type() { return chunkSlot(this).type; }
+          get timestamp() { return chunkSlot(this).timestamp; }
+          get duration() { return chunkSlot(this).duration; }
+          get byteLength() { return chunkSlot(this).bytes.length; }
+          copyTo(destination) {
+            const s = chunkSlot(this);
+            if (arguments.length < 1) throw new TypeError(`Failed to execute 'copyTo' on '${iface}': 1 argument required, but only 0 present.`);
+            if (!isBufferSource(destination)) throw new TypeError(`Failed to execute 'copyTo' on '${iface}': The provided value is not of type '(ArrayBuffer or ArrayBufferView)'.`);
+            const r = region(destination);
+            if (isDetached(r.buffer) || r.length < s.bytes.length) throw new TypeError(`Failed to execute 'copyTo' on '${iface}': destination is not large enough.`);
+            new Uint8Array(r.buffer, r.offset, s.bytes.length).set(s.bytes);
+          }
+        },
+      }[iface];
+      if (N.cloneSym) {
+        define(cls.prototype, N.cloneSym, function () {
+          const c = Object.create(cls.prototype);
+          CHUNKS.set(c, Object.assign({}, chunkSlot(this)));
+          return c;
+        });
+      }
+      tag(cls, iface);
+      return cls;
+    };
+    const EncodedAudioChunk = makeChunkClass('EncodedAudioChunk');
+    const EncodedVideoChunk = makeChunkClass('EncodedVideoChunk');
+
+    // ---- configurations
+    const enumOf = (v, values, def) => { if (v === undefined) return def; const s = String(v); if (!values.includes(s)) throw new TypeError(`The provided value '${s}' is not a valid enum value.`); return s; };
+    const required = (o, k, dict) => { const v = o[k]; if (v === undefined) throw new TypeError(`Failed to read the '${k}' property from '${dict}': Required member is undefined.`); return v; };
+    const bufferMember = (v, k) => {
+      if (v === undefined) return undefined;
+      if (!isBufferSource(v)) throw new TypeError(`Failed to read the '${k}' property: The provided value is not of type '(ArrayBuffer or ArrayBufferView)'.`);
+      return v;
+    };
+    const optULong = (o, k) => { const v = o[k]; return v === undefined ? undefined : toULong(v); };
+    const opt = (o, k, conv, def = undefined) => { const v = o[k]; return v === undefined ? def : conv(v); };
+    const subDict = (v, fields) => {
+      if (v === undefined || v === null) return undefined;
+      if (!isObject(v)) throw new TypeError('The provided value is not an object.');
+      const out = {};
+      for (const [k, conv] of fields) { const x = v[k]; if (x !== undefined) out[k] = conv(x); }
+      return out;
+    };
+    const num = (x) => Number(x);
+    const HW = ['no-preference', 'prefer-hardware', 'prefer-software'];
+    // Each returns { dict, valid } where dict is the converted dictionary.
+    const audioDecoderConfig = (c) => {
+      if (!isObject(c)) throw new TypeError("The provided value is not of type 'AudioDecoderConfig'.");
+      const d = {};
+      d.codec = String(required(c, 'codec', 'AudioDecoderConfig'));
+      d.description = bufferMember(c.description, 'description');
+      d.numberOfChannels = toULong(required(c, 'numberOfChannels', 'AudioDecoderConfig'));
+      d.sampleRate = toULong(required(c, 'sampleRate', 'AudioDecoderConfig'));
+      const valid = d.codec.trim() !== '' && d.numberOfChannels > 0 && d.sampleRate > 0 && !(d.description && isDetached(region(d.description).buffer));
+      return { d, valid };
+    };
+    const videoDecoderConfig = (c) => {
+      if (!isObject(c)) throw new TypeError("The provided value is not of type 'VideoDecoderConfig'.");
+      const d = {};
+      d.codec = String(required(c, 'codec', 'VideoDecoderConfig'));
+      d.codedHeight = optULong(c, 'codedHeight');
+      d.codedWidth = optULong(c, 'codedWidth');
+      d.colorSpace = subDict(c.colorSpace, [['fullRange', Boolean], ['matrix', String], ['primaries', String], ['transfer', String]]);
+      d.description = bufferMember(c.description, 'description');
+      d.displayAspectHeight = optULong(c, 'displayAspectHeight');
+      d.displayAspectWidth = optULong(c, 'displayAspectWidth');
+      d.flip = opt(c, 'flip', Boolean, false);
+      d.hardwareAcceleration = enumOf(c.hardwareAcceleration, HW, 'no-preference');
+      d.optimizeForLatency = opt(c, 'optimizeForLatency', Boolean);
+      d.rotation = opt(c, 'rotation', toULong, 0);
+      let valid = d.codec.trim() !== '';
+      if ((d.codedWidth === undefined) !== (d.codedHeight === undefined) || d.codedWidth === 0 || d.codedHeight === 0) valid = false;
+      if ((d.displayAspectWidth === undefined) !== (d.displayAspectHeight === undefined) || d.displayAspectWidth === 0 || d.displayAspectHeight === 0) valid = false;
+      if (d.description && isDetached(region(d.description).buffer)) valid = false;
+      return { d, valid };
+    };
+    const audioEncoderConfig = (c) => {
+      if (!isObject(c)) throw new TypeError("The provided value is not of type 'AudioEncoderConfig'.");
+      const d = {};
+      d.aac = subDict(c.aac, [['format', String]]);
+      d.bitrate = opt(c, 'bitrate', (v) => enforceInt(v, 0, Number.MAX_SAFE_INTEGER, 'bitrate'));
+      d.bitrateMode = enumOf(c.bitrateMode, ['constant', 'variable'], 'variable');
+      d.codec = String(required(c, 'codec', 'AudioEncoderConfig'));
+      d.flac = subDict(c.flac, [['blockSize', toULong], ['compressLevel', toULong]]);
+      d.numberOfChannels = toULong(required(c, 'numberOfChannels', 'AudioEncoderConfig'));
+      d.opus = subDict(c.opus, [['application', String], ['complexity', toULong], ['format', String], ['frameDuration', num], ['packetlossperc', toULong], ['signal', String], ['usedtx', Boolean], ['useinbandfec', Boolean]]);
+      d.sampleRate = toULong(required(c, 'sampleRate', 'AudioEncoderConfig'));
+      let valid = d.codec.trim() !== '' && d.numberOfChannels > 0 && d.sampleRate > 0 && d.bitrate !== 0;
+      if (d.opus) {
+        if (d.opus.complexity !== undefined && d.opus.complexity > 10) valid = false;
+        if (d.opus.packetlossperc !== undefined && d.opus.packetlossperc > 100) valid = false;
+      }
+      if (d.flac && d.flac.compressLevel !== undefined && d.flac.compressLevel > 8) valid = false;
+      return { d, valid };
+    };
+    const videoEncoderConfig = (c) => {
+      if (!isObject(c)) throw new TypeError("The provided value is not of type 'VideoEncoderConfig'.");
+      const d = {};
+      d.alpha = enumOf(c.alpha, ['keep', 'discard'], 'discard');
+      d.avc = subDict(c.avc, [['format', String]]);
+      d.bitrate = opt(c, 'bitrate', (v) => enforceInt(v, 0, Number.MAX_SAFE_INTEGER, 'bitrate'));
+      d.bitrateMode = enumOf(c.bitrateMode, ['constant', 'variable', 'quantizer'], 'variable');
+      d.codec = String(required(c, 'codec', 'VideoEncoderConfig'));
+      d.contentHint = opt(c, 'contentHint', String);
+      d.displayHeight = optULong(c, 'displayHeight');
+      d.displayWidth = optULong(c, 'displayWidth');
+      d.framerate = opt(c, 'framerate', Number);
+      d.hardwareAcceleration = enumOf(c.hardwareAcceleration, HW, 'no-preference');
+      d.height = enforceInt(required(c, 'height', 'VideoEncoderConfig'), 0, 4294967295, 'height');
+      d.hevc = subDict(c.hevc, [['format', String]]);
+      d.latencyMode = enumOf(c.latencyMode, ['quality', 'realtime'], 'quality');
+      d.scalabilityMode = opt(c, 'scalabilityMode', String);
+      d.width = enforceInt(required(c, 'width', 'VideoEncoderConfig'), 0, 4294967295, 'width');
+      let valid = d.codec.trim() !== '' && d.width > 0 && d.height > 0 && d.bitrate !== 0;
+      if ((d.displayWidth === undefined) !== (d.displayHeight === undefined) || d.displayWidth === 0 || d.displayHeight === 0) valid = false;
+      if (d.framerate !== undefined && !(d.framerate > 0)) valid = false;
+      return { d, valid };
+    };
+    // "Clone configuration": the dictionary's present members, buffers copied.
+    const cloneConfig = (d) => {
+      const out = {};
+      for (const [k, v] of Object.entries(d)) {
+        if (v === undefined) continue;
+        if (k === 'description') out[k] = copyBytes(v).buffer;
+        else out[k] = isObject(v) ? Object.assign({}, v) : v;
+      }
+      return out;
+    };
+
+    // ---- codecs
+    const CODECS = new WeakMap();
+    const codecSlot = (o) => { const c = CODECS.get(o); if (!c) throw new TypeError('Illegal invocation'); return c; };
+    const notSupported = () => new DOMException('Unsupported configuration.', 'NotSupportedError');
+    const scheduleDequeue = (codec, s) => {
+      if (s.dequeueScheduled) return;
+      s.dequeueScheduled = true;
+      queueTask(() => { s.dequeueScheduled = false; fireTrusted(codec, new Event('dequeue')); });
+    };
+    const processQueue = (s) => {
+      while (!s.blocked && s.messages.length) {
+        if (s.messages[0]() === 'not processed') break;
+        s.messages.shift();
+      }
+    };
+    const resetCodec = (codec, s, exception) => {
+      s.state = 'unconfigured';
+      s.generation++;
+      s.messages = [];
+      s.blocked = false;
+      if (s.queueSize > 0) { s.queueSize = 0; scheduleDequeue(codec, s); }
+      const flushes = s.flushes;
+      s.flushes = [];
+      for (const d of flushes) d.reject(exception);
+    };
+    const closeCodec = (codec, s, exception) => {
+      resetCodec(codec, s, exception);
+      s.state = 'closed';
+      if (exception.name !== 'AbortError') {
+        try { s.error.call(undefined, exception); } catch (e) { if (typeof G.reportError === 'function') G.reportError(e); }
+      }
+    };
+    const abortError = (what) => new DOMException(`Aborted due to ${what}.`, 'AbortError');
+
+    const makeCodecClass = (iface, isDecoder, checkConfig, isInput, queueName) => {
+      const op = isDecoder ? 'decode' : 'encode';
+      const cls = {
+        [iface]: class extends EventTarget {
+          constructor(init) {
+            if (arguments.length < 1) throw new TypeError(`Failed to construct '${iface}': 1 argument required, but only 0 present.`);
+            if (!isObject(init)) throw new TypeError(`Failed to construct '${iface}': The provided value is not of type '${iface}Init'.`);
+            const error = init.error;
+            if (error === undefined) throw new TypeError(`Failed to construct '${iface}': Failed to read the 'error' property from '${iface}Init': Required member is undefined.`);
+            if (typeof error !== 'function') throw new TypeError(`Failed to construct '${iface}': The 'error' property is not a function.`);
+            const output = init.output;
+            if (output === undefined) throw new TypeError(`Failed to construct '${iface}': Failed to read the 'output' property from '${iface}Init': Required member is undefined.`);
+            if (typeof output !== 'function') throw new TypeError(`Failed to construct '${iface}': The 'output' property is not a function.`);
+            super();
+            CODECS.set(this, {
+              state: 'unconfigured', queueSize: 0, output, error, messages: [], blocked: false, flushes: [],
+              keyRequired: true, dequeueScheduled: false, generation: 0,
+            });
+          }
+          get state() { return codecSlot(this).state; }
+          configure(config) {
+            const s = codecSlot(this);
+            if (arguments.length < 1) throw new TypeError(`Failed to execute 'configure' on '${iface}': 1 argument required, but only 0 present.`);
+            const { valid } = checkConfig(config);
+            if (!valid) throw new TypeError(`Failed to execute 'configure' on '${iface}': Invalid config.`);
+            if (s.state === 'closed') throw new DOMException(`Failed to execute 'configure' on '${iface}': Cannot call 'configure' on a closed codec.`, 'InvalidStateError');
+            s.state = 'configured';
+            s.keyRequired = true;
+            s.messages.push(() => {
+              // Runs the configuration check "in parallel": nothing is supported.
+              s.blocked = true;
+              const gen = s.generation;
+              queueTask(() => { if (s.generation === gen && s.state !== 'closed') closeCodec(this, s, notSupported()); });
+              return 'processed';
+            });
+            processQueue(s);
+          }
+          [op](input, options = undefined) {
+            const s = codecSlot(this);
+            if (arguments.length < 1) throw new TypeError(`Failed to execute '${op}' on '${iface}': 1 argument required, but only 0 present.`);
+            if (!isInput(input)) throw new TypeError(`Failed to execute '${op}' on '${iface}': parameter 1 is not of the expected type.`);
+            if (s.state !== 'configured') throw new DOMException(`Failed to execute '${op}' on '${iface}': Cannot call '${op}' on ${s.state === 'closed' ? 'a closed' : 'an unconfigured'} codec.`, 'InvalidStateError');
+            if (isDecoder && s.keyRequired) {
+              if (CHUNKS.get(input).type !== 'key') throw new DOMException(`Failed to execute 'decode' on '${iface}': A key frame is required after configure() or flush().`, 'DataError');
+              s.keyRequired = false;
+            }
+            s.queueSize++;
+            s.messages.push(() => {
+              s.queueSize--;
+              scheduleDequeue(this, s);
+              return 'processed';
+            });
+            processQueue(s);
+          }
+          flush() {
+            let s;
+            try { s = codecSlot(this); } catch (e) { return Promise.reject(e); }
+            if (s.state !== 'configured') {
+              return Promise.reject(new DOMException(`Failed to execute 'flush' on '${iface}': Cannot call 'flush' on ${s.state === 'closed' ? 'a closed' : 'an unconfigured'} codec.`, 'InvalidStateError'));
+            }
+            if (isDecoder) s.keyRequired = true;
+            const d = {};
+            d.promise = new Promise((resolve, reject) => { d.resolve = resolve; d.reject = reject; });
+            s.flushes.push(d);
+            s.messages.push(() => {
+              queueTask(() => {
+                const i = s.flushes.indexOf(d);
+                if (i >= 0) { s.flushes.splice(i, 1); d.resolve(); }
+              });
+              return 'processed';
+            });
+            processQueue(s);
+            return d.promise;
+          }
+          reset() {
+            const s = codecSlot(this);
+            if (s.state === 'closed') throw new DOMException(`Failed to execute 'reset' on '${iface}': Cannot call 'reset' on a closed codec.`, 'InvalidStateError');
+            resetCodec(this, s, abortError('reset'));
+          }
+          close() {
+            const s = codecSlot(this);
+            if (s.state === 'closed') throw new DOMException(`Failed to execute 'close' on '${iface}': Cannot call 'close' on a closed codec.`, 'InvalidStateError');
+            closeCodec(this, s, abortError('close'));
+          }
+          static isConfigSupported(config) {
+            try {
+              const { d, valid } = checkConfig(config);
+              if (!valid) throw new TypeError(`Failed to execute 'isConfigSupported' on '${iface}': Invalid config.`);
+              return Promise.resolve({ supported: false, config: cloneConfig(d) });
+            } catch (e) {
+              return Promise.reject(e);
+            }
+          }
+        },
+      }[iface];
+      Object.defineProperty(cls.prototype, queueName, {
+        get: Object.getOwnPropertyDescriptor({ get [queueName]() { return codecSlot(this).queueSize; } }, queueName).get,
+        enumerable: true, configurable: true,
+      });
+      if (typeof N.defineEventHandler === 'function') N.defineEventHandler(cls.prototype, 'dequeue');
+      tag(cls, iface);
+      return cls;
+    };
+    const isChunk = (cls) => (v) => CHUNKS.has(v) && v instanceof cls;
+    const isA = (name) => (v) => typeof G[name] === 'function' && v instanceof G[name];
+    const AudioDecoder = makeCodecClass('AudioDecoder', true, audioDecoderConfig, isChunk(EncodedAudioChunk), 'decodeQueueSize');
+    const VideoDecoder = makeCodecClass('VideoDecoder', true, videoDecoderConfig, isChunk(EncodedVideoChunk), 'decodeQueueSize');
+    const AudioEncoder = makeCodecClass('AudioEncoder', false, audioEncoderConfig, isA('AudioData'), 'encodeQueueSize');
+    const VideoEncoder = makeCodecClass('VideoEncoder', false, videoEncoderConfig, isA('VideoFrame'), 'encodeQueueSize');
+
+    // ---- AudioData
+    const SAMPLE = {
+      u8: [1, false], s16: [2, false], s32: [4, false], f32: [4, false],
+      'u8-planar': [1, true], 's16-planar': [2, true], 's32-planar': [4, true], 'f32-planar': [4, true],
+    };
+    const baseFormat = (f) => f.replace('-planar', '');
+    // Samples go through float32: u8 and the signed formats map their full
+    // range onto [-1, 1] (u8 0/128/255 -> -1/0/1).
+    const readSample = (dv, fmt, i) => {
+      switch (baseFormat(fmt)) {
+        case 'u8': { const v = dv.getUint8(i); return v < 128 ? (v - 128) / 128 : (v - 128) / 127; }
+        case 's16': return dv.getInt16(i * 2, true) / 32768;
+        case 's32': return dv.getInt32(i * 4, true) / 2147483648;
+        default: return dv.getFloat32(i * 4, true);
+      }
+    };
+    const clampUnit = (v) => (Number.isNaN(v) ? 0 : Math.max(-1, Math.min(1, v)));
+    const writeSample = (dv, fmt, i, v) => {
+      switch (baseFormat(fmt)) {
+        case 'u8': dv.setUint8(i, Math.round((clampUnit(v) + 1) * 127.5)); break;
+        case 's16': dv.setInt16(i * 2, Math.max(-32768, Math.min(32767, Math.round(clampUnit(v) * 32768))), true); break;
+        case 's32': dv.setInt32(i * 4, Math.max(-2147483648, Math.min(2147483647, Math.round(clampUnit(v) * 2147483648))), true); break;
+        default: dv.setFloat32(i * 4, v, true);
+      }
+    };
+    const AUDIO = new WeakMap();
+    const audioSlot = (o) => { const a = AUDIO.get(o); if (!a) throw new TypeError('Illegal invocation'); return a; };
+    const openAudio = (o, what) => {
+      const a = audioSlot(o);
+      if (!a.res) throw new DOMException(`Failed to execute '${what}' on 'AudioData': AudioData is closed.`, 'InvalidStateError');
+      return a;
+    };
+    const enforceU32 = (v, what) => enforceInt(v, 0, 4294967295, what);
+    class AudioData {
+      constructor(init) {
+        const fail = (msg) => new TypeError(`Failed to construct 'AudioData': ${msg}`);
+        if (arguments.length < 1) throw fail('1 argument required, but only 0 present.');
+        if (!isObject(init)) throw fail("The provided value is not of type 'AudioDataInit'.");
+        const req = (k) => { const v = init[k]; if (v === undefined) throw fail(`Failed to read the '${k}' property from 'AudioDataInit': Required member is undefined.`); return v; };
+        const data = req('data');
+        if (!isBufferSource(data)) throw fail("Failed to read the 'data' property from 'AudioDataInit': The provided value is not of type '(ArrayBuffer or ArrayBufferView)'.");
+        const format = String(req('format'));
+        if (!(format in SAMPLE)) throw fail(`The provided value '${format}' is not a valid enum value of type AudioSampleFormat.`);
+        const numberOfChannels = enforceU32(req('numberOfChannels'), "Failed to construct 'AudioData'");
+        const numberOfFrames = enforceU32(req('numberOfFrames'), "Failed to construct 'AudioData'");
+        const sr = Number(req('sampleRate'));
+        if (!Number.isFinite(sr)) throw fail('The provided float value is non-finite.');
+        const sampleRate = Math.fround(sr);
+        const timestamp = enforceInt(req('timestamp'), -Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER, "Failed to construct 'AudioData'");
+        const xv = init.transfer;
+        let transfer = [];
+        if (xv !== undefined) {
+          if (!isObject(xv) || typeof xv[Symbol.iterator] !== 'function') throw fail("Failed to read the 'transfer' property: The provided value cannot be converted to a sequence.");
+          transfer = Array.from(xv);
+          for (const b of transfer) if (!isAB(b)) throw fail("Failed to read the 'transfer' property: The provided value is not of type 'ArrayBuffer'.");
+        }
+        if (!(sampleRate > 0)) throw fail('sampleRate must be greater than 0.');
+        if (numberOfFrames === 0) throw fail('numberOfFrames must be greater than 0.');
+        if (numberOfChannels === 0) throw fail('numberOfChannels must be greater than 0.');
+        const size = numberOfFrames * numberOfChannels * SAMPLE[format][0];
+        if (region(data).length < size || isDetached(region(data).buffer)) throw fail(`data is too small: needs ${size} bytes.`);
+        if (new Set(transfer).size !== transfer.length) throw new DOMException("Failed to construct 'AudioData': Duplicate ArrayBuffers in transfer.", 'DataCloneError');
+        for (const b of transfer) if (isDetached(b)) throw new DOMException("Failed to construct 'AudioData': An ArrayBuffer in transfer is detached.", 'DataCloneError');
+        const bytes = copyBytes(data).slice(0, size);
+        if (AB_TRANSFER) for (const b of transfer) AB_TRANSFER.call(b);
+        AUDIO.set(this, { timestamp, res: { format, sampleRate, numberOfFrames, numberOfChannels, bytes } });
+      }
+      get format() { const a = audioSlot(this); return a.res ? a.res.format : null; }
+      get sampleRate() { const a = audioSlot(this); return a.res ? a.res.sampleRate : 0; }
+      get numberOfFrames() { const a = audioSlot(this); return a.res ? a.res.numberOfFrames : 0; }
+      get numberOfChannels() { const a = audioSlot(this); return a.res ? a.res.numberOfChannels : 0; }
+      get duration() {
+        const a = audioSlot(this);
+        if (!a.res) return 0;
+        return Math.min(2 ** 64, Math.trunc(a.res.numberOfFrames / a.res.sampleRate * 1e6));
+      }
+      get timestamp() { return audioSlot(this).timestamp; }
+      allocationSize(options) {
+        const a = openAudio(this, 'allocationSize');
+        const plan = copyPlan(a.res, options, 'allocationSize');
+        return plan.count * SAMPLE[plan.format][0];
+      }
+      copyTo(destination, options) {
+        audioSlot(this);
+        if (arguments.length < 2) throw new TypeError(`Failed to execute 'copyTo' on 'AudioData': 2 arguments required, but only ${arguments.length} present.`);
+        if (!isBufferSource(destination)) throw new TypeError("Failed to execute 'copyTo' on 'AudioData': parameter 1 is not of type '(ArrayBuffer or ArrayBufferView)'.");
+        const a = openAudio(this, 'copyTo');
+        const plan = copyPlan(a.res, options, 'copyTo');
+        const need = plan.count * SAMPLE[plan.format][0];
+        const r = region(destination);
+        if (isDetached(r.buffer) || r.length < need) throw new RangeError(`Failed to execute 'copyTo' on 'AudioData': destination is not large enough (needs ${need} bytes).`);
+        const res = a.res;
+        const src = new DataView(res.bytes.buffer, res.bytes.byteOffset, res.bytes.byteLength);
+        const dst = new DataView(r.buffer, r.offset, need);
+        const srcPlanar = SAMPLE[res.format][1];
+        const ch = res.numberOfChannels, frames = res.numberOfFrames;
+        const srcIndex = (c, f) => (srcPlanar ? c * frames + f : f * ch + c);
+        if (SAMPLE[plan.format][1]) {
+          for (let i = 0; i < plan.frames; i++) writeSample(dst, plan.format, i, readSample(src, res.format, srcIndex(plan.plane, plan.offset + i)));
+        } else {
+          for (let i = 0; i < plan.frames; i++) {
+            for (let c = 0; c < ch; c++) writeSample(dst, plan.format, i * ch + c, readSample(src, res.format, srcIndex(c, plan.offset + i)));
+          }
+        }
+      }
+      clone() {
+        const a = openAudio(this, 'clone');
+        const c = Object.create(AudioData.prototype);
+        AUDIO.set(c, { timestamp: a.timestamp, res: a.res });
+        return c;
+      }
+      close() { audioSlot(this).res = null; }
+    }
+    // AudioDataCopyToOptions -> { format, plane, offset, frames, count }
+    function copyPlan(res, options, method) {
+      if (!isObject(options)) throw new TypeError(`Failed to execute '${method}' on 'AudioData': parameter 1 is not of type 'AudioDataCopyToOptions'.`);
+      const fv = options.format;
+      const format = fv === undefined ? res.format : String(fv);
+      if (!(format in SAMPLE)) throw new TypeError(`Failed to execute '${method}' on 'AudioData': The provided value '${format}' is not a valid enum value of type AudioSampleFormat.`);
+      const fcv = options.frameCount;
+      const fc = fcv === undefined ? undefined : enforceU32(fcv, method);
+      const fov = options.frameOffset;
+      const offset = fov === undefined ? 0 : enforceU32(fov, method);
+      const pv = options.planeIndex;
+      if (pv === undefined) throw new TypeError(`Failed to execute '${method}' on 'AudioData': Failed to read the 'planeIndex' property from 'AudioDataCopyToOptions': Required member is undefined.`);
+      const plane = enforceU32(pv, method);
+      const planar = SAMPLE[format][1];
+      if (!planar && plane > 0) throw new RangeError(`Failed to execute '${method}' on 'AudioData': planeIndex ${plane} is out of range for an interleaved format.`);
+      if (planar && plane >= res.numberOfChannels) throw new RangeError(`Failed to execute '${method}' on 'AudioData': planeIndex ${plane} is out of range.`);
+      if (offset >= res.numberOfFrames) throw new RangeError(`Failed to execute '${method}' on 'AudioData': frameOffset ${offset} is out of range.`);
+      let frames = res.numberOfFrames - offset;
+      if (fc !== undefined) {
+        if (fc > frames) throw new RangeError(`Failed to execute '${method}' on 'AudioData': frameCount ${fc} is out of range.`);
+        frames = fc;
+      }
+      return { format, plane, offset, frames, count: planar ? frames : frames * res.numberOfChannels };
+    }
+    if (N.cloneSym) {
+      define(AudioData.prototype, N.cloneSym, function () {
+        const a = audioSlot(this);
+        if (!a.res) throw new DOMException('An AudioData is closed and could not be cloned.', 'DataCloneError');
+        return this.clone();
+      });
+    }
+    tag(AudioData, 'AudioData');
+    defineGlobal('AudioData', AudioData);
+
+    for (const [name, cls] of Object.entries({ EncodedAudioChunk, EncodedVideoChunk, AudioDecoder, VideoDecoder, AudioEncoder, VideoEncoder })) {
+      defineGlobal(name, cls);
+    }
+  }
 
   // ---------------------------------------------------------------- Text tracks (HTML + WebVTT)
   // TextTrack, TextTrackList, TextTrackCue/VTTCue, TextTrackCueList, the

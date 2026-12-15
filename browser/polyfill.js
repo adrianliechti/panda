@@ -445,6 +445,17 @@
 
   const blobURLs = new Map();
   N.blobURLs = blobURLs; // fetch.js resolves blob: URLs through this map
+  {
+    // A blob URL another realm of the browser created (same origin): from
+    // the Go blob URL store (blob_urls.go).
+    const localGet = blobURLs.get.bind(blobURLs);
+    blobURLs.get = (k) => {
+      const b = localGet(k);
+      if (b !== undefined || !N.blobURLLookup) return b;
+      const r = N.blobURLLookup(String(k));
+      return r ? new globalThis.Blob([r.bytes], { type: r.type }) : undefined;
+    };
+  }
   const parseWithBase = (url, base) => (base === undefined ? N.parseURL(usv(url)) : N.parseURL(usv(url), usv(base)));
   class URL {
     #r; #params;
@@ -458,8 +469,14 @@
     }
     static canParse(url, base) { argsRequired(1, arguments, 'canParse', 'URL'); return parseWithBase(url, base) !== null; }
     static parse(url, base) { argsRequired(1, arguments, 'parse', 'URL'); try { return new URL(url, base); } catch (e) { return null; } }
-    static createObjectURL(obj) { const id = 'blob:' + N.parseURL(N.documentURL()).origin + '/' + crypto.randomUUID(); blobURLs.set(id, obj); return id; }
-    static revokeObjectURL(id) { blobURLs.delete(usv(id)); }
+    static createObjectURL(obj) {
+      const id = 'blob:' + N.parseURL(N.documentURL()).origin + '/' + crypto.randomUUID();
+      blobURLs.set(id, obj);
+      const bytes = N.blobBytes && N.blobBytes(obj);
+      if (bytes) N.blobURLRegister(id, bytes, obj.type); // for navigations and loads (blob_urls.go)
+      return id;
+    }
+    static revokeObjectURL(id) { id = usv(id); blobURLs.delete(id); N.blobURLRevoke(id); }
     #apply(component, v) { const r = N.urlSet(this.#r.href, component, usv(v)); if (r) this.#r = r; }
     get href() { return this.#r.href; }
     set href(v) {
@@ -1201,10 +1218,15 @@
     }
     class DisplayNames { constructor(l, o = {}) { this.o = o; } of(c) { return c; } }
     class Locale { constructor(tag) { this.baseName = String(tag); const [l, r] = String(tag).split('-'); this.language = l; this.region = r; } toString() { return this.baseName; } maximize() { return this; } minimize() { return this; } }
-    defineGlobal('Intl', {
-      NumberFormat, DateTimeFormat, Collator, PluralRules, RelativeTimeFormat, ListFormat, Segmenter, DisplayNames, Locale,
+    const intlClasses = { NumberFormat, DateTimeFormat, Collator, PluralRules, RelativeTimeFormat, ListFormat, Segmenter, DisplayNames, Locale };
+    for (const k of Object.keys(intlClasses)) {
+      Object.defineProperty(intlClasses[k].prototype, Symbol.toStringTag, { value: 'Intl.' + k, configurable: true });
+    }
+    const intl = Object.assign({}, intlClasses, {
       getCanonicalLocales: (l) => [].concat(l || []), supportedValuesOf: () => [],
     });
+    Object.defineProperty(intl, Symbol.toStringTag, { value: 'Intl', configurable: true });
+    defineGlobal('Intl', intl);
     const nf = new NumberFormat();
     const origNum = Number.prototype.toLocaleString;
     define(Number.prototype, 'toLocaleString', function (l, o) { try { return new NumberFormat(l, o).format(this); } catch (e) { return origNum.call(this); } });

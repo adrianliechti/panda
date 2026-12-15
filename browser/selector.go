@@ -1887,7 +1887,10 @@ func (m *selMatcher) matchSimple(s *simpleSel, n *html.Node) bool {
 		if m.isHTMLElem(n) {
 			return n.Data == s.lname
 		}
-		return selLocalName(n) == s.name
+		// Like browsers, match foreign elements in HTML documents (whose
+		// names the parser camel-cases, e.g. foreignObject) ASCII
+		// case-insensitively.
+		return selLocalName(n) == s.name || m.htmlDoc && selEqualFold(selLocalName(n), s.name)
 	case skID:
 		for _, a := range n.Attr {
 			if a.Key == "id" && a.Namespace == "" {

@@ -50,6 +50,7 @@ type portBridge struct {
 		ctx     *Context
 		fn      goja.Value
 		pending []any
+		gone    bool // its realm was discarded
 	}
 }
 
@@ -257,6 +258,16 @@ func (c *Context) installWorkerNatives(n *goja.Object) {
 		for range e.pending {
 			c.page.post(func() { b.deliverOne(side) })
 		}
+		id := call.Argument(0).ToInteger()
+		c.onDispose = append(c.onDispose, func() { // drop the realm's end
+			e.ctx, e.fn, e.pending = nil, nil, nil
+			e.gone = true
+			if b.ends[1-side].gone {
+				workerReg.Lock()
+				delete(workerReg.bridges, id)
+				workerReg.Unlock()
+			}
+		})
 		return goja.Undefined()
 	})
 	_ = n.Set("portBridgeSend", func(call goja.FunctionCall) goja.Value {
@@ -268,6 +279,9 @@ func (c *Context) installWorkerNatives(n *goja.Object) {
 		}
 		to := 1 - int(call.Argument(1).ToInteger())&1
 		e := &b.ends[to]
+		if e.gone {
+			return goja.Undefined()
+		}
 		e.pending = append(e.pending, exportNeutral(call.Argument(2)))
 		if e.ctx != nil {
 			c.page.post(func() { b.deliverOne(to) })

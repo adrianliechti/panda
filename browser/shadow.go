@@ -179,7 +179,7 @@ func (c *Context) installShadowDOM(elem, shadow *class) {
 		}
 		return goja.Null()
 	})
-	elem.getter("assignedSlot", func(this goja.Value) goja.Value {
+	assignedSlot := func(this goja.Value) goja.Value {
 		n := c.thisNode(this)
 		s := c.assignedSlot(n)
 		if s == nil {
@@ -190,8 +190,13 @@ func (c *Context) installShadowDOM(elem, shadow *class) {
 			return goja.Null()
 		}
 		return c.wrap(s)
-	})
+	}
+	elem.getter("assignedSlot", assignedSlot)
+	if text := c.classes["Text"]; text != nil {
+		text.getter("assignedSlot", assignedSlot) // Slottable
+	}
 
+	c.defineHandlerProps(shadow.proto, []string{"slotchange"})
 	shadow.getter("host", func(this goja.Value) goja.Value { return c.wrap(c.shadowHosts[c.thisNode(this)]) })
 	shadow.getter("mode", func(this goja.Value) goja.Value { return vm.ToValue(c.shadowModes[c.thisNode(this)]) })
 	shadow.getter("delegatesFocus", func(this goja.Value) goja.Value {
@@ -455,6 +460,9 @@ func (c *Context) installSlots(slot *class) {
 		}
 		c.manualAssigned[s] = nodes
 		c.mutationVersion++
+		if root := rootOf(s); c.shadowHosts[root] != nil {
+			c.refreshSlots(root)
+		}
 		return goja.Undefined()
 	})
 }

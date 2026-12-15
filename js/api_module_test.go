@@ -1,0 +1,267 @@
+package js
+
+import (
+	"errors"
+	"path"
+	"reflect"
+	"strings"
+	"testing"
+)
+
+func TestThrowFromExotic(t *testing.T) {
+	cls := NewClass(ClassSpec{Name: "XO", Exotic: &Exotic{
+		Named: func(o *Object, name string) (Value, bool) {
+			if name == "secret" {
+				o.Runtime().Throw(DOMException("SecurityError", "blocked"))
+			}
+			if name == "plain" {
+				o.Runtime().Throw(errors.New("go error"))
+			}
+			return Undefined, false
+		},
+	}})
+	r := New()
+	re := r.Realm()
+	re.Install(cls)
+	re.Global().Set("o", objVal(re.NewInstance(cls, nil)))
+	cases := []struct{ src, want string }{
+		{`try { o.secret; "no" } catch (e) { e.name + ":" + e.message + ":" + (e instanceof DOMException) }`, "SecurityError:blocked:true"},
+		{`try { "secret" in o; "no" } catch (e) { e.name }`, "SecurityError"},
+		{`try { o.plain; "no" } catch (e) { e.constructor.name }`, "Error"},
+		{`o.other`, "undefined"},
+	}
+	for _, c := range cases {
+		if got := mustRun(t, re, c.src).String(); got != c.want {
+			t.Errorf("%s = %q, want %q", c.src, got, c.want)
+		}
+	}
+	// from Go
+	if _, err := re.Global().Get("o"); err != nil {
+		t.Fatal(err)
+	}
+	o, _ := re.Global().Get("o")
+	if _, err := o.Object().Get("secret"); err == nil || !strings.Contains(err.Error(), "SecurityError") {
+		t.Errorf("Get from Go: err = %v", err)
+	}
+}
+
+func TestPromiseRealmAndFunctionRealm(t *testing.T) {
+	r := New()
+	re := r.NewRealm()
+	var inRealm []bool
+	r.SetPromiseRejectionTracker(func(p *Object, op RejectionOp) {
+		inRealm = append(inRealm, r.CurrentRealm() == re)
+	})
+	_, _, reject := re.NewPromise()
+	reject(Str("x"))
+	if len(inRealm) != 1 || !inRealm[0] {
+		t.Errorf("tracker realm: %v", inRealm)
+	}
+
+	main := r.Realm()
+	mustRun(t, main, `function f() {}`)
+	mustRun(t, re, `function g() {}; var b = g.bind(null); var p = new Proxy(g, {})`)
+	get := func(re *Realm, name string) *Object {
+		v, err := re.Global().Get(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v.Object()
+	}
+	if get(main, "f").Realm() != main || get(re, "g").Realm() != re || get(re, "b").Realm() != re || get(re, "p").Realm() != re {
+		t.Error("function realms")
+	}
+	if get(re, "Array").Realm() != re || get(main, "Array").Realm() != main {
+		t.Error("builtin realms")
+	}
+	if re.NewObject().Realm() != nil {
+		t.Error("plain object realm")
+	}
+}
+
+func TestSetGlobalThis(t *testing.T) {
+	r := New()
+	re := r.Realm()
+	proxy := re.NewObject()
+	proxy.Set("marker", Str("proxy"))
+	re.SetGlobalThis(proxy)
+	got := mustRun(t, re, `[this.marker, globalThis.marker, (function () { return this.marker })(), typeof Array].join()`).String()
+	if got != "proxy,proxy,proxy,function" {
+		t.Errorf("got %q", got)
+	}
+}
+
+// asyncHost simulates a browser: fetches complete from an event loop.
+type asyncHost struct {
+	files   map[string]string
+	queue   []func()
+	fetched []string
+}
+
+func (h *asyncHost) fetch(re *Realm, specifier, referrer string, done func(name, src string, err error)) {
+	name := specifier
+	if strings.HasPrefix(specifier, ".") {
+		name = path.Join(path.Dir(referrer), specifier)
+	}
+	h.queue = append(h.queue, func() {
+		h.fetched = append(h.fetched, name)
+		src, ok := h.files[name]
+		if !ok {
+			done("", "", errors.New("404 "+name))
+			return
+		}
+		done(name, src, nil)
+	})
+}
+
+func (h *asyncHost) run() {
+	for len(h.queue) > 0 {
+		f := h.queue[0]
+		h.queue = h.queue[1:]
+		f()
+	}
+}
+
+func TestLoadModuleAsync(t *testing.T) {
+	h := &asyncHost{files: map[string]string{
+		"/lib/a.js":   `import { b } from "./b.js"; export const a = "a" + b;`,
+		"/lib/b.js":   `import { c } from "../c.js"; export const b = "b" + c;`,
+		"/c.js":       `export const c = "c"; export const meta = import.meta.url;`,
+		"/lib/tla.js": `export let v = "before"; await null; v = "after";`,
+		"/lib/dyn.js": `export const d = "dyn";`,
+		"/bad.js":     `export const = 1`,
+	}}
+	r := New()
+	r.SetModuleFetcher(h.fetch)
+	re := r.Realm()
+
+	var ns *Object
+	var err error
+	called := 0
+	re.LoadModule("/main.js", `import { a } from "./lib/a.js"; import * as t from "./lib/tla.js"; export const out = a + t.v;`, func(n *Object, e error) {
+		ns, err, called = n, e, called+1
+	})
+	if called != 0 {
+		t.Fatal("done called before the fetches completed")
+	}
+	h.run()
+	if called != 1 || err != nil {
+		t.Fatalf("called=%d err=%v", called, err)
+	}
+	if v, _ := ns.Get("out"); v.String() != "abcafter" {
+		t.Errorf("out = %q", v.String())
+	}
+
+	// dynamic import through the fetcher
+	mustRun(t, re, `var res; import("/lib/dyn.js").then(m => res = m.d, e => res = "err " + e)`)
+	h.run()
+	if v := mustRun(t, re, `res`); v.String() != "dyn" {
+		t.Errorf("dynamic import: %q", v.String())
+	}
+	// fetch failure and syntax error reject import()
+	mustRun(t, re, `var e1, e2; import("/missing.js").catch(e => e1 = e.message); import("/bad.js").catch(e => e2 = e.name)`)
+	h.run()
+	if v := mustRun(t, re, `e1 + "|" + e2`); v.String() != "404 /missing.js|SyntaxError" {
+		t.Errorf("errors: %q", v.String())
+	}
+
+	// a failing dependency fails LoadModule
+	called = 0
+	re.LoadModule("/main2.js", `import "./nope.js";`, func(n *Object, e error) { err, called = e, called+1 })
+	h.run()
+	if called != 1 || err == nil || !strings.Contains(err.Error(), "404") {
+		t.Errorf("missing dep: called=%d err=%v", called, err)
+	}
+}
+
+func TestLoadModuleSyncLoader(t *testing.T) {
+	r := New()
+	r.SetModuleLoader(func(specifier, referrer string) (string, string, error) {
+		return specifier, `export default "` + specifier + `"`, nil
+	})
+	var got string
+	r.Realm().LoadModule("main", `import x from "dep"; export const y = x;`, func(ns *Object, err error) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		v, _ := ns.Get("y")
+		got = v.String()
+	})
+	if got != "dep" {
+		t.Errorf("got %q", got)
+	}
+}
+
+func TestModuleRequests(t *testing.T) {
+	reqs, err := ModuleRequests(`import a from "a"; import {b} from "b"; export * from "c"; export {d} from "d"; import "a"; export const x = 1;`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(reqs, []string{"a", "b", "c", "d"}) {
+		t.Errorf("got %v", reqs)
+	}
+	if _, err := ModuleRequests(`import {`); err == nil {
+		t.Error("expected syntax error")
+	}
+}
+
+func TestExoticNotHandled(t *testing.T) {
+	var log []string
+	color := "red"
+	items := []string{"a", "b"}
+	cls := NewClass(ClassSpec{Name: "S", Exotic: &Exotic{
+		Len:  func(o *Object) int { return len(items) },
+		Item: func(o *Object, i int) Value { return Str(items[i]) },
+		SetItem: func(o *Object, i int, v Value) error {
+			if i < len(items) {
+				items[i] = v.String()
+				return nil
+			}
+			return NotHandled
+		},
+		Named: func(o *Object, n string) (Value, bool) {
+			if n == "color" {
+				return Str(color), true
+			}
+			return Undefined, false
+		},
+		SetNamed: func(o *Object, n string, v Value) error {
+			if n == "color" {
+				log = append(log, "SetNamed color="+v.String())
+				color = v.String()
+				return nil
+			}
+			return NotHandled
+		},
+		NamedEnumerable: true,
+		Names:           func(o *Object) []string { return []string{"color"} },
+	}, Accessors: []Accessor{{Name: "cssText",
+		Get: func(c *Call) (Value, error) { return Str("css"), nil },
+		Set: func(c *Call) (Value, error) {
+			log = append(log, "cssText setter "+c.String(0))
+			return Undefined, nil
+		}}}})
+	r := New()
+	re := r.Realm()
+	re.Install(cls)
+	re.Global().Set("s", objVal(re.NewInstance(cls, nil)))
+	cases := []struct{ src, want string }{
+		{`s.cssText = "a"; s.cssText`, "css"},
+		{`s.foo = 1; s.foo`, "1"},
+		{`s.foo = 2; s.foo`, "2"},
+		{`Object.keys(s).join()`, "0,1,foo,color"},
+		{`s.color = "blue"; s.color`, "blue"},
+		{`Object.defineProperty(s, "bar", {value: 3, enumerable: true}); s.bar`, "3"},
+		{`s[0] = "x"; s[0]`, "x"},
+		{`s[5] = "y"; s[5] + (5 in s) + Object.keys(s).length`, "ytrue6"},
+		{`"use strict"; s.baz = 4; s.baz`, "4"},
+	}
+	for _, c := range cases {
+		if got := mustRun(t, re, c.src).String(); got != c.want {
+			t.Errorf("%s = %q, want %q", c.src, got, c.want)
+		}
+	}
+	if strings.Join(log, ";") != "cssText setter a;SetNamed color=blue" {
+		t.Errorf("log = %q", log)
+	}
+}

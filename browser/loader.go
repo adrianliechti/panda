@@ -138,6 +138,8 @@ func (p *Page) roundTrip(ctx context.Context, r resourceRequest, headers http.He
 	switch r.url.Scheme {
 	case "data":
 		return fetchDataURL(r.url)
+	case "blob":
+		return p.fetchBlobURL(r.url)
 	case "about":
 		return &resourceResponse{url: r.url, status: 200, statusText: "OK", headers: http.Header{"Content-Type": {"text/html"}}}, nil
 	case "file":

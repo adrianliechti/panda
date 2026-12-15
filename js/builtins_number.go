@@ -391,7 +391,7 @@ func toPrecisionString(x float64, p int) string {
 
 func (r *Runtime) initMath() {
 	m := r.newObjectProto(r.objectProto, classObject)
-	r.setOwn(r.global, r.atoms.internGo("Math"), objVal(m), propHidden)
+	r.defineGlobalBuiltin(r.atoms.internGo("Math"), objVal(m))
 	r.setOwn(m, symToStringTag, StringValue("Math"), propConfigurable)
 	consts := map[string]float64{"E": math.E, "LN10": math.Ln10, "LN2": math.Ln2, "LOG10E": math.Log10E, "LOG2E": math.Log2E,
 		"PI": math.Pi, "SQRT1_2": math.Sqrt2 / 2, "SQRT2": math.Sqrt2}
@@ -556,7 +556,7 @@ func (r *Runtime) initMath() {
 		return Number(math.Sqrt(sum) * maxv)
 	})
 	r.defineFunc(m, "random", 0, func(r *Runtime, this Value, args []Value) Value {
-		return Number(r.rand.Float64())
+		return Number(r.random())
 	})
 	r.defineFunc(m, "sumPrecise", 1, func(r *Runtime, this Value, args []Value) Value {
 		items := arg(args, 0)
@@ -725,8 +725,8 @@ func float16ToFloat64(h uint16) float64 {
 // ---------------------------------------------------------------------------
 // BigInt
 
-func bigNot(b *big.Int) *big.Int    { return new(big.Int).Not(b) }
-func bigNeg(b *big.Int) *big.Int    { return new(big.Int).Neg(b) }
+func bigNot(b *big.Int) *big.Int { return new(big.Int).Not(b) }
+func bigNeg(b *big.Int) *big.Int { return new(big.Int).Neg(b) }
 func bigAddInt(b *big.Int, d int) *big.Int {
 	return new(big.Int).Add(b, big.NewInt(int64(d)))
 }

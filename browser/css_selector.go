@@ -751,6 +751,7 @@ func (cs *cssComplexSel) key() string {
 	last := cs.compounds[len(cs.compounds)-1]
 	tag := ""
 	cls := ""
+	att := ""
 	for _, s := range last.simples {
 		switch s.kind {
 		case cssSelID:
@@ -760,15 +761,22 @@ func (cs *cssComplexSel) key() string {
 				cls = "." + s.name
 			}
 		case cssSelType:
-			if s.name != "*" {
+			if s.name != "*" && !strings.Contains(s.name, "|") {
 				tag = strings.ToLower(s.name)
+			}
+		case cssSelAttr:
+			if att == "" {
+				att = "[" + strings.ToLower(s.name)
 			}
 		}
 	}
 	if cls != "" {
 		return cls
 	}
-	return tag
+	if tag != "" {
+		return tag
+	}
+	return att
 }
 
 // stateDependent reports whether matching depends on state other than the

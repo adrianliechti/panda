@@ -190,7 +190,7 @@ func (r *Runtime) initMapSet() {
 		r.addEntriesFromIterable(o, it, adder)
 		return objVal(o)
 	}, mp)
-	r.setOwn(r.global, r.atoms.internGo("Map"), objVal(mctor), propHidden)
+	r.defineGlobalBuiltin(r.atoms.internGo("Map"), objVal(mctor))
 	r.defineSpecies(mctor)
 	r.defineFunc(mctor, "groupBy", 2, func(r *Runtime, this Value, args []Value) Value {
 		keys, groups := r.groupBy(arg(args, 0), arg(args, 1), false)
@@ -325,7 +325,7 @@ func (r *Runtime) initMapSet() {
 		})
 		return objVal(o)
 	}, sp)
-	r.setOwn(r.global, r.atoms.internGo("Set"), objVal(sctor), propHidden)
+	r.defineGlobalBuiltin(r.atoms.internGo("Set"), objVal(sctor))
 	r.defineSpecies(sctor)
 	r.setAdd = r.defineFunc(sp, "add", 1, func(r *Runtime, this Value, args []Value) Value {
 		m := r.thisMap(this, classSet, "add")
@@ -741,7 +741,7 @@ func (r *Runtime) initWeak() {
 		}
 		return objVal(o)
 	}, wmp)
-	r.setOwn(r.global, r.atoms.internGo("WeakMap"), objVal(wmc), propHidden)
+	r.defineGlobalBuiltin(r.atoms.internGo("WeakMap"), objVal(wmc))
 	r.setOwn(wmp, symToStringTag, StringValue("WeakMap"), propConfigurable)
 	r.defineFunc(wmp, "get", 1, func(r *Runtime, this Value, args []Value) Value {
 		v, _ := r.thisWeak(this, classWeakMap, "get").get(arg(args, 0))
@@ -814,7 +814,7 @@ func (r *Runtime) initWeak() {
 		}
 		return objVal(o)
 	}, wsp)
-	r.setOwn(r.global, r.atoms.internGo("WeakSet"), objVal(wsc), propHidden)
+	r.defineGlobalBuiltin(r.atoms.internGo("WeakSet"), objVal(wsc))
 	r.setOwn(wsp, symToStringTag, StringValue("WeakSet"), propConfigurable)
 	r.defineFunc(wsp, "add", 1, func(r *Runtime, this Value, args []Value) Value {
 		w := r.thisWeak(this, classWeakSet, "add")
@@ -846,7 +846,7 @@ func (r *Runtime) initWeak() {
 		r.keepDuringJob(t)
 		return objVal(o)
 	}, wrp)
-	r.setOwn(r.global, r.atoms.internGo("WeakRef"), objVal(wrc), propHidden)
+	r.defineGlobalBuiltin(r.atoms.internGo("WeakRef"), objVal(wrc))
 	r.setOwn(wrp, symToStringTag, StringValue("WeakRef"), propConfigurable)
 	r.defineFunc(wrp, "deref", 0, func(r *Runtime, this Value, args []Value) Value {
 		if this.k != KindObject || this.obj().class != classWeakRef {
@@ -871,7 +871,7 @@ func (r *Runtime) initWeak() {
 		o.internal = &finRegistry{r: r, cleanup: cb}
 		return objVal(o)
 	}, frp)
-	r.setOwn(r.global, r.atoms.internGo("FinalizationRegistry"), objVal(frc), propHidden)
+	r.defineGlobalBuiltin(r.atoms.internGo("FinalizationRegistry"), objVal(frc))
 	r.setOwn(frp, symToStringTag, StringValue("FinalizationRegistry"), propConfigurable)
 	thisFR := func(v Value) *finRegistry {
 		if v.k == KindObject && v.obj().class == classFinalizationRegistry {

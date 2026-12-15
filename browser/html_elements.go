@@ -29,6 +29,7 @@ type htmlState struct {
 	files          map[*html.Node]goja.Value
 	sameObj        map[*html.Node]map[string]goja.Value
 	dialogFocus    map[*html.Node]*html.Node // previously focused element of open dialogs
+	img            map[*html.Node]*imgState  // image requests (html_image.go)
 	media          map[*html.Node]*mediaState
 	timeRanges     map[*goja.Object][]float64
 }
@@ -267,6 +268,7 @@ func (c *Context) installHTMLElementsExtra(sub func(string) *class) {
 	c.reflectEnumerated(iframe, "loading", "loading", []string{"lazy", "eager"}, "eager", "eager")
 	frameset := sub("HTMLFrameSetElement")
 	c.reflectStrings(frameset, "cols", "rows")
+	c.defineHandlerProps(frameset.proto, windowEventHandlers) // Window-reflecting (js_events.go)
 
 	// <marquee>
 	mq := sub("HTMLMarqueeElement")

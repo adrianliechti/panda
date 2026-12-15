@@ -266,12 +266,24 @@ func wcKeyUnwrap(block cipher.Block, c []byte) ([]byte, bool) {
 func wcRsaGenerate(bits, e int) (*rsa.PrivateKey, error) {
 	E := big.NewInt(int64(e))
 	one := big.NewInt(1)
+	// A prime p with gcd(e, p-1) = 1.
+	prime := func(size int) (*big.Int, error) {
+		for {
+			p, err := rand.Prime(rand.Reader, size)
+			if err != nil {
+				return nil, err
+			}
+			if new(big.Int).GCD(nil, nil, E, new(big.Int).Sub(p, one)).Cmp(one) == 0 {
+				return p, nil
+			}
+		}
+	}
 	for i := 0; i < 1000; i++ {
-		p, err := rand.Prime(rand.Reader, (bits+1)/2)
+		p, err := prime((bits + 1) / 2)
 		if err != nil {
 			return nil, err
 		}
-		q, err := rand.Prime(rand.Reader, bits/2)
+		q, err := prime(bits / 2)
 		if err != nil {
 			return nil, err
 		}
@@ -455,6 +467,23 @@ func wcRsaPkcs8(k *rsa.PrivateKey) ([]byte, error) {
 		Algo: wcAlgID{Algorithm: asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 1, 1}, Parameters: asn1.NullRawValue},
 		Key:  inner,
 	})
+}
+
+// wcParseRsaPkcs8 reads back what wcRsaPkcs8 wrote, without the key-size
+// checks of x509 (a structured clone keeps any key it was given).
+func wcParseRsaPkcs8(der []byte) *rsa.PrivateKey {
+	var outer wcPkcs8Key
+	if rest, err := asn1.Unmarshal(der, &outer); err != nil || len(rest) != 0 ||
+		!outer.Algo.Algorithm.Equal(asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 1, 1}) {
+		return nil
+	}
+	var in wcPkcs1Key
+	if rest, err := asn1.Unmarshal(outer.Key, &in); err != nil || len(rest) != 0 || !in.E.IsInt64() {
+		return nil
+	}
+	k := &rsa.PrivateKey{PublicKey: rsa.PublicKey{N: in.N, E: int(in.E.Int64())}, D: in.D, Primes: []*big.Int{in.P, in.Q}}
+	k.Precompute()
+	return k
 }
 
 // ---------------------------------------------------------------------------
@@ -1097,6 +1126,60 @@ func (c *Context) installWebCrypto(n *goja.Object) {
 			dataErr("The JWK's x is not its d's public key.")
 		}
 		return handle(&wcKey{xPriv: priv})
+	})
+
+	// Crossing realms (workers): a key's material as DER (pkcs8 for a
+	// private key, spki for a public one), whether or not it is extractable,
+	// and back.
+	set("wcSerialize", func(call goja.FunctionCall) goja.Value {
+		k := key(call, 0)
+		var der []byte
+		var err error
+		switch {
+		case k.rsaPriv != nil:
+			der, err = wcRsaPkcs8(k.rsaPriv)
+		case k.private() != nil:
+			der, err = x509.MarshalPKCS8PrivateKey(k.private())
+		default:
+			der, err = x509.MarshalPKIXPublicKey(k.public())
+		}
+		if err != nil {
+			c.throwDOM("DataCloneError", "The key could not be cloned.")
+		}
+		return ab(der)
+	})
+	set("wcDeserialize", func(call goja.FunctionCall) goja.Value {
+		der := arg(call, 1)
+		var k *wcKey
+		if argString(call, 0) == "public" {
+			if pub, err := x509.ParsePKIXPublicKey(der); err == nil {
+				switch p := pub.(type) {
+				case *rsa.PublicKey:
+					k = &wcKey{rsaPub: p}
+				case *ecdsa.PublicKey:
+					k = &wcKey{ecPub: p}
+				case ed25519.PublicKey:
+					k = &wcKey{edPub: p}
+				case *ecdh.PublicKey:
+					k = &wcKey{xPub: p}
+				}
+			}
+		} else if r := wcParseRsaPkcs8(der); r != nil {
+			k = &wcKey{rsaPriv: r}
+		} else if priv, err := x509.ParsePKCS8PrivateKey(der); err == nil {
+			switch p := priv.(type) {
+			case *ecdsa.PrivateKey:
+				k = &wcKey{ecPriv: p}
+			case ed25519.PrivateKey:
+				k = &wcKey{edPriv: p}
+			case *ecdh.PrivateKey:
+				k = &wcKey{xPriv: p}
+			}
+		}
+		if k == nil {
+			c.throwDOM("DataCloneError", "The key could not be deserialized.")
+		}
+		return handle(k)
 	})
 
 	// Export: (format, key) with format spki, pkcs8, raw or jwk. JS checks

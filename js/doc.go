@@ -28,7 +28,12 @@
 //	_, err := top.RunScript("a.js", "var x = 1")
 //
 // Runtime.RunScript, Eval, RunModule and Global are shortcuts for the
-// main realm.
+// main realm. fn.Realm() returns the realm of a function object
+// (GetFunctionRealm), for incumbent-realm logic such as window.event.
+//
+// Realm.SetGlobalThis sets [[GlobalThisValue]] (a WindowProxy): the this of
+// top-level scripts and of sloppy functions called without a receiver, and
+// the globalThis property.
 //
 // # Values
 //
@@ -83,6 +88,10 @@
 //	return js.Undefined, js.TypeError("Illegal invocation")
 //	return js.Undefined, js.DOMException("NotFoundError", "no such child")
 //	return js.Undefined, js.Throw(someValue)
+//
+// Hooks that have no error result (the Exotic callbacks) throw with
+// c.Runtime().Throw(err) or obj.Runtime().Throw(err), which converts err
+// the same way and does not return. It is also legal in natives.
 //
 // Errors are thrown as follows:
 //
@@ -153,7 +162,9 @@
 //   - Optional Exotic hooks for legacy platform objects: indexed getters
 //     and setters, named properties and [LegacyOverrideBuiltIns], plus
 //     Forward for WindowProxy-style objects that forward every internal
-//     method to a target object.
+//     method to a target object. SetNamed/SetItem may return js.NotHandled
+//     to decline a name; the ordinary algorithm then runs (prototype
+//     setters, ordinary own properties), as for CSSStyleDeclaration.
 //
 // Instances are ordinary objects with shapes, so inline caches work for
 // them, and accessor and method lookups through the prototype chain are
@@ -177,7 +188,7 @@
 //
 // # Promises and jobs
 //
-//	p, resolve, reject := realm.NewPromise()
+//	p, resolve, reject := realm.NewPromise() // resolve/reject enter realm
 //	state, result := p.PromiseState() // Pending/Fulfilled/Rejected
 //	rt.EnqueueJob(func() error { ... }) // microtask from Go
 //	rt.SetPromiseRejectionTracker(func(p *js.Object, op js.RejectionOp) { ... })
@@ -192,18 +203,34 @@
 //
 // # Scripts and modules
 //
-// Compile parses a classic script once. The *Script can run in any number
-// of runtimes and realms, and is compiled to bytecode once per runtime:
+// Compile parses and compiles a classic script to bytecode once per
+// process. The *Script is immutable and can run in any number of runtimes
+// (on any goroutines) and realms; each runtime only adds its inline caches:
 //
 //	s, err := js.Compile("polyfill.js", src)
 //	v, err := realm.Run(s)
 //
-// ES modules need a loader. Top-level await, dynamic import() and
-// import.meta are supported:
+// ES modules support top-level await, dynamic import() and import.meta.
+// Browsers load module graphs asynchronously:
 //
-//	rt.SetModuleLoader(func(spec, referrer string) (name, src string, err error) { ... })
-//	rt.SetImportMeta(func(name string, meta *js.Object) { meta.Set("url", js.Str(name)) })
-//	ns, err := realm.RunModule("https://x/app.mjs", src) // namespace object
+//	rt.SetModuleFetcher(func(re *js.Realm, spec, referrer string, done func(name, src string, err error)) {
+//		url := resolve(spec, referrer)
+//		go fetch(url, func(src string, err error) { loop.Post(func() { done(url, src, err) }) })
+//	})
+//	realm.LoadModule("https://x/app.mjs", src, func(ns *js.Object, err error) { ... })
+//
+// LoadModule fetches the static graph through the fetcher, links and
+// evaluates it, and calls done with the namespace (for top-level await,
+// once evaluation settles). import() uses the same fetcher. The fetcher's
+// done must be called on the runtime's goroutine, possibly much later.
+// Fetches are keyed by (referrer, specifier), and modules by the resolved
+// name done reports, so the host should cache fetches by URL. Without a
+// fetcher, the synchronous SetModuleLoader hook is used the same way, and
+// RunModule loads, links and evaluates in one call, draining jobs for
+// top-level await. js.ModuleRequests(src) lists a module's static import
+// specifiers, for prefetching.
+//
+//	rt.SetImportMeta(func(name string, meta *js.Object) { ... }) // url is preset
 //
 // Each realm has its own module map.
 //

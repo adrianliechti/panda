@@ -324,8 +324,8 @@ func (c *Context) installHTMLClasses() {
 	})
 	he.getter("offsetTop", func(this goja.Value) goja.Value { return vm.ToValue(c.box(c.thisElement(this)).y) })
 	he.getter("offsetLeft", func(this goja.Value) goja.Value { return vm.ToValue(c.box(c.thisElement(this)).x) })
-	he.getter("offsetWidth", func(this goja.Value) goja.Value { return vm.ToValue(c.box(c.thisElement(this)).w) })
-	he.getter("offsetHeight", func(this goja.Value) goja.Value { return vm.ToValue(c.box(c.thisElement(this)).h) })
+	he.getter("offsetWidth", func(this goja.Value) goja.Value { w, _ := c.boxSize(c.thisElement(this)); return vm.ToValue(w) })
+	he.getter("offsetHeight", func(this goja.Value) goja.Value { _, h := c.boxSize(c.thisElement(this)); return vm.ToValue(h) })
 	he.method("click", func(call goja.FunctionCall) goja.Value {
 		c.clickFromScript(c.thisElement(call.This))
 		return goja.Undefined()
@@ -350,6 +350,17 @@ func (c *Context) installHTMLClasses() {
 	})
 	svg.getter("viewportElement", func(this goja.Value) goja.Value { return goja.Null() })
 	c.defineHandlerProps(svg.proto, globalEventHandlers)
+	// MathML: HTMLOrSVGElement, ElementCSSInlineStyle, GlobalEventHandlers.
+	math := c.defineClass("MathMLElement", elem, nil)
+	math.getter("dataset", func(this goja.Value) goja.Value { return c.dataset(c.thisElement(this)) })
+	math.accessor("style", func(this goja.Value) goja.Value { return c.styleObject(c.thisElement(this)) },
+		func(this goja.Value, v goja.Value) { c.setAttribute(c.thisElement(this), "style", v.String()) })
+	math.accessor("nonce", func(this goja.Value) goja.Value { return vm.ToValue(attr(c.thisElement(this), "nonce")) },
+		func(this goja.Value, v goja.Value) { c.setAttribute(c.thisElement(this), "nonce", v.String()) })
+	c.reflectBool(math, "autofocus", "autofocus")
+	math.method("focus", func(call goja.FunctionCall) goja.Value { c.focus(c.thisElement(call.This)); return goja.Undefined() })
+	math.method("blur", func(call goja.FunctionCall) goja.Value { c.blur(); return goja.Undefined() })
+	c.defineHandlerProps(math.proto, globalEventHandlers)
 	gfx := c.defineClass("SVGGraphicsElement", svg, nil)
 	gfx.method("getBBox", func(call goja.FunctionCall) goja.Value { return c.domRect(c.box(c.thisElement(call.This))) })
 	gfx.method("getCTM", func(call goja.FunctionCall) goja.Value { return goja.Null() })
@@ -552,11 +563,7 @@ func (c *Context) installMiscElements(sub func(string) *class) {
 	c.reflectNullableString(img, "crossOrigin", "crossorigin")
 	c.reflectInt(img, "width", "width", 0, true)
 	c.reflectInt(img, "height", "height", 0, true)
-	img.getter("naturalWidth", func(this goja.Value) goja.Value { return vm.ToValue(0) })
-	img.getter("naturalHeight", func(this goja.Value) goja.Value { return vm.ToValue(0) })
-	img.getter("complete", func(this goja.Value) goja.Value { return vm.ToValue(true) })
-	img.getter("currentSrc", func(this goja.Value) goja.Value { return vm.ToValue(c.resolveAttrURL(c.thisElement(this), "src")) })
-	img.method("decode", func(call goja.FunctionCall) goja.Value { return c.resolvedPromise(goja.Undefined()) })
+	c.installHTMLImage(img) // html_image.go: currentSrc, complete, natural size, decode
 
 	script := sub("HTMLScriptElement")
 	c.reflectURL(script, "src", "src")
@@ -969,12 +976,43 @@ func (c *Context) installTokenList() {
 		return vm.ToValue(true)
 	})
 	cl.method("supports", func(call goja.FunctionCall) goja.Value {
-		if get(call.This).attr == "blocking" {
-			// the only possible blocking token is render
-			return vm.ToValue(strings.ToLower(call.Argument(0).String()) == "render")
+		t := get(call.This)
+		set := supportedTokens(t.n, t.attr)
+		if set == nil {
+			c.throwType("Failed to execute 'supports' on 'DOMTokenList': DOMTokenList has no supported tokens.")
 		}
-		return vm.ToValue(true)
+		return vm.ToValue(set[strings.ToLower(argString(call, 0))])
 	})
+}
+
+// supportedTokens returns the supported tokens of a DOMTokenList's
+// attribute (nil: the attribute defines none, supports() throws).
+func supportedTokens(n *html.Node, attrName string) map[string]bool {
+	set := func(toks ...string) map[string]bool {
+		m := map[string]bool{}
+		for _, t := range toks {
+			m[t] = true
+		}
+		return m
+	}
+	switch attrName {
+	case "blocking":
+		return set("render")
+	case "sandbox":
+		return set("allow-downloads", "allow-forms", "allow-modals", "allow-orientation-lock",
+			"allow-pointer-lock", "allow-popups", "allow-popups-to-escape-sandbox", "allow-presentation",
+			"allow-same-origin", "allow-scripts", "allow-storage-access-by-user-activation",
+			"allow-top-navigation", "allow-top-navigation-by-user-activation",
+			"allow-top-navigation-to-custom-protocols")
+	case "rel":
+		if n.Data == "link" && n.Namespace == "" {
+			return set("alternate", "stylesheet", "preload", "modulepreload", "dns-prefetch", "preconnect",
+				"prefetch", "icon", "manifest", "next", "search", "canonical", "expect",
+				"compression-dictionary", "privacy-policy", "terms-of-service")
+		}
+		return set("noopener", "noreferrer", "opener")
+	}
+	return nil
 }
 
 func containsStr(list []string, s string) bool {
@@ -1035,24 +1073,43 @@ func dataKey(attrName string) (string, bool) {
 	return sb.String(), true
 }
 
+// datasetNamed reports whether key can name a data-* attribute (a
+// hyphen followed by a lowercase ASCII letter can't come from one).
+func datasetNamed(key string) bool {
+	for i := 0; i+1 < len(key); i++ {
+		if key[i] == '-' && key[i+1] >= 'a' && key[i+1] <= 'z' {
+			return false
+		}
+	}
+	return true
+}
+
 func (d *datasetMap) Get(key string) goja.Value {
+	if !datasetNamed(key) {
+		return nil
+	}
 	if v, ok := getAttr(d.n, dataAttrName(key)); ok {
 		return d.c.vm.ToValue(v)
 	}
 	return nil
 }
 func (d *datasetMap) Set(key string, val goja.Value) bool {
-	for i := 0; i+1 < len(key); i++ {
-		if key[i] == '-' && key[i+1] >= 'a' && key[i+1] <= 'z' {
-			d.c.throwDOM("SyntaxError", "'"+key+"' is not a valid property name.")
-		}
+	if !datasetNamed(key) {
+		d.c.throwDOM("SyntaxError", "Failed to set a named property '"+key+"' on 'DOMStringMap': '"+key+"' is not a valid property name.")
 	}
-	d.c.setAttribute(d.n, dataAttrName(key), val.String())
+	name := dataAttrName(key)
+	d.c.validateAttrName(name)
+	v := val.String()
+	d.c.ceScope(func() { d.c.setAttribute(d.n, name, v) })
 	return true
 }
-func (d *datasetMap) Has(key string) bool { return hasAttr(d.n, dataAttrName(key)) }
+func (d *datasetMap) Has(key string) bool {
+	return datasetNamed(key) && hasAttr(d.n, dataAttrName(key))
+}
 func (d *datasetMap) Delete(key string) bool {
-	d.c.removeAttribute(d.n, dataAttrName(key))
+	if datasetNamed(key) {
+		d.c.ceScope(func() { d.c.removeAttribute(d.n, dataAttrName(key)) })
+	}
 	return true
 }
 func (d *datasetMap) Keys() []string {
@@ -1253,6 +1310,7 @@ func (c *Context) focusTo(n *html.Node, force bool) {
 	if c.focused != n {
 		return
 	}
+	c.focusCaret(n) // an editing host gets the caret (selection.go)
 	c.fireFocusEvent(n, "focus", false, old)
 	c.fireFocusEvent(n, "focusin", true, old)
 }

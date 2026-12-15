@@ -271,8 +271,11 @@ func (f *frame) navigate(req *navRequest, initiator *Context) {
 		}
 		return
 	}
-	if req.content == nil && cur != nil && req.method != http.MethodPost && u.Fragment != "" && sameDocumentURL(cur.url, u) {
-		cur.frameFragmentNavigate(u)
+	if u.Scheme == "blob" && initiator != nil && urlOrigin(u) != initiator.origin() {
+		return // only the blob URL's origin may navigate to it
+	}
+	// navigation.go: fragment navigations (synchronous) and the navigate event.
+	if req.content == nil && cur != nil && !cur.disposed && !cur.beginNavigation(req, initiator) {
 		return
 	}
 	f.navSeq++
@@ -443,29 +446,9 @@ func (c *Context) openAuxiliary(req *navRequest, name string, noopener bool) *fr
 	return f
 }
 
-// frameFragmentNavigate is a same-document navigation inside a frame.
-func (c *Context) frameFragmentNavigate(u *url.URL) {
-	old := c.href()
-	c.emptyFragment = c.nextEmptyFragment
-	c.nextEmptyFragment = false
-	nu := *u
-	c.url = &nu
-	c.historyState = goja.Null()
-	c.target = nil
-	if id := nu.Fragment; id != "" {
-		if t := findFirst(c.doc, func(n *html.Node) bool { return attr(n, "id") == id || (isTag(n, "a") && attr(n, "name") == id) }); t != nil {
-			c.target = t
-		}
-	}
-	newURL := c.href()
-	c.addTimer(c.vm.ToValue(func(goja.FunctionCall) goja.Value {
-		ev := c.newEventObject("HashChangeEvent", "hashchange", false, false)
-		c.setEventField(ev, "oldURL", old)
-		c.setEventField(ev, "newURL", newURL)
-		c.dispatch(c.window, ev)
-		return goja.Undefined()
-	}), 0, false, nil)
-}
+// frameFragmentNavigate is a same-document navigation inside a frame
+// (navigation.go).
+func (c *Context) frameFragmentNavigate(u *url.URL) { c.fragmentNavigate(u) }
 
 // isChildBrowsingContext reports whether c is shown in an iframe or popup
 // (its history and navigations don't touch the page's session history).
@@ -508,6 +491,10 @@ func (f *frame) fireElementLoad() {
 	o := f.owner
 	if f.discarded || o == nil || o.disposed || f.element == nil {
 		return
+	}
+	if f.ctx != nil {
+		f.ctx.iframeLoadInProgress = true // document.open() now mutes the load
+		defer func(c *Context) { c.iframeLoadInProgress = false }(f.ctx)
 	}
 	o.dispatchSimple(o.wrap(f.element), "load", false, false)
 }

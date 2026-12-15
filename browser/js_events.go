@@ -68,6 +68,9 @@ type eventRealm struct {
 	// "outstanding rejected promises weak set").
 	outstanding map[*goja.Promise]bool
 	requireNew  goja.Callable
+	stackHelper goja.Callable
+	// pointerCapture is the mouse pointer's pending capture target override.
+	pointerCapture *html.Node
 }
 
 // eventField describes an attribute of an event interface. conv is the
@@ -917,6 +920,17 @@ func (c *Context) appendEventPath(es *eventState, item, shadowTarget *goja.Objec
 
 // dispatch dispatches ev at target and returns false if it was canceled.
 func (c *Context) dispatch(target *goja.Object, ev *goja.Object) bool {
+	return c.dispatchOverride(target, ev, nil)
+}
+
+// dispatchWithTargetOverride dispatches ev at the window with the legacy
+// target override flag: listeners see the document as the event's target
+// (HTML fires the window's load event this way).
+func (c *Context) dispatchWithTargetOverride(ev *goja.Object) bool {
+	return c.dispatchOverride(c.window, ev, c.wrap(c.doc).(*goja.Object))
+}
+
+func (c *Context) dispatchOverride(target *goja.Object, ev *goja.Object, override *goja.Object) bool {
 	es := c.events[ev]
 	if es == nil || c.disposed {
 		return true
@@ -937,7 +951,10 @@ func (c *Context) dispatch(target *goja.Object, ev *goja.Object) bool {
 	}
 	clearTargets := false
 	if !hasRelated || !related.SameAs(target) || origRelated.SameAs(target) {
-		c.appendEventPath(es, target, target, related, false)
+		if override == nil {
+			override = target
+		}
+		c.appendEventPath(es, target, override, related, false)
 		isActivation := es.typ == "click" && eventIsA(es.class, "MouseEvent")
 		if isActivation && targetNode != nil && c.hasActivationBehavior(targetNode) {
 			activationTarget = targetNode
@@ -1036,6 +1053,10 @@ func (c *Context) dispatch(target *goja.Object, ev *goja.Object) bool {
 	}
 	es.phase = 0
 	es.currentTarget = nil
+	if hasRelated && es.relatedTarget != nil {
+		// relatedTarget stays retargeted as the last invoked struct saw it.
+		es.fields["relatedTarget"] = es.relatedTarget
+	}
 	es.relatedTarget = nil
 	es.path = nil
 	es.dispatching = false
@@ -1200,7 +1221,12 @@ func (c *Context) callEventHandler(t *goja.Object, ev *goja.Object, es *eventSta
 	} else {
 		ret, err = c.guard(func() (goja.Value, error) { return fn(t, ev) })
 		if err == nil && ret != nil {
-			if es.class == "BeforeUnloadEvent" && es.typ == "beforeunload" {
+			// onbeforeunload's callback returns DOMString?: false becomes
+			// "false", which cancels only a BeforeUnloadEvent.
+			isBeforeUnload := es.typ == "beforeunload"
+			if isBeforeUnload && es.class != "BeforeUnloadEvent" {
+				// the coerced value is never false: nothing to do
+			} else if isBeforeUnload {
 				if !goja.IsNull(ret) && !goja.IsUndefined(ret) {
 					if es.cancelable {
 						es.defaultPrevented = true
@@ -1247,10 +1273,11 @@ func (c *Context) dispatchErrorEvent(msg string, errVal goja.Value) {
 }
 
 // dispatchErrorEventAt fires an ErrorEvent at the window for an uncaught
-// exception at file:line:col.
-func (c *Context) dispatchErrorEventAt(msg string, errVal goja.Value, file string, line, col int) {
+// exception at file:line:col. It reports whether the event was not canceled
+// (the error then goes to the console).
+func (c *Context) dispatchErrorEventAt(msg string, errVal goja.Value, file string, line, col int) bool {
 	if c.vm == nil || c.window == nil || c.inErrorDispatch {
-		return
+		return true
 	}
 	c.inErrorDispatch = true
 	defer func() { c.inErrorDispatch = false }()
@@ -1263,11 +1290,14 @@ func (c *Context) dispatchErrorEventAt(msg string, errVal goja.Value, file strin
 	c.setEventField(ev, "filename", file)
 	c.setEventField(ev, "lineno", line)
 	c.setEventField(ev, "colno", col)
-	if !c.dispatch(c.window, ev) || c.worker == nil {
-		return
+	if !c.dispatch(c.window, ev) {
+		return false
 	}
-	// Not handled in a worker: it reaches the Worker object (worker.go).
-	c.worker.uncaughtError("Uncaught "+msg, file, line, col)
+	if c.worker != nil {
+		// Not handled in a worker: it reaches the Worker object (worker.go).
+		c.worker.uncaughtError("Uncaught "+msg, file, line, col)
+	}
+	return true
 }
 
 var errorPosRe = regexp.MustCompile(`(?m)(?:at |^)(?:[^\s(]* \()?((?:https?|file|data|blob|about):[^\s()]*?|[^\s():]+):(\d+):(\d+)`)
@@ -1308,9 +1338,23 @@ animationiteration animationend animationcancel transitionrun transitionstart tr
 pointerover pointerenter pointerdown pointermove pointerup pointercancel pointerout pointerleave gotpointercapture
 lostpointercapture selectstart selectionchange focusin focusout`)
 
+// windowEventHandlers are the WindowEventHandlers of Window, <body> and
+// <frameset>.
 var windowEventHandlers = strings.Fields(`afterprint beforeprint beforeunload hashchange languagechange message
-messageerror offline online pagehide pagereveal pageshow pageswap popstate rejectionhandled storage
-unhandledrejection unload`)
+messageerror offline online pagehide pageshow popstate rejectionhandled storage unhandledrejection unload`)
+
+// windowHandlerNames lists the onX attributes of Window: GlobalEventHandlers
+// except the DocumentAndElementEventHandlers (copy, cut, paste), the
+// WindowEventHandlers, and Chrome's window-only pagereveal and pageswap.
+func windowHandlerNames() []string {
+	var out []string
+	for _, n := range globalEventHandlers {
+		if n != "copy" && n != "cut" && n != "paste" {
+			out = append(out, n)
+		}
+	}
+	return append(append(out, windowEventHandlers...), "pagereveal", "pageswap")
+}
 
 // body/frameset event handler attributes that map to the window.
 var bodyForwarded = map[string]bool{"blur": true, "error": true, "focus": true, "load": true, "resize": true, "scroll": true}
@@ -1412,8 +1456,8 @@ func (c *Context) setEventHandler(t *goja.Object, typ string, v goja.Value) {
 		m = map[string]goja.Value{}
 		c.handlerProps[t] = m
 	}
-	if o, ok := v.(*goja.Object); !ok || o == nil {
-		v = nil
+	if _, ok := goja.AssertFunction(v); !ok {
+		v = nil // non-callable values (objects too) are dropped
 	}
 	if v == nil {
 		c.deactivateHandler(t, typ)
@@ -1610,4 +1654,56 @@ func (c *Context) requireNew(cl *class) {
 	}
 	cl.ctor = v.(*goja.Object)
 	_ = c.window.DefineDataProperty(cl.name, cl.ctor, goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_FALSE)
+}
+
+// callerPosition returns the script position of the innermost page script
+// on the JS call stack (e.g. the caller of a native function).
+func (c *Context) callerPosition() (string, int, int) {
+	if c.evr.stackHelper == nil {
+		f, err := c.vm.RunString(`(function () { return new Error().stack; })`)
+		if err != nil {
+			return "", 0, 0
+		}
+		c.evr.stackHelper, _ = goja.AssertFunction(f)
+	}
+	v, err := c.evr.stackHelper(goja.Undefined())
+	if err != nil || v == nil {
+		return "", 0, 0
+	}
+	for _, line := range strings.Split(v.String(), "\n") {
+		file, l, col := errorPosition(line)
+		if l == 0 || !strings.Contains(file, ":") || strings.HasPrefix(file, "panda:") {
+			continue
+		}
+		return file, l, col
+	}
+	return "", 0, 0
+}
+
+// reportErrorValue implements self.reportError(e): report the exception at
+// the global object, located where the error was created (an Error's
+// stack) or else at the call.
+func (c *Context) reportErrorValue(v goja.Value) {
+	msg := v.String()
+	text := msg
+	file, line, col := "", 0, 0
+	if o, ok := v.(*goja.Object); ok {
+		if m := o.Get("message"); m != nil && !goja.IsUndefined(m) {
+			msg = m.String()
+			name := "Error"
+			if n := o.Get("name"); n != nil && !goja.IsUndefined(n) {
+				name = n.String()
+			}
+			text = name + ": " + msg
+		}
+		if st := o.Get("stack"); st != nil && !goja.IsUndefined(st) {
+			file, line, col = errorPosition(st.String())
+		}
+	}
+	if line == 0 {
+		file, line, col = c.callerPosition()
+	}
+	if c.dispatchErrorEventAt(text, v, file, line, col) {
+		c.page.emit(ExceptionEvent{Context: c, Message: msg, Value: v})
+	}
 }

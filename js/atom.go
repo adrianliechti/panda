@@ -2,6 +2,10 @@ package js
 
 import (
 	"strconv"
+	"sync"
+	"sync/atomic"
+
+	"panda/js/parser"
 )
 
 // Atom is an interned property key: a string, a symbol or an array index.
@@ -185,38 +189,126 @@ type atomEntry struct {
 	hasIndex bool
 }
 
-type atomTable struct {
-	m       map[string]Atom
-	entries []atomEntry
+// Atoms live in two tables. The process-global table holds the predefined
+// atoms, the well-known symbols and every name used by shareable compiled
+// code (Compile); its entries are immutable once published, so bytecode
+// referring to them can be shared by all runtimes. Each runtime has a local
+// table (atomLocalBit set) for names created at run time and for symbols.
+const atomLocalBit Atom = 1 << 30
+
+const (
+	gatomChunkBits = 12
+	gatomChunkSize = 1 << gatomChunkBits
+	gatomMaxChunks = 1 << 14 // 64M global atoms
+)
+
+type globalAtomTable struct {
+	mu     sync.Mutex
+	m      sync.Map // string -> Atom
+	n      atomic.Uint32
+	chunks [gatomMaxChunks]atomic.Pointer[[gatomChunkSize]atomEntry]
 }
 
-func newAtomTable() *atomTable {
-	t := &atomTable{m: make(map[string]Atom, 1024)}
-	t.entries = make([]atomEntry, 0, 1024)
+var gatoms = newGlobalAtomTable()
+
+func newGlobalAtomTable() *globalAtomTable {
+	g := &globalAtomTable{}
 	for i := Atom(0); i < atomLastString; i++ {
-		s := NewString(predefinedAtomNames[i])
-		t.entries = append(t.entries, atomEntry{str: s})
+		s := sharedString(predefinedAtomNames[i])
 		if i >= atomLength {
-			if _, dup := t.m[predefinedAtomNames[i]]; !dup {
-				t.m[predefinedAtomNames[i]] = i
+			if _, dup := g.m.Load(predefinedAtomNames[i]); !dup {
+				g.m.Store(predefinedAtomNames[i], i)
 				s.atom = i
 			}
 		}
+		g.publish(atomEntry{str: s})
 	}
-	t.m[""] = atomEmpty
-	t.entries = append(t.entries, atomEntry{str: emptyString}) // atomLastString placeholder
+	g.m.Store("", atomEmpty)
+	g.publish(atomEntry{str: emptyString}) // atomLastString placeholder
 	for _, name := range wellKnownSymbolNames {
-		t.newSymbol(NewString(name))
+		a := Atom(g.n.Load())
+		g.publish(atomEntry{sym: &Symbol{desc: sharedString(name), atom: a}})
 	}
-	if Atom(len(t.entries)) != atomFirstDynamic {
+	if Atom(g.n.Load()) != atomFirstDynamic {
 		panic("atom table mismatch")
 	}
-	return t
+	return g
+}
+
+// publish appends an entry (caller holds mu, or is initializing).
+func (g *globalAtomTable) publish(e atomEntry) Atom {
+	n := g.n.Load()
+	ci := n >> gatomChunkBits
+	ch := g.chunks[ci].Load()
+	if ch == nil {
+		ch = new([gatomChunkSize]atomEntry)
+		g.chunks[ci].Store(ch)
+	}
+	ch[n&(gatomChunkSize-1)] = e
+	g.n.Store(n + 1)
+	return Atom(n)
+}
+
+func (g *globalAtomTable) entry(a Atom) *atomEntry {
+	return &g.chunks[a>>gatomChunkBits].Load()[a&(gatomChunkSize-1)]
+}
+
+func (g *globalAtomTable) lookup(key string) (Atom, bool) {
+	if v, ok := g.m.Load(key); ok {
+		return v.(Atom), true
+	}
+	return 0, false
+}
+
+// intern returns the global atom for key, creating it.
+func (g *globalAtomTable) intern(key string) Atom {
+	if idx, ok := isArrayIndexString(key); ok && idx < uint32(atomIndexBit) {
+		return Atom(idx) | atomIndexBit
+	}
+	if a, ok := g.lookup(key); ok {
+		return a
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if a, ok := g.lookup(key); ok {
+		return a
+	}
+	s := sharedString(key)
+	if !parser.IsASCII(key) {
+		s = newStringU16(parser.DecodeWTF8(key))
+		s.shared = true
+	}
+	e := atomEntry{str: s}
+	if idx, ok := isArrayIndexString(key); ok {
+		e.index, e.hasIndex = idx, true
+	}
+	a := Atom(g.n.Load())
+	s.atom = a
+	g.publish(e)
+	g.m.Store(key, a)
+	return a
+}
+
+type atomTable struct {
+	m       map[string]Atom // local atoms and cached global lookups
+	entries []atomEntry     // local atoms
+}
+
+func newAtomTable() *atomTable {
+	return &atomTable{m: make(map[string]Atom, 64), entries: make([]atomEntry, 0, 32)}
+}
+
+// entry returns the table entry of a non-index atom.
+func (t *atomTable) entry(a Atom) *atomEntry {
+	if a&atomLocalBit != 0 {
+		return &t.entries[a&^atomLocalBit]
+	}
+	return gatoms.entry(a)
 }
 
 func (t *atomTable) newSymbol(desc *String) *Symbol {
 	s := &Symbol{desc: desc}
-	s.atom = Atom(len(t.entries))
+	s.atom = Atom(len(t.entries)) | atomLocalBit
 	t.entries = append(t.entries, atomEntry{sym: s})
 	return s
 }
@@ -265,13 +357,24 @@ func (t *atomTable) intern(s *String) Atom {
 		}
 		return a
 	}
-	a := Atom(len(t.entries))
+	if a, ok := gatoms.lookup(key); ok {
+		if !s.shared {
+			s.atom = a
+		}
+		return a
+	}
+	a := Atom(len(t.entries)) | atomLocalBit
 	e := atomEntry{str: s}
 	if s.u == nil {
 		if idx, ok := isArrayIndexString(key); ok {
 			e.index, e.hasIndex = idx, true
 		}
 	}
+	if s.shared {
+		// keep a private copy so that the entry can cache nothing shared
+		e.str = &String{a: s.a, u: s.u, n: s.n}
+	}
+	e.str.atom = a
 	t.entries = append(t.entries, e)
 	t.m[key] = a
 	if !s.shared {
@@ -296,6 +399,12 @@ func (t *atomTable) lookup(s *String) (Atom, bool) {
 		key = s.WTF8()
 	}
 	a, ok := t.m[key]
+	if !ok {
+		a, ok = gatoms.lookup(key)
+		if ok {
+			t.m[key] = a
+		}
+	}
 	if ok && !s.shared {
 		s.atom = a
 	}
@@ -306,7 +415,20 @@ func (t *atomTable) internGo(s string) Atom {
 	if a, ok := t.m[s]; ok {
 		return a
 	}
+	if a, ok := gatoms.lookup(s); ok {
+		return a
+	}
 	return t.intern(NewString(s))
+}
+
+// internShared interns a name from a process-wide finite set (host class
+// and member names): unless this runtime already has a local atom for it,
+// the atom is created in the global table so that other runtimes reuse it.
+func (t *atomTable) internShared(s string) Atom {
+	if a, ok := t.m[s]; ok {
+		return a
+	}
+	return gatoms.intern(s)
 }
 
 func indexAtom(i uint32) Atom { return Atom(i) | atomIndexBit }
@@ -320,12 +442,12 @@ func (t *atomTable) arrayIndex(a Atom) (uint32, bool) {
 	if a&atomIndexBit != 0 {
 		return uint32(a &^ atomIndexBit), true
 	}
-	e := &t.entries[a]
+	e := t.entry(a)
 	return e.index, e.hasIndex
 }
 
 func (t *atomTable) isSymbol(a Atom) bool {
-	return a&atomIndexBit == 0 && t.entries[a].sym != nil
+	return a&atomIndexBit == 0 && t.entry(a).sym != nil
 }
 
 // toString returns the string form of a (symbols return their description).
@@ -333,7 +455,7 @@ func (t *atomTable) toString(a Atom) *String {
 	if a&atomIndexBit != 0 {
 		return asciiString(strconv.FormatUint(uint64(a&^atomIndexBit), 10))
 	}
-	e := &t.entries[a]
+	e := t.entry(a)
 	if e.sym != nil {
 		if e.sym.desc == nil {
 			return emptyString
@@ -348,7 +470,7 @@ func (t *atomTable) toValue(a Atom) Value {
 	if a&atomIndexBit != 0 {
 		return strVal(asciiString(strconv.FormatUint(uint64(a&^atomIndexBit), 10)))
 	}
-	e := &t.entries[a]
+	e := t.entry(a)
 	if e.sym != nil {
 		return symVal(e.sym)
 	}
@@ -359,7 +481,7 @@ func (t *atomTable) symbol(a Atom) *Symbol {
 	if a&atomIndexBit != 0 {
 		return nil
 	}
-	return t.entries[a].sym
+	return t.entry(a).sym
 }
 
 // goString returns a printable Go string for an atom.
@@ -367,7 +489,7 @@ func (t *atomTable) goString(a Atom) string {
 	if a&atomIndexBit != 0 {
 		return strconv.FormatUint(uint64(a&^atomIndexBit), 10)
 	}
-	e := &t.entries[a]
+	e := t.entry(a)
 	if e.sym != nil {
 		if e.sym.desc == nil {
 			return "Symbol()"

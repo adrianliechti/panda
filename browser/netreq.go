@@ -33,6 +33,7 @@ import (
 type netRequests struct {
 	seq      int
 	inflight map[int]context.CancelFunc
+	onStop   map[int]func() // window.stop(): ends a request as aborted (navigation.go)
 }
 
 // redirectChain lists the URLs a response went through, first to last.
@@ -192,13 +193,9 @@ func (c *Context) buildRequest(spec *goja.Object) (resourceRequest, time.Duratio
 	}
 	cross := urlOrigin(u) != c.origin()
 	creds := str("credentials", "same-origin")
-	var source *url.URL // the referrer source: the document URL
-	if c.url.Scheme == "http" || c.url.Scheme == "https" {
-		ref := *c.url
-		ref.Fragment, ref.User = "", nil
-		source = &ref
-	}
-	referrer := strictOriginReferrer(source, u)
+	source := c.referrerSource() // the document URL (a srcdoc's container's)
+	policy := c.referrerPolicy()
+	referrer := referrerFor(policy, source, u)
 	explicitRef := false
 	if r := spec.Get("referrer"); !isNullish(r) {
 		referrer, explicitRef = r.String(), true
@@ -214,7 +211,7 @@ func (c *Context) buildRequest(spec *goja.Object) (resourceRequest, time.Duratio
 	// origin against the new URL) and widens Sec-Fetch-Site.
 	onRedirect := func(req *http.Request, via []*http.Request) {
 		if !explicitRef {
-			if ref := strictOriginReferrer(source, req.URL); ref != "" {
+			if ref := referrerFor(policy, source, req.URL); ref != "" {
 				req.Header.Set("Referer", ref)
 			} else {
 				req.Header.Del("Referer")
@@ -309,7 +306,7 @@ func registrable(host string) string {
 
 func (c *Context) installNetRequest(n *goja.Object) {
 	vm := c.vm
-	reqs := &netRequests{inflight: map[int]context.CancelFunc{}}
+	reqs := &netRequests{inflight: map[int]context.CancelFunc{}, onStop: map[int]func(){}}
 	c.onDispose = append(c.onDispose, func() {
 		for id, cancel := range reqs.inflight {
 			delete(reqs.inflight, id)
@@ -325,6 +322,7 @@ func (c *Context) installNetRequest(n *goja.Object) {
 	}
 	// finish reports whether id was still live (not aborted).
 	finish := func(id int) bool {
+		delete(reqs.onStop, id)
 		cancel, ok := reqs.inflight[id]
 		if ok {
 			delete(reqs.inflight, id)
@@ -355,6 +353,7 @@ func (c *Context) installNetRequest(n *goja.Object) {
 			return c.requestResult(res, err)
 		}
 		id, ctx := start(timeout)
+		reqs.onStop[id] = func() { call(cb, c.requestResult(nil, context.Canceled)) }
 		p.requestStarted()
 		go func() {
 			res, err := do(ctx)
@@ -367,8 +366,29 @@ func (c *Context) installNetRequest(n *goja.Object) {
 		}()
 		return vm.ToValue(id)
 	})
+	// stopRequests ends the requests in flight as aborted, as window.stop()
+	// does (requests their callbacks start are spared).
+	_ = n.Set("stopRequests", func(goja.FunctionCall) goja.Value {
+		ids := make([]int, 0, len(reqs.onStop))
+		for id := range reqs.onStop {
+			ids = append(ids, id)
+		}
+		sort.Ints(ids)
+		stops := make([]func(), 0, len(ids))
+		for _, id := range ids {
+			stops = append(stops, reqs.onStop[id])
+		}
+		for i, id := range ids {
+			if !finish(id) {
+				continue
+			}
+			stops[i]()
+		}
+		return goja.Undefined()
+	})
 	_ = n.Set("requestAbort", func(fc goja.FunctionCall) goja.Value {
 		id := int(fc.Argument(0).ToInteger())
+		delete(reqs.onStop, id)
 		if cancel, ok := reqs.inflight[id]; ok {
 			delete(reqs.inflight, id)
 			cancel()

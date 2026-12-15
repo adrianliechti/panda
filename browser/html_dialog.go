@@ -141,3 +141,16 @@ func (c *Context) installHTMLDialog(dialog *class) {
 		return closeWith(call)
 	})
 }
+
+// focusFixup is the focus fixup rule of the rendering update: focus left on
+// an element that stopped being focusable (removed, disabled, no longer
+// rendered, as in a closed dialog) moves to the viewport.
+func (c *Context) focusFixup() {
+	n := c.focused
+	if n == nil || n.Type != html.ElementNode {
+		return
+	}
+	if !c.isConnected(n) || c.isDisabled(n) || !isTag(n, "area") && !c.isRendered(n) {
+		c.blur()
+	}
+}

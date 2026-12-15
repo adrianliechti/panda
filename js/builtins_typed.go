@@ -374,7 +374,7 @@ func (r *Runtime) initTypedArrays() {
 		return objVal(r.allocateArrayBuffer(nt, n, maxLen, false))
 	}, abp)
 	r.arrayBufferCtor = abc
-	r.setOwn(r.global, r.atoms.internGo("ArrayBuffer"), objVal(abc), propHidden)
+	r.defineGlobalBuiltin(r.atoms.internGo("ArrayBuffer"), objVal(abc))
 	r.defineSpecies(abc)
 	r.setOwn(abp, symToStringTag, StringValue("ArrayBuffer"), propConfigurable)
 	r.defineFunc(abc, "isView", 1, func(r *Runtime, this Value, args []Value) Value {
@@ -534,7 +534,7 @@ func (r *Runtime) initTypedArrays() {
 		return objVal(r.allocateArrayBuffer(nt, n, maxLen, true))
 	}, sabp)
 	r.sharedArrayBufferCtor = sabc
-	r.setOwn(r.global, r.atoms.internGo("SharedArrayBuffer"), objVal(sabc), propHidden)
+	r.defineGlobalBuiltin(r.atoms.internGo("SharedArrayBuffer"), objVal(sabc))
 	r.defineSpecies(sabc)
 	r.setOwn(sabp, symToStringTag, StringValue("SharedArrayBuffer"), propConfigurable)
 	r.defineGetter(sabp, r.atoms.internGo("byteLength"), "byteLength", func(r *Runtime, this Value, args []Value) Value {
@@ -733,7 +733,7 @@ func (r *Runtime) initTypedArrayCtors() {
 		}, proto)
 		ctor.proto = tac
 		r.typedArrayCtors[kind] = ctor
-		r.setOwn(r.global, r.atoms.internGo(taNames[kind]), objVal(ctor), propHidden)
+		r.defineGlobalBuiltin(r.atoms.internGo(taNames[kind]), objVal(ctor))
 		bpe := Number(float64(taSizes[kind]))
 		r.setOwn(ctor, r.atoms.internGo("BYTES_PER_ELEMENT"), bpe, 0)
 		r.setOwn(proto, r.atoms.internGo("BYTES_PER_ELEMENT"), bpe, 0)
@@ -1372,7 +1372,7 @@ func (r *Runtime) initDataView() {
 		o.internal = &dataView{buf: b.obj(), offset: int(off), length: int(vl), tracking: tracking}
 		return objVal(o)
 	}, dvp)
-	r.setOwn(r.global, r.atoms.internGo("DataView"), objVal(dvc), propHidden)
+	r.defineGlobalBuiltin(r.atoms.internGo("DataView"), objVal(dvc))
 	r.setOwn(dvp, symToStringTag, StringValue("DataView"), propConfigurable)
 	thisDV := func(v Value, m string) *dataView {
 		if v.k == KindObject {

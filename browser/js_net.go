@@ -79,6 +79,7 @@ func (c *Context) installNetwork() {
 	c.installNavNatives(n)
 	c.installWebCrypto(n)
 	c.installCanvasNatives(n)
+	c.installBlobURLNatives(n) // blob_urls.go
 	_ = n.Set("documentURL", func(goja.FunctionCall) goja.Value { return vm.ToValue(c.baseURL().String()) })
 	_ = n.Set("utf8Encode", func(call goja.FunctionCall) goja.Value {
 		return vm.ToValue(vm.NewArrayBuffer([]byte(argString(call, 0))))

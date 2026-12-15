@@ -356,9 +356,9 @@ func (s *String) codePointAt(i int) (rune, int) {
 
 // stringBuilder builds JS strings efficiently.
 type stringBuilder struct {
-	a     []byte
-	u     []uint16
-	wide  bool
+	a    []byte
+	u    []uint16
+	wide bool
 }
 
 func (b *stringBuilder) writeASCII(s string) {

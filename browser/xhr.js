@@ -206,7 +206,10 @@
   }
   function processResult(x, s, gen, res) {
     if (res.error) {
-      if (res.error === 'timeout') { s.timedOut = true; requestError(x, s, 'timeout', 'TimeoutError'); } else requestError(x, s, 'error', 'NetworkError');
+      if (res.error === 'timeout') { s.timedOut = true; requestError(x, s, 'timeout', 'TimeoutError'); }
+      // an aborted fetch (window.stop()) ends the request with abort
+      else if (res.error === 'abort') requestError(x, s, 'abort', 'AbortError');
+      else requestError(x, s, 'error', 'NetworkError');
       return;
     }
     uploadDone(s);

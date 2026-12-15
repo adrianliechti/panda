@@ -33,14 +33,17 @@ type Shape struct {
 	entries []shapeEntry
 	index   map[Atom]int32
 	trans   map[transKey]*Shape
-	dict    bool
+	// first transition (most shapes have exactly one)
+	trans1Key transKey
+	trans1    *Shape
+	dict      bool
 	// hasIndex is set when some key is an array index.
 	hasIndex bool
 }
 
 const (
-	shapeLinearMax = 8
-	shapeMaxShared = 64 // switch to dictionary mode beyond this
+	shapeLinearMax = 24 // linear search up to this many entries
+	shapeMaxShared = 32 // switch to dictionary mode beyond this
 )
 
 func (s *Shape) find(key Atom) int {
@@ -76,17 +79,42 @@ func (s *Shape) buildIndex() {
 // withProp returns the shape obtained by appending key (shared transition).
 func (s *Shape) withProp(key Atom, flags propFlags) *Shape {
 	tk := transKey{key, flags}
-	if s.trans != nil {
-		if c, ok := s.trans[tk]; ok {
-			return c
+	if s.trans1 != nil {
+		if s.trans1Key == tk {
+			return s.trans1
 		}
-	} else {
-		s.trans = make(map[transKey]*Shape, 2)
+		if s.trans != nil {
+			if c, ok := s.trans[tk]; ok {
+				return c
+			}
+		}
 	}
-	n := &Shape{rt: s.rt, entries: make([]shapeEntry, len(s.entries)+1), hasIndex: s.hasIndex || key.isIndex()}
-	copy(n.entries, s.entries)
-	n.entries[len(s.entries)] = shapeEntry{key, flags}
-	s.trans[tk] = n
+	// The first child of a shape extends the parent's backing array in place
+	// (the parent's view is unaffected); later siblings copy. Transition
+	// chains are mostly linear, so building an n-property object costs O(n)
+	// entries instead of O(n²).
+	ln := len(s.entries)
+	var entries []shapeEntry
+	if s.trans1 == nil && ln < cap(s.entries) {
+		entries = s.entries[:ln+1]
+	} else {
+		nc := 4
+		if ln >= 4 {
+			nc = ln * 2
+		}
+		entries = make([]shapeEntry, ln+1, nc)
+		copy(entries, s.entries)
+	}
+	entries[ln] = shapeEntry{key, flags}
+	n := &Shape{rt: s.rt, entries: entries, hasIndex: s.hasIndex || key.isIndex()}
+	if s.trans1 == nil {
+		s.trans1Key, s.trans1 = tk, n
+	} else {
+		if s.trans == nil {
+			s.trans = make(map[transKey]*Shape, 2)
+		}
+		s.trans[tk] = n
+	}
 	return n
 }
 

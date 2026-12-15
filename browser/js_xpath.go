@@ -45,7 +45,7 @@ func (c *Context) installXPath() {
 			return c.xpathRun(expr, ctx, call.Argument(1), "evaluate", "XPathExpression")
 		})
 	})
-	_ = x.Set("version", func(goja.FunctionCall) goja.Value { return vm.ToValue(c.mutationVersion) })
+	_ = x.Set("version", func(goja.FunctionCall) goja.Value { return vm.ToValue(c.treeVersion) })
 	_ = x.Set("isNode", func(call goja.FunctionCall) goja.Value {
 		_, ok := c.xpathNodeOf(call.Argument(0))
 		return vm.ToValue(ok)
@@ -197,7 +197,7 @@ func (c *Context) xpathRun(expr *xpathExpr, ctx xpathCtx, typeArg goja.Value, me
 	}
 	rec := vm.NewObject()
 	_ = rec.Set("type", typ)
-	_ = rec.Set("version", c.mutationVersion)
+	_ = rec.Set("version", c.treeVersion)
 	switch typ {
 	case 1:
 		_ = rec.Set("value", xtoNumber(v))

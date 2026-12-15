@@ -164,8 +164,10 @@ func (b *cssDeclBlock) find(name string) int {
 // Building rules from the syntax tree
 
 type cssBuildCtx struct {
-	c     *Context
-	sheet *cssSheet
+	c        *Context
+	sheet    *cssSheet
+	baseURL  *url.URL
+	baseDone bool
 	// state for rules that must come first (@import, @namespace)
 	sawOther bool
 }
@@ -697,7 +699,11 @@ func cssAllowedInStyle(k cssRuleKind) bool {
 
 func (bc *cssBuildCtx) base() *url.URL {
 	if bc.sheet != nil {
-		return bc.sheet.baseURL()
+		if !bc.baseDone {
+			// (once per parse: the document base URL is looked up in the tree)
+			bc.baseURL, bc.baseDone = bc.sheet.baseURL(), true
+		}
+		return bc.baseURL
 	}
 	return nil
 }

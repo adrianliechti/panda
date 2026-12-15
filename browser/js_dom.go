@@ -112,11 +112,16 @@ func (c *Context) classFor(n *html.Node) *class {
 				return c.classes["HTMLElement"]
 			}
 			return c.classes["HTMLUnknownElement"]
+		case "math":
+			if cl := c.classes["MathMLElement"]; cl != nil {
+				return cl
+			}
 		case "svg":
-			if n.Data == "svg" {
+			local := elementLocalName(n) // XML may give SVG elements a prefix
+			if local == "svg" {
 				return c.classes["SVGSVGElement"]
 			}
-			if cl := c.classes[svgTagClass[n.Data]]; cl != nil {
+			if cl := c.classes[svgTagClass[local]]; cl != nil {
 				return cl
 			}
 			return c.classes["SVGElement"]
@@ -381,11 +386,13 @@ func (c *Context) nodesFromArgs(args []goja.Value) *html.Node {
 		}
 		if c.isFragment(n) {
 			for _, ch := range childNodes(n) {
+				c.rangesOnRemove(ch) // live ranges (range.go)
 				n.RemoveChild(ch)
 				frag.AppendChild(ch)
 			}
 			continue
 		}
+		c.validateInsert(frag, n, nil) // e.g. a doctype can't go in a fragment
 		if n.Parent != nil {
 			c.removeNode(n)
 		}
@@ -611,12 +618,7 @@ func (c *Context) installDOMClasses() {
 		if newChild == old {
 			return call.Argument(1)
 		}
-		ref := old.NextSibling
-		if ref == newChild {
-			ref = newChild.NextSibling
-		}
-		c.removeNode(old)
-		c.insertBefore(parent, newChild, ref)
+		c.replaceChild(parent, newChild, old)
 		return call.Argument(1)
 	})
 	node.method("cloneNode", func(call goja.FunctionCall) goja.Value {
@@ -732,7 +734,7 @@ func (c *Context) installDOMClasses() {
 	cdata.getter("length", func(this goja.Value) goja.Value { return vm.ToValue(utf16Len(c.thisNode(this).Data)) })
 	cdata.method("appendData", func(call goja.FunctionCall) goja.Value {
 		n := c.thisNode(call.This)
-		c.setData(n, n.Data+argString(call, 0))
+		c.replaceData(n, utf16Len(n.Data), 0, argString(call, 0)) // range.go
 		return goja.Undefined()
 	})
 	cdata.method("substringData", func(call goja.FunctionCall) goja.Value {
@@ -757,7 +759,7 @@ func (c *Context) installDOMClasses() {
 		if end > len(u) || cnt < 0 {
 			end = len(u)
 		}
-		c.setData(n, fromUTF16(u[:off])+repl+fromUTF16(u[end:]))
+		c.replaceData(n, off, end-off, repl) // range.go
 	}
 	cdata.method("insertData", func(call goja.FunctionCall) goja.Value {
 		editData(c.thisNode(call.This), int(call.Argument(0).ToInteger()), 0, argString(call, 1))
@@ -772,18 +774,7 @@ func (c *Context) installDOMClasses() {
 		return goja.Undefined()
 	})
 	text.method("splitText", func(call goja.FunctionCall) goja.Value {
-		n := c.thisNode(call.This)
-		u := toUTF16(n.Data)
-		off := int(call.Argument(0).ToInteger())
-		if off < 0 || off > len(u) {
-			c.throwDOM("IndexSizeError", "The offset is greater than the node's length.")
-		}
-		nt := newText(fromUTF16(u[off:]))
-		c.setData(n, fromUTF16(u[:off]))
-		if n.Parent != nil {
-			c.insertBefore(n.Parent, nt, n.NextSibling)
-		}
-		return c.wrap(nt)
+		return c.wrap(c.splitText(c.thisNode(call.This), int(toUint32(call.Argument(0))))) // range.go
 	})
 	text.getter("wholeText", func(this goja.Value) goja.Value {
 		n := c.thisNode(this)
@@ -797,7 +788,6 @@ func (c *Context) installDOMClasses() {
 		}
 		return vm.ToValue(sb.String())
 	})
-	text.getter("assignedSlot", func(this goja.Value) goja.Value { return goja.Null() })
 
 	// NonDocumentTypeChildNode
 	for _, cl := range []*class{elem, cdata} {
@@ -873,12 +863,13 @@ func (c *Context) installDOMClasses() {
 				next = next.NextSibling
 			}
 			ins := c.nodesFromArgs(call.Arguments)
-			// Replace validity is checked before this node is removed.
-			c.validateReplace(parent, ins, n)
 			if n.Parent == parent {
-				c.removeNode(n)
+				c.validateReplace(parent, ins, n)
+				c.replaceChild(parent, ins, n) // one combined record
+			} else {
+				c.validateInsert(parent, ins, next)
+				c.insertBefore(parent, ins, next)
 			}
-			c.insertBefore(parent, ins, next)
 			return goja.Undefined()
 		})
 	}
@@ -994,7 +985,8 @@ func (c *Context) installDOMClasses() {
 	c.installShadowDOM(elem, shadow)
 	c.installARIA(elem)
 	c.installAttr(node)
-	c.installXPath() // js_xpath.go
+	c.installXPath()  // js_xpath.go
+	c.installRanges() // range.go, selection.go
 }
 
 func (c *Context) argNodeSet(args []goja.Value) map[*html.Node]bool {
@@ -1115,7 +1107,9 @@ func (c *Context) normalize(n *html.Node) {
 			}
 			for next != nil && next.Type == html.TextNode && !c.cdata[next] {
 				after := next.NextSibling
-				c.setData(ch, ch.Data+next.Data)
+				l := utf16Len(ch.Data)
+				c.replaceData(ch, l, 0, next.Data) // range.go
+				c.rangesOnMerge(ch, next, l)
 				c.removeNode(next)
 				next = after
 			}
@@ -1187,6 +1181,7 @@ func (c *Context) installElement(elem *class) {
 	c.reflectString(elem, "className", "class")
 	c.reflectString(elem, "slot", "slot")
 	elem.getter("classList", func(this goja.Value) goja.Value { return c.tokenList(c.thisElement(this), "class") })
+	elem.getter("part", func(this goja.Value) goja.Value { return c.tokenList(c.thisElement(this), "part") })
 	elem.accessor("innerHTML", func(this goja.Value) goja.Value {
 		return vm.ToValue(c.InnerHTML(c.thisElement(this)))
 	}, func(this goja.Value, v goja.Value) {
@@ -1339,8 +1334,13 @@ func (c *Context) installElement(elem *class) {
 		}
 		for i, a := range n.Attr {
 			if attrMatchesNS(a, ns, local) {
+				qn := qualifiedAttrName(a)
 				n.Attr = append(n.Attr[:i:i], n.Attr[i+1:]...)
-				c.queueMutation(mutationRecord{typ: "attributes", target: n, attrName: local})
+				if o := c.attrNodes[attrKey{n, qn}]; o != nil {
+					c.detachAttr(n, qn, o, a.Val)
+				}
+				old := a.Val
+				c.queueMutation(mutationRecord{typ: "attributes", target: n, attrName: local, oldValue: &old})
 				break
 			}
 		}
@@ -1406,30 +1406,30 @@ func (c *Context) installElement(elem *class) {
 		}
 		return c.attrNode(n, name)
 	})
-	elem.method("setAttributeNode", func(call goja.FunctionCall) goja.Value {
+	elem.method("getAttributeNodeNS", func(call goja.FunctionCall) goja.Value {
 		n := c.thisElement(call.This)
-		a, _ := call.Argument(0).(*goja.Object)
-		if a == nil {
-			c.throwType("parameter 1 is not of type 'Attr'.")
+		ns := nsAttr(call.Argument(0))
+		local := argString(call, 1)
+		for _, a := range n.Attr {
+			if attrMatchesNS(a, ns, local) {
+				return c.attrNode(n, qualifiedAttrName(a))
+			}
 		}
-		name := a.Get("name").String()
-		old := goja.Value(goja.Null())
-		if hasAttr(n, name) {
-			old = c.attrNode(n, name)
-		}
-		c.setAttribute(n, name, a.Get("value").String())
-		c.attrNodes[attrKey{n, name}] = a
-		c.attrOwners[a] = n
-		return old
+		return goja.Null()
 	})
+	setNode := func(call goja.FunctionCall) goja.Value {
+		return c.setAttrNode(c.thisElement(call.This), call.Argument(0))
+	}
+	elem.method("setAttributeNode", setNode)
+	elem.method("setAttributeNodeNS", setNode)
 	elem.method("removeAttributeNode", func(call goja.FunctionCall) goja.Value {
 		n := c.thisElement(call.This)
 		a, _ := call.Argument(0).(*goja.Object)
-		if a == nil {
-			c.throwType("parameter 1 is not of type 'Attr'.")
+		if _, ok := c.attrNamesOf[a]; a == nil || !ok {
+			c.throwType("Failed to execute 'removeAttributeNode' on 'Element': parameter 1 is not of type 'Attr'.")
 		}
-		name := a.Get("name").String()
-		if !hasAttr(n, name) || (c.attrOwners[a] != nil && c.attrOwners[a] != n) {
+		name := c.attrNamesOf[a]
+		if !hasAttr(n, name) || c.attrOwners[a] != n {
 			c.throwDOM("NotFoundError", "The attribute was not found.")
 		}
 		c.attrNode(n, name)
@@ -1478,16 +1478,15 @@ func (c *Context) installElement(elem *class) {
 	for _, name := range []string{"clientTop", "clientLeft", "scrollTop", "scrollLeft"} {
 		elem.accessor(name, func(this goja.Value) goja.Value { return vm.ToValue(0) }, func(goja.Value, goja.Value) {})
 	}
-	elem.getter("clientWidth", func(this goja.Value) goja.Value { return vm.ToValue(c.box(c.thisElement(this)).w) })
-	elem.getter("clientHeight", func(this goja.Value) goja.Value { return vm.ToValue(c.box(c.thisElement(this)).h) })
-	elem.getter("scrollWidth", func(this goja.Value) goja.Value { return vm.ToValue(c.box(c.thisElement(this)).w) })
-	elem.getter("scrollHeight", func(this goja.Value) goja.Value { return vm.ToValue(c.box(c.thisElement(this)).h) })
+	elem.getter("clientWidth", func(this goja.Value) goja.Value { w, _ := c.boxSize(c.thisElement(this)); return vm.ToValue(w) })
+	elem.getter("clientHeight", func(this goja.Value) goja.Value { _, h := c.boxSize(c.thisElement(this)); return vm.ToValue(h) })
+	elem.getter("scrollWidth", func(this goja.Value) goja.Value { w, _ := c.boxSize(c.thisElement(this)); return vm.ToValue(w) })
+	elem.getter("scrollHeight", func(this goja.Value) goja.Value { _, h := c.boxSize(c.thisElement(this)); return vm.ToValue(h) })
 	noop := func(call goja.FunctionCall) goja.Value { return goja.Undefined() }
-	for _, name := range []string{"scrollIntoView", "scrollIntoViewIfNeeded", "scroll", "scrollTo", "scrollBy",
-		"setPointerCapture", "releasePointerCapture"} {
+	for _, name := range []string{"scrollIntoView", "scrollIntoViewIfNeeded", "scroll", "scrollTo", "scrollBy"} {
 		elem.method(name, noop)
 	}
-	elem.method("hasPointerCapture", func(call goja.FunctionCall) goja.Value { return vm.ToValue(false) })
+	c.installPointerCapture(elem) // events_ui.go
 	elem.method("getAnimations", func(call goja.FunctionCall) goja.Value { return vm.NewArray() })
 	elem.method("requestFullscreen", func(call goja.FunctionCall) goja.Value { return c.resolvedPromise(goja.Undefined()) })
 	elem.method("requestPointerLock", func(call goja.FunctionCall) goja.Value { return c.resolvedPromise(goja.Undefined()) })
@@ -1598,6 +1597,10 @@ func (c *Context) installAttr(node *class) {
 	}
 	attrCls.getter("name", func(this goja.Value) goja.Value { _, name := owner(this); return vm.ToValue(name) })
 	attrCls.getter("localName", func(this goja.Value) goja.Value {
+		o, _ := this.(*goja.Object)
+		if _, _, _, local, ok := c.attrObjectParts(o); ok {
+			return vm.ToValue(local)
+		}
 		_, name := owner(this)
 		if i := strings.IndexByte(name, ':'); i >= 0 {
 			return vm.ToValue(name[i+1:])
@@ -1606,8 +1609,16 @@ func (c *Context) installAttr(node *class) {
 	})
 	attrCls.getter("nodeName", func(this goja.Value) goja.Value { _, name := owner(this); return vm.ToValue(name) })
 	attrCls.getter("nodeType", func(this goja.Value) goja.Value { return vm.ToValue(2) })
-	attrCls.getter("namespaceURI", func(this goja.Value) goja.Value { return goja.Null() })
-	attrCls.getter("prefix", func(this goja.Value) goja.Value { return goja.Null() })
+	attrCls.getter("namespaceURI", func(this goja.Value) goja.Value {
+		o, _ := this.(*goja.Object)
+		ns, _, _, _, _ := c.attrObjectParts(o)
+		return c.strOrNull(ns, ns != "")
+	})
+	attrCls.getter("prefix", func(this goja.Value) goja.Value {
+		o, _ := this.(*goja.Object)
+		_, prefix, has, _, _ := c.attrObjectParts(o)
+		return c.strOrNull(prefix, has)
+	})
 	attrCls.getter("specified", func(this goja.Value) goja.Value { return vm.ToValue(true) })
 	attrCls.getter("ownerDocument", func(this goja.Value) goja.Value {
 		o, _ := this.(*goja.Object)
@@ -1630,7 +1641,7 @@ func (c *Context) installAttr(node *class) {
 		o, _ := this.(*goja.Object)
 		n, name := owner(this)
 		if n != nil {
-			if v, ok := getAttr(n, name); ok {
+			if v, ok := getAttrQName(n, name); ok {
 				return vm.ToValue(v)
 			}
 		}
@@ -1642,6 +1653,16 @@ func (c *Context) installAttr(node *class) {
 		if n != nil && hasAttr(n, name) {
 			c.setAttribute(n, name, v.String())
 			return
+		}
+		if n != nil {
+			for i, a := range n.Attr {
+				if a.Namespace != "" && qualifiedAttrName(a) == name {
+					old := a.Val
+					n.Attr[i].Val = v.String()
+					c.queueMutation(mutationRecord{typ: "attributes", target: n, attrName: attrLocalName(a), oldValue: &old})
+					return
+				}
+			}
 		}
 		c.attrValues[o] = v.String()
 	}
@@ -1666,13 +1687,32 @@ func (c *Context) installAttr(node *class) {
 		}
 		return c.attrNode(n, name)
 	})
+	nnm.getter("length", func(this goja.Value) goja.Value { return vm.ToValue(len(c.nnmOwner(this).Attr)) })
 	nnm.method("getNamedItemNS", func(call goja.FunctionCall) goja.Value {
 		n := c.nnmOwner(call.This)
-		name := argString(call, 1)
-		if !hasAttr(n, name) {
-			return goja.Null()
+		ns := nsAttr(call.Argument(0))
+		local := argString(call, 1)
+		for _, a := range n.Attr {
+			if attrMatchesNS(a, ns, local) {
+				return c.attrNode(n, qualifiedAttrName(a))
+			}
 		}
-		return c.attrNode(n, name)
+		return goja.Null()
+	})
+	nnm.method("removeNamedItemNS", func(call goja.FunctionCall) goja.Value {
+		n := c.nnmOwner(call.This)
+		ns := nsAttr(call.Argument(0))
+		local := argString(call, 1)
+		for _, a := range n.Attr {
+			if attrMatchesNS(a, ns, local) {
+				name := qualifiedAttrName(a)
+				o := c.attrNode(n, name)
+				c.removeAttribute(n, name)
+				return o
+			}
+		}
+		c.throwDOM("NotFoundError", "Failed to execute 'removeNamedItemNS' on 'NamedNodeMap': No item with name '"+local+"' was found.")
+		return nil
 	})
 	nnm.method("removeNamedItem", func(call goja.FunctionCall) goja.Value {
 		n := c.nnmOwner(call.This)
@@ -1686,18 +1726,11 @@ func (c *Context) installAttr(node *class) {
 		c.detachAttr(n, name, a.(*goja.Object), val)
 		return a
 	})
-	nnm.method("setNamedItem", func(call goja.FunctionCall) goja.Value {
-		n := c.nnmOwner(call.This)
-		a, _ := call.Argument(0).(*goja.Object)
-		if a == nil {
-			c.throwType("parameter 1 is not of type 'Attr'.")
-		}
-		name := a.Get("name").String()
-		c.setAttribute(n, name, a.Get("value").String())
-		c.attrNodes[attrKey{n, name}] = a
-		c.attrOwners[a] = n
-		return goja.Null()
-	})
+	setNamed := func(call goja.FunctionCall) goja.Value {
+		return c.setAttrNode(c.nnmOwner(call.This), call.Argument(0))
+	}
+	nnm.method("setNamedItem", setNamed)
+	nnm.method("setNamedItemNS", setNamed)
 	impl := c.defineClass("DOMImplementation", nil, nil)
 	impl.method("createDocumentType", func(call goja.FunctionCall) goja.Value {
 		if len(call.Arguments) < 3 {
@@ -1734,9 +1767,6 @@ func (m *namedNodeMap) Get(key string) goja.Value {
 		}
 		return nil
 	}
-	if key == "length" {
-		return m.c.vm.ToValue(len(m.n.Attr))
-	}
 	if hasAttr(m.n, key) {
 		return m.c.attrNode(m.n, key)
 	}
@@ -1762,6 +1792,39 @@ func (c *Context) namedNodeMap(n *html.Node) goja.Value {
 	c.nnms[n] = o
 	c.nnmOwners[o] = n
 	return o
+}
+
+// setAttrNode implements DOM "set an attribute" with an Attr object
+// (setAttributeNode, setNamedItem): it returns the Attr it replaced.
+func (c *Context) setAttrNode(n *html.Node, v goja.Value) goja.Value {
+	a, _ := v.(*goja.Object)
+	name, ok := c.attrNamesOf[a]
+	if a == nil || !ok {
+		c.throwType("parameter 1 is not of type 'Attr'.")
+	}
+	if owner := c.attrOwners[a]; owner != nil {
+		if owner != n {
+			c.throwDOM("InUseAttributeError", "The node provided is an attribute node that is already an attribute of another Element; attribute nodes must be explicitly cloned.")
+		}
+		return a
+	}
+	val := c.attrValues[a]
+	oldVal, had := getAttr(n, name)
+	var old *goja.Object
+	if had {
+		old = c.attrNode(n, name).(*goja.Object)
+	}
+	c.setAttribute(n, name, val)
+	if old != nil {
+		c.detachAttr(n, name, old, oldVal) // keeps the value it had
+	}
+	c.attrNodes[attrKey{n, name}] = a
+	c.attrOwners[a] = n
+	delete(c.attrDocs, a)
+	if old == nil {
+		return goja.Null()
+	}
+	return old
 }
 
 // detachAttr turns the Attr a of n into a standalone one holding val, which
@@ -2047,6 +2110,9 @@ func (c *Context) installDocument(document *class) {
 			n = newElement(name, "")
 		} else {
 			n = &html.Node{Type: html.ElementNode, Data: name}
+			if c.docContentTypes[d] != "application/xhtml+xml" {
+				n.Namespace = "\x00none" // DOM: null unless an XHTML document
+			}
 		}
 		if d != c.doc {
 			c.nodeDocs[n] = d
@@ -2297,12 +2363,15 @@ func (c *Context) documentWrite(d *html.Node, markup string) {
 		return
 	}
 	c.checkDynamicMarkup("write")
-	if c.writeBuffer == nil && c.parsing && c.parserWrite(markup) {
+	if c.scriptParser != nil {
+		c.scriptParserWrite(markup) // after document.open() (docwrite.go)
 		return
 	}
-	if c.writeBuffer != nil {
-		c.writeBuffer.WriteString(markup)
+	if c.parsing && c.parserWrite(markup) {
 		return
+	}
+	if c.ignoreDestructiveWrites > 0 {
+		return // an async or dynamic external script can't wipe the document
 	}
 	if c.readyState == "loading" && c.currentScript != nil && c.currentScript.Parent != nil {
 		// Insert the markup right after the running script, like the parser would.
@@ -2327,9 +2396,11 @@ func (c *Context) documentWrite(d *html.Node, markup string) {
 		c.writeDepth--
 		return
 	}
-	// After load, write implies open().
+	// Without an active parser, write implies open().
 	c.documentOpen(d)
-	c.writeBuffer.WriteString(markup)
+	if c.scriptParser != nil {
+		c.scriptParserWrite(markup)
+	}
 }
 
 func (c *Context) unmarkScripts(n *html.Node) {
@@ -2344,33 +2415,29 @@ func (c *Context) unmarkScripts(n *html.Node) {
 	})
 }
 
-func (c *Context) documentOpen(d *html.Node) {
-	if d == c.doc {
-		c.checkDynamicMarkup("open")
+// installPutForwards gives the DOMTokenList attributes their
+// [PutForwards=value] setters (el.classList = "a b" sets the attribute),
+// and SVGAElement its relList.
+func (c *Context) installPutForwards() {
+	if a := c.classes["SVGAElement"]; a != nil {
+		a.getter("relList", func(this goja.Value) goja.Value { return c.tokenList(c.thisElement(this), "rel") })
 	}
-	if d != c.doc || c.writeBuffer != nil {
-		return
-	}
-	c.writeBuffer = &strings.Builder{}
-}
-
-func (c *Context) documentClose(d *html.Node) {
-	if d == c.doc {
-		c.checkDynamicMarkup("close")
-	}
-	if d != c.doc || c.writeBuffer == nil {
-		return
-	}
-	markup := c.writeBuffer.String()
-	c.writeBuffer = nil
-	nd, err := html.ParseWithOptions(strings.NewReader(markup), html.ParseOptionEnableScripting(true))
+	_, err := c.vm.RunString(`(() => {
+  const list = [['Element', 'classList'], ['Element', 'part'], ['HTMLLinkElement', 'relList'],
+    ['HTMLLinkElement', 'sizes'], ['HTMLLinkElement', 'blocking'], ['HTMLScriptElement', 'blocking'],
+    ['HTMLStyleElement', 'blocking'], ['HTMLAnchorElement', 'relList'], ['HTMLAreaElement', 'relList'],
+    ['HTMLFormElement', 'relList'], ['HTMLOutputElement', 'htmlFor'], ['HTMLIFrameElement', 'sandbox'],
+    ['SVGAElement', 'relList']];
+  for (const [name, prop] of list) {
+    const C = globalThis[name];
+    if (!C) continue;
+    const d = Object.getOwnPropertyDescriptor(C.prototype, prop);
+    if (!d || !d.get || d.set) continue;
+    const set = Object.getOwnPropertyDescriptor({ set [prop](v) { this[prop].value = v; } }, prop).set;
+    Object.defineProperty(C.prototype, prop, { get: d.get, set, enumerable: d.enumerable, configurable: true });
+  }
+})()`)
 	if err != nil {
-		return
+		panic(err)
 	}
-	c.extractTemplates(nd)
-	nodes := childNodes(nd)
-	for _, n := range nodes {
-		nd.RemoveChild(n)
-	}
-	c.replaceChildren(c.doc, nodes)
 }

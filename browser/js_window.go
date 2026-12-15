@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"fmt"
-	"math"
 	"net/http"
 	"net/url"
 	"sort"
@@ -24,7 +23,7 @@ func (c *Context) installWindow() {
 	win := c.defineClass("Window", et, nil)
 	_ = w.SetPrototype(win.proto)
 	c.installWindowNamed()
-	c.defineHandlerProps(win.proto, append(append([]string{}, globalEventHandlers...), windowEventHandlers...))
+	c.defineHandlerProps(win.proto, windowHandlerNames()) // js_events.go
 
 	self := func(name string) {
 		_ = w.DefineAccessorProperty(name, vm.ToValue(func(goja.FunctionCall) goja.Value { return w }), nil, goja.FLAG_TRUE, goja.FLAG_TRUE)
@@ -65,8 +64,8 @@ func (c *Context) installWindow() {
 	prof := c.page.profile() // outer size, position and pixel ratio agree with screen
 	for name, v := range map[string]float64{"innerWidth": vw, "innerHeight": vh,
 		"outerWidth": float64(prof.OuterWidth), "outerHeight": float64(prof.OuterHeight),
-		"devicePixelRatio": prof.DevicePixelRatio, "scrollX": 0, "scrollY": 0, "pageXOffset": 0, "pageYOffset": 0,
-		"screenX": 0, "screenY": float64(prof.AvailTop), "screenLeft": 0, "screenTop": float64(prof.AvailTop)} {
+		"devicePixelRatio": prof.DevicePixelRatio,
+		"screenX":          0, "screenY": float64(prof.AvailTop), "screenLeft": 0, "screenTop": float64(prof.AvailTop)} {
 		v := v
 		rw(name, func() goja.Value { return vm.ToValue(v) })
 	}
@@ -108,8 +107,9 @@ func (c *Context) installWindow() {
 	// Timers
 	timerArgs := func(call goja.FunctionCall) (goja.Value, time.Duration, []goja.Value) {
 		fn := call.Argument(0)
-		ms := call.Argument(1).ToFloat()
-		if math.IsNaN(ms) || ms < 0 {
+		// The timeout is a WebIDL long: 2**31 wraps to a negative, i.e. 0.
+		ms := float64(toInt32(call.Argument(1)))
+		if ms < 0 {
 			ms = 0
 		}
 		var args []goja.Value
@@ -153,6 +153,7 @@ func (c *Context) installWindow() {
 			return goja.Undefined()
 		})
 		wrapped = vm.ToValue(func(goja.FunctionCall) goja.Value {
+			c.focusFixup() // the rendering update's focus fixup rule (html_dialog.go)
 			v, err := cb(w, vm.ToValue(c.now()))
 			if err != nil {
 				panic(err) // reported like any callback's exception
@@ -167,10 +168,12 @@ func (c *Context) installWindow() {
 		if !ok {
 			c.throwType("Failed to execute 'requestIdleCallback' on 'Window': parameter 1 is not of type 'IdleRequestCallback'.")
 		}
-		deadline := vm.NewObject()
-		_ = deadline.Set("didTimeout", false)
-		_ = deadline.Set("timeRemaining", func(goja.FunctionCall) goja.Value { return vm.ToValue(50) })
 		wrapped := vm.ToValue(func(goja.FunctionCall) goja.Value {
+			// A fresh IdleDeadline per callback, with up to 50ms of idle time.
+			deadline := c.classes["IdleDeadline"].instance()
+			start := time.Now()
+			c.idleStarts[deadline] = start
+			defer delete(c.idleStarts, deadline) // the idle period ends with the callback
 			v, err := cb(w, deadline)
 			if err != nil {
 				panic(err)
@@ -180,6 +183,21 @@ func (c *Context) installWindow() {
 		return vm.ToValue(c.addTimer(wrapped, time.Millisecond, false, nil))
 	})
 	_ = w.Set("cancelIdleCallback", clear)
+	idle := c.defineClass("IdleDeadline", nil, nil)
+	c.idleStarts = map[*goja.Object]time.Time{}
+	idle.method("timeRemaining", func(call goja.FunctionCall) goja.Value {
+		o, _ := call.This.(*goja.Object)
+		start, ok := c.idleStarts[o]
+		if !ok {
+			return vm.ToValue(0)
+		}
+		left := 50 - float64(time.Since(start).Microseconds())/1000
+		if left < 0 {
+			left = 0
+		}
+		return vm.ToValue(left)
+	})
+	idle.getter("didTimeout", func(this goja.Value) goja.Value { return vm.ToValue(false) })
 
 	// Base64
 	_ = w.Set("btoa", func(call goja.FunctionCall) goja.Value {
@@ -258,10 +276,15 @@ func (c *Context) installWindow() {
 		return goja.Null()
 	})
 	noop := func(goja.FunctionCall) goja.Value { return goja.Undefined() }
-	for _, name := range []string{"close", "stop", "focus", "blur", "scroll", "scrollTo", "scrollBy", "moveTo",
+	for _, name := range []string{"close", "focus", "blur", "moveTo",
 		"moveBy", "resizeTo", "resizeBy", "captureEvents", "releaseEvents"} {
 		_ = w.Set(name, noop)
 	}
+	c.installWindowScroll(w, rw) // scroll.go
+	_ = w.Set("stop", func(goja.FunctionCall) goja.Value {
+		c.stopLoading() // navigation.go
+		return goja.Undefined()
+	})
 	_ = w.Set("postMessage", func(call goja.FunctionCall) goja.Value {
 		data := call.Argument(0)
 		var ports goja.Value = vm.NewArray()
@@ -298,15 +321,7 @@ func (c *Context) installWindow() {
 		return c.mediaQueryList(q)
 	})
 	_ = w.Set("reportError", func(call goja.FunctionCall) goja.Value {
-		v := call.Argument(0)
-		msg := v.String()
-		if o, ok := v.(*goja.Object); ok {
-			if m := o.Get("message"); m != nil {
-				msg = m.String()
-			}
-		}
-		c.page.emit(ExceptionEvent{Context: c, Message: msg, Value: v})
-		c.dispatchErrorEvent(msg, v)
+		c.reportErrorValue(call.Argument(0)) // js_events.go
 		return goja.Undefined()
 	})
 
@@ -327,6 +342,14 @@ func (c *Context) installLocation() {
 	cl := c.defineClass("Location", nil, nil)
 	loc := cl.instance()
 	c.location = loc
+	// locationNavigate is "Location-object navigate": until the document
+	// is completely loaded, it replaces the current entry.
+	locationNavigate := func(req *navRequest) {
+		if !(c.readyState == "complete" && c.firingLoad == 0) {
+			req.replace = true
+		}
+		c.requestNavigation(req)
+	}
 	navigateTo := func(raw string, replace bool) {
 		// Relative to the calling script's document (entry settings).
 		entry := c.incumbent()
@@ -337,7 +360,8 @@ func (c *Context) installLocation() {
 		if err != nil {
 			c.throwDOM("SyntaxError", "'"+raw+"' is not a valid URL.")
 		}
-		c.requestNavigation(&navRequest{url: u, method: http.MethodGet, referrer: entry.url.String(), replace: replace, histIndex: -1})
+		locationNavigate(&navRequest{url: u, method: http.MethodGet, referrer: entry.url.String(), replace: replace, histIndex: -1,
+			initiator: entry, emptyFragment: u.Fragment == "" && strings.HasSuffix(strings.TrimSpace(raw), "#")})
 	}
 	def := func(name string, get func() string, set func(v string)) {
 		var s goja.Value
@@ -367,20 +391,11 @@ func (c *Context) installLocation() {
 		u.Fragment = v
 		u.RawFragment = ""
 		if v == c.url.Fragment {
-			return // an unchanged fragment is no navigation at all
+			return // an unchanged fragment ("" also when there is none) is no navigation at all
 		}
-		if v == "" {
-			// An empty fragment ("#") is still a fragment navigation; Go's
-			// URL type can't hold it, so the context remembers it.
-			c.nextEmptyFragment = true
-			if f := c.bctx(); f != nil && (f.parent != nil || f.popup) {
-				c.frameFragmentNavigate(&u)
-			} else {
-				c.fragmentNavigate(&u, -1)
-			}
-			return
-		}
-		c.requestNavigation(&navRequest{url: &u, method: http.MethodGet, histIndex: -1})
+		// An empty fragment ("#") is still a fragment navigation; Go's URL
+		// type can't hold it, so the request says so (navigation.go).
+		locationNavigate(&navRequest{url: &u, method: http.MethodGet, histIndex: -1, initiator: c.incumbent(), emptyFragment: v == ""})
 	})
 	method := func(name string, fn func(call goja.FunctionCall) goja.Value) {
 		f := vm.ToValue(fn).(*goja.Object)
@@ -405,7 +420,8 @@ func (c *Context) installLocation() {
 			return v
 		}
 		u := *c.url
-		c.requestNavigation(&navRequest{url: &u, method: http.MethodGet, replace: true, histIndex: -1})
+		c.requestNavigation(&navRequest{url: &u, method: http.MethodGet, replace: true, reload: true, histIndex: -1,
+			initiator: c.incumbent(), emptyFragment: c.emptyFragment})
 		return goja.Undefined()
 	})
 	method("toString", func(call goja.FunctionCall) goja.Value { return vm.ToValue(c.url.String()) })
@@ -423,8 +439,12 @@ func (c *Context) installHistory() {
 	h := cl.instance()
 	c.history = h
 	c.historyState = goja.Null()
-	p := c.page
-	cl.getter("length", func(goja.Value) goja.Value { return vm.ToValue(len(p.history)) })
+	cl.getter("length", func(goja.Value) goja.Value {
+		if !c.fullyActive() {
+			return vm.ToValue(0)
+		}
+		return vm.ToValue(len(c.histFor().entries))
+	})
 	cl.getter("state", func(goja.Value) goja.Value { return c.historyState })
 	cl.accessor("scrollRestoration", func(goja.Value) goja.Value { return vm.ToValue(c.scrollRestoration) },
 		func(_ goja.Value, v goja.Value) {
@@ -432,60 +452,21 @@ func (c *Context) installHistory() {
 				c.scrollRestoration = s
 			}
 		})
-	change := func(call goja.FunctionCall, replace bool) {
-		state := call.Argument(0)
-		if c.helpers.structuredClone != nil {
-			if v, err := c.helpers.structuredClone(goja.Undefined(), state); err == nil {
-				state = v
-			} else {
-				panic(err)
-			}
+	// navigation.go: the URL rules, the navigate event and the entries.
+	cl.method("pushState", func(call goja.FunctionCall) goja.Value { c.pushOrReplaceState(call, false); return goja.Undefined() })
+	cl.method("replaceState", func(call goja.FunctionCall) goja.Value { c.pushOrReplaceState(call, true); return goja.Undefined() })
+	// Traversal is synchronous: same-document entries are current (and
+	// popstate fired) when the call returns, other documents start loading.
+	traverse := func(name string, delta int) {
+		if !c.fullyActive() {
+			c.throwDOM("SecurityError", "Failed to execute '"+name+"' on 'History': May not use a History object associated with a Document that is not fully active")
 		}
-		nu := *c.url
-		if raw := call.Argument(2); !isNullish(raw) {
-			u, err := c.resolve(raw.String())
-			if err != nil {
-				c.throwDOM("SecurityError", "Failed to execute 'pushState' on 'History': A history state object with URL '"+raw.String()+"' cannot be created in a document with origin '"+c.origin()+"'.")
-			}
-			if urlOrigin(u) != urlOrigin(c.url) || (u.Scheme != c.url.Scheme) {
-				c.throwDOM("SecurityError", "Failed to execute 'pushState' on 'History': A history state object with URL '"+u.String()+"' cannot be created in a document with origin '"+c.origin()+"' and URL '"+c.url.String()+"'.")
-			}
-			nu = *u
-		}
-		if !isNullish(call.Argument(2)) {
-			c.emptyFragment = false
-		}
-		c.url = &nu
-		c.historyState = state
-		if c.isChildBrowsingContext() {
-			return // frames.go: frames don't take part in the page's session history
-		}
-		e := historyEntry{url: &nu, state: state, ctx: c}
-		if replace || p.histIdx < 0 {
-			if p.histIdx < 0 {
-				p.history = append(p.history, e)
-				p.histIdx = 0
-			} else {
-				p.history[p.histIdx] = e
-			}
-		} else {
-			p.history = append(p.history[:p.histIdx+1], e)
-			p.histIdx = len(p.history) - 1
-		}
-		p.emit(NavigatedEvent{URL: nu.String(), LoaderID: c.loaderID, Context: c, SameDocument: true})
+		c.historyGo(delta)
 	}
-	cl.method("pushState", func(call goja.FunctionCall) goja.Value { change(call, false); return goja.Undefined() })
-	cl.method("replaceState", func(call goja.FunctionCall) goja.Value { change(call, true); return goja.Undefined() })
-	traverse := func(delta int) {
-		c.addTimer(vm.ToValue(func(goja.FunctionCall) goja.Value {
-			p.historyGo(delta)
-			return goja.Undefined()
-		}), 0, false, nil)
-	}
-	cl.method("back", func(call goja.FunctionCall) goja.Value { traverse(-1); return goja.Undefined() })
-	cl.method("forward", func(call goja.FunctionCall) goja.Value { traverse(1); return goja.Undefined() })
+	cl.method("back", func(call goja.FunctionCall) goja.Value { traverse("back", -1); return goja.Undefined() })
+	cl.method("forward", func(call goja.FunctionCall) goja.Value { traverse("forward", 1); return goja.Undefined() })
 	cl.method("go", func(call goja.FunctionCall) goja.Value {
-		traverse(int(call.Argument(0).ToInteger()))
+		traverse("go", int(call.Argument(0).ToInteger()))
 		return goja.Undefined()
 	})
 }

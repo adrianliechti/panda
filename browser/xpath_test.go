@@ -305,3 +305,29 @@ func TestXPathDeepTree(t *testing.T) {
 		t.Errorf("preceding::div[1] is not the deepest div")
 	}
 }
+
+func TestXPathBindings(t *testing.T) {
+	_, p := newTestPage(t)
+	eval(t, p, `document.body.innerHTML = '<p id="a" title="t">x</p><p id="b">y</p>'`)
+	cases := map[string]string{
+		`(() => { const p = document.getElementById('a'); const r = document.evaluate('//p/@title', document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null); return r.singleNodeValue === p.getAttributeNode('title') })()`:                                                                     "true",
+		`document.evaluate('string(.)', document.getElementById('a').getAttributeNode('title'), null, XPathResult.STRING_TYPE, null).stringValue`:                                                                                                                                                  "t",
+		`document.evaluate('count(..)', document.getElementById('a').attributes[0], null, XPathResult.NUMBER_TYPE, null).numberValue`:                                                                                                                                                              "1",
+		`(() => { const a = document.createAttribute('z'); a.value = 'v'; return document.evaluate('.', a, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue === a })()`:                                                                                                            "true",
+		`(() => { const r = document.evaluate('//p', document, null, XPathResult.ORDERED_NODE_ITERATOR_TYPE, null); r.iterateNext(); document.body.appendChild(document.createElement('i')); try { r.iterateNext(); return 'no' } catch (e) { return e.name + ' ' + r.invalidIteratorState } })()`: "InvalidStateError true",
+		`(() => { try { document.evaluate('//p[', document, null, 0, null); return 'no' } catch (e) { return e.name + ' ' + (e instanceof DOMException) } })()`:                                                                                                                                    "SyntaxError true",
+		`(() => { try { document.evaluate('//x:p', document, null, 0, null); return 'no' } catch (e) { return e.name } })()`:                                                                                                                                                                       "NamespaceError",
+		`(() => { try { document.evaluate('//p', document, null, 1, null).stringValue; return 'no' } catch (e) { return e.name } })()`:                                                                                                                                                             "TypeError",
+		`(() => { try { document.evaluate('1', document, null, 7, null); return 'no' } catch (e) { return e.name } })()`:                                                                                                                                                                           "TypeError",
+		`(() => { try { new XPathResult(); return 'no' } catch (e) { return e.name } })()`:                                                                                                                                                                                                         "TypeError",
+		`document.evaluate('//x:p', document, (p) => p === 'x' ? 'http://www.w3.org/1999/xhtml' : null, XPathResult.NUMBER_TYPE, null).numberValue`:                                                                                                                                                "NaN",
+		`document.evaluate('count(//x:p)', document, { lookupNamespaceURI: () => 'http://www.w3.org/1999/xhtml' }, 0, null).numberValue`:                                                                                                                                                           "2",
+		`String(Object.prototype.toString.call(new XPathEvaluator().createExpression('1')))`:                                                                                                                                                                                                       "[object XPathExpression]",
+		`document.evaluate.length + ',' + XPathResult.FIRST_ORDERED_NODE_TYPE + ',' + Object.keys(XPathResult.prototype).includes('snapshotItem')`:                                                                                                                                                 "2,9,true",
+	}
+	for src, want := range cases {
+		if got := eval(t, p, src); got != want {
+			t.Errorf("%s = %q, want %q", src, got, want)
+		}
+	}
+}

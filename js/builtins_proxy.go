@@ -399,7 +399,7 @@ func (r *Runtime) initProxy() {
 	ctor := r.newNativeCtor("Proxy", 2, nil, func(r *Runtime, args []Value, nt *Object) Value {
 		return objVal(r.proxyCreate(arg(args, 0), arg(args, 1)))
 	}, nil)
-	r.setOwn(r.global, r.atoms.internGo("Proxy"), objVal(ctor), propHidden)
+	r.defineGlobalBuiltin(r.atoms.internGo("Proxy"), objVal(ctor))
 	r.defineFunc(ctor, "revocable", 2, func(r *Runtime, this Value, args []Value) Value {
 		p := r.proxyCreate(arg(args, 0), arg(args, 1))
 		revoke := r.newNativeFunc("", 0, func(r *Runtime, this Value, args []Value) Value {
@@ -417,7 +417,7 @@ func (r *Runtime) initProxy() {
 
 func (r *Runtime) initReflect() {
 	re := r.newObjectProto(r.objectProto, classObject)
-	r.setOwn(r.global, r.atoms.internGo("Reflect"), objVal(re), propHidden)
+	r.defineGlobalBuiltin(r.atoms.internGo("Reflect"), objVal(re))
 	r.setOwn(re, symToStringTag, StringValue("Reflect"), propConfigurable)
 	target := func(args []Value, fn string) *Object {
 		t := arg(args, 0)

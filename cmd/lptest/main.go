@@ -23,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime/pprof"
 	"sort"
 	"strconv"
 	"strings"
@@ -49,7 +50,16 @@ func main() {
 	verbose := flag.Bool("v", false, "print console output of failing tests")
 	jobs := flag.Int("j", 1, "number of tests to run in parallel")
 	local := flag.String("file", "", "debug: run this local HTML file (served next to the tests) and print its console")
+	cpuProfile := flag.String("cpuprofile", "", "debug: write a CPU profile to this file")
 	flag.Parse()
+	if *cpuProfile != "" {
+		f, err := os.Create(*cpuProfile)
+		if err != nil {
+			fatal(err)
+		}
+		_ = pprof.StartCPUProfile(f)
+		defer pprof.StopCPUProfile()
+	}
 	if *dir == "" {
 		fmt.Fprintln(os.Stderr, "lptest: set -dir or LIGHTPANDA_DIR to a Lightpanda checkout")
 		os.Exit(2)
@@ -208,10 +218,18 @@ func runOne(name string, timeout time.Duration, verbose bool, transport http.Rou
 		Logger:            testLogger(),
 		Transport:         transport,
 		SkipStylesheets:   skipStylesheets(name), // routes_css.go
+		LoadImages:        loadImages(name),      // routes_images.go
 	})
 	defer b.Close()
+	if name == "clipboard_granted.html" {
+		b.SetPermission("clipboard-read", "granted") // as Lightpanda's runner does for it
+	}
 	p := b.NewPage()
 	p.SetDialogBehavior(false, "") // headless: confirm() is false, prompt() null
+	if name == "inject_script.html" {
+		// The runner's injected-script option for this test.
+		p.AddInitScript("window.__injected = true; window.__injectValue = 42;")
+	}
 	var logs []string
 	unsub := p.Subscribe(func(ev browser.Event) {
 		switch e := ev.(type) {
@@ -299,6 +317,9 @@ func (s *testServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if serveCSSRoute(w, r, text) { // routes_css.go
+		return
+	}
+	if serveImageRoute(w, r) { // routes_images.go
 		return
 	}
 	switch {

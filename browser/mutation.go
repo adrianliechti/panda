@@ -51,14 +51,25 @@ type MutationInfo struct {
 
 func (c *Context) queueMutation(rec mutationRecord) {
 	c.mutationVersion++
+	c.treeVersion++ // DOM changes only (mutationVersion also counts form state)
 	c.layoutCache = nil
+	c.cssMutation(&rec)  // style invalidation (css_invalidate.go)
 	c.htmlMutation(&rec) // element insertion/removal/attribute steps (html_steps.go)
 	if len(c.ce.face) > 0 {
 		c.faceRefresh()
 	}
+	c.slotMutation(&rec) // slotchange (slotchange.go)
 	if c.mutationHook != nil {
 		c.mutationHook(MutationInfo{Type: rec.typ, Target: rec.target, Added: rec.added, Removed: rec.removed, Prev: rec.prev, AttrName: rec.attrName})
 	}
+	if c.suppressObservers > 0 {
+		return // the caller queues one combined record (replaceChild)
+	}
+	c.notifyObservers(rec)
+}
+
+// notifyObservers queues rec for the interested mutation observers.
+func (c *Context) notifyObservers(rec mutationRecord) {
 	if len(c.mutationObservers) == 0 {
 		return
 	}
@@ -82,7 +93,7 @@ func (c *Context) queueMutation(rec mutationRecord) {
 				if !r.opts.attributes {
 					continue
 				}
-				if len(r.opts.attributeFilter) > 0 {
+				if r.opts.attributeFilter != nil { // an empty filter matches nothing
 					found := false
 					for _, f := range r.opts.attributeFilter {
 						if f == rec.attrName {
@@ -119,6 +130,8 @@ func (c *Context) queueMutation(rec mutationRecord) {
 
 func (c *Context) deliverMutations() {
 	c.mutationDeliveryQueued = false
+	slots := c.signalSlots
+	c.signalSlots = nil
 	for _, mo := range append([]*mutationObserver(nil), c.mutationObservers...) {
 		if len(mo.records) == 0 {
 			continue
@@ -127,6 +140,7 @@ func (c *Context) deliverMutations() {
 		mo.records = nil
 		_, _ = c.Call(mo.callback, mo.obj, recs, mo.obj)
 	}
+	c.fireSlotChanges(slots)
 }
 
 func (c *Context) recordsToJS(recs []mutationRecord) goja.Value {
@@ -192,6 +206,9 @@ func (c *Context) installMutationObserver() {
 		if has("attributeFilter") {
 			var f []string
 			_ = vm.ExportTo(o.Get("attributeFilter"), &f)
+			if f == nil {
+				f = []string{}
+			}
 			opts.attributeFilter = f
 			if !has("attributes") {
 				opts.attributes = true
@@ -400,16 +417,23 @@ func (c *Context) insertBefore(parent, node, ref *html.Node) {
 			// from the document first.
 			connected := c.connectedAnywhere(node)
 			for _, n := range nodes {
+				c.rangesOnRemove(n) // live ranges (range.go)
 				node.RemoveChild(n)
 			}
+			// This record ignores the suppress observers flag (DOM "insert").
+			saved := c.suppressObservers
+			c.suppressObservers = 0
 			c.queueMutation(mutationRecord{typ: "childList", target: node, removed: nodes})
+			c.suppressObservers = saved
 			if connected {
 				for _, n := range nodes {
 					c.disconnectedCallbacks(n)
 				}
 			}
+			c.rangesOnInsert(parent, ref, len(nodes)) // live ranges (range.go)
 		}
 	} else {
+		c.rangesOnInsert(parent, ref, 1) // live ranges: before the node leaves its parent (range.go)
 		if node.Parent != nil {
 			// Moving a node within the same document keeps it connected:
 			// no disconnected/connected callbacks (as Lightpanda does).
@@ -486,6 +510,7 @@ func (c *Context) removeNode(node *html.Node) {
 	prev, next := node.PrevSibling, node.NextSibling
 	connected := c.connectedAnywhere(node)
 	doc := c.ownerDocument(parent)
+	c.rangesOnRemove(node) // live ranges (range.go)
 	parent.RemoveChild(node)
 	if doc != c.doc {
 		c.nodeDocs[node] = doc
@@ -507,6 +532,7 @@ func (c *Context) replaceChildren(parent *html.Node, nodes []*html.Node) {
 	wasConnected := len(removed) > 0 && c.connectedAnywhere(parent)
 	oldDoc := c.ownerDocument(parent)
 	for _, n := range removed {
+		c.rangesOnRemove(n) // live ranges (range.go)
 		parent.RemoveChild(n)
 		if oldDoc != c.doc {
 			c.nodeDocs[n] = oldDoc
@@ -526,11 +552,13 @@ func (c *Context) replaceChildren(parent *html.Node, nodes []*html.Node) {
 	for _, n := range nodes {
 		if c.isFragment(n) {
 			for _, ch := range childNodes(n) {
+				c.rangesOnRemove(ch) // live ranges (range.go)
 				n.RemoveChild(ch)
 				added = append(added, ch)
 			}
 			continue
 		}
+		c.rangesOnRemove(n)
 		detach(n)
 		added = append(added, n)
 	}
@@ -568,6 +596,9 @@ func (c *Context) removeAttribute(n *html.Node, name string) {
 		return
 	}
 	removeAttrRaw(n, name)
+	if o := c.attrNodes[attrKey{n, name}]; o != nil {
+		c.detachAttr(n, name, o, old) // the Attr keeps its last value
+	}
 	c.queueMutation(mutationRecord{typ: "attributes", target: n, attrName: name, oldValue: &old})
 	c.attributeChanged(n, name, old, had, nil)
 	c.frameAttrChanged(n, name)
@@ -578,6 +609,7 @@ func (c *Context) removeAttribute(n *html.Node, name string) {
 func (c *Context) setData(n *html.Node, data string) {
 	old := n.Data
 	n.Data = data
+	c.rangesOnSetData(n, old, data) // live ranges (range.go)
 	c.queueMutation(mutationRecord{typ: "characterData", target: n, oldValue: &old})
 }
 
@@ -598,3 +630,29 @@ func (c *Context) isConnected(n *html.Node) bool {
 
 // SetMutationHook registers a callback for every DOM change.
 func (c *Context) SetMutationHook(h MutationHook) { c.mutationHook = h }
+
+// replaceChild implements the DOM "replace" algorithm for valid input:
+// child is replaced by node with one combined mutation record.
+func (c *Context) replaceChild(parent, node, child *html.Node) {
+	ref := child.NextSibling
+	if ref == node {
+		ref = node.NextSibling
+	}
+	prev := child.PrevSibling // captured before node moves (DOM "replace" step)
+	if node.Parent != nil && !c.isFragment(node) {
+		c.removeNode(node) // its own record, at its old parent
+	}
+	var added []*html.Node
+	if c.isFragment(node) {
+		added = childNodes(node)
+	} else {
+		added = []*html.Node{node}
+	}
+	c.suppressObservers++
+	func() {
+		defer func() { c.suppressObservers-- }()
+		c.removeNode(child)
+		c.insertBefore(parent, node, ref)
+	}()
+	c.notifyObservers(mutationRecord{typ: "childList", target: parent, added: added, removed: []*html.Node{child}, prev: prev, next: ref})
+}

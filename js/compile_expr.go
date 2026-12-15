@@ -197,8 +197,6 @@ func (fs *funcState) emitTemplate(n *parser.TemplateLit, sc *scope) {
 type templateSite struct {
 	cooked []Value
 	raw    []Value
-	obj    *Object
-	r      *Runtime
 }
 
 func (fs *funcState) emitTaggedTemplate(n *parser.TaggedTemplate, sc *scope) {
@@ -309,6 +307,9 @@ func (fs *funcState) emitObjectLit(n *parser.ObjectLit, sc *scope) {
 
 // atomKey interns a property key string (WTF-8).
 func (fs *funcState) atomKey(s string) int32 {
+	if fs.c.r == nil {
+		return int32(gatoms.intern(s))
+	}
 	return int32(fs.c.r.atoms.intern(NewString(s)))
 }
 

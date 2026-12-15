@@ -29,11 +29,17 @@ func (c *Context) layout() *layoutState {
 	if c.layoutCache != nil && c.layoutCache.version == c.mutationVersion {
 		return c.layoutCache
 	}
-	ls := &layoutState{version: c.mutationVersion, index: map[*html.Node]int{}}
+	st := c.cssValidateCache() // once for the walk
+	size := 64
+	if st.layoutSize > size {
+		size = st.layoutSize + st.layoutSize/8 // (no growth while walking)
+	}
+	ls := &layoutState{version: c.mutationVersion, index: make(map[*html.Node]int, size), order: make([]*html.Node, 0, size)}
 	var walk func(n *html.Node)
 	walk = func(n *html.Node) {
 		for ch := n.FirstChild; ch != nil; ch = ch.NextSibling {
-			if ch.Type != html.ElementNode || !c.isRenderedSelf(ch) {
+			// the walk only reaches connected elements of rendered parents
+			if ch.Type != html.ElementNode || !c.renderedSelfIn(ch, true, st) {
 				continue
 			}
 			if !isTag(ch, "html", "body") {
@@ -48,6 +54,7 @@ func (c *Context) layout() *layoutState {
 	}
 	walk(c.doc)
 	c.layoutCache = ls
+	st.layoutSize = len(ls.order)
 	return ls
 }
 
@@ -61,6 +68,19 @@ func (c *Context) viewport() (float64, float64) {
 		w, h = c.page.viewportW, c.page.viewportH
 	}
 	return float64(w), float64(h)
+}
+
+// boxSize returns the size of n's box. Unlike its position, it doesn't need
+// the layout of the whole document: every rendered element is a cell, and
+// <html> and <body> span the viewport.
+func (c *Context) boxSize(n *html.Node) (w, h float64) {
+	if n == nil || !c.isRendered(n) {
+		return 0, 0
+	}
+	if isTag(n, "html", "body") {
+		return c.viewport()
+	}
+	return cellSize, cellSize
 }
 
 func (c *Context) box(n *html.Node) rect {
@@ -120,8 +140,9 @@ func (c *Context) isRendered(n *html.Node) bool {
 	if !c.isConnected(n) {
 		return false
 	}
+	st := c.cssValidateCache() // once for the ancestors
 	for p := n; p != nil; {
-		if p.Type == html.ElementNode && !c.isRenderedSelf(p) {
+		if p.Type == html.ElementNode && !c.renderedSelfIn(p, true, st) {
 			return false
 		}
 		if p.Parent == nil {
@@ -137,6 +158,17 @@ func (c *Context) isRendered(n *html.Node) bool {
 func (c *Context) IsVisible(n *html.Node) bool { return n.Type == html.ElementNode && c.isRendered(n) }
 
 func (c *Context) isRenderedSelf(n *html.Node) bool {
+	return c.renderedSelf(n, n.Type == html.ElementNode && c.isConnected(n))
+}
+
+// renderedSelf is isRenderedSelf for a node whose connectedness is known.
+func (c *Context) renderedSelf(n *html.Node, connected bool) bool {
+	return c.renderedSelfIn(n, connected, nil)
+}
+
+// renderedSelfIn is renderedSelf with a style cache the caller validated
+// (nil: validate it).
+func (c *Context) renderedSelfIn(n *html.Node, connected bool, st *cssState) bool {
 	if n.Type != html.ElementNode {
 		return true
 	}
@@ -146,7 +178,7 @@ func (c *Context) isRenderedSelf(n *html.Node) bool {
 		}
 		// A connected element's display comes from the cascade, whose UA
 		// sheet hides these (hiddenByAttr, css_cascade.go).
-		if !c.isConnected(n) {
+		if !connected {
 			if nonRenderedTags[n.Data] {
 				return false
 			}
@@ -167,7 +199,7 @@ func (c *Context) isRenderedSelf(n *html.Node) bool {
 			}
 		}
 	}
-	return !c.hiddenByAttr(n)
+	return !c.hiddenBy(n, connected, st)
 }
 
 func firstChildTag(n *html.Node, tag string) *html.Node {
@@ -180,8 +212,15 @@ func firstChildTag(n *html.Node, tag string) *html.Node {
 }
 
 func (c *Context) hiddenByAttr(n *html.Node) bool {
-	if c.isConnected(n) {
-		return c.cssDisplay(n) == "none" // the cascade (css_computed.go)
+	return c.hiddenBy(n, c.isConnected(n), nil)
+}
+
+func (c *Context) hiddenBy(n *html.Node, connected bool, st *cssState) bool {
+	if connected {
+		if st != nil {
+			return c.cssDisplayIn(st, n) == "none" // the cascade (css_computed.go)
+		}
+		return c.cssDisplayConnected(n) == "none"
 	}
 	if hasAttr(n, "hidden") {
 		// The hidden attribute can be overridden by an inline display.

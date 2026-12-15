@@ -25,6 +25,7 @@ const (
 	kindUninit   // binding in its temporal dead zone
 	kindAccessor // property slot holding an *accessor
 	kindInternal // p holds an internal Go pointer (iterRecord, ...)
+	kindLazy     // global placeholder of a lazily built builtin (see lazy.go)
 )
 
 // Value is a JavaScript value. It is a small tagged struct (24 bytes) that is
@@ -62,9 +63,9 @@ func Bool(b bool) Value {
 // StringValue returns a string value from a Go (UTF-8 or WTF-8) string.
 func StringValue(s string) Value { return strVal(NewString(s)) }
 
-func strVal(s *String) Value      { return Value{k: KindString, p: unsafe.Pointer(s)} }
-func symVal(s *Symbol) Value      { return Value{k: KindSymbol, p: unsafe.Pointer(s)} }
-func bigVal(b *big.Int) Value     { return Value{k: KindBigInt, p: unsafe.Pointer(b)} }
+func strVal(s *String) Value        { return Value{k: KindString, p: unsafe.Pointer(s)} }
+func symVal(s *Symbol) Value        { return Value{k: KindSymbol, p: unsafe.Pointer(s)} }
+func bigVal(b *big.Int) Value       { return Value{k: KindBigInt, p: unsafe.Pointer(b)} }
 func accessorVal(a *accessor) Value { return Value{k: kindAccessor, p: unsafe.Pointer(a)} }
 
 // ObjectValue wraps an object pointer (nil yields null).
@@ -98,10 +99,10 @@ func (v Value) Object() *Object {
 	return (*Object)(v.p)
 }
 
-func (v Value) obj() *Object       { return (*Object)(v.p) }
-func (v Value) str() *String       { return (*String)(v.p) }
-func (v Value) sym() *Symbol       { return (*Symbol)(v.p) }
-func (v Value) big() *big.Int      { return (*big.Int)(v.p) }
+func (v Value) obj() *Object        { return (*Object)(v.p) }
+func (v Value) str() *String        { return (*String)(v.p) }
+func (v Value) sym() *Symbol        { return (*Symbol)(v.p) }
+func (v Value) big() *big.Int       { return (*big.Int)(v.p) }
 func (v Value) accessor() *accessor { return (*accessor)(v.p) }
 
 // Float returns the number payload (only meaningful for numbers).

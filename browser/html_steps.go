@@ -12,6 +12,7 @@ func (c *Context) htmlMutation(rec *mutationRecord) {
 	if t == nil || t.Type != html.ElementNode && rec.typ != "childList" {
 		return
 	}
+	c.imgMutation(rec) // html_image.go
 	switch rec.typ {
 	case "childList":
 		if len(rec.added) == 0 && len(rec.removed) == 0 {

@@ -1,0 +1,700 @@
+package browser
+
+// Style invalidation: computed styles are kept across DOM mutations, and
+// each mutation record drops only the styles it may change, from what the
+// selectors of the compiled style sheets can depend on (siblings, :empty,
+// :has()...). Changes that are not DOM mutation records (form state,
+// slot assignment...), style sheet changes and state changes (focus,
+// hover, viewport) drop every style.
+
+import (
+	"strings"
+
+	"golang.org/x/net/html"
+)
+
+// cssFeatures are the selector features that make a style depend on
+// more than the element's own attributes and its ancestors.
+type cssFeatures uint32
+
+const (
+	cssFeatNext        cssFeatures = 1 << iota // '+', :first-child, :only-child: the next element sibling
+	cssFeatAllNext                             // '~', :nth-child()...: all following siblings
+	cssFeatPrev                                // :last-child, :only-child: the previous element sibling
+	cssFeatAllPrev                             // :nth-last-child()...: all preceding siblings
+	cssFeatAttrNext                            // '+': a sibling's attributes, next sibling
+	cssFeatAttrAllNext                         // '~', nth-child(of S): all following siblings
+	cssFeatAttrAllPrev                         // nth-last-child(of S): all preceding siblings
+	cssFeatEmpty                               // :empty: the parent's children
+	cssFeatHas                                 // :has() whose anchor has no tag, id or class: anything
+	cssFeatForm                                // :valid/:invalid/:default of forms: descendants
+	cssFeatDir                                 // :dir(): text (dir=auto)
+	cssFeatFormState                           // :checked, :placeholder-shown...: form state
+)
+
+// cssSelFeatures returns the features of a compiled selector list.
+func cssSelFeatures(l *selectorList) cssFeatures {
+	if l == nil {
+		return 0
+	}
+	var f cssFeatures
+	for _, cs := range l.sels {
+		run := 0 // consecutive sibling combinators
+		for i, comb := range cs.combs {
+			switch comb {
+			case '+', '~':
+				run++
+				if comb == '~' || run > 1 {
+					f |= cssFeatAllNext | cssFeatAttrAllNext
+				} else {
+					f |= cssFeatNext | cssFeatAttrNext
+				}
+			default:
+				run = 0
+			}
+			_ = i
+		}
+		if cs.rel == '+' || cs.rel == '~' {
+			f |= cssFeatAllNext | cssFeatAttrAllNext
+		}
+		for _, comp := range cs.comps {
+			typ := ""
+			for i := range comp.simples {
+				if s := &comp.simples[i]; s.kind == skType {
+					typ = s.lname
+				}
+			}
+			for i := range comp.simples {
+				s := &comp.simples[i]
+				if s.kind != skPseudo {
+					continue
+				}
+				switch s.pc {
+				case pcFirstChild:
+					f |= cssFeatNext
+				case pcLastChild:
+					f |= cssFeatPrev
+				case pcOnlyChild:
+					f |= cssFeatNext | cssFeatPrev
+				case pcFirstOfType, pcNthOfType:
+					f |= cssFeatAllNext
+				case pcLastOfType, pcNthLastOfType:
+					f |= cssFeatAllPrev
+				case pcOnlyOfType:
+					f |= cssFeatAllNext | cssFeatAllPrev
+				case pcNthChild:
+					f |= cssFeatAllNext
+					if s.list != nil {
+						f |= cssFeatAttrAllNext
+					}
+				case pcNthLastChild:
+					f |= cssFeatAllPrev
+					if s.list != nil {
+						f |= cssFeatAttrAllPrev
+					}
+				case pcEmpty:
+					f |= cssFeatEmpty
+				case pcHas:
+					if !cssHasKeyed(comp) {
+						f |= cssFeatHas
+					}
+				case pcValid, pcInvalid, pcUserValid, pcUserInvalid:
+					if typ == "" || typ == "form" || typ == "fieldset" {
+						f |= cssFeatForm
+					}
+				case pcDefault:
+					if typ != "option" {
+						f |= cssFeatForm
+					}
+				case pcDir:
+					f |= cssFeatDir
+				}
+				switch s.pc {
+				case pcChecked, pcDefault, pcIndeterminate, pcPlaceholderShown, pcValid, pcInvalid,
+					pcUserValid, pcUserInvalid, pcInRange, pcOutOfRange:
+					f |= cssFeatFormState
+				}
+				f |= cssSelFeatures(s.list)
+			}
+		}
+	}
+	return f
+}
+
+// cssFeaturesInUse is the union of the features of the compiled scopes.
+func (c *Context) cssFeaturesInUse(st *cssState) cssFeatures {
+	f := c.cssUAScope().features
+	for _, sc := range st.scopes {
+		f |= sc.features
+	}
+	return f
+}
+
+// cssMutation updates the style cache after a DOM mutation record
+// (queueMutation, after the change).
+func (c *Context) cssMutation(rec *mutationRecord) {
+	st := c.css
+	if st == nil {
+		return
+	}
+	if rec.target != nil && !c.isConnected(rec.target) {
+		// a disconnected tree: no style is cached in it, and its <style>
+		// elements are no tree's sheets (building a tree bottom-up must not
+		// walk it at each step)
+		if st.accounted == c.mutationVersion-1 {
+			st.accounted = c.mutationVersion
+		}
+		return
+	}
+	if st.accounted != c.mutationVersion-1 {
+		// an earlier change drops every style already
+		if c.cssMutationTouchesSheets(rec) {
+			st.sheetEpoch++
+		}
+		return
+	}
+	st.accounted = c.mutationVersion
+	if len(st.styles) == 0 && len(st.pseudoStyles) == 0 {
+		// nothing cached: only sheet changes matter
+		if c.cssMutationTouchesSheets(rec) {
+			st.sheetEpoch++
+		}
+		return
+	}
+	// (past a budget of dropped styles, dropping them all is cheaper)
+	inv := cssInvalidator{c: c, st: st, all: st.dropAll, budget: 2*len(st.styles) + 1024}
+	inv.record(rec)
+	if inv.all {
+		st.dropAll = true
+	}
+	if inv.sheets {
+		st.sheetEpoch++
+		st.dropAll = true
+	}
+}
+
+// cssMutationTouchesSheets reports whether a mutation may change the style
+// sheets of a tree.
+func (c *Context) cssMutationTouchesSheets(rec *mutationRecord) bool {
+	inv := cssInvalidator{c: c, st: c.css, scanOnly: true}
+	inv.record(rec)
+	return inv.sheets
+}
+
+type cssInvalidator struct {
+	c        *Context
+	st       *cssState
+	feat     cssFeatures
+	all      bool // drop every style
+	sheets   bool // the style sheets of a tree may have changed
+	scanOnly bool // only look for sheet changes
+	visits   int  // elements visited to drop styles
+	budget   int
+}
+
+func (inv *cssInvalidator) record(rec *mutationRecord) {
+	c, t := inv.c, rec.target
+	if t == nil {
+		inv.all = true
+		return
+	}
+	if !inv.scanOnly {
+		inv.feat = c.cssFeaturesInUse(inv.st)
+		if inv.feat&cssFeatHas != 0 {
+			inv.all = true
+		} else if !inv.all {
+			defer inv.hasAnchors(rec)
+		}
+	}
+	switch rec.typ {
+	case "childList":
+		if cssIsSheetOwner(t) {
+			inv.sheets = true // <style> text
+			return
+		}
+		for _, n := range rec.removed {
+			inv.drop(n, true)
+		}
+		for _, n := range rec.added {
+			inv.drop(n, true)
+		}
+		if inv.scanOnly || inv.all || inv.sheets {
+			return
+		}
+		if t.Type == html.DocumentNode && c.shadowHosts[t] == nil || c.shadowRoots[t] != nil || isTag(t, "slot") {
+			inv.all = true // the root element, slot assignment
+			return
+		}
+		if inv.feat&cssFeatForm != 0 {
+			inv.all = true
+			return
+		}
+		// the siblings around the inserted or removed nodes
+		var before, after *html.Node
+		if len(rec.added) > 0 {
+			before = rec.added[0].PrevSibling
+			after = rec.added[len(rec.added)-1].NextSibling
+		} else {
+			before, after = rec.prev, rec.next
+			if after == nil && before != nil && before.Parent == t {
+				after = before.NextSibling
+			}
+			if before == nil && after == nil {
+				after = t.FirstChild
+			}
+		}
+		inv.siblings(before, after, inv.feat&cssFeatNext != 0, inv.feat&cssFeatAllNext != 0,
+			inv.feat&cssFeatPrev != 0, inv.feat&cssFeatAllPrev != 0)
+		if inv.feat&cssFeatEmpty != 0 && t.Type == html.ElementNode {
+			inv.elementChanged(t)
+		}
+	case "attributes":
+		if t.Type != html.ElementNode {
+			return
+		}
+		if cssIsSheetOwner(t) {
+			inv.sheets = true // media, type, rel, href...
+			return
+		}
+		if inv.scanOnly || inv.all {
+			return
+		}
+		if rec.attrName == "slot" || isTag(t, "slot") || inv.feat&cssFeatForm != 0 ||
+			inv.feat&cssFeatFormState != 0 && isTag(t, "input", "select", "option", "textarea", "button", "form", "fieldset") {
+			inv.all = true
+			return
+		}
+		if !inv.attrMatters(t, rec) {
+			return // no selector reads it
+		}
+		inv.elementChanged(t)
+	case "characterData":
+		p := t.Parent
+		if p == nil {
+			return
+		}
+		if cssIsSheetOwner(p) {
+			inv.sheets = true
+			return
+		}
+		if inv.scanOnly || inv.all {
+			return
+		}
+		if inv.feat&cssFeatDir != 0 {
+			inv.all = true
+			return
+		}
+		if p.Type == html.ElementNode && (inv.feat&cssFeatEmpty != 0 || isTag(p, "textarea", "option")) {
+			inv.elementChanged(p)
+		}
+	default:
+		inv.all = true
+	}
+}
+
+// attrMatters reports whether an attribute change may change styles: a
+// class or id that some selector names, an attribute some attribute
+// selector names, or one that pseudo-classes and style attributes read.
+func (inv *cssInvalidator) attrMatters(t *html.Node, rec *mutationRecord) bool {
+	name := rec.attrName
+	old := ""
+	if rec.oldValue != nil {
+		old = *rec.oldValue
+	}
+	cur, _ := getAttr(t, name)
+	if old == cur && rec.oldValue != nil {
+		return false
+	}
+	switch name {
+	case "class":
+		changed := false
+		cssEachToken(old, func(tok string) {
+			if !changed && !cssHasToken(cur, tok) && inv.refHas('.', strings.ToLower(tok)) {
+				changed = true
+			}
+		})
+		cssEachToken(cur, func(tok string) {
+			if !changed && !cssHasToken(old, tok) && inv.refHas('.', strings.ToLower(tok)) {
+				changed = true
+			}
+		})
+		return changed || inv.refHas('[', "class")
+	case "id":
+		return inv.refHas('#', strings.ToLower(old)) || inv.refHas('#', strings.ToLower(cur)) || inv.refHas('[', "id")
+	}
+	lname := strings.ToLower(name)
+	if inv.refHas('[', lname) {
+		return true
+	}
+	if strings.HasPrefix(lname, "data-") || strings.HasPrefix(lname, "aria-") || strings.HasPrefix(lname, "on") {
+		return false
+	}
+	switch lname {
+	case "role", "title", "alt", "src", "srcset", "sizes", "loading", "decoding", "tabindex", "draggable",
+		"translate", "spellcheck", "autocomplete", "autocapitalize", "itemprop", "itemscope", "itemtype",
+		"itemid", "itemref", "nonce", "integrity", "crossorigin", "referrerpolicy", "fetchpriority",
+		"target", "download", "ping", "rel", "hreflang", "allow", "sandbox", "poster", "preload",
+		"autoplay", "controls", "loop", "muted", "playsinline", "enterkeyhint", "inputmode", "accesskey":
+		return false
+	}
+	return true
+}
+
+// cssRefs are the class names, ids and attribute names selectors name
+// (ASCII-lowercased).
+type cssRefs struct {
+	classes, ids, attrs map[string]bool
+}
+
+func newCSSRefs() *cssRefs {
+	return &cssRefs{classes: map[string]bool{}, ids: map[string]bool{}, attrs: map[string]bool{}}
+}
+
+// add collects the names of a selector list.
+func (r *cssRefs) add(l *selectorList) {
+	if l == nil {
+		return
+	}
+	for _, cs := range l.sels {
+		for _, comp := range cs.comps {
+			for i := range comp.simples {
+				s := &comp.simples[i]
+				switch s.kind {
+				case skClass:
+					r.classes[strings.ToLower(s.name)] = true
+				case skID:
+					r.ids[strings.ToLower(s.name)] = true
+				case skAttr:
+					r.attrs[strings.ToLower(s.name)] = true
+				}
+				r.add(s.list)
+			}
+		}
+	}
+}
+
+// refHas reports whether a compiled scope's selectors name a class ('.'),
+// an id ('#') or an attribute ('['), given lowercased.
+func (inv *cssInvalidator) refHas(kind byte, name string) bool {
+	has := func(r *cssRefs) bool {
+		if r == nil {
+			return false
+		}
+		switch kind {
+		case '.':
+			return r.classes[name]
+		case '#':
+			return r.ids[name]
+		}
+		return r.attrs[name]
+	}
+	if has(inv.c.cssUAScope().refs) {
+		return true
+	}
+	for _, sc := range inv.st.scopes {
+		if has(sc.refs) {
+			return true
+		}
+	}
+	return false
+}
+
+func cssEachToken(v string, fn func(string)) {
+	for i := 0; i < len(v); {
+		for i < len(v) && selIsSpace(v[i]) {
+			i++
+		}
+		j := i
+		for j < len(v) && !selIsSpace(v[j]) {
+			j++
+		}
+		if j > i {
+			fn(v[i:j])
+		}
+		i = j
+	}
+}
+
+func cssHasToken(v, tok string) bool {
+	found := false
+	cssEachToken(v, func(t string) {
+		if t == tok {
+			found = true
+		}
+	})
+	return found
+}
+
+// cssHasAnchor is a compound with :has(): the tag, id and classes an
+// element needs to be its anchor (ASCII-lowercased).
+type cssHasAnchor struct {
+	tag, id string
+	classes []string
+	sibling bool // a relative selector reaches siblings (+, ~)
+}
+
+// cssHasKeyed reports whether a compound with :has() names a tag, an id or
+// a class, which find its anchors.
+func cssHasKeyed(comp *compoundSel) bool {
+	for i := range comp.simples {
+		switch s := &comp.simples[i]; s.kind {
+		case skID, skClass:
+			return true
+		case skType:
+			if s.lname != "" && s.lname != "*" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// cssCollectHas adds the anchors of the :has() of a selector list.
+func cssCollectHas(l *selectorList, out []cssHasAnchor) []cssHasAnchor {
+	if l == nil {
+		return out
+	}
+	for _, cs := range l.sels {
+		for _, comp := range cs.comps {
+			var a *cssHasAnchor
+			for i := range comp.simples {
+				s := &comp.simples[i]
+				if s.kind == skPseudo && s.pc == pcHas && cssHasKeyed(comp) {
+					if a == nil {
+						a = &cssHasAnchor{}
+						for j := range comp.simples {
+							switch k := &comp.simples[j]; k.kind {
+							case skType:
+								if k.lname != "*" {
+									a.tag = k.lname
+								}
+							case skID:
+								a.id = strings.ToLower(k.name)
+							case skClass:
+								a.classes = append(a.classes, strings.ToLower(k.name))
+							}
+						}
+					}
+					if s.list != nil {
+						for _, rel := range s.list.sels {
+							if rel.rel == '+' || rel.rel == '~' {
+								a.sibling = true
+							}
+							for _, comb := range rel.combs {
+								if comb == '+' || comb == '~' {
+									a.sibling = true
+								}
+							}
+						}
+					}
+				}
+				out = cssCollectHas(s.list, out)
+			}
+			if a != nil {
+				out = append(out, *a)
+			}
+		}
+	}
+	return out
+}
+
+// matches reports whether e may be the anchor.
+func (a *cssHasAnchor) matches(e *html.Node) bool {
+	if a.tag != "" && !selEqualFold(selLocalName(e), a.tag) {
+		return false
+	}
+	if a.id != "" && !selEqualFold(attr(e, "id"), a.id) {
+		return false
+	}
+	if len(a.classes) > 0 {
+		cls := attr(e, "class")
+		for _, k := range a.classes {
+			if !selHasToken(cls, k, true) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// hasAnchors drops the styles that :has() may change after a mutation:
+// those of the anchors whose descendants (or siblings) changed, with their
+// subtrees and following siblings.
+func (inv *cssInvalidator) hasAnchors(rec *mutationRecord) {
+	if inv.all || inv.scanOnly {
+		return
+	}
+	var anchors []cssHasAnchor
+	anchors = append(anchors, inv.c.cssUAScope().hasAnchors...)
+	for _, sc := range inv.st.scopes {
+		anchors = append(anchors, sc.hasAnchors...)
+	}
+	if len(anchors) == 0 {
+		return
+	}
+	sibling := false
+	for i := range anchors {
+		sibling = sibling || anchors[i].sibling
+	}
+	check := func(e *html.Node) {
+		for i := range anchors {
+			if anchors[i].matches(e) {
+				inv.dropTree(e)
+				for s := e.NextSibling; s != nil; s = s.NextSibling {
+					if s.Type == html.ElementNode {
+						inv.dropTree(s)
+					}
+				}
+				return
+			}
+		}
+	}
+	// the changed node: the parent of inserted or removed nodes, the
+	// element whose attributes or text changed
+	t := rec.target
+	var first *html.Node // the node whose ancestors (and their previous siblings) may anchor
+	switch rec.typ {
+	case "childList":
+		if t.Type == html.ElementNode {
+			check(t)
+		}
+		if sibling {
+			prev := rec.prev
+			if len(rec.added) > 0 {
+				prev = rec.added[0].PrevSibling
+			}
+			for s := prev; s != nil; s = s.PrevSibling {
+				if s.Type == html.ElementNode {
+					check(s)
+				}
+			}
+		}
+		first = t
+	case "attributes":
+		first = t
+		if sibling {
+			for s := t.PrevSibling; s != nil; s = s.PrevSibling {
+				if s.Type == html.ElementNode {
+					check(s)
+				}
+			}
+		}
+	default:
+		first = t.Parent
+		if first != nil && first.Type == html.ElementNode {
+			check(first)
+		}
+	}
+	if first == nil {
+		return
+	}
+	for x := first.Parent; x != nil && x.Type == html.ElementNode; x = x.Parent {
+		check(x)
+		if sibling {
+			for s := x.PrevSibling; s != nil; s = s.PrevSibling {
+				if s.Type == html.ElementNode {
+					check(s)
+				}
+			}
+		}
+	}
+}
+
+// elementChanged drops the styles that depend on an element's attributes
+// or children: its subtree and, for sibling selectors, its siblings'.
+func (inv *cssInvalidator) elementChanged(e *html.Node) {
+	inv.dropTree(e)
+	f := inv.feat
+	inv.siblings(e, e, f&cssFeatAttrNext != 0, f&cssFeatAttrAllNext != 0, false, f&cssFeatAttrAllPrev != 0)
+}
+
+// siblings drops the subtrees of the element siblings after `after`
+// (inclusive) and before `before` (inclusive).
+func (inv *cssInvalidator) siblings(before, after *html.Node, next, allNext, prev, allPrev bool) {
+	if allNext || next {
+		for s := after; s != nil; s = s.NextSibling {
+			if s == before && before == after {
+				continue // the changed element itself
+			}
+			if s.Type != html.ElementNode {
+				continue
+			}
+			inv.dropTree(s)
+			if !allNext {
+				break
+			}
+		}
+	}
+	if allPrev || prev {
+		for s := before; s != nil; s = s.PrevSibling {
+			if s == after && before == after {
+				continue
+			}
+			if s.Type != html.ElementNode {
+				continue
+			}
+			inv.dropTree(s)
+			if !allPrev {
+				break
+			}
+		}
+	}
+}
+
+// dropTree drops the cached styles of a subtree (with its shadow trees).
+func (inv *cssInvalidator) dropTree(root *html.Node) { inv.drop(root, false) }
+
+// drop drops the cached styles of a subtree; for inserted and removed
+// trees (sheets), it also looks for <style> and <link> elements.
+func (inv *cssInvalidator) drop(root *html.Node, sheets bool) {
+	if !sheets && (inv.all || inv.scanOnly) {
+		return
+	}
+	c, st := inv.c, inv.st
+	var walk func(n *html.Node)
+	walk = func(n *html.Node) {
+		if !sheets && inv.all {
+			return
+		}
+		if n.Type == html.ElementNode {
+			if sheets && cssIsSheetOwner(n) {
+				inv.sheets = true
+			}
+			if !inv.scanOnly && !inv.all {
+				if isTag(n, "slot") {
+					inv.all = true // slotted elements inherit from it
+				}
+				delete(st.styles, n)
+				delete(st.blooms, n)
+				inv.visits++
+				if inv.visits > inv.budget {
+					inv.all = true
+				}
+			}
+			if sr := c.shadowRoots[n]; sr != nil {
+				walk(sr)
+			}
+		}
+		for ch := n.FirstChild; ch != nil; ch = ch.NextSibling {
+			walk(ch)
+		}
+	}
+	walk(root)
+	if !inv.scanOnly && len(st.pseudoStyles) > 0 {
+		st.pseudoStyles = map[cssStyleKey]*cssElemStyle{}
+	}
+}
+
+// cssIsSheetOwner reports whether n is a <style> or <link> element.
+func cssIsSheetOwner(n *html.Node) bool {
+	if n.Type != html.ElementNode {
+		return false
+	}
+	switch n.Namespace {
+	case "":
+		return n.Data == "style" || n.Data == "link"
+	case "svg":
+		return n.Data == "style"
+	}
+	return false
+}

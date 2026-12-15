@@ -1,0 +1,1253 @@
+package browser
+
+// Ranges: AbstractRange, StaticRange and live Range (DOM §5).
+//
+// A live range's boundary points are kept in Go so that the DOM mutation
+// primitives can update them as the spec's insert, remove, replace data,
+// split a Text node and normalize steps require (the rangesOn* hooks called
+// from mutation.go, dom_node.go and js_dom.go).
+//
+// Ranges are registered by weak reference to their JavaScript object: once a
+// script drops a Range, its entry disappears from the registry, and a page
+// that never creates a range pays nothing on mutations.
+
+import (
+	"fmt"
+	"strings"
+	"weak"
+
+	"github.com/dop251/goja"
+	"golang.org/x/net/html"
+)
+
+type boundary struct {
+	node *html.Node
+	off  int
+}
+
+type liveRange struct {
+	start, end boundary
+}
+
+func (r *liveRange) collapsed() bool { return r.start == r.end }
+
+// dataEdit describes the replace data operation in progress, so that the
+// setData hook updates ranges by its offset and count (a plain setData is a
+// replacement of the whole data).
+type dataEdit struct {
+	node          *html.Node
+	off, cnt, ins int
+}
+
+type rangeState struct {
+	live      map[weak.Pointer[goja.Object]]*liveRange
+	static    map[weak.Pointer[goja.Object]]*liveRange
+	liveMax   int // registry sizes past which dead entries are pruned
+	staticMax int
+	edit      dataEdit
+	sel       *selectionState // the document's selection (selection.go)
+	rangeCls  *class
+	staticCls *class
+	selCls    *class
+}
+
+func (c *Context) rangeReg() *rangeState {
+	if c.ranges == nil {
+		c.ranges = &rangeState{
+			live:   map[weak.Pointer[goja.Object]]*liveRange{},
+			static: map[weak.Pointer[goja.Object]]*liveRange{},
+		}
+	}
+	return c.ranges
+}
+
+// pruneRanges drops the entries of collected objects once a registry has
+// grown past its threshold (amortized constant time per registration).
+func pruneRanges(m map[weak.Pointer[goja.Object]]*liveRange, limit *int) {
+	if len(m) < *limit {
+		return
+	}
+	for k := range m {
+		if k.Value() == nil {
+			delete(m, k)
+		}
+	}
+	*limit = 2*len(m) + 64
+}
+
+// registerRange makes o the Range object of r.
+func (c *Context) registerRange(o *goja.Object, r *liveRange) *goja.Object {
+	rs := c.rangeReg()
+	pruneRanges(rs.live, &rs.liveMax)
+	rs.live[weak.Make(o)] = r
+	return o
+}
+
+// newRangeObject returns a new Range object for r.
+func (c *Context) newRangeObject(r *liveRange) *goja.Object {
+	return c.registerRange(c.ranges.rangeCls.instance(), r)
+}
+
+func (c *Context) liveRangeOf(v goja.Value) *liveRange {
+	if o, ok := v.(*goja.Object); ok && c.ranges != nil {
+		return c.ranges.live[weak.Make(o)]
+	}
+	return nil
+}
+
+func (c *Context) thisRange(v goja.Value) *liveRange {
+	r := c.liveRangeOf(v)
+	if r == nil {
+		c.throwType("Illegal invocation")
+	}
+	return r
+}
+
+// forEachBoundary calls fn on both boundary points of every live range.
+func (c *Context) forEachBoundary(fn func(b *boundary)) {
+	for k, r := range c.ranges.live {
+		if k.Value() == nil {
+			delete(c.ranges.live, k)
+			continue
+		}
+		fn(&r.start)
+		fn(&r.end)
+	}
+}
+
+func (c *Context) hasLiveRanges() bool { return c.ranges != nil && len(c.ranges.live) > 0 }
+
+// ---------------------------------------------------------------------------
+// Mutation hooks
+
+// rangesOnInsert runs the insert steps for live ranges: count nodes are
+// about to be inserted into parent before ref.
+func (c *Context) rangesOnInsert(parent, ref *html.Node, count int) {
+	if ref == nil || count == 0 || !c.hasLiveRanges() {
+		return
+	}
+	idx := -1
+	c.forEachBoundary(func(b *boundary) {
+		if b.node != parent {
+			return
+		}
+		if idx < 0 {
+			idx = nodeIndex(ref)
+		}
+		if b.off > idx {
+			b.off += count
+		}
+	})
+}
+
+// rangesOnRemove runs the removing steps for live ranges: node is about to
+// be removed from its parent.
+func (c *Context) rangesOnRemove(node *html.Node) {
+	parent := node.Parent
+	if parent == nil || !c.hasLiveRanges() {
+		return
+	}
+	idx := -1
+	c.forEachBoundary(func(b *boundary) {
+		if b.node == parent {
+			if idx < 0 {
+				idx = nodeIndex(node)
+			}
+			if b.off > idx {
+				b.off--
+			}
+		} else if containsNode(node, b.node) {
+			if idx < 0 {
+				idx = nodeIndex(node)
+			}
+			*b = boundary{parent, idx}
+		}
+	})
+}
+
+// rangesOnSetData updates live ranges after n's data changed from old to
+// data: by the replace data in progress, else as a replacement of it all.
+func (c *Context) rangesOnSetData(n *html.Node, old, data string) {
+	if c.ranges == nil {
+		return
+	}
+	e := c.ranges.edit
+	c.ranges.edit = dataEdit{}
+	if len(c.ranges.live) == 0 {
+		return
+	}
+	off, cnt, ins := 0, utf16Len(old), utf16Len(data)
+	if e.node == n {
+		off, cnt, ins = e.off, e.cnt, e.ins
+	}
+	c.forEachBoundary(func(b *boundary) {
+		if b.node != n {
+			return
+		}
+		if b.off > off+cnt {
+			b.off += ins - cnt
+		} else if b.off > off {
+			b.off = off
+		}
+	})
+}
+
+// replaceData implements "replace data": count code units of n's data at
+// offset are replaced by data. offset must not exceed n's length; count is
+// clamped.
+func (c *Context) replaceData(n *html.Node, off, cnt int, data string) {
+	u := toUTF16(n.Data)
+	off = min(max(off, 0), len(u))
+	if cnt < 0 || off+cnt > len(u) {
+		cnt = len(u) - off
+	}
+	if c.hasLiveRanges() {
+		c.ranges.edit = dataEdit{node: n, off: off, cnt: cnt, ins: utf16Len(data)}
+		defer func() { c.ranges.edit = dataEdit{} }()
+	}
+	c.setData(n, fromUTF16(u[:off])+data+fromUTF16(u[off+cnt:]))
+}
+
+// splitText implements "split a Text node".
+func (c *Context) splitText(n *html.Node, off int) *html.Node {
+	u := toUTF16(n.Data)
+	if off < 0 || off > len(u) {
+		c.throwDOM("IndexSizeError", fmt.Sprintf("The offset %d is larger than the Text node's length.", off))
+	}
+	nt := c.createdIn(c.ownerDocument(n), newText(fromUTF16(u[off:])))
+	if c.cdata[n] {
+		c.cdata[nt] = true
+	}
+	if parent := n.Parent; parent != nil {
+		c.insertBefore(parent, nt, n.NextSibling)
+		if c.hasLiveRanges() {
+			idx := -1
+			c.forEachBoundary(func(b *boundary) {
+				if b.node == n && b.off > off {
+					b.node, b.off = nt, b.off-off
+				} else if b.node == parent {
+					if idx < 0 {
+						idx = nodeIndex(n)
+					}
+					if b.off == idx+1 {
+						b.off++
+					}
+				}
+			})
+		}
+	}
+	c.replaceData(n, off, len(u)-off, "")
+	return nt
+}
+
+// rangesOnMerge runs normalize's range steps for the Text node cur, about
+// to be merged into node whose data was length code units long.
+func (c *Context) rangesOnMerge(node, cur *html.Node, length int) {
+	if !c.hasLiveRanges() {
+		return
+	}
+	parent := cur.Parent
+	idx := -1
+	c.forEachBoundary(func(b *boundary) {
+		if b.node == cur {
+			b.node, b.off = node, b.off+length
+		} else if parent != nil && b.node == parent {
+			if idx < 0 {
+				idx = nodeIndex(cur)
+			}
+			if b.off == idx {
+				b.node, b.off = node, length
+			}
+		}
+	})
+}
+
+// ---------------------------------------------------------------------------
+// Tree helpers
+
+func nodeIndex(n *html.Node) int {
+	i := 0
+	for p := n.PrevSibling; p != nil; p = p.PrevSibling {
+		i++
+	}
+	return i
+}
+
+func childAt(n *html.Node, i int) *html.Node {
+	ch := n.FirstChild
+	for ; ch != nil && i > 0; i-- {
+		ch = ch.NextSibling
+	}
+	return ch
+}
+
+func isCharData(n *html.Node) bool {
+	return n.Type == html.TextNode || n.Type == html.CommentNode || n.Type == html.RawNode
+}
+
+// nodeLength is the DOM's length of a node, in UTF-16 code units for
+// character data.
+func nodeLength(n *html.Node) int {
+	switch n.Type {
+	case html.DoctypeNode:
+		return 0
+	case html.TextNode, html.CommentNode, html.RawNode:
+		return utf16Len(n.Data)
+	}
+	i := 0
+	for ch := n.FirstChild; ch != nil; ch = ch.NextSibling {
+		i++
+	}
+	return i
+}
+
+// childToward returns the child of a that is an inclusive ancestor of b, or
+// nil when a isn't an ancestor of b.
+func childToward(a, b *html.Node) *html.Node {
+	for x := b; x != nil; x = x.Parent {
+		if x.Parent == a {
+			return x
+		}
+	}
+	return nil
+}
+
+// nextSkip returns the node following n in tree order that isn't one of its
+// descendants.
+func nextSkip(n *html.Node) *html.Node {
+	for ; n != nil; n = n.Parent {
+		if n.NextSibling != nil {
+			return n.NextSibling
+		}
+	}
+	return nil
+}
+
+func nextInTree(n *html.Node) *html.Node {
+	if n.FirstChild != nil {
+		return n.FirstChild
+	}
+	return nextSkip(n)
+}
+
+func prevInTree(n *html.Node) *html.Node {
+	if p := n.PrevSibling; p != nil {
+		for p.LastChild != nil {
+			p = p.LastChild
+		}
+		return p
+	}
+	return n.Parent
+}
+
+// precedes reports whether a comes before b in tree order (same root).
+func precedes(a, b *html.Node) bool {
+	if a == b {
+		return false
+	}
+	var pa, pb []*html.Node
+	for x := a; x != nil; x = x.Parent {
+		pa = append(pa, x)
+	}
+	for x := b; x != nil; x = x.Parent {
+		pb = append(pb, x)
+	}
+	i, j := len(pa)-1, len(pb)-1
+	for i >= 0 && j >= 0 && pa[i] == pb[j] {
+		i--
+		j--
+	}
+	if i < 0 {
+		return true // a is an ancestor of b
+	}
+	if j < 0 {
+		return false
+	}
+	for x := pa[i].NextSibling; x != nil; x = x.NextSibling {
+		if x == pb[j] {
+			return true
+		}
+	}
+	return false
+}
+
+// comparePoints returns the position of boundary point (a, ao) relative to
+// (b, bo): -1 before, 0 equal, 1 after. Both have the same root.
+func comparePoints(a *html.Node, ao int, b *html.Node, bo int) int {
+	if a == b {
+		switch {
+		case ao < bo:
+			return -1
+		case ao > bo:
+			return 1
+		}
+		return 0
+	}
+	if ch := childToward(a, b); ch != nil {
+		if nodeIndex(ch) < ao {
+			return 1
+		}
+		return -1
+	}
+	if ch := childToward(b, a); ch != nil {
+		if nodeIndex(ch) < bo {
+			return -1
+		}
+		return 1
+	}
+	if precedes(a, b) {
+		return -1
+	}
+	return 1
+}
+
+func cmpBoundary(a, b boundary) int { return comparePoints(a.node, a.off, b.node, b.off) }
+
+func commonAncestor(a, b *html.Node) *html.Node {
+	for x := a; x != nil; x = x.Parent {
+		if containsNode(x, b) {
+			return x
+		}
+	}
+	return nil
+}
+
+// substr16 returns the code units [from, to) of s.
+func substr16(s string, from, to int) string {
+	u := toUTF16(s)
+	from, to = min(max(from, 0), len(u)), min(max(to, 0), len(u))
+	if from >= to {
+		return ""
+	}
+	return fromUTF16(u[from:to])
+}
+
+// walkRange calls fn, in tree order, for every node after r's start and
+// before its end that is contained in r or partially contained (an
+// ancestor of the end node). fn returns whether to visit the descendants of
+// a contained node.
+func walkRange(r *liveRange, fn func(n *html.Node, contained bool) bool) {
+	s, e := r.start, r.end
+	if r.collapsed() || (s.node == e.node && isCharData(s.node)) {
+		return
+	}
+	var n *html.Node
+	if isCharData(s.node) || s.node.Type == html.DoctypeNode {
+		n = nextSkip(s.node)
+	} else if n = childAt(s.node, s.off); n == nil {
+		n = nextSkip(s.node)
+	}
+	var stop *html.Node
+	if isCharData(e.node) || e.node.Type == html.DoctypeNode {
+		stop = e.node
+	} else if stop = childAt(e.node, e.off); stop == nil {
+		stop = nextSkip(e.node)
+	}
+	var endPath []*html.Node
+	for x := e.node; x != nil; x = x.Parent {
+		endPath = append(endPath, x)
+	}
+	for n != nil && n != stop {
+		contained := true
+		for _, x := range endPath {
+			if x == n {
+				contained = false
+				break
+			}
+		}
+		if fn(n, contained) || !contained {
+			n = nextInTree(n)
+		} else {
+			n = nextSkip(n)
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Range algorithms
+
+func (c *Context) checkBoundary(n *html.Node, off int) {
+	if n.Type == html.DoctypeNode {
+		c.throwDOM("InvalidNodeTypeError", "The node provided is of type 'DocumentType'.")
+	}
+	if l := nodeLength(n); off > l {
+		c.throwDOM("IndexSizeError", fmt.Sprintf("The offset %d is larger than the node's length (%d).", off, l))
+	}
+}
+
+// setBoundary implements "set the start or end".
+func (c *Context) setBoundary(r *liveRange, n *html.Node, off int, start bool) {
+	c.checkBoundary(n, off)
+	bp := boundary{n, off}
+	sameRoot := rootOf(r.start.node) == rootOf(n)
+	if start {
+		if !sameRoot || cmpBoundary(bp, r.end) > 0 {
+			r.end = bp
+		}
+		r.start = bp
+		return
+	}
+	if !sameRoot || cmpBoundary(bp, r.start) < 0 {
+		r.start = bp
+	}
+	r.end = bp
+}
+
+func (c *Context) parentOrThrow(n *html.Node) *html.Node {
+	if n.Parent == nil {
+		c.throwDOM("InvalidNodeTypeError", "the given Node has no parent.")
+	}
+	return n.Parent
+}
+
+func (c *Context) selectNode(r *liveRange, n *html.Node) {
+	p := c.parentOrThrow(n)
+	i := nodeIndex(n)
+	r.start, r.end = boundary{p, i}, boundary{p, i + 1}
+}
+
+func (c *Context) selectNodeContents(r *liveRange, n *html.Node) {
+	if n.Type == html.DoctypeNode {
+		c.throwDOM("InvalidNodeTypeError", "The node provided is of type 'DocumentType'.")
+	}
+	r.start, r.end = boundary{n, 0}, boundary{n, nodeLength(n)}
+}
+
+func (c *Context) rangeString(r *liveRange) string { return rangeText(r, nil) }
+
+// rangeText returns the data of the Text nodes in r, those keep accepts.
+func rangeText(r *liveRange, keep func(t *html.Node) bool) string {
+	s, e := r.start, r.end
+	ok := func(t *html.Node) bool { return t.Type == html.TextNode && (keep == nil || keep(t)) }
+	if s.node == e.node && s.node.Type == html.TextNode {
+		if !ok(s.node) {
+			return ""
+		}
+		return substr16(s.node.Data, s.off, e.off)
+	}
+	var sb strings.Builder
+	if ok(s.node) {
+		sb.WriteString(substr16(s.node.Data, s.off, nodeLength(s.node)))
+	}
+	walkRange(r, func(n *html.Node, contained bool) bool {
+		if contained && ok(n) {
+			sb.WriteString(n.Data)
+		}
+		return true
+	})
+	if ok(e.node) {
+		sb.WriteString(substr16(e.node.Data, 0, e.off))
+	}
+	return sb.String()
+}
+
+func (c *Context) intersectsNode(r *liveRange, n *html.Node) bool {
+	if rootOf(n) != rootOf(r.start.node) {
+		return false
+	}
+	p := n.Parent
+	if p == nil {
+		return true
+	}
+	i := nodeIndex(n)
+	return comparePoints(p, i, r.end.node, r.end.off) < 0 && comparePoints(p, i+1, r.start.node, r.start.off) > 0
+}
+
+// collapsePoint returns where extract and delete collapse r to.
+func collapsePoint(s, e boundary) boundary {
+	if containsNode(s.node, e.node) {
+		return s
+	}
+	ref := s.node
+	for ref.Parent != nil && !containsNode(ref.Parent, e.node) {
+		ref = ref.Parent
+	}
+	return boundary{ref.Parent, nodeIndex(ref) + 1}
+}
+
+// cloneData returns a copy of character data node n with the given data.
+func (c *Context) cloneData(n *html.Node, data string) *html.Node {
+	cl := c.clone(n, false)
+	cl.Data = data
+	return cl
+}
+
+// extractRange implements "extract" (or, with clone, "clone the contents").
+func (c *Context) extractRange(r *liveRange, clone bool) *html.Node {
+	s, e := r.start, r.end
+	frag := c.createdIn(c.ownerDocument(s.node), c.newFragment())
+	if r.collapsed() {
+		return frag
+	}
+	if s.node == e.node && isCharData(s.node) {
+		c.appendChild(frag, c.cloneData(s.node, substr16(s.node.Data, s.off, e.off)))
+		if !clone {
+			c.replaceData(s.node, s.off, e.off-s.off, "")
+		}
+		return frag
+	}
+	ca := commonAncestor(s.node, e.node)
+	var firstPartial, lastPartial *html.Node
+	startIdx, endIdx := s.off, e.off
+	if !containsNode(s.node, e.node) {
+		firstPartial = childToward(ca, s.node)
+		startIdx = nodeIndex(firstPartial) + 1
+	}
+	if !containsNode(e.node, s.node) {
+		lastPartial = childToward(ca, e.node)
+		endIdx = nodeIndex(lastPartial)
+	}
+	var contained []*html.Node
+	i := 0
+	for ch := ca.FirstChild; ch != nil && i < endIdx; ch = ch.NextSibling {
+		if i >= startIdx {
+			if ch.Type == html.DoctypeNode {
+				c.throwDOM("HierarchyRequestError", "The Range contains a DocumentType.")
+			}
+			contained = append(contained, ch)
+		}
+		i++
+	}
+	newPoint := collapsePoint(s, e)
+	if firstPartial != nil && isCharData(firstPartial) {
+		c.appendChild(frag, c.cloneData(s.node, substr16(s.node.Data, s.off, nodeLength(s.node))))
+		if !clone {
+			c.replaceData(s.node, s.off, nodeLength(s.node)-s.off, "")
+		}
+	} else if firstPartial != nil {
+		cl := c.clone(firstPartial, false)
+		c.appendChild(frag, cl)
+		sub := &liveRange{start: s, end: boundary{firstPartial, nodeLength(firstPartial)}}
+		c.appendChild(cl, c.extractRange(sub, clone))
+	}
+	for _, ch := range contained {
+		if clone {
+			ch = c.clone(ch, true)
+		}
+		c.appendChild(frag, ch)
+	}
+	if lastPartial != nil && isCharData(lastPartial) {
+		c.appendChild(frag, c.cloneData(e.node, substr16(e.node.Data, 0, e.off)))
+		if !clone {
+			c.replaceData(e.node, 0, e.off, "")
+		}
+	} else if lastPartial != nil {
+		cl := c.clone(lastPartial, false)
+		c.appendChild(frag, cl)
+		sub := &liveRange{start: boundary{lastPartial, 0}, end: e}
+		c.appendChild(cl, c.extractRange(sub, clone))
+	}
+	if !clone {
+		r.start, r.end = newPoint, newPoint
+	}
+	return frag
+}
+
+// deleteRange implements deleteContents.
+func (c *Context) deleteRange(r *liveRange) {
+	if r.collapsed() {
+		return
+	}
+	s, e := r.start, r.end
+	if s.node == e.node && isCharData(s.node) {
+		c.replaceData(s.node, s.off, e.off-s.off, "")
+		return
+	}
+	var remove []*html.Node
+	walkRange(r, func(n *html.Node, contained bool) bool {
+		if contained {
+			remove = append(remove, n)
+		}
+		return false
+	})
+	newPoint := collapsePoint(s, e)
+	if isCharData(s.node) {
+		c.replaceData(s.node, s.off, nodeLength(s.node)-s.off, "")
+	}
+	for _, n := range remove {
+		c.removeNode(n)
+	}
+	if isCharData(e.node) {
+		c.replaceData(e.node, 0, e.off, "")
+	}
+	r.start, r.end = newPoint, newPoint
+}
+
+// insertIntoRange implements insertNode.
+func (c *Context) insertIntoRange(r *liveRange, node *html.Node) {
+	s := r.start
+	if s.node.Type == html.RawNode || s.node.Type == html.CommentNode || (s.node.Type == html.TextNode && s.node.Parent == nil) || s.node == node {
+		c.throwDOM("HierarchyRequestError", "The node can't be inserted at the Range's start.")
+	}
+	var ref *html.Node
+	if s.node.Type == html.TextNode {
+		ref = s.node
+	} else {
+		ref = childAt(s.node, s.off)
+	}
+	parent := s.node
+	if ref != nil {
+		parent = ref.Parent
+	}
+	c.validateInsert(parent, node, ref)
+	if s.node.Type == html.TextNode {
+		ref = c.splitText(s.node, s.off)
+	}
+	if node == ref {
+		ref = ref.NextSibling
+	}
+	if node.Parent != nil {
+		c.removeNode(node)
+	}
+	newOff := nodeLength(parent)
+	if ref != nil {
+		newOff = nodeIndex(ref)
+	}
+	if c.isFragment(node) {
+		newOff += nodeLength(node)
+	} else {
+		newOff++
+	}
+	c.insertBefore(parent, node, ref)
+	if r.collapsed() {
+		r.end = boundary{parent, newOff}
+	}
+}
+
+func (c *Context) surroundContents(r *liveRange, newParent *html.Node) {
+	partial := func(n *html.Node) bool { return n.Type != html.TextNode }
+	for x := r.start.node; x != nil; x = x.Parent {
+		if !containsNode(x, r.end.node) && partial(x) {
+			c.throwDOM("InvalidStateError", "The Range has partially selected a non-Text node.")
+		}
+	}
+	for x := r.end.node; x != nil; x = x.Parent {
+		if !containsNode(x, r.start.node) && partial(x) {
+			c.throwDOM("InvalidStateError", "The Range has partially selected a non-Text node.")
+		}
+	}
+	if newParent.Type == html.DocumentNode || newParent.Type == html.DoctypeNode {
+		c.throwDOM("InvalidNodeTypeError", "The node provided is of an invalid type for surroundContents.")
+	}
+	frag := c.extractRange(r, false)
+	if newParent.FirstChild != nil {
+		c.replaceChildren(newParent, nil)
+	}
+	c.insertIntoRange(r, newParent)
+	c.appendChild(newParent, frag)
+	c.selectNode(r, newParent)
+}
+
+// contextualFragment implements createContextualFragment.
+func (c *Context) contextualFragment(r *liveRange, markup string) *html.Node {
+	n := r.start.node
+	var el *html.Node
+	switch n.Type {
+	case html.ElementNode:
+		el = n
+	case html.TextNode, html.CommentNode:
+		if p := n.Parent; p != nil && p.Type == html.ElementNode {
+			el = p
+		}
+	}
+	if el == nil || (isTag(el, "html") && c.isHTMLDoc(el)) {
+		el = c.createdIn(c.ownerDocument(n), newElement("body", ""))
+	}
+	frag := c.createdIn(c.ownerDocument(n), c.newFragment())
+	for _, x := range c.parseFragment(markup, el) {
+		frag.AppendChild(x)
+	}
+	// Unlike innerHTML's, the fragment's scripts run once inserted.
+	walkDescendants(frag, func(d *html.Node) bool {
+		if isScriptElement(d) {
+			delete(c.startedScripts, d)
+		}
+		return true
+	})
+	return frag
+}
+
+// ---------------------------------------------------------------------------
+// Geometry (synthetic, see layout.go)
+
+// rangeRects returns the client rects of r: the boxes of the elements it
+// selects whose parent it doesn't, and one per (partly) selected text.
+func (c *Context) rangeRects(r *liveRange) []rect {
+	var out []rect
+	text := func(t *html.Node, from, to int) {
+		if b, ok := c.textRect(t, from, to); ok {
+			out = append(out, b)
+		}
+	}
+	s, e := r.start, r.end
+	if s.node == e.node && s.node.Type == html.TextNode {
+		text(s.node, s.off, e.off)
+		return out
+	}
+	if s.node.Type == html.TextNode {
+		text(s.node, s.off, nodeLength(s.node))
+	}
+	selected := map[*html.Node]bool{}
+	walkRange(r, func(n *html.Node, contained bool) bool {
+		if !contained {
+			return true
+		}
+		selected[n] = true
+		switch n.Type {
+		case html.ElementNode:
+			if !selected[n.Parent] {
+				if b := c.box(n); b.w > 0 || b.h > 0 {
+					out = append(out, b)
+				}
+			}
+		case html.TextNode:
+			text(n, 0, nodeLength(n))
+		}
+		return true
+	})
+	if e.node.Type == html.TextNode {
+		text(e.node, 0, e.off)
+	}
+	return out
+}
+
+// textRect returns the box of code units [from, to) of Text node t. There
+// is no font metrics: every character advances half the font size, lines
+// are 1.2 font sizes high, and text wraps at spaces in the definite width of
+// its block container.
+func (c *Context) textRect(t *html.Node, from, to int) (rect, bool) {
+	p := t.Parent
+	if p != nil && p.Parent == nil {
+		if host := c.shadowHosts[p]; host != nil {
+			p = host
+		}
+	}
+	if p == nil || p.Type != html.ElementNode || !c.isRendered(p) || isTag(p, "textarea") {
+		return rect{}, false
+	}
+	collapse := c.cssWhiteSpaceCollapse(p) == "collapse"
+	if collapse && strings.Trim(t.Data, " \t\n\r\f") == "" {
+		return rect{}, false
+	}
+	box := p
+	for box != nil && box.Type == html.ElementNode && c.cssDisplay(box) == "contents" && !isTag(box, "html") {
+		box = c.cssLayoutParent(box)
+	}
+	if box == nil {
+		box = p
+	}
+	b := c.box(box)
+	x := b.x + pxValue(c.cssProp(box, "padding-left"), 0) + pxValue(c.cssProp(box, "border-left-width"), 0)
+	y := b.y + pxValue(c.cssProp(box, "padding-top"), 0) + pxValue(c.cssProp(box, "border-top-width"), 0)
+	fs := pxValue(c.cssProp(p, "font-size"), 16)
+	lh := fs * 1.2
+	if v := c.cssProp(p, "line-height"); strings.HasSuffix(v, "px") {
+		lh = pxValue(v, lh)
+	}
+	avail := -1.0
+	if c.cssProp(p, "text-wrap-mode") != "nowrap" {
+		avail = c.containerWidth(p)
+	}
+	w, lines := textExtent(substr16(t.Data, from, to), collapse, avail, fs/2)
+	if from > 0 && lines <= 1 {
+		pre, _ := textExtent(substr16(t.Data, 0, from), collapse, -1, fs/2)
+		x += pre
+	}
+	return rect{x: x, y: y, w: w, h: float64(lines) * lh}, true
+}
+
+// containerWidth returns the definite width of the block container text in
+// n lays out in, or -1.
+func (c *Context) containerWidth(n *html.Node) float64 {
+	for x := n; x != nil && x.Type == html.ElementNode; x = c.cssLayoutParent(x) {
+		switch c.cssDisplay(x) {
+		case "inline", "contents", "", "none":
+			continue
+		}
+		es := c.cssStyleOf(x, "")
+		spec, _, _ := c.cssSpecified(es, "width")
+		if vals := cssTrimWS(cssParseComponents(spec)); len(vals) == 1 {
+			if px, ok := c.cssLengthPx(es, &vals[0], c.cssFontSize(es), -1); ok {
+				return px
+			}
+		}
+		return -1
+	}
+	return -1
+}
+
+// textExtent lays out s in lines at most avail px wide (avail < 0: no
+// limit), breaking at spaces, and returns the widest line and the count.
+func textExtent(s string, collapse bool, avail, adv float64) (float64, int) {
+	var lines []string
+	if collapse {
+		lines = []string{strings.Join(strings.FieldsFunc(s, cssIsCollapsibleSpace), " ")}
+	} else {
+		lines = strings.Split(s, "\n")
+	}
+	width, count := 0.0, 0
+	for _, line := range lines {
+		if avail < 0 || !collapse {
+			width = max(width, float64(len([]rune(line)))*adv)
+			count++
+			continue
+		}
+		cur := -1.0
+		for _, word := range strings.Split(line, " ") {
+			ww := float64(len([]rune(word))) * adv
+			if cur >= 0 && cur+adv+ww <= avail {
+				cur += adv + ww
+				continue
+			}
+			if cur >= 0 {
+				width = max(width, cur)
+			}
+			cur = ww
+			count++
+		}
+		width = max(width, cur)
+	}
+	return width, max(count, 1)
+}
+
+// pxValue parses a computed length in px.
+func pxValue(v string, def float64) float64 {
+	var f float64
+	if _, err := fmt.Sscanf(strings.TrimSuffix(v, "px"), "%g", &f); err != nil {
+		return def
+	}
+	return f
+}
+
+func (c *Context) rectList(rs []rect) goja.Value {
+	items := make([]goja.Value, len(rs))
+	for i, b := range rs {
+		items[i] = c.domRect(b)
+	}
+	arr := c.array(items)
+	if mk, ok := goja.AssertFunction(c.native.Get("makeRectList")); ok {
+		if v, err := mk(goja.Undefined(), arr); err == nil {
+			return v
+		}
+	}
+	return arr
+}
+
+// unionRects implements getBoundingClientRect's union: of the rects with a
+// size, else the first one.
+func unionRects(rs []rect) rect {
+	var u rect
+	found := false
+	for _, b := range rs {
+		if b.w == 0 && b.h == 0 {
+			continue
+		}
+		if !found {
+			u, found = b, true
+			continue
+		}
+		x0, y0 := min(u.x, b.x), min(u.y, b.y)
+		x1, y1 := max(u.x+u.w, b.x+b.w), max(u.y+u.h, b.y+b.h)
+		u = rect{x0, y0, x1 - x0, y1 - y0}
+	}
+	if !found && len(rs) > 0 {
+		return rs[0]
+	}
+	return u
+}
+
+// ---------------------------------------------------------------------------
+// Bindings
+
+// rangeNodeArg converts argument i to a node that can be a boundary point
+// container (Attr nodes can't in this implementation).
+func (c *Context) rangeNodeArg(call goja.FunctionCall, i int, method, iface string) *html.Node {
+	v := call.Argument(i)
+	n := c.nodeArg(v)
+	if n == nil {
+		if o, ok := v.(*goja.Object); ok {
+			if _, isAttr := c.attrNamesOf[o]; isAttr {
+				c.throwDOM("InvalidNodeTypeError", "The node provided is of type 'Attr'.")
+			}
+		}
+		c.throwType("Failed to execute '%s' on '%s': parameter %d is not of type 'Node'.", method, iface, i+1)
+	}
+	return n
+}
+
+func (c *Context) needArgs(call goja.FunctionCall, n int, method, iface string) {
+	if len(call.Arguments) < n {
+		c.throwType("Failed to execute '%s' on '%s': %d argument%s required, but only %d present.", method, iface, n, plural(n), len(call.Arguments))
+	}
+}
+
+func plural(n int) string {
+	if n == 1 {
+		return ""
+	}
+	return "s"
+}
+
+func (c *Context) installRanges() {
+	vm := c.vm
+	rs := c.rangeReg()
+	abstract := c.defineClass("AbstractRange", nil, nil)
+	rng := c.defineClass("Range", abstract, func(call goja.ConstructorCall) *goja.Object {
+		c.registerRange(call.This, &liveRange{start: boundary{c.doc, 0}, end: boundary{c.doc, 0}})
+		return nil
+	})
+	rs.rangeCls = rng
+	static := c.defineClass("StaticRange", abstract, func(call goja.ConstructorCall) *goja.Object {
+		const pre = "Failed to construct 'StaticRange': "
+		if len(call.Arguments) == 0 {
+			c.throwType(pre + "1 argument required, but only 0 present.")
+		}
+		var init *goja.Object
+		if v := call.Argument(0); !isNullish(v) {
+			o, ok := v.(*goja.Object)
+			if !ok {
+				c.throwType(pre + "The provided value is not of type 'StaticRangeInit'.")
+			}
+			init = o
+		}
+		member := func(k string) goja.Value {
+			var v goja.Value
+			if init != nil {
+				v = init.Get(k)
+			}
+			if v == nil || goja.IsUndefined(v) {
+				c.throwType(pre + "Failed to read the '" + k + "' property from 'StaticRangeInit': Required member is undefined.")
+			}
+			return v
+		}
+		node := func(k string) (*html.Node, bool) {
+			v := member(k)
+			if n := c.nodeArg(v); n != nil {
+				return n, n.Type == html.DoctypeNode
+			}
+			if o, ok := v.(*goja.Object); ok {
+				if _, isAttr := c.attrNamesOf[o]; isAttr {
+					return nil, true
+				}
+			}
+			c.throwType(pre + "Failed to read the '" + k + "' property from 'StaticRangeInit': Failed to convert value to 'Node'.")
+			return nil, false
+		}
+		// Dictionary members are converted in lexicographic order.
+		ec, badEnd := node("endContainer")
+		eo := toUint32(member("endOffset"))
+		sc, badStart := node("startContainer")
+		so := toUint32(member("startOffset"))
+		if badStart || badEnd {
+			c.throwDOM("InvalidNodeTypeError", pre+"StaticRange can't have a DocumentType or Attr boundary.")
+		}
+		pruneRanges(rs.static, &rs.staticMax)
+		rs.static[weak.Make(call.This)] = &liveRange{start: boundary{sc, int(so)}, end: boundary{ec, int(eo)}}
+		return nil
+	})
+	rs.staticCls = static
+
+	anyRange := func(this goja.Value) *liveRange {
+		if o, ok := this.(*goja.Object); ok {
+			k := weak.Make(o)
+			if r := rs.live[k]; r != nil {
+				return r
+			}
+			if r := rs.static[k]; r != nil {
+				return r
+			}
+		}
+		c.throwType("Illegal invocation")
+		return nil
+	}
+	abstract.getter("startContainer", func(this goja.Value) goja.Value { return c.wrap(anyRange(this).start.node) })
+	abstract.getter("startOffset", func(this goja.Value) goja.Value { return vm.ToValue(anyRange(this).start.off) })
+	abstract.getter("endContainer", func(this goja.Value) goja.Value { return c.wrap(anyRange(this).end.node) })
+	abstract.getter("endOffset", func(this goja.Value) goja.Value { return vm.ToValue(anyRange(this).end.off) })
+	abstract.getter("collapsed", func(this goja.Value) goja.Value { return vm.ToValue(anyRange(this).collapsed()) })
+
+	for i, k := range []string{"START_TO_START", "START_TO_END", "END_TO_END", "END_TO_START"} {
+		rng.constant(k, i)
+	}
+	rng.getter("commonAncestorContainer", func(this goja.Value) goja.Value {
+		r := c.thisRange(this)
+		return c.wrap(commonAncestor(r.start.node, r.end.node))
+	})
+	// changed reports a change of r to the selection holding it.
+	changed := func(r *liveRange) {
+		if s := rs.sel; s != nil && s.r == r {
+			c.selectionChanged()
+		}
+	}
+	setter := func(name string, start bool) {
+		rng.method(name, func(call goja.FunctionCall) goja.Value {
+			r := c.thisRange(call.This)
+			c.needArgs(call, 2, name, "Range")
+			n := c.rangeNodeArg(call, 0, name, "Range")
+			c.setBoundary(r, n, int(toUint32(call.Argument(1))), start)
+			changed(r)
+			return goja.Undefined()
+		})
+	}
+	setter("setStart", true)
+	setter("setEnd", false)
+	relative := func(name string, start bool, after int) {
+		rng.method(name, func(call goja.FunctionCall) goja.Value {
+			r := c.thisRange(call.This)
+			c.needArgs(call, 1, name, "Range")
+			n := c.rangeNodeArg(call, 0, name, "Range")
+			p := c.parentOrThrow(n)
+			c.setBoundary(r, p, nodeIndex(n)+after, start)
+			changed(r)
+			return goja.Undefined()
+		})
+	}
+	relative("setStartBefore", true, 0)
+	relative("setStartAfter", true, 1)
+	relative("setEndBefore", false, 0)
+	relative("setEndAfter", false, 1)
+	rng.method("collapse", func(call goja.FunctionCall) goja.Value {
+		r := c.thisRange(call.This)
+		if call.Argument(0).ToBoolean() {
+			r.end = r.start
+		} else {
+			r.start = r.end
+		}
+		changed(r)
+		return goja.Undefined()
+	})
+	rng.method("selectNode", func(call goja.FunctionCall) goja.Value {
+		r := c.thisRange(call.This)
+		c.needArgs(call, 1, "selectNode", "Range")
+		c.selectNode(r, c.rangeNodeArg(call, 0, "selectNode", "Range"))
+		changed(r)
+		return goja.Undefined()
+	})
+	rng.method("selectNodeContents", func(call goja.FunctionCall) goja.Value {
+		r := c.thisRange(call.This)
+		c.needArgs(call, 1, "selectNodeContents", "Range")
+		c.selectNodeContents(r, c.rangeNodeArg(call, 0, "selectNodeContents", "Range"))
+		changed(r)
+		return goja.Undefined()
+	})
+	rng.method("compareBoundaryPoints", func(call goja.FunctionCall) goja.Value {
+		r := c.thisRange(call.This)
+		c.needArgs(call, 2, "compareBoundaryPoints", "Range")
+		how := uint16(toUint32(call.Argument(0)))
+		src := c.liveRangeOf(call.Argument(1))
+		if src == nil {
+			c.throwType("Failed to execute 'compareBoundaryPoints' on 'Range': parameter 2 is not of type 'Range'.")
+		}
+		if how > 3 {
+			c.throwDOM("NotSupportedError", "The comparison method provided must be one of 'START_TO_START', 'START_TO_END', 'END_TO_END', or 'END_TO_START'.")
+		}
+		if rootOf(r.start.node) != rootOf(src.start.node) {
+			c.throwDOM("WrongDocumentError", "The source range is in a different document than this range.")
+		}
+		var this, other boundary
+		switch how {
+		case 0:
+			this, other = r.start, src.start
+		case 1:
+			this, other = r.end, src.start
+		case 2:
+			this, other = r.end, src.end
+		case 3:
+			this, other = r.start, src.end
+		}
+		return vm.ToValue(cmpBoundary(this, other))
+	})
+	point := func(call goja.FunctionCall, method string) (*liveRange, *html.Node, int) {
+		r := c.thisRange(call.This)
+		c.needArgs(call, 2, method, "Range")
+		return r, c.rangeNodeArg(call, 0, method, "Range"), int(toUint32(call.Argument(1)))
+	}
+	rng.method("comparePoint", func(call goja.FunctionCall) goja.Value {
+		r, n, off := point(call, "comparePoint")
+		if rootOf(n) != rootOf(r.start.node) {
+			c.throwDOM("WrongDocumentError", "The node provided and the Range are not in the same tree.")
+		}
+		c.checkBoundary(n, off)
+		switch {
+		case comparePoints(n, off, r.start.node, r.start.off) < 0:
+			return vm.ToValue(-1)
+		case comparePoints(n, off, r.end.node, r.end.off) > 0:
+			return vm.ToValue(1)
+		}
+		return vm.ToValue(0)
+	})
+	rng.method("isPointInRange", func(call goja.FunctionCall) goja.Value {
+		r, n, off := point(call, "isPointInRange")
+		if rootOf(n) != rootOf(r.start.node) {
+			return vm.ToValue(false)
+		}
+		c.checkBoundary(n, off)
+		in := comparePoints(n, off, r.start.node, r.start.off) >= 0 && comparePoints(n, off, r.end.node, r.end.off) <= 0
+		return vm.ToValue(in)
+	})
+	rng.method("intersectsNode", func(call goja.FunctionCall) goja.Value {
+		r := c.thisRange(call.This)
+		c.needArgs(call, 1, "intersectsNode", "Range")
+		return vm.ToValue(c.intersectsNode(r, c.rangeNodeArg(call, 0, "intersectsNode", "Range")))
+	})
+	rng.method("deleteContents", func(call goja.FunctionCall) goja.Value {
+		r := c.thisRange(call.This)
+		c.deleteRange(r)
+		changed(r)
+		return goja.Undefined()
+	})
+	rng.method("extractContents", func(call goja.FunctionCall) goja.Value {
+		r := c.thisRange(call.This)
+		f := c.extractRange(r, false)
+		changed(r)
+		return c.wrap(f)
+	})
+	rng.method("cloneContents", func(call goja.FunctionCall) goja.Value {
+		return c.wrap(c.extractRange(c.thisRange(call.This), true))
+	})
+	rng.method("insertNode", func(call goja.FunctionCall) goja.Value {
+		r := c.thisRange(call.This)
+		c.needArgs(call, 1, "insertNode", "Range")
+		c.insertIntoRange(r, c.rangeNodeArg(call, 0, "insertNode", "Range"))
+		changed(r)
+		return goja.Undefined()
+	})
+	rng.method("surroundContents", func(call goja.FunctionCall) goja.Value {
+		r := c.thisRange(call.This)
+		c.needArgs(call, 1, "surroundContents", "Range")
+		c.surroundContents(r, c.rangeNodeArg(call, 0, "surroundContents", "Range"))
+		changed(r)
+		return goja.Undefined()
+	})
+	rng.method("cloneRange", func(call goja.FunctionCall) goja.Value {
+		r := c.thisRange(call.This)
+		cp := *r
+		return c.newRangeObject(&cp)
+	})
+	rng.method("detach", func(call goja.FunctionCall) goja.Value {
+		c.thisRange(call.This)
+		return goja.Undefined()
+	})
+	rng.method("toString", func(call goja.FunctionCall) goja.Value {
+		return vm.ToValue(c.rangeString(c.thisRange(call.This)))
+	})
+	rng.method("createContextualFragment", func(call goja.FunctionCall) goja.Value {
+		r := c.thisRange(call.This)
+		c.needArgs(call, 1, "createContextualFragment", "Range")
+		return c.wrap(c.contextualFragment(r, htmlString(call.Argument(0))))
+	})
+	rng.method("getClientRects", func(call goja.FunctionCall) goja.Value {
+		return c.rectList(c.rangeRects(c.thisRange(call.This)))
+	})
+	rng.method("getBoundingClientRect", func(call goja.FunctionCall) goja.Value {
+		return c.domRect(unionRects(c.rangeRects(c.thisRange(call.This))))
+	})
+
+	if doc := c.classes["Document"]; doc != nil {
+		doc.method("createRange", func(call goja.FunctionCall) goja.Value {
+			d := c.thisNode(call.This)
+			return c.newRangeObject(&liveRange{start: boundary{d, 0}, end: boundary{d, 0}})
+		})
+	}
+	c.installSelection() // selection.go
+}

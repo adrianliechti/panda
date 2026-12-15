@@ -192,7 +192,7 @@ func (r *Runtime) initDisposableStacks() {
 		} else {
 			r.disposableStackProto = proto
 		}
-		r.setOwn(r.global, r.atoms.internGo(name), objVal(ctor), propHidden)
+		r.defineGlobalBuiltin(r.atoms.internGo(name), objVal(ctor))
 		r.setOwn(proto, symToStringTag, StringValue(name), propConfigurable)
 		r.defineGetter(proto, atomDisposed, "disposed", func(r *Runtime, this Value, args []Value) Value {
 			return Bool(r.thisDisposeStack(this, class, name).disposed)

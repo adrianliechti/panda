@@ -3,7 +3,6 @@ package js
 import (
 	"errors"
 	"math"
-	"sync"
 	"time"
 
 	"panda/js/parser"
@@ -34,6 +33,20 @@ func (re *Realm) Runtime() *Runtime { return re.rt }
 
 // Global returns the realm's global object.
 func (re *Realm) Global() *Object { return re.global }
+
+// SetGlobalThis sets the realm's [[GlobalThisValue]]: the this value of
+// top-level scripts and of sloppy functions called without a receiver, and
+// the value of the globalThis property (a WindowProxy in browsers). Other
+// properties such as window or self are the host's.
+func (re *Realm) SetGlobalThis(o *Object) {
+	g := re.global
+	if i := g.shape.find(atomGlobalThis); i >= 0 && g.shape.entries[i].flags&propAccessor == 0 {
+		if v := g.slots[i]; v.k == KindObject && (v.obj() == g || v.obj() == re.thisValue) {
+			g.slots[i] = objVal(o)
+		}
+	}
+	re.thisValue = o
+}
 
 // SetData attaches arbitrary embedder data to the realm (for example the
 // browsing context); natives read it back with c.Realm().Data().
@@ -83,18 +96,15 @@ func (re *Realm) RunScript(name, src string) (v Value, err error) {
 	if err != nil {
 		return Undefined, err
 	}
-	err = r.enter(re.in(), func() { v = r.runProgramCode(fc, objVal(r.global)) })
+	err = r.enter(re.in(), func() { v = r.runProgramCode(fc, r.globalThis()) })
 	return v, err
 }
 
 // Run runs a compiled script in the realm.
 func (re *Realm) Run(s *Script) (v Value, err error) {
 	r := re.rt
-	fc, err := r.scriptCode(s)
-	if err != nil {
-		return Undefined, err
-	}
-	err = r.enter(re.in(), func() { v = r.runProgramCode(fc, objVal(r.global)) })
+	ci := r.scriptInst(s)
+	err = r.enter(re.in(), func() { v = r.runProgramInst(s.fc, ci, r.globalThis()) })
 	return v, err
 }
 
@@ -172,16 +182,19 @@ func (re *Realm) NewPromise() (p *Object, resolve, reject func(Value)) {
 	cap := r.newNativeCapability()
 	r.realm = prev
 	resolve = func(v Value) {
-		r.enter(nil, func() { cap.doResolve(r, v) })
+		r.enter(re.in(), func() { cap.doResolve(r, v) })
 	}
 	reject = func(v Value) {
-		r.enter(nil, func() { cap.doReject(r, v) })
+		r.enter(re.in(), func() { cap.doReject(r, v) })
 	}
 	return cap.native, resolve, reject
 }
 
 // NewArrayBuffer creates an ArrayBuffer backed by data (no copy).
 func (re *Realm) NewArrayBuffer(data []byte) *Object {
+	if !re.lazyDone[lazyTyped] {
+		re.rt.realizeLazy(re.in(), lazyTyped)
+	}
 	o := &Object{shape: re.rt.rootShape, proto: re.arrayBufferProto, class: classArrayBuffer, flags: objExtensible}
 	o.internal = &arrayBuffer{data: data}
 	return o
@@ -194,6 +207,7 @@ func (re *Realm) NewUint8Array(data []byte) *Object {
 	prev := r.realm
 	r.realm = re.in()
 	defer func() { r.realm = prev }()
+	r.need(lazyTyped)
 	buf := re.NewArrayBuffer(data)
 	return r.newTypedArrayObject(taUint8, r.typedArrayProtos[taUint8], buf, 0, len(data), false)
 }
@@ -396,42 +410,46 @@ func (r *Runtime) Call(fn Value, this Value, args ...Value) (Value, error) {
 // ---------------------------------------------------------------------------
 // compiled scripts
 
-// Script is a parsed classic script that can be run in any number of
-// runtimes and realms. The bytecode is generated once per runtime.
+// Script is a compiled classic script. Its bytecode is immutable and shared
+// by every runtime and realm that runs it (names it uses are interned in
+// the process-global atom table, so compile only code that is reused, such
+// as the host's own polyfills).
 type Script struct {
 	name string
-	src  string
-	prog *parser.Program
-	mu   sync.Mutex
+	fc   *funcCode
 }
 
-// Compile parses a classic script.
-func Compile(name, src string) (*Script, error) {
+// Compile parses and compiles a classic script.
+func Compile(name, src string) (s *Script, err error) {
 	prog, err := parser.Parse(src, parser.Options{File: name})
 	if err != nil {
 		return nil, err
 	}
-	return &Script{name: name, src: src, prog: prog}, nil
+	c := newCompiler(nil, prog, &sourceInfo{file: name, src: src})
+	fc, err := c.compileProgram(progScript, nil)
+	if err != nil {
+		if ce, ok := err.(*parser.SyntaxError); ok {
+			return nil, ce
+		}
+		return nil, err
+	}
+	markShared(fc)
+	return &Script{name: name, fc: fc}, nil
 }
 
 // Name returns the script name.
 func (s *Script) Name() string { return s.name }
 
-func (r *Runtime) scriptCode(s *Script) (*funcCode, error) {
-	if fc := r.scriptCache[s]; fc != nil {
-		return fc, nil
-	}
-	s.mu.Lock() // the AST is shared; compile one runtime at a time
-	fc, err := r.compile(s.prog, &sourceInfo{file: s.name, src: s.src}, progScript, nil)
-	s.mu.Unlock()
-	if err != nil {
-		return nil, r.syntaxErrorFrom(err)
+func (r *Runtime) scriptInst(s *Script) *codeInst {
+	if ci := r.scriptCache[s]; ci != nil {
+		return ci
 	}
 	if r.scriptCache == nil {
-		r.scriptCache = map[*Script]*funcCode{}
+		r.scriptCache = map[*Script]*codeInst{}
 	}
-	r.scriptCache[s] = fc
-	return fc, nil
+	ci := newCodeInst(s.fc)
+	r.scriptCache[s] = ci
+	return ci
 }
 
 // RunCompiled runs a compiled script in the main realm.

@@ -1,6 +1,7 @@
 package js
 
 import (
+	"errors"
 	"math"
 )
 
@@ -165,6 +166,9 @@ func (c *Call) NewInstance(host any) *Object {
 func This[T any](c *Call, cls *Class) (T, error) {
 	if c.this.k == KindObject {
 		o := c.this.obj()
+		if o.hclass != nil && !o.hclass.is(cls) {
+			o = forwarded(o)
+		}
 		if o.hclass != nil && o.hclass.is(cls) {
 			if t, ok := o.internal.(T); ok {
 				return t, nil
@@ -180,6 +184,9 @@ func This[T any](c *Call, cls *Class) (T, error) {
 func HostOf[T any](v Value, cls *Class) (T, bool) {
 	if v.k == KindObject {
 		o := v.obj()
+		if o.hclass != nil && cls != nil && !o.hclass.is(cls) {
+			o = forwarded(o)
+		}
 		if o.hclass != nil && (cls == nil || o.hclass.is(cls)) {
 			t, ok := o.internal.(T)
 			return t, ok
@@ -187,6 +194,17 @@ func HostOf[T any](v Value, cls *Class) (T, bool) {
 	}
 	var zero T
 	return zero, false
+}
+
+// forwarded returns the target of a forwarding host object (WindowProxy),
+// or o itself.
+func forwarded(o *Object) *Object {
+	if x := o.hclass.exotic; x != nil && x.x.Forward != nil {
+		if t := x.x.Forward(o); t != nil {
+			return t
+		}
+	}
+	return o
 }
 
 // callHost invokes a host function.
@@ -249,6 +267,8 @@ type Accessor struct {
 	Set    Func // nil: read-only
 	// Flags defaults to enumerable|configurable (WebIDL).
 	Flags PropFlags
+
+	getName, setName string // "get Name" / "set Name", set by NewClass
 }
 
 // Constant is a constant defined on both the constructor and the prototype
@@ -258,19 +278,31 @@ type Constant struct {
 	Value Value
 }
 
+// NotHandled may be returned by Exotic.SetItem and Exotic.SetNamed to
+// decline a write so that the ordinary [[Set]] / [[DefineOwnProperty]]
+// algorithm handles it (goja DynamicObject-style objects such as
+// CSSStyleDeclaration).
+var NotHandled = errors.New("js: not handled")
+
 // Exotic customizes property access on instances of a host class (WebIDL
 // legacy platform objects). All hooks are optional.
 type Exotic struct {
 	// Indexed properties: keys that are array indices below Len.
-	Len     func(o *Object) int
-	Item    func(o *Object, i int) Value
-	SetItem func(o *Object, i int, v Value) error // nil: indexed properties are read-only
+	Len  func(o *Object) int
+	Item func(o *Object, i int) Value
+	// SetItem handles writes to array-index keys (nil: indexed properties
+	// are read-only). It may return NotHandled to decline the write.
+	SetItem func(o *Object, i int, v Value) error
 
 	// Named properties (string keys). Named returns ok=false when the
 	// name is not supported.
-	Named       func(o *Object, name string) (Value, bool)
-	SetNamed    func(o *Object, name string, v Value) error // nil: read-only
-	DeleteNamed func(o *Object, name string) bool           // nil: not deletable
+	Named func(o *Object, name string) (Value, bool)
+	// SetNamed handles writes to string keys (nil: read-only). It may
+	// return NotHandled for names it does not support; the ordinary
+	// algorithm then applies (a setter on the prototype runs, or an
+	// ordinary own data property is created or updated).
+	SetNamed    func(o *Object, name string, v Value) error
+	DeleteNamed func(o *Object, name string) bool // nil: not deletable
 	Names       func(o *Object) []string
 	// OverrideBuiltins makes named properties shadow the prototype chain
 	// ([LegacyOverrideBuiltIns]); otherwise they are only visible when the
@@ -322,6 +354,8 @@ type Class struct {
 // NewClass compiles a class specification. Classes are typically created
 // once per process (in an init function) and shared by all runtimes.
 func NewClass(spec ClassSpec) *Class {
+	spec.Accessors = prepareAccessors(spec.Accessors)
+	spec.StaticAccessors = prepareAccessors(spec.StaticAccessors)
 	c := &Class{spec: spec}
 	if spec.Parent != nil {
 		c.depth = spec.Parent.depth + 1
@@ -372,7 +406,7 @@ func (r *Runtime) classRealm(cls *Class) *classRealm {
 	}
 	proto := r.newObjectProto(protoParent, classObject)
 	ctor := &Object{shape: r.rootShape, proto: ctorParent, class: classFunction,
-		flags: objExtensible | objCallable | objConstructor,
+		flags:    objExtensible | objCallable | objConstructor,
 		internal: &nativeFunc{name: spec.Name, realm: r.realm, host: spec.Call, hctor: spec.Construct, hcls: cls}}
 	if spec.Call == nil {
 		name := spec.Name
@@ -416,7 +450,7 @@ func (r *Runtime) defineHostMembers(o *Object, methods []Method, accessors []Acc
 		key := m.Symbol
 		name := m.Name
 		if key == 0 {
-			key = r.atoms.internGo(name)
+			key = r.atoms.internShared(name)
 		} else if name == "" {
 			name = r.symbolFunctionName(key)
 		}
@@ -431,16 +465,16 @@ func (r *Runtime) defineHostMembers(o *Object, methods []Method, accessors []Acc
 		key := a.Symbol
 		name := a.Name
 		if key == 0 {
-			key = r.atoms.internGo(name)
+			key = r.atoms.internShared(name)
 		} else if name == "" {
 			name = r.symbolFunctionName(key)
 		}
 		var g, s *Object
 		if a.Get != nil {
-			g = r.newHostFunc("get "+name, 0, a.Get)
+			g = r.newHostFunc(accessorName(&a.getName, "get ", name, a.Symbol), 0, a.Get)
 		}
 		if a.Set != nil {
-			s = r.newHostFunc("set "+name, 1, a.Set)
+			s = r.newHostFunc(accessorName(&a.setName, "set ", name, a.Symbol), 1, a.Set)
 		}
 		flags := a.Flags
 		if flags == 0 {
@@ -462,11 +496,37 @@ func (r *Runtime) symbolFunctionName(key Atom) string {
 
 // newHostFunc creates a function object for a host function.
 func (r *Runtime) newHostFunc(name string, length int, fn Func) *Object {
-	o := &Object{shape: r.rootShape, proto: r.functionProto, class: classFunction, flags: objExtensible | objCallable,
-		internal: &nativeFunc{name: name, realm: r.realm, host: fn}}
-	r.addProp(o, atomLength, Int(int64(length)), propConfigurable)
-	r.addProp(o, atomName, StringValue(name), propConfigurable)
+	no := &nativeObject{}
+	no.fn = nativeFunc{name: name, realm: r.realm, host: fn}
+	no.slotBuf[0] = Int(int64(length))
+	no.slotBuf[1] = strVal(sharedName(name))
+	o := &no.Object
+	*o = Object{shape: r.fnShape(), slots: no.slotBuf[:2:2], proto: r.functionProto, class: classFunction,
+		flags: objExtensible | objCallable, internal: &no.fn}
 	return o
+}
+
+// prepareAccessors copies accessor specs, precomputing the getter and
+// setter function names of string-keyed accessors.
+func prepareAccessors(as []Accessor) []Accessor {
+	if len(as) == 0 {
+		return nil
+	}
+	out := append([]Accessor(nil), as...)
+	for i := range out {
+		if a := &out[i]; a.Symbol == 0 {
+			a.getName, a.setName = "get "+a.Name, "set "+a.Name
+		}
+	}
+	return out
+}
+
+// accessorName returns "get name" / "set name".
+func accessorName(cached *string, prefix, name string, sym Atom) string {
+	if sym == 0 && *cached != "" {
+		return *cached
+	}
+	return prefix + name
 }
 
 // newHostObject creates an instance of a host class.
@@ -539,7 +599,7 @@ func (h *hostExotic) getOwnProperty(r *Runtime, o *Object, key Atom) (PropertyDe
 	if i, ok := h.index(o, key); ok {
 		return dataDesc(h.x.Item(o, i), propEnumerable|propConfigurable|boolFlag(h.x.SetItem != nil, propWritable)), true
 	} else if h.x.Len != nil && key.isIndex() {
-		return PropertyDescriptor{}, false
+		return r.ordinaryGetOwnProperty(o, key)
 	}
 	if v, ok := h.namedVisible(r, o, key); ok {
 		return dataDesc(v, propConfigurable|boolFlag(h.x.NamedEnumerable, propEnumerable)|boolFlag(h.x.SetNamed != nil, propWritable)), true
@@ -556,12 +616,15 @@ func (h *hostExotic) defineOwnProperty(r *Runtime, o *Object, key Atom, d *Prope
 		if h.x.SetItem == nil || d.isAccessor() {
 			return false
 		}
-		if d.HasValue {
-			if err := h.x.SetItem(o, i, d.Value); err != nil {
-				r.throwGoError(err)
-			}
+		if !d.HasValue {
+			return true
 		}
-		return true
+		if err := h.x.SetItem(o, i, d.Value); err == nil {
+			return true
+		} else if !errors.Is(err, NotHandled) {
+			r.throwGoError(err)
+		}
+		return r.ordinaryDefineOwnProperty(o, key, d)
 	}
 	if h.x.Named != nil && (h.x.OverrideBuiltins || o.shape.find(key) < 0) {
 		if name, ok := h.namedName(r, key); ok {
@@ -570,12 +633,15 @@ func (h *hostExotic) defineOwnProperty(r *Runtime, o *Object, key Atom, d *Prope
 				if d.isAccessor() {
 					return false
 				}
-				if d.HasValue {
-					if err := h.x.SetNamed(o, name, d.Value); err != nil {
-						r.throwGoError(err)
-					}
+				if !d.HasValue {
+					return true
 				}
-				return true
+				if err := h.x.SetNamed(o, name, d.Value); err == nil {
+					return true
+				} else if !errors.Is(err, NotHandled) {
+					r.throwGoError(err)
+				}
+				return r.ordinaryDefineOwnProperty(o, key, d)
 			}
 			if exists {
 				return false
@@ -592,7 +658,7 @@ func (h *hostExotic) hasProperty(r *Runtime, o *Object, key Atom) bool {
 	if _, ok := h.index(o, key); ok {
 		return true
 	} else if h.x.Len != nil && key.isIndex() {
-		return false
+		return r.ordinaryHasProperty(o, key)
 	}
 	if name, ok := h.namedName(r, key); ok {
 		if _, ok := h.x.Named(o, name); ok {
@@ -609,10 +675,7 @@ func (h *hostExotic) get(r *Runtime, o *Object, key Atom, receiver Value) Value 
 	if i, ok := h.index(o, key); ok {
 		return h.x.Item(o, i)
 	} else if h.x.Len != nil && key.isIndex() {
-		if o.proto == nil {
-			return Undefined
-		}
-		return r.get(o.proto, key, receiver)
+		return r.ordinaryGet(o, key, receiver)
 	}
 	if v, ok := h.namedVisible(r, o, key); ok {
 		return v
@@ -632,17 +695,20 @@ func (h *hostExotic) set(r *Runtime, o *Object, key Atom, v, receiver Value) boo
 			if h.x.SetItem == nil {
 				return false
 			}
-			if err := h.x.SetItem(o, int(key.index()), v); err != nil {
+			if err := h.x.SetItem(o, int(key.index()), v); err == nil {
+				return true
+			} else if !errors.Is(err, NotHandled) {
 				r.throwGoError(err)
 			}
-			return true
+			return r.ordinarySet(o, key, v, receiver)
 		}
 		if h.x.SetNamed != nil {
 			if name, ok := h.namedName(r, key); ok {
-				if err := h.x.SetNamed(o, name, v); err != nil {
+				if err := h.x.SetNamed(o, name, v); err == nil {
+					return true
+				} else if !errors.Is(err, NotHandled) {
 					r.throwGoError(err)
 				}
-				return true
 			}
 		}
 	}

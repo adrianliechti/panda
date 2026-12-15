@@ -815,7 +815,11 @@ func (c *Context) submitForm(form, submitter *html.Node) {
 		c.navigateTarget(navTarget, &navRequest{url: target, histIndex: -1})
 		return
 	}
-	req := &navRequest{method: http.MethodGet, referrer: c.url.String(), histIndex: -1}
+	req := &navRequest{method: http.MethodGet, referrer: c.url.String(), histIndex: -1,
+		initiator: c, source: form, formEntries: entries} // the navigate event's (navigation.go)
+	if submitter != nil {
+		req.source = submitter
+	}
 	if method == "get" {
 		vals := url.Values{}
 		var parts []string

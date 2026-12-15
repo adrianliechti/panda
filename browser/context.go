@@ -42,87 +42,97 @@ type Context struct {
 	inErrorDispatch bool
 	handlerProps    map[*goja.Object]map[string]goja.Value
 
-	mutationDeliveryQueued bool
-	mutationHook           MutationHook
-	writeDepth             int
-	customElements         map[string]*customElementDef
-	customState            map[*html.Node]string
-	ce                     ceState
-	thrower                goja.Callable
-	quietMove              *html.Node
-	inertDocs              map[*html.Node]*html.Node // document -> template contents owner
-	dynamicMarkupBlock     int
-	attrDocs               map[*goja.Object]*html.Node
-	shadowInfos            map[*html.Node]*shadowInfo
-	serialShadows          func(host *html.Node) *html.Node
-	manualAssigned         map[*html.Node][]*html.Node
-	dsdParse               bool
-	sp                     *parserState
-	orderedScripts         []*scriptRun
-	preloads               map[string]*scriptFetch // URL -> unconsumed speculative fetch
-	linkHints              map[*html.Node]bool
-	hintedURLs             map[string]bool
-	scriptPos              map[*html.Node][2]int
-	moduleSrc              map[string]*scriptFetch // module URL -> prefetched source
-	docDomain              string                  // document.domain after a valid assignment
-	emptyFragment          bool                    // the URL ends with an empty fragment ("#")
-	nextEmptyFragment      bool                    // the fragment navigation in progress is to "#"
-	docBuiltins            map[string]bool         // names on HTMLDocument.prototype's chain (doc_named.go)
-	importsInFlight        map[string]goja.Value   // module URL -> pending import() promise
-	validityObjs           map[*html.Node]*goja.Object
-	validityNodes          map[*goja.Object]*html.Node
-	plainDocs              map[*html.Node]bool
-	attrNodes              map[attrKey]*goja.Object
-	tokenLists             map[*html.Node]*goja.Object
-	styleObjs              map[*html.Node]*goja.Object
-	datasets               map[*html.Node]*goja.Object
-	ranges                 []*goja.Object
-	lists                  map[*goja.Object]*listObject
-	childLists             map[*goja.Object]goja.Value
-	childrenLists          map[*goja.Object]goja.Value
-	cdata                  map[*html.Node]bool
-	piTarget               map[*html.Node]string
-	nodeDocs               map[*html.Node]*html.Node
-	xmlDocs                map[*html.Node]bool
-	docContentTypes        map[*html.Node]string // XML document -> content type (xml.go)
-	attrOwners             map[*goja.Object]*html.Node
-	attrNamesOf            map[*goja.Object]string
-	attrValues             map[*goja.Object]string
-	nnms                   map[*html.Node]*goja.Object
-	nnmOwners              map[*goja.Object]*html.Node
-	shadowModes            map[*html.Node]string
-	docCollections         map[*html.Node]map[string]goja.Value
-	writtenAfter           map[*html.Node]bool
-	referrer               string
-	designMode             string
-	domImpl                *goja.Object
-	fonts                  goja.Value
-	mediaProps             map[*goja.Object]map[string]goja.Value
-	nonAsync               map[*html.Node]bool
-	dialogReturn           map[*html.Node]string
-	otherTokenLists        map[attrKey]*goja.Object
-	tokenListState         map[*goja.Object]*tokenList
-	selection              map[*html.Node][2]int
-	indeterminate          map[*html.Node]bool
-	customValidity         map[*html.Node]string
-	userValidity           map[*html.Node]bool
-	submitting             map[*html.Node]bool
-	selectOptionLists      map[*goja.Object]goja.Value
-	optionListOwner        map[*goja.Object]*html.Node
-	formElementLists       map[*goja.Object]goja.Value
-	customRegistry         *goja.Object
-	clicking               map[*html.Node]bool
-	dirty                  map[*html.Node]bool
-	hovered, pressed       *html.Node
-	target                 *html.Node
-	scrollRestoration      string
-	cloneDepth             int
-	navigator              *goja.Object
-	performance            *goja.Object
-	storages               map[*goja.Object]*storageMap
-	depth                  int
-	interrupt              *time.Timer
-	sel                    selectorState // selector.go
+	mutationDeliveryQueued  bool
+	mutationHook            MutationHook
+	writeDepth              int
+	customElements          map[string]*customElementDef
+	customState             map[*html.Node]string
+	ce                      ceState
+	thrower                 goja.Callable
+	quietMove               *html.Node
+	inertDocs               map[*html.Node]*html.Node // document -> template contents owner
+	dynamicMarkupBlock      int
+	attrDocs                map[*goja.Object]*html.Node
+	shadowInfos             map[*html.Node]*shadowInfo
+	serialShadows           func(host *html.Node) *html.Node
+	manualAssigned          map[*html.Node][]*html.Node
+	dsdParse                bool
+	sp                      *parserState
+	orderedScripts          []*scriptRun
+	preloads                map[string]*scriptFetch // URL -> unconsumed speculative fetch
+	linkHints               map[*html.Node]bool
+	hintedURLs              map[string]bool
+	scriptPos               map[*html.Node][2]int
+	moduleSrc               map[string]*scriptFetch     // module URL -> prefetched source
+	docDomain               string                      // document.domain after a valid assignment
+	emptyFragment           bool                        // the URL ends with an empty fragment ("#")
+	nextEmptyFragment       bool                        // the fragment navigation in progress is to "#"
+	treeVersion             int                         // bumped on every DOM mutation record
+	suppressObservers       int                         // >0: mutation records aren't delivered (replace)
+	firingLoad              int                         // >0 while the window load event is dispatched
+	slotAssigned            map[*html.Node][]*html.Node // last known assigned nodes per slot (slotchange.go)
+	signalSlots             []*html.Node                // slots awaiting slotchange
+	parseGen                int                         // bumped by document.open() (aborts the parser)
+	iframeLoadInProgress    bool                        // the container's load event is being fired
+	muteIframeLoad          bool                        // document.open() during that event
+	ignoreDestructiveWrites int                         // HTML: external/module script executing
+	idleStarts              map[*goja.Object]time.Time  // IdleDeadline -> idle period start
+	docBuiltins             map[string]bool             // names on HTMLDocument.prototype's chain (doc_named.go)
+	importsInFlight         map[string]goja.Value       // module URL -> pending import() promise
+	validityObjs            map[*html.Node]*goja.Object
+	validityNodes           map[*goja.Object]*html.Node
+	plainDocs               map[*html.Node]bool
+	attrNodes               map[attrKey]*goja.Object
+	tokenLists              map[*html.Node]*goja.Object
+	styleObjs               map[*html.Node]*goja.Object
+	datasets                map[*html.Node]*goja.Object
+	ranges                  *rangeState // live ranges and the selection (range.go)
+	lists                   map[*goja.Object]*listObject
+	childLists              map[*goja.Object]goja.Value
+	childrenLists           map[*goja.Object]goja.Value
+	cdata                   map[*html.Node]bool
+	piTarget                map[*html.Node]string
+	nodeDocs                map[*html.Node]*html.Node
+	xmlDocs                 map[*html.Node]bool
+	docContentTypes         map[*html.Node]string // XML document -> content type (xml.go)
+	attrOwners              map[*goja.Object]*html.Node
+	attrNamesOf             map[*goja.Object]string
+	attrValues              map[*goja.Object]string
+	nnms                    map[*html.Node]*goja.Object
+	nnmOwners               map[*goja.Object]*html.Node
+	shadowModes             map[*html.Node]string
+	docCollections          map[*html.Node]map[string]goja.Value
+	writtenAfter            map[*html.Node]bool
+	referrer                string
+	designMode              string
+	domImpl                 *goja.Object
+	fonts                   goja.Value
+	mediaProps              map[*goja.Object]map[string]goja.Value
+	nonAsync                map[*html.Node]bool
+	dialogReturn            map[*html.Node]string
+	otherTokenLists         map[attrKey]*goja.Object
+	tokenListState          map[*goja.Object]*tokenList
+	selection               map[*html.Node][2]int
+	indeterminate           map[*html.Node]bool
+	customValidity          map[*html.Node]string
+	userValidity            map[*html.Node]bool
+	submitting              map[*html.Node]bool
+	selectOptionLists       map[*goja.Object]goja.Value
+	optionListOwner         map[*goja.Object]*html.Node
+	formElementLists        map[*goja.Object]goja.Value
+	customRegistry          *goja.Object
+	clicking                map[*html.Node]bool
+	dirty                   map[*html.Node]bool
+	hovered, pressed        *html.Node
+	target                  *html.Node
+	scrollRestoration       string
+	cloneDepth              int
+	navigator               *goja.Object
+	performance             *goja.Object
+	storages                map[*goja.Object]*storageMap
+	depth                   int
+	interrupt               *time.Timer
+	sel                     selectorState // selector.go
 
 	wrappers map[*html.Node]*goja.Object
 	nodes    map[*goja.Object]*html.Node
@@ -160,9 +170,9 @@ type Context struct {
 	mutationVersion int
 	layoutCache     *layoutState
 	// css is the style sheet and cascade state (css_cascade.go).
-	css         *cssState
-	hs          *htmlState // per-document HTML element state (html_elements.go)
-	writeBuffer *strings.Builder
+	css          *cssState
+	hs           *htmlState    // per-document HTML element state (html_elements.go)
+	scriptParser *scriptParser // document.open()'s parser (docwrite.go)
 
 	window   *goja.Object
 	location *goja.Object
@@ -172,6 +182,8 @@ type Context struct {
 
 	mutationObservers []*mutationObserver
 	modules           map[string]*goja.Object
+	moduleTransforms  map[string]moduleTransform // transformed module sources
+	moduleErrors      map[string]error           // modules whose evaluation threw (module map errors)
 	modulePromises    map[string]goja.Value
 	historyState      goja.Value
 	localStorage      *storageArea
@@ -308,6 +320,8 @@ func (c *Context) origin() string {
 		return c.url.Scheme + "://" + c.url.Host
 	case "file":
 		return "file://"
+	case "blob": // a blob URL's origin is its creator's (blob:https://host/uuid)
+		return urlOrigin(c.url)
 	}
 	return "null"
 }
@@ -350,6 +364,7 @@ func (c *Context) install() {
 	c.installWindow()
 	c.installNetwork()
 	c.installFrameHelpers()
+	c.installPutForwards()
 	c.tagClasses()
 	c.runPolyfill()
 
@@ -715,6 +730,31 @@ func (c *Context) reportValue(val goja.Value) {
 	c.dispatchErrorEvent(msg, val)
 }
 
+// adoptForeign returns v as seen from c when it is an object of another
+// realm of the page that escaped the membrane (goja panics on using it).
+func (c *Context) adoptForeign(v goja.Value) goja.Value {
+	if _, ok := v.(*goja.Object); !ok || c.ownsValue(v) {
+		return v
+	}
+	for _, src := range c.page.frameContexts() {
+		if src != c && src.vm != nil && src.ownsValue(v) {
+			return c.importValue(src, v)
+		}
+	}
+	return goja.Undefined()
+}
+
+// ownsValue reports whether v can be used in c's runtime.
+func (c *Context) ownsValue(v goja.Value) (ok bool) {
+	defer func() {
+		if recover() != nil {
+			ok = false
+		}
+	}()
+	c.vm.ToValue(v)
+	return true
+}
+
 func (c *Context) reportException(err error) {
 	if c.disposed {
 		return
@@ -727,23 +767,21 @@ func (c *Context) reportException(err error) {
 		c.page.emit(ExceptionEvent{Context: c, Message: fmt.Sprint("Script interrupted: ", intr.Value())})
 		return
 	case errors.As(err, &ex):
-		val := ex.Value()
+		val := c.adoptForeign(ex.Value())
 		msg := ex.Error()
 		if o, ok := val.(*goja.Object); ok {
+			// The message is read once (a getter may be expensive).
 			if m := o.Get("message"); m != nil && !goja.IsUndefined(m) {
 				name := "Error"
 				if n := o.Get("name"); n != nil && !goja.IsUndefined(n) {
 					name = n.String()
 				}
-				msg = name + ": " + m.String()
-			}
-		}
-		if o, ok := val.(*goja.Object); ok {
-			if m := o.Get("message"); m != nil {
-				if v8 := v8Message(m.String()); v8 != m.String() {
+				ms := m.String()
+				if v8 := v8Message(ms); v8 != ms {
 					_ = o.Set("message", v8)
-					msg = strings.Replace(msg, m.String(), v8, 1)
+					ms = v8
 				}
+				msg = name + ": " + ms
 			}
 		}
 		file, line, col := errorPosition(ex.String())

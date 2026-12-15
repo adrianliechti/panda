@@ -1,0 +1,318 @@
+package js
+
+import (
+	"errors"
+
+	"panda/js/parser"
+)
+
+// ModuleFetcher loads the source of an imported module asynchronously (the
+// HTML "fetch a single module script" step). specifier is the text of the
+// import, referrer the name of the importing module ("" for an import()
+// from a classic script). The fetcher must eventually call done exactly
+// once, with the resolved module name (absolute URL; it keys the realm's
+// module map and becomes import.meta.url and the referrer of the module's
+// own imports) and its source, or with an error. done may be called before
+// the fetcher returns, or later from the host's event loop, but always on
+// the goroutine that owns the Runtime.
+type ModuleFetcher func(re *Realm, specifier, referrer string, done func(name, src string, err error))
+
+// SetModuleFetcher installs the asynchronous module hook used by
+// Realm.LoadModule and by import(). Without one, the synchronous
+// ModuleLoader is used for both.
+func (r *Runtime) SetModuleFetcher(f ModuleFetcher) { r.moduleFetcher = f }
+
+// LoadModule parses the module src named name, fetches its dependency
+// graph (with the ModuleFetcher, or the ModuleLoader), links and evaluates
+// it in the realm, then calls done with the module namespace or the error.
+// For a module using top-level await, done is called when evaluation
+// settles. Jobs are not drained beyond the usual automatic checkpoint.
+// done may be called before LoadModule returns.
+func (re *Realm) LoadModule(name, src string, done func(ns *Object, err error)) {
+	r := re.rt
+	m, err := r.parseModule(name, src)
+	if err != nil {
+		done(nil, err)
+		return
+	}
+	re.modules[name] = m
+	g := &graphLoad{r: r, re: re.in(), visited: map[*moduleRecord]bool{}, pending: 1}
+	g.finish = func(err error) {
+		if err != nil {
+			done(nil, err)
+			return
+		}
+		r.evaluateLoaded(re.in(), m, done)
+	}
+	g.visit(m)
+	g.release()
+}
+
+// evaluateLoaded links and evaluates a fully fetched module graph and
+// reports the namespace (after top-level await settles).
+func (r *Runtime) evaluateLoaded(re *realm, m *moduleRecord, done func(ns *Object, err error)) {
+	var ns *Object
+	var cap *promiseCapability
+	err := r.enter(re, func() {
+		r.linkModule(m)
+		cap = r.evaluateModule(m)
+		ns = r.moduleNamespace(m)
+	})
+	if err != nil {
+		done(nil, err)
+		return
+	}
+	if cap == nil {
+		done(ns, nil)
+		return
+	}
+	r.enter(re, func() {
+		r.performPromiseThenNative(cap.native, func(Value) Value {
+			done(ns, nil)
+			return Undefined
+		}, func(v Value) Value {
+			done(nil, r.exception(v))
+			return Undefined
+		})
+	})
+}
+
+// ModuleRequests returns the module specifiers imported (or re-exported)
+// by the module source src, in source order, without duplicates.
+func ModuleRequests(src string) ([]string, error) {
+	prog, err := parser.Parse(src, parser.Options{Module: true})
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	seen := map[string]bool{}
+	add := func(s string) {
+		if !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	for _, st := range prog.Body {
+		switch n := st.(type) {
+		case *parser.ImportDecl:
+			add(n.Source)
+		case *parser.ExportNamed:
+			if n.HasSrc {
+				add(n.Source)
+			}
+		case *parser.ExportAll:
+			add(n.Source)
+		}
+	}
+	return out, nil
+}
+
+// ---------------------------------------------------------------------------
+// module graph fetching
+
+// modKey identifies an import: (referrer module name, specifier).
+type modKey struct{ referrer, specifier string }
+
+// modFetch is an in-flight fetch shared by every graph that needs it.
+type modFetch struct {
+	done    bool
+	m       *moduleRecord
+	err     error
+	waiters []func()
+}
+
+// graphLoad fetches a module graph. pending counts outstanding fetches plus
+// one for the caller (see release), so the graph cannot complete while it
+// is still being traversed.
+type graphLoad struct {
+	r        *Runtime
+	re       *realm
+	pending  int
+	err      error
+	finished bool
+	visited  map[*moduleRecord]bool
+	finish   func(err error)
+}
+
+// lookupModule returns an already loaded module for an import.
+func (re *realm) lookupModule(referrer, specifier string) *moduleRecord {
+	if m := re.moduleAliases[modKey{referrer, specifier}]; m != nil {
+		return m
+	}
+	return re.modules[specifier]
+}
+
+func (g *graphLoad) visit(m *moduleRecord) {
+	if m.synthetic != nil || g.visited[m] {
+		return
+	}
+	g.visited[m] = true
+	for _, req := range m.info.requests {
+		g.request(m.name, req, nil)
+	}
+}
+
+// request makes sure the module imported by (referrer, specifier) and its
+// dependencies are loaded; then (if non-nil) receives the module.
+func (g *graphLoad) request(referrer, specifier string, then func(*moduleRecord)) {
+	re := g.re
+	if m := re.lookupModule(referrer, specifier); m != nil {
+		if then != nil {
+			then(m)
+		}
+		g.visit(m)
+		return
+	}
+	key := modKey{referrer, specifier}
+	if re.moduleFetches == nil {
+		re.moduleFetches = map[modKey]*modFetch{}
+	}
+	f := re.moduleFetches[key]
+	g.pending++
+	cont := func() {
+		if f.err != nil {
+			if g.err == nil {
+				g.err = f.err
+			}
+		} else {
+			if then != nil {
+				then(f.m)
+			}
+			g.visit(f.m)
+		}
+		g.release()
+	}
+	if f != nil {
+		f.waiters = append(f.waiters, cont)
+		return
+	}
+	f = &modFetch{waiters: []func(){cont}}
+	re.moduleFetches[key] = f
+	g.r.fetchModule((*Realm)(re), specifier, referrer, func(name, src string, err error) {
+		if f.done {
+			return
+		}
+		f.done = true
+		delete(re.moduleFetches, key)
+		if err == nil {
+			m := re.modules[name]
+			if m == nil {
+				var perr error
+				if m, perr = g.r.parseModule(name, src); perr != nil {
+					err = perr
+				} else {
+					re.modules[name] = m
+				}
+			}
+			if err == nil {
+				if re.moduleAliases == nil {
+					re.moduleAliases = map[modKey]*moduleRecord{}
+				}
+				re.moduleAliases[key] = m
+				f.m = m
+			}
+		}
+		f.err = err
+		for _, w := range f.waiters {
+			w()
+		}
+		f.waiters = nil
+	})
+}
+
+// release drops one pending reference and completes the graph at zero.
+func (g *graphLoad) release() {
+	g.pending--
+	if g.pending <= 0 && !g.finished {
+		g.finished = true
+		g.finish(g.err)
+	}
+}
+
+// fetchModule calls the ModuleFetcher, or adapts the synchronous
+// ModuleLoader.
+func (r *Runtime) fetchModule(re *Realm, specifier, referrer string, done func(name, src string, err error)) {
+	if r.moduleFetcher != nil {
+		r.moduleFetcher(re, specifier, referrer, done)
+		return
+	}
+	if r.moduleLoader == nil {
+		done("", "", errors.New("cannot load module '"+specifier+"': no module loader"))
+		return
+	}
+	prev := r.realm
+	r.realm = re.in()
+	name, src, err := r.moduleLoader(specifier, referrer)
+	r.realm = prev
+	done(name, src, err)
+}
+
+// importAsync implements import() through the graph loader: cap is
+// settled with the namespace once the graph is fetched and evaluated.
+func (r *Runtime) importAsync(specifier, referrer string, cap *promiseCapability) {
+	re := r.realm
+	var root *moduleRecord
+	g := &graphLoad{r: r, re: re, visited: map[*moduleRecord]bool{}, pending: 1}
+	g.finish = func(err error) {
+		if err != nil {
+			r.enter(re, func() { cap.doReject(r, r.errorValue(err)) })
+			return
+		}
+		r.evaluateLoaded(re, root, func(ns *Object, err error) {
+			r.enter(re, func() {
+				if err != nil {
+					cap.doReject(r, r.errorValue(err))
+				} else {
+					cap.doResolve(r, objVal(ns))
+				}
+			})
+		})
+	}
+	g.request(referrer, specifier, func(m *moduleRecord) { root = m })
+	g.release()
+}
+
+// errorValue converts a Go error to the JavaScript value it throws.
+func (r *Runtime) errorValue(err error) Value {
+	switch e := r.exceptionFromGo(err).(type) {
+	case *Exception:
+		return e.val
+	default:
+		return r.newTypeError("%s", err.Error()).val
+	}
+}
+
+// Throw throws err as a JavaScript exception from Go code called by the
+// engine: natives (where returning the error is equivalent) and Exotic
+// hooks, which have no error result. err is converted like an error
+// returned by a native (Throwable, TypeError, DOMException, *Exception,
+// other errors). Throw does not return.
+func (r *Runtime) Throw(err error) {
+	r.throwGoError(err)
+}
+
+// Realm returns the realm of a function object (GetFunctionRealm,
+// §7.3.24): the realm it was created in; for bound functions and proxies
+// that of their target. It returns nil for non-callable objects and for
+// revoked proxies.
+func (o *Object) Realm() *Realm {
+	for depth := 0; o != nil && depth < 10000; depth++ {
+		switch d := o.internal.(type) {
+		case *closure:
+			return (*Realm)(d.realm)
+		case *nativeFunc:
+			return (*Realm)(d.realm)
+		case *boundFunc:
+			o = d.target
+			continue
+		case *proxyData:
+			if d.handler == nil {
+				return nil
+			}
+			o = d.target
+			continue
+		}
+		return nil
+	}
+	return nil
+}
