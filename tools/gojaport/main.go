@@ -1148,6 +1148,11 @@ func (r *fileRW) visitRuntimeMethod(n *ast.CallExpr, sel *ast.SelectorExpr) bool
 		if r.inPanic(n) {
 			return false // handled by the panic statement
 		}
+		if len(n.Args) == 1 {
+			if _, lit := n.Args[0].(*ast.BasicLit); !lit {
+				args = append([]string{`"%s"`}, args...)
+			}
+		}
 		r.set(n, "newTypeError("+vm+", "+strings.Join(args, ", ")+")", "vm.NewTypeError (value)")
 		return true
 	case "NewGoError":
