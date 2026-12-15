@@ -1,0 +1,364 @@
+// Package font measures and outlines text for layout and painting.
+//
+// It embeds the Liberation fonts (SIL OFL 1.1, see fonts/LICENSE-Liberation),
+// which are metric-compatible with Arial/Helvetica (Liberation Sans), Times
+// New Roman (Liberation Serif) and Courier New (Liberation Mono), so text set
+// in those common families measures as in a real browser. Every CSS family
+// name maps to one of the three; glyphs the fonts lack get approximate
+// advances (an em for East Asian wide characters).
+//
+// Measurement is shaping-free: glyph advances plus GPOS pair kerning, which
+// browsers apply by default. Line metrics are rounded like Chrome's (ascent,
+// descent and line gap each to a whole pixel).
+package font
+
+import (
+	"bytes"
+	"compress/gzip"
+	"embed"
+	"io"
+	"strings"
+	"sync"
+
+	"golang.org/x/image/font/sfnt"
+	"golang.org/x/image/math/fixed"
+)
+
+//go:embed fonts/*.ttf.gz
+var files embed.FS
+
+// Class is a generic font family.
+type Class uint8
+
+const (
+	Sans Class = iota
+	Serif
+	Mono
+)
+
+func (c Class) String() string {
+	switch c {
+	case Serif:
+		return "serif"
+	case Mono:
+		return "monospace"
+	}
+	return "sans-serif"
+}
+
+// Font is one face: a family class in one weight and slant.
+type Font struct {
+	file  string
+	class Class
+	bold  bool
+	ital  bool
+
+	once sync.Once
+	err  error
+	sf   *sfnt.Font
+	data []byte
+
+	upem                     float64
+	ascent, descent, lineGap float64 // font units, positive
+	xHeight, capHeight       float64
+	avgCharWidth             float64
+	maxAdvance               float64
+
+	// dense rune table for runes < denseRunes: glyph index and advance
+	dense []glyphInfo
+	mu    sync.Mutex
+	other map[rune]glyphInfo
+
+	kern kernTable
+}
+
+type glyphInfo struct {
+	g   uint16
+	adv uint16 // font units
+}
+
+const denseRunes = 0x3000
+
+var faces = [3][4]*Font{ // class, [regular, bold, italic, bold italic]
+	Sans: {
+		{file: "LiberationSans-Regular", class: Sans},
+		{file: "LiberationSans-Bold", class: Sans, bold: true},
+		{file: "LiberationSans-Italic", class: Sans, ital: true},
+		{file: "LiberationSans-BoldItalic", class: Sans, bold: true, ital: true},
+	},
+	Serif: {
+		{file: "LiberationSerif-Regular", class: Serif},
+		{file: "LiberationSerif-Bold", class: Serif, bold: true},
+		{file: "LiberationSerif-Italic", class: Serif, ital: true},
+		{file: "LiberationSerif-BoldItalic", class: Serif, bold: true, ital: true},
+	},
+	Mono: {
+		{file: "LiberationMono-Regular", class: Mono},
+		{file: "LiberationMono-Bold", class: Mono, bold: true},
+		nil, nil, // synthesized oblique
+	},
+}
+
+// Face returns the font of a class, weight (100-900) and slant. synthOblique
+// reports that no italic face exists and the regular one should be slanted.
+func Face(c Class, weight int, italic bool) (f *Font, synthOblique bool) {
+	i := 0
+	if weight >= 600 {
+		i = 1
+	}
+	if italic {
+		if faces[c][i+2] != nil {
+			i += 2
+		} else {
+			synthOblique = true
+		}
+	}
+	f = faces[c][i]
+	f.load()
+	return f, synthOblique
+}
+
+// Lookup returns the font for a CSS font-family list, weight and style.
+func Lookup(families []string, weight int, italic bool) (f *Font, synthOblique bool) {
+	return Face(ClassOf(families), weight, italic)
+}
+
+// ClassOf maps a font-family list to the class of its first family the
+// package knows. Unknown names (web fonts) default to sans-serif, an empty
+// list to serif (browsers' default font).
+func ClassOf(families []string) Class {
+	unknown := false
+	for _, name := range families {
+		c, ok := classOfName(name)
+		if ok {
+			return c
+		}
+		if name != "" {
+			unknown = true
+		}
+	}
+	if unknown {
+		return Sans
+	}
+	return Serif
+}
+
+var cache sync.Map // family name → Class (or -1: unknown)
+
+func classOfName(name string) (Class, bool) {
+	if v, ok := cache.Load(name); ok {
+		c := v.(int)
+		return Class(c), c >= 0
+	}
+	c := -1
+	n := strings.ToLower(strings.Trim(strings.TrimSpace(name), `"'`))
+	switch n {
+	case "sans-serif", "arial", "helvetica", "helvetica neue", "system-ui", "-apple-system", "blinkmacsystemfont",
+		"segoe ui", "roboto", "ui-sans-serif", "liberation sans", "arimo", "verdana", "tahoma", "trebuchet ms",
+		"open sans", "noto sans", "ubuntu", "cantarell", "fira sans", "inter", "lucida grande", "lucida sans",
+		"lucida sans unicode", "geneva", "calibri", "dejavu sans", "source sans pro", "lato", "montserrat",
+		"helvetica neue for number", "pingfang sc", "microsoft yahei", "hiragino sans", "oxygen", "oxygen-sans",
+		"arial nova", "nimbus sans", "nimbus sans l", "freesans", "sans", "android emoji":
+		c = int(Sans)
+	case "serif", "times", "times new roman", "georgia", "liberation serif", "tinos", "cambria", "garamond",
+		"palatino", "palatino linotype", "book antiqua", "ui-serif", "noto serif", "dejavu serif", "droid serif",
+		"nimbus roman", "freeserif", "constantia", "baskerville", "hoefler text":
+		c = int(Serif)
+	case "monospace", "courier", "courier new", "menlo", "monaco", "consolas", "liberation mono", "cousine",
+		"dejavu sans mono", "ui-monospace", "sfmono-regular", "sf mono", "lucida console", "source code pro",
+		"fira code", "fira mono", "roboto mono", "jetbrains mono", "ubuntu mono", "andale mono", "nimbus mono",
+		"freemono", "cascadia code", "cascadia mono":
+		c = int(Mono)
+	case "apple color emoji", "segoe ui emoji", "segoe ui symbol", "noto color emoji", "emoji", "math", "fangsong":
+	default:
+		switch {
+		case strings.Contains(n, "mono") || strings.Contains(n, "courier") || strings.Contains(n, "consol") ||
+			strings.HasSuffix(n, " code"):
+			c = int(Mono)
+		case strings.Contains(n, "serif") && !strings.Contains(n, "sans"):
+			c = int(Serif)
+		}
+	}
+	cache.Store(name, c)
+	return Class(c), c >= 0
+}
+
+// Class returns the font's generic family.
+func (f *Font) Class() Class { return f.class }
+
+// Bold reports whether the face is bold.
+func (f *Font) Bold() bool { return f.bold }
+
+// Italic reports whether the face is italic.
+func (f *Font) Italic() bool { return f.ital }
+
+// Name returns the face's name, such as "LiberationSans-Bold".
+func (f *Font) Name() string { return f.file }
+
+// SFNT returns the parsed font, for outlines.
+func (f *Font) SFNT() *sfnt.Font { f.load(); return f.sf }
+
+// UnitsPerEm returns the font's design units per em.
+func (f *Font) UnitsPerEm() float64 { return f.upem }
+
+func (f *Font) load() {
+	f.once.Do(func() {
+		if f.err = f.parse(); f.err != nil {
+			panic("font: embedded " + f.file + ": " + f.err.Error())
+		}
+	})
+}
+
+// Err reports an error loading the font (embedded fonts don't fail).
+func (f *Font) Err() error { f.load(); return f.err }
+
+func (f *Font) parse() error {
+	gz, err := files.Open("fonts/" + f.file + ".ttf.gz")
+	if err != nil {
+		return err
+	}
+	defer gz.Close()
+	zr, err := gzip.NewReader(gz)
+	if err != nil {
+		return err
+	}
+	var b bytes.Buffer
+	if _, err := io.Copy(&b, zr); err != nil {
+		return err
+	}
+	f.data = b.Bytes()
+	if f.sf, err = sfnt.Parse(f.data); err != nil {
+		return err
+	}
+	f.upem = float64(f.sf.UnitsPerEm())
+	tables := tableDir(f.data)
+	if t := tables["hhea"]; len(t) >= 36 {
+		f.ascent = float64(i16(t, 4))
+		f.descent = -float64(i16(t, 6))
+		f.lineGap = float64(i16(t, 8))
+		f.maxAdvance = float64(u16(t, 10))
+	}
+	if t := tables["OS/2"]; len(t) >= 78 {
+		f.avgCharWidth = float64(i16(t, 2))
+		if u16(t, 62)&(1<<7) != 0 && len(t) >= 74 { // USE_TYPO_METRICS
+			f.ascent = float64(i16(t, 68))
+			f.descent = -float64(i16(t, 70))
+			f.lineGap = float64(i16(t, 72))
+		}
+		if u16(t, 0) >= 2 && len(t) >= 90 {
+			f.xHeight = float64(i16(t, 86))
+			f.capHeight = float64(i16(t, 88))
+		}
+	}
+	if f.xHeight == 0 {
+		f.xHeight = f.upem * 0.52
+	}
+	if f.capHeight == 0 {
+		f.capHeight = f.upem * 0.72
+	}
+	var buf sfnt.Buffer
+	ppem := fixed.Int26_6(f.upem * 64)
+	f.dense = make([]glyphInfo, denseRunes)
+	for r := rune(0); r < denseRunes; r++ {
+		f.dense[r] = f.lookupGlyph(&buf, r, ppem)
+	}
+	f.other = map[rune]glyphInfo{}
+	f.kern = parseGPOSKern(tables["GPOS"], f.sf.NumGlyphs())
+	return nil
+}
+
+func (f *Font) lookupGlyph(buf *sfnt.Buffer, r rune, ppem fixed.Int26_6) glyphInfo {
+	g, err := f.sf.GlyphIndex(buf, r)
+	if err != nil || g == 0 {
+		return glyphInfo{}
+	}
+	adv, err := f.sf.GlyphAdvance(buf, g, ppem, 0)
+	if err != nil {
+		return glyphInfo{}
+	}
+	return glyphInfo{g: uint16(g), adv: uint16((adv + 32) >> 6)}
+}
+
+func (f *Font) glyph(r rune) glyphInfo {
+	if r >= 0 && r < denseRunes {
+		return f.dense[r]
+	}
+	f.mu.Lock()
+	gi, ok := f.other[r]
+	if !ok {
+		var buf sfnt.Buffer
+		gi = f.lookupGlyph(&buf, r, fixed.Int26_6(f.upem*64))
+		f.other[r] = gi
+	}
+	f.mu.Unlock()
+	return gi
+}
+
+// Glyph returns the glyph index of r, 0 if the font lacks it.
+func (f *Font) Glyph(r rune) sfnt.GlyphIndex { return sfnt.GlyphIndex(f.glyph(r).g) }
+
+// HasGlyph reports whether the font has a glyph for r.
+func (f *Font) HasGlyph(r rune) bool { return f.glyph(r).g != 0 }
+
+// Metrics are a font's line metrics at a size, in px, rounded like Chrome.
+type Metrics struct {
+	Ascent, Descent, LineGap float64
+	// LineHeight is line-height: normal (ascent + descent + line gap).
+	LineHeight float64
+	XHeight    float64
+	CapHeight  float64
+	// AvgCharWidth is the OS/2 average character width; MaxCharWidth the
+	// widest advance (form controls size by them).
+	AvgCharWidth, MaxCharWidth float64
+}
+
+func round(x float64) float64 {
+	if x < 0 {
+		return -round(-x)
+	}
+	return float64(int64(x + 0.5))
+}
+
+// Metrics returns the line metrics at size px.
+func (f *Font) Metrics(size float64) Metrics {
+	f.load()
+	s := size / f.upem
+	m := Metrics{
+		Ascent:       round(f.ascent * s),
+		Descent:      round(f.descent * s),
+		LineGap:      round(f.lineGap * s),
+		XHeight:      f.xHeight * s,
+		CapHeight:    f.capHeight * s,
+		AvgCharWidth: f.avgCharWidth * s,
+		MaxCharWidth: f.maxAdvance * s,
+	}
+	m.LineHeight = m.Ascent + m.Descent + m.LineGap
+	return m
+}
+
+func u16(b []byte, i int) uint16 { return uint16(b[i])<<8 | uint16(b[i+1]) }
+func i16(b []byte, i int) int16  { return int16(u16(b, i)) }
+func u32(b []byte, i int) uint32 {
+	return uint32(b[i])<<24 | uint32(b[i+1])<<16 | uint32(b[i+2])<<8 | uint32(b[i+3])
+}
+
+// tableDir returns the font's tables by tag.
+func tableDir(b []byte) map[string][]byte {
+	t := map[string][]byte{}
+	if len(b) < 12 {
+		return t
+	}
+	n := int(u16(b, 4))
+	for i := 0; i < n; i++ {
+		rec := 12 + 16*i
+		if rec+16 > len(b) {
+			break
+		}
+		off, ln := int(u32(b, rec+8)), int(u32(b, rec+12))
+		if off < 0 || ln < 0 || off+ln > len(b) {
+			continue
+		}
+		t[string(b[rec:rec+4])] = b[off : off+ln]
+	}
+	return t
+}

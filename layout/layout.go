@@ -1,0 +1,536 @@
+// Package layout computes an approximate CSS layout: a box tree with
+// border, padding and content rectangles in document coordinates, line
+// boxes and text fragments, from an HTML node tree and computed styles.
+//
+// It follows the CSS 2.1 visual formatting model (block and inline
+// formatting contexts, margin collapsing, floats, relative and absolute
+// positioning), css-flexbox-1, css-grid-1 (basics) and the automatic table
+// layout (approximately). Text is measured with the metric-compatible fonts
+// of panda/layout/font.
+//
+// Layout runs on demand: Layout lays out a whole document; the result is
+// immutable and can be queried (boxes, rectangles, hit testing) and
+// painted.
+package layout
+
+import (
+	"math"
+
+	"golang.org/x/net/html"
+)
+
+// Options are the layout's inputs besides the tree and styles.
+type Options struct {
+	// ViewportWidth and ViewportHeight are the initial containing block's
+	// size (default 1280x720).
+	ViewportWidth, ViewportHeight float64
+}
+
+// Tree is a laid-out document.
+type Tree struct {
+	// Root is the root element's box, nil when it has none.
+	Root *Box
+	// Viewport is the initial containing block.
+	Viewport Rect
+	// Width and Height are the document's scrollable size (at least the
+	// viewport's).
+	Width, Height float64
+
+	boxes map[*html.Node]*Box
+	all   map[*html.Node][]*Box
+	paint *paintList
+	lc    *lctx
+}
+
+// Layout lays out the document of root (a document node or its root
+// element).
+func Layout(root *html.Node, s Styler, opt Options) *Tree {
+	if opt.ViewportWidth <= 0 {
+		opt.ViewportWidth = 1280
+	}
+	if opt.ViewportHeight <= 0 {
+		opt.ViewportHeight = 720
+	}
+	t := &Tree{Viewport: Rect{0, 0, opt.ViewportWidth, opt.ViewportHeight}, boxes: map[*html.Node]*Box{}}
+	t.Width, t.Height = opt.ViewportWidth, opt.ViewportHeight
+	if root != nil && root.Type == html.DocumentNode {
+		var el *html.Node
+		for c := root.FirstChild; c != nil; c = c.NextSibling {
+			if c.Type == html.ElementNode {
+				el = c
+				break
+			}
+		}
+		root = el
+	}
+	if root == nil || root.Type != html.ElementNode {
+		return t
+	}
+	bd := &builder{t: t, s: s}
+	bd.ft, _ = s.(FlatTree)
+	bd.ps, _ = s.(PseudoStyler)
+	t.Root = bd.build(root)
+	if t.Root == nil {
+		return t
+	}
+	lc := &lctx{t: t, vw: opt.ViewportWidth, vh: opt.ViewportHeight}
+	t.lc = lc
+	lc.scroller, _ = s.(Scroller)
+	r := t.Root
+	lc.layout(r, cons{cbW: lc.vw, cbH: lc.vh, w: -1, h: -1}, nil, 0, 0)
+	r.x, r.y = r.Margin[Left], r.Margin[Top]
+	lc.absPass(r, 0, 0, false)
+	lc.positionOutOfFlow(r)
+	ow, oh := lc.overflow(r)
+	t.Width = math.Max(lc.vw, ow)
+	t.Height = math.Max(lc.vh, oh)
+	return t
+}
+
+// Box returns the (first) box of a node: an element's principal box, or a
+// text node's run. nil: the node has none.
+func (t *Tree) Box(n *html.Node) *Box {
+	if t == nil {
+		return nil
+	}
+	return t.boxes[n]
+}
+
+// Boxes returns all boxes of a node: an inline split by blocks has several.
+func (t *Tree) Boxes(n *html.Node) []*Box {
+	b := t.Box(n)
+	if b == nil {
+		return nil
+	}
+	if b.kind != kInline {
+		return []*Box{b}
+	}
+	if t.all == nil {
+		t.all = map[*html.Node][]*Box{}
+		t.Root.Walk(func(x *Box) bool {
+			if x.cont != nil && x.Node != nil {
+				t.all[x.Node] = append(t.all[x.Node], x)
+			}
+			return true
+		})
+	}
+	return append([]*Box{b}, t.all[n]...)
+}
+
+// Rects returns the border boxes of a node's boxes in document coordinates
+// (getClientRects): one per line fragment for inline boxes.
+func (t *Tree) Rects(n *html.Node) []Rect {
+	var out []Rect
+	for _, b := range t.Boxes(n) {
+		out = append(out, b.Rects()...)
+	}
+	return out
+}
+
+// BoundingRect returns the union of a node's rectangles (zero if none).
+func (t *Tree) BoundingRect(n *html.Node) Rect {
+	var r Rect
+	for i, x := range t.Rects(n) {
+		if i == 0 {
+			r = x
+		} else {
+			r = r.Union(x)
+		}
+	}
+	return r
+}
+
+// lctx is the state of one layout pass.
+type lctx struct {
+	t        *Tree
+	vw, vh   float64
+	scroller Scroller
+	fm       map[*Style]*fmetrics
+}
+
+// cons are the constraints a box is laid out under.
+type cons struct {
+	cbW, cbH float64 // containing block content size (cbH < 0: indefinite)
+	w, h     float64 // forced border-box size (< 0: none)
+	shrink   bool    // auto width shrinks to fit
+	// the available width for shrink-to-fit (defaults to cbW)
+	availW float64
+	// definite stretched heights (flex/grid) allow percentages
+	defH bool
+	// ignoreH: lay out as if height were auto (content-based sizes)
+	ignoreH bool
+}
+
+type staticPos struct {
+	x, y float64 // relative to the box's container
+	set  bool
+}
+
+// edges sets the used padding, border and margins (auto: 0).
+func (b *Box) edges(cbW float64) {
+	st := b.Style
+	pb := cbW
+	if pb < 0 {
+		pb = 0
+	}
+	for i := 0; i < 4; i++ {
+		b.Padding[i] = math.Max(0, st.Padding[i].Or(pb, 0))
+		b.Border[i] = st.Border[i]
+		b.Margin[i] = st.Margin[i].Or(pb, 0)
+	}
+	if b.kind == kInline || b.kind == kText || b.kind == kBreak {
+		if b.kind != kInline {
+			b.Padding, b.Border, b.Margin = [4]float64{}, [4]float64{}, [4]float64{}
+		}
+	}
+	if b.kind == kRow || b.kind == kRowGroup || b.kind == kColumn {
+		b.Padding = [4]float64{}
+		b.Margin = [4]float64{}
+	}
+	if b.kind == kTable && b.Style.BorderCollapse {
+		b.Padding = [4]float64{}
+	}
+}
+
+func (b *Box) bpH() float64 {
+	return b.Padding[Left] + b.Padding[Right] + b.Border[Left] + b.Border[Right]
+}
+func (b *Box) bpV() float64 {
+	return b.Padding[Top] + b.Padding[Bottom] + b.Border[Top] + b.Border[Bottom]
+}
+func (b *Box) mH() float64 { return b.Margin[Left] + b.Margin[Right] }
+func (b *Box) mV() float64 { return b.Margin[Top] + b.Margin[Bottom] }
+
+// toBorderW converts a width property value to a border-box width.
+func (b *Box) toBorderW(v float64) float64 {
+	if b.Style.BoxSizing == BorderBox {
+		return math.Max(v, b.bpH())
+	}
+	return math.Max(0, v) + b.bpH()
+}
+
+func (b *Box) toBorderH(v float64) float64 {
+	if b.Style.BoxSizing == BorderBox {
+		return math.Max(v, b.bpV())
+	}
+	return math.Max(0, v) + b.bpV()
+}
+
+// clampW applies min-width and max-width to a border-box width.
+func (b *Box) clampW(w, cbW float64) float64 {
+	st := b.Style
+	if v, ok := st.MaxWidth.Resolve(cbW); ok {
+		w = math.Min(w, b.toBorderW(v))
+	}
+	if v, ok := st.MinWidth.Resolve(cbW); ok {
+		w = math.Max(w, b.toBorderW(v))
+	}
+	return math.Max(w, b.bpH())
+}
+
+// clampH applies min-height and max-height to a border-box height.
+func (b *Box) clampH(h, cbH float64) float64 {
+	st := b.Style
+	if v, ok := st.MaxHeight.Resolve(cbH); ok {
+		h = math.Min(h, b.toBorderH(v))
+	}
+	if v, ok := st.MinHeight.Resolve(cbH); ok {
+		h = math.Max(h, b.toBorderH(v))
+	}
+	return math.Max(h, b.bpV())
+}
+
+// specW returns the border-box width from the width property, if definite.
+func (b *Box) specW(cbW float64) (float64, bool) {
+	v, ok := b.Style.Width.Resolve(cbW)
+	if !ok {
+		return 0, false
+	}
+	return b.toBorderW(v), true
+}
+
+// specH returns the border-box height from the height property, if
+// definite.
+func (b *Box) specH(cbH float64) (float64, bool) {
+	v, ok := b.Style.Height.Resolve(cbH)
+	if !ok {
+		return 0, false
+	}
+	return b.toBorderH(v), true
+}
+
+// layout lays out b under c and sets its size and margins; the caller
+// positions it. f is the float context of the block formatting context b is
+// in, (fx, fy) the BFC position of b's containing block's content left edge
+// and of b's border-box top.
+func (lc *lctx) layout(b *Box, c cons, f *floats, fx, fy float64) {
+	if b.bfcRoot && b.lastValid && b.lastCons == c {
+		return
+	}
+	if c.availW == 0 && !c.shrink {
+		c.availW = c.cbW
+	}
+	b.edges(c.cbW)
+	switch b.kind {
+	case kFlex:
+		lc.layoutFlex(b, c)
+	case kGrid:
+		lc.layoutGrid(b, c)
+	case kTable:
+		lc.layoutTable(b, c)
+	case kReplaced:
+		lc.layoutReplaced(b, c)
+	default:
+		lc.layoutFlow(b, c, f, fx, fy)
+	}
+	if b.bfcRoot {
+		b.lastCons, b.lastValid = c, true
+	}
+}
+
+// resolveWidth returns b's border-box width as a block-level box in normal
+// flow, or shrink-to-fit, and sets auto margins.
+func (lc *lctx) resolveWidth(b *Box, c cons) float64 {
+	st := b.Style
+	if c.w >= 0 {
+		return c.w
+	}
+	w, ok := b.specW(c.cbW)
+	if !ok && (st.Width.Kind == LengthMinContent || st.Width.Kind == LengthMaxContent) {
+		mn, mx := lc.intrinsic(b)
+		w, ok = mx, true
+		if st.Width.Kind == LengthMinContent {
+			w = mn
+		}
+	}
+	if !ok {
+		if c.shrink || b.inlineLevel || b.kind == kTable || st.Width.Kind == LengthFitContent {
+			avail := c.availW
+			if avail <= 0 && !c.shrink {
+				avail = c.cbW
+			}
+			if c.shrink && avail == 0 {
+				avail = c.cbW
+			}
+			avail -= b.mH()
+			mn, mx := lc.intrinsic(b)
+			w = math.Min(math.Max(mn, avail), mx)
+		} else {
+			w = c.cbW - b.mH()
+		}
+	}
+	w = b.clampW(w, c.cbW)
+	if !c.shrink && !b.inlineLevel && c.cbW >= 0 {
+		// auto margins of a block-level box (CSS 2.1 §10.3.3)
+		ml, mr := st.Margin[Left].IsAuto(), st.Margin[Right].IsAuto()
+		free := c.cbW - w - b.mH()
+		switch {
+		case ml && mr:
+			if free > 0 {
+				b.Margin[Left] += free / 2
+				b.Margin[Right] += free / 2
+			}
+		case ml:
+			b.Margin[Left] += free
+		case mr:
+			b.Margin[Right] += free
+		default:
+			b.Margin[Right] += free // over-constrained (ltr)
+		}
+	}
+	return w
+}
+
+// definiteH returns b's border-box height if known before laying out its
+// content (fixed, a percentage of a definite height, or forced).
+func (lc *lctx) definiteH(b *Box, c cons) (float64, bool) {
+	if c.h >= 0 {
+		return c.h, true
+	}
+	if c.ignoreH {
+		return 0, false
+	}
+	if h, ok := b.specH(c.cbH); ok {
+		return b.clampH(h, c.cbH), true
+	}
+	if b.Style.AspectRatio > 0 && b.W > 0 {
+		h := (b.W - b.bpH()) / b.Style.AspectRatio
+		if b.Style.BoxSizing == BorderBox {
+			h = b.W / b.Style.AspectRatio
+			return b.clampH(math.Max(h, b.bpV()), c.cbH), true
+		}
+		return b.clampH(h+b.bpV(), c.cbH), true
+	}
+	return 0, false
+}
+
+// absPass computes document positions: (ox, oy) is the document position
+// of the box b's x/y are relative to.
+func (lc *lctx) absPass(b *Box, ox, oy float64, fixed bool) {
+	if b.Style.Position == PositionFixed {
+		fixed = true
+	}
+	b.fixed = fixed
+	b.ax, b.ay = ox+b.x, oy+b.y
+	if b.Style.Position == PositionRelative || b.Style.Position == PositionSticky {
+		dx, dy := lc.relOffset(b)
+		b.ax += dx
+		b.ay += dy
+	}
+	if b.IsInline() {
+		return // fragments are positioned by their container
+	}
+	cx, cy := b.ax, b.ay
+	if b.Style.isScrollContainer() && lc.scroller != nil && b.Node != nil && b.Pseudo == "" {
+		b.scrollX, b.scrollY = lc.scroller.ScrollOffset(b.Node)
+		cx -= b.scrollX
+		cy -= b.scrollY
+	}
+	if b.inlineFC {
+		lc.placeInline(b, cx, cy, fixed)
+	}
+	if b.Marker != nil {
+		lc.placeMarker(b, cx, cy)
+	}
+	for _, ch := range b.Children {
+		if ch.IsInline() {
+			lc.absPassInline(ch, cx, cy, fixed)
+			continue
+		}
+		if ch.isOutOfFlow() {
+			continue // placeAbs
+		}
+		lc.absPass(ch, cx, cy, fixed)
+	}
+}
+
+// absPassInline handles the descendants of an inline box: atomic inlines
+// and out-of-flow boxes are relative to the same container.
+func (lc *lctx) absPassInline(b *Box, cx, cy float64, fixed bool) {
+	b.fixed = fixed
+	for _, ch := range b.Children {
+		if ch.IsInline() {
+			lc.absPassInline(ch, cx, cy, fixed)
+			continue
+		}
+		if ch.isOutOfFlow() {
+			continue
+		}
+		lc.absPass(ch, cx, cy, fixed)
+	}
+}
+
+// relOffset returns the offset of a relatively positioned box.
+func (lc *lctx) relOffset(b *Box) (float64, float64) {
+	if b.Style.Position == PositionSticky {
+		return 0, 0
+	}
+	cbW, cbH := lc.cbSize(b)
+	st := b.Style
+	dx, dy := 0.0, 0.0
+	if v, ok := st.Inset[Left].Resolve(cbW); ok {
+		dx = v
+	} else if v, ok := st.Inset[Right].Resolve(cbW); ok {
+		dx = -v
+	}
+	if v, ok := st.Inset[Top].Resolve(cbH); ok {
+		dy = v
+	} else if v, ok := st.Inset[Bottom].Resolve(cbH); ok {
+		dy = -v
+	}
+	return dx, dy
+}
+
+// cbSize returns the content size of b's containing block in flow.
+func (lc *lctx) cbSize(b *Box) (float64, float64) {
+	for p := b.Parent; p != nil; p = p.Parent {
+		if !p.IsInline() {
+			h := -1.0
+			if p.Style.Height.Fixed() && !p.Style.Height.HasPct() {
+				h = p.H - p.bpV()
+			}
+			return p.W - p.bpH(), h
+		}
+	}
+	return lc.vw, lc.vh
+}
+
+// TextRects returns the rectangles of the part [start, end) (byte offsets
+// in its data) of a text node, one per line fragment, in document
+// coordinates.
+func (t *Tree) TextRects(n *html.Node, start, end int) []Rect {
+	b := t.Box(n)
+	if b == nil || b.kind != kText {
+		return nil
+	}
+	var out []Rect
+	for _, f := range b.Frags {
+		if end <= f.Start && !(start == end && start == f.Start) || start >= f.End && !(start == end && start == f.End) {
+			continue
+		}
+		x0 := f.X
+		if start > f.Start {
+			x0 += t.textWidth(b, n.Data[f.Start:min(start, f.End)])
+		}
+		x1 := f.X + f.W
+		if end < f.End {
+			x1 = f.X + t.textWidth(b, n.Data[f.Start:max(end, f.Start)])
+		}
+		if x1 < x0 {
+			x1 = x0
+		}
+		out = append(out, Rect{x0, f.Y, x1 - x0, f.H})
+	}
+	return out
+}
+
+// TextOffsetAt returns the offset in a text node's data closest to a
+// document x on the fragment containing y (caretPositionFromPoint).
+func (t *Tree) TextOffsetAt(n *html.Node, x, y float64) (int, bool) {
+	b := t.Box(n)
+	if b == nil || b.kind != kText || len(b.Frags) == 0 {
+		return 0, false
+	}
+	best := 0
+	for i, f := range b.Frags {
+		if y >= f.Y && y < f.Y+f.H {
+			best = i
+			break
+		}
+		if y >= f.Y {
+			best = i
+		}
+	}
+	f := b.Frags[best]
+	prev := f.Start
+	for off := f.Start; off <= f.End; {
+		w := t.textWidth(b, n.Data[f.Start:off])
+		if f.X+w > x {
+			pw := t.textWidth(b, n.Data[f.Start:prev])
+			if x-(f.X+pw) < f.X+w-x {
+				return prev, true
+			}
+			return off, true
+		}
+		prev = off
+		if off == f.End {
+			break
+		}
+		_, sz := utf8DecodeRune(n.Data[off:])
+		off += sz
+	}
+	return f.End, true
+}
+
+// textWidth measures source text of a text box (collapsed like layout).
+func (t *Tree) textWidth(b *Box, src string) float64 {
+	if t.lc == nil {
+		t.lc = &lctx{}
+	}
+	prev := false
+	text, segs := processText(src, b.Style, &prev)
+	if len(segs) == 0 {
+		return 0
+	}
+	return t.lc.measureText(text, b.Style)
+}

@@ -1,0 +1,685 @@
+package layout
+
+import (
+	"image/color"
+
+	"golang.org/x/net/html"
+
+	"panda/layout/font"
+)
+
+// Styler supplies the computed style of elements. Style returns nil for an
+// element that generates no box (display: none, or not rendered at all).
+// Text nodes take the style of their parent.
+//
+// A Styler may also implement FlatTree, PseudoStyler and Scroller.
+type Styler interface {
+	Style(n *html.Node) *Style
+}
+
+// FlatTree lets a Styler supply the children to lay out (the flat tree, with
+// shadow roots and slots resolved). Without it, layout uses n's DOM
+// children.
+type FlatTree interface {
+	Children(n *html.Node, buf []*html.Node) []*html.Node
+}
+
+// PseudoStyler supplies the styles of generated content: ::before and
+// ::after (with Style.Content set) and ::marker. nil: no such box.
+type PseudoStyler interface {
+	PseudoStyle(n *html.Node, pseudo string) *Style
+}
+
+// Scroller supplies the scroll offsets of scroll containers. Layout applies
+// them to the positions of their contents.
+type Scroller interface {
+	ScrollOffset(n *html.Node) (x, y float64)
+}
+
+// Display is the display type of a box.
+type Display uint8
+
+const (
+	DisplayNone Display = iota
+	DisplayInline
+	DisplayBlock
+	DisplayInlineBlock
+	DisplayListItem
+	DisplayFlowRoot
+	DisplayContents
+	DisplayFlex
+	DisplayInlineFlex
+	DisplayGrid
+	DisplayInlineGrid
+	DisplayTable
+	DisplayInlineTable
+	DisplayTableRowGroup
+	DisplayTableHeaderGroup
+	DisplayTableFooterGroup
+	DisplayTableRow
+	DisplayTableCell
+	DisplayTableColumnGroup
+	DisplayTableColumn
+	DisplayTableCaption
+)
+
+// IsInlineLevel reports whether the display's outer type is inline.
+func (d Display) IsInlineLevel() bool {
+	switch d {
+	case DisplayInline, DisplayInlineBlock, DisplayInlineFlex, DisplayInlineGrid, DisplayInlineTable:
+		return true
+	}
+	return false
+}
+
+func (d Display) isTablePart() bool {
+	return d >= DisplayTableRowGroup && d <= DisplayTableCaption
+}
+
+// LengthKind says how to read a Length.
+type LengthKind uint8
+
+const (
+	LengthFixed      LengthKind = iota // Px + Pct% of the reference
+	LengthAuto                         // auto (normal for gaps)
+	LengthNone                         // none (max-width/height)
+	LengthMinContent                   // min-content
+	LengthMaxContent                   // max-content
+	LengthFitContent                   // fit-content
+	LengthContent                      // content (flex-basis)
+)
+
+// Length is a computed length: a px value plus a percentage (calc() of the
+// two included), or a keyword.
+type Length struct {
+	Px, Pct float64
+	Kind    LengthKind
+}
+
+// Px returns a length of v px.
+func Px(v float64) Length { return Length{Px: v} }
+
+// Pct returns a percentage length.
+func Pct(v float64) Length { return Length{Pct: v} }
+
+var (
+	Auto       = Length{Kind: LengthAuto}
+	None       = Length{Kind: LengthNone}
+	MinContent = Length{Kind: LengthMinContent}
+	MaxContent = Length{Kind: LengthMaxContent}
+	FitContent = Length{Kind: LengthFitContent}
+)
+
+// IsAuto reports whether l is auto.
+func (l Length) IsAuto() bool { return l.Kind == LengthAuto }
+
+// Fixed reports whether l is a length (not a keyword).
+func (l Length) Fixed() bool { return l.Kind == LengthFixed }
+
+// HasPct reports whether l depends on a percentage base.
+func (l Length) HasPct() bool { return l.Kind == LengthFixed && l.Pct != 0 }
+
+// Resolve returns l against a percentage base; ok is false for keywords and
+// for percentages of an unknown (negative) base.
+func (l Length) Resolve(base float64) (float64, bool) {
+	if l.Kind != LengthFixed {
+		return 0, false
+	}
+	if l.Pct == 0 {
+		return l.Px, true
+	}
+	if base < 0 {
+		return 0, false
+	}
+	return l.Px + l.Pct*base/100, true
+}
+
+// Or resolves l, or returns def.
+func (l Length) Or(base, def float64) float64 {
+	if v, ok := l.Resolve(base); ok {
+		return v
+	}
+	return def
+}
+
+// Sides are the four sides of a box, in CSS order.
+const (
+	Top = iota
+	Right
+	Bottom
+	Left
+)
+
+// Position is the position property.
+type Position uint8
+
+const (
+	PositionStatic Position = iota
+	PositionRelative
+	PositionAbsolute
+	PositionFixed
+	PositionSticky
+)
+
+// Float is the float property.
+type Float uint8
+
+const (
+	FloatNone Float = iota
+	FloatLeft
+	FloatRight
+)
+
+// Clear is the clear property.
+type Clear uint8
+
+const (
+	ClearNone Clear = iota
+	ClearLeft
+	ClearRight
+	ClearBoth
+)
+
+// Overflow is overflow-x or overflow-y.
+type Overflow uint8
+
+const (
+	OverflowVisible Overflow = iota
+	OverflowHidden
+	OverflowClip
+	OverflowScroll
+	OverflowAuto
+)
+
+// IsScroll reports whether the box is a scroll container on this axis.
+func (o Overflow) IsScroll() bool {
+	return o == OverflowHidden || o == OverflowScroll || o == OverflowAuto
+}
+
+// Visibility is the visibility property.
+type Visibility uint8
+
+const (
+	Visible Visibility = iota
+	Hidden
+	Collapse
+)
+
+// BorderStyle is a border-*-style.
+type BorderStyle uint8
+
+const (
+	BorderNone BorderStyle = iota
+	BorderHidden
+	BorderSolid
+	BorderDotted
+	BorderDashed
+	BorderDouble
+	BorderGroove
+	BorderRidge
+	BorderInset
+	BorderOutset
+)
+
+// WhiteSpace is the white-space property (collapse and wrap modes).
+type WhiteSpace uint8
+
+const (
+	WhiteSpaceNormal WhiteSpace = iota
+	WhiteSpaceNowrap
+	WhiteSpacePre
+	WhiteSpacePreWrap
+	WhiteSpacePreLine
+	WhiteSpaceBreakSpaces
+)
+
+func (w WhiteSpace) collapsesSpaces() bool {
+	return w == WhiteSpaceNormal || w == WhiteSpaceNowrap || w == WhiteSpacePreLine
+}
+
+func (w WhiteSpace) preservesNewlines() bool {
+	return !(w == WhiteSpaceNormal || w == WhiteSpaceNowrap)
+}
+
+func (w WhiteSpace) wraps() bool { return w != WhiteSpaceNowrap && w != WhiteSpacePre }
+
+// TextAlign is the text-align property.
+type TextAlign uint8
+
+const (
+	TextAlignStart TextAlign = iota
+	TextAlignLeft
+	TextAlignRight
+	TextAlignCenter
+	TextAlignJustify
+	TextAlignEnd
+)
+
+// VerticalAlign kinds.
+type VerticalAlign uint8
+
+const (
+	VABaseline VerticalAlign = iota
+	VAMiddle
+	VASub
+	VASuper
+	VATextTop
+	VATextBottom
+	VATop
+	VABottom
+	VALength // VerticalAlignLen raises the box
+)
+
+// TextTransform is the text-transform property.
+type TextTransform uint8
+
+const (
+	TextTransformNone TextTransform = iota
+	TextTransformUppercase
+	TextTransformLowercase
+	TextTransformCapitalize
+)
+
+// WordBreak is word-break; OverflowWrap overflow-wrap.
+type WordBreak uint8
+
+const (
+	WordBreakNormal WordBreak = iota
+	WordBreakBreakAll
+	WordBreakKeepAll
+	WordBreakBreakWord
+)
+
+type OverflowWrap uint8
+
+const (
+	OverflowWrapNormal OverflowWrap = iota
+	OverflowWrapBreakWord
+	OverflowWrapAnywhere
+)
+
+// BoxSizing is box-sizing.
+type BoxSizing uint8
+
+const (
+	ContentBox BoxSizing = iota
+	BorderBox
+)
+
+// FlexDirection is flex-direction.
+type FlexDirection uint8
+
+const (
+	FlexRow FlexDirection = iota
+	FlexRowReverse
+	FlexColumn
+	FlexColumnReverse
+)
+
+// FlexWrap is flex-wrap.
+type FlexWrap uint8
+
+const (
+	FlexNoWrap FlexWrap = iota
+	FlexWrapOn
+	FlexWrapReverse
+)
+
+// Align is a value of justify-content, align-content, align-items,
+// align-self, justify-items and justify-self.
+type Align uint8
+
+const (
+	AlignNormal Align = iota // also auto for *-self
+	AlignStretch
+	AlignStart // start, flex-start, self-start
+	AlignEnd   // end, flex-end, self-end
+	AlignCenter
+	AlignBaseline
+	AlignLastBaseline
+	AlignSpaceBetween
+	AlignSpaceAround
+	AlignSpaceEvenly
+	AlignLeft
+	AlignRight
+	AlignAuto // align-self/justify-self: auto
+)
+
+// TrackKind is a grid track sizing function.
+type TrackKind uint8
+
+const (
+	TrackLength TrackKind = iota
+	TrackFr
+	TrackAuto
+	TrackMinContent
+	TrackMaxContent
+	TrackFitContent // fit-content(Len)
+)
+
+// TrackBreadth is one side of a track size.
+type TrackBreadth struct {
+	Kind TrackKind
+	Len  Length // TrackLength, TrackFitContent
+	Fr   float64
+}
+
+// TrackSize is a grid track size: minmax(Min, Max), or a single breadth
+// (Min == Max).
+type TrackSize struct{ Min, Max TrackBreadth }
+
+// Track makes a single-breadth track size.
+func Track(b TrackBreadth) TrackSize {
+	if b.Kind == TrackFr { // a flexible track: minmax(auto, <flex>)
+		return TrackSize{Min: TrackBreadth{Kind: TrackAuto}, Max: b}
+	}
+	if b.Kind == TrackFitContent {
+		return TrackSize{Min: TrackBreadth{Kind: TrackAuto}, Max: b}
+	}
+	return TrackSize{Min: b, Max: b}
+}
+
+// RepeatKind says how often a TrackEntry repeats.
+type RepeatKind uint8
+
+const (
+	RepeatCount RepeatKind = iota
+	RepeatAutoFill
+	RepeatAutoFit
+)
+
+// TrackEntry is a part of grid-template-rows/columns: a track or a
+// repeat() of tracks, with line names before each track and after the last.
+type TrackEntry struct {
+	Repeat RepeatKind
+	Count  int // for RepeatCount (1 for a plain track)
+	Sizes  []TrackSize
+	Names  [][]string // len(Sizes)+1 name lists, may be nil
+}
+
+// GridLine is grid-row-start and the like.
+type GridLine struct {
+	Auto bool
+	Line int    // non-zero: a line number (negative from the end)
+	Span int    // non-zero: span N
+	Name string // a named line or area
+}
+
+// GridAutoFlow is grid-auto-flow.
+type GridAutoFlow uint8
+
+const (
+	FlowRow GridAutoFlow = iota
+	FlowColumn
+	FlowRowDense
+	FlowColumnDense
+)
+
+// ListStylePosition is list-style-position.
+type ListStylePosition uint8
+
+const (
+	ListOutside ListStylePosition = iota
+	ListInside
+)
+
+// TextDecoration flags.
+const (
+	DecoUnderline = 1 << iota
+	DecoOverline
+	DecoLineThrough
+)
+
+// BackgroundLayer is one background-image layer.
+type BackgroundLayer struct {
+	URL      string    // resolved url(), "" for a gradient
+	Gradient *Gradient // linear-gradient/radial-gradient approximation
+	// Size: SizeAuto/SizeCover/SizeContain or explicit W/H (Auto allowed).
+	SizeKind     uint8
+	W, H         Length
+	X, Y         Length // background-position
+	RepeatX      bool
+	RepeatY      bool
+	Clip, Origin uint8 // 0 border-box, 1 padding-box, 2 content-box
+}
+
+// Background size kinds.
+const (
+	SizeAuto uint8 = iota
+	SizeCover
+	SizeContain
+	SizeExplicit
+)
+
+// Box areas for background-clip/origin.
+const (
+	AreaBorder uint8 = iota
+	AreaPadding
+	AreaContent
+)
+
+// Gradient is a linear (Angle in degrees, CSS convention: 180 = to bottom)
+// or radial gradient.
+type Gradient struct {
+	Radial    bool
+	Repeating bool
+	Angle     float64
+	Stops     []GradientStop
+}
+
+// GradientStop is a color stop at a position (0-1), Pos < 0: unspecified.
+type GradientStop struct {
+	Color color.NRGBA
+	Pos   float64
+}
+
+// Corner is a border radius (horizontal and vertical).
+type Corner struct{ X, Y Length }
+
+// Style is the computed style layout and painting need: lengths in px (or
+// percentages), keywords as enums. The zero value is not the initial
+// style: start from NewStyle.
+type Style struct {
+	Display    Display
+	Position   Position
+	Float      Float
+	Clear      Clear
+	Inset      [4]Length // top, right, bottom, left
+	ZIndex     int
+	ZAuto      bool
+	BoxSizing  BoxSizing
+	Width      Length
+	Height     Length
+	MinWidth   Length
+	MinHeight  Length
+	MaxWidth   Length
+	MaxHeight  Length
+	Margin     [4]Length
+	Padding    [4]Length
+	Border     [4]float64 // used widths (0 when the style is none/hidden)
+	BorderSt   [4]BorderStyle
+	BorderCol  [4]color.NRGBA
+	Radius     [4]Corner // top-left, top-right, bottom-right, bottom-left
+	OverflowX  Overflow
+	OverflowY  Overflow
+	Visibility Visibility
+	Opacity    float64
+	// AspectRatio is width/height, 0 for auto.
+	AspectRatio float64
+
+	// Text
+	FontFamily    []string
+	FontSize      float64
+	FontWeight    int
+	Italic        bool
+	LineHeight    float64 // px; 0 for normal (LineHeightNum for numbers)
+	LineHeightNum float64 // a <number> line-height, times FontSize
+	LetterSpacing float64
+	WordSpacing   float64
+	TextTransform TextTransform
+	WhiteSpace    WhiteSpace
+	WordBreak     WordBreak
+	OverflowWrap  OverflowWrap
+	TextAlign     TextAlign
+	TextIndent    Length
+	VerticalAlign VerticalAlign
+	VerticalLen   Length // for VALength (percent of line-height)
+	TextOverflow  uint8  // 0 clip, 1 ellipsis
+	Color         color.NRGBA
+	Decoration    uint8 // DecoUnderline | ...
+	DecoColor     color.NRGBA
+	TabSize       float64 // in spaces
+	RTL           bool
+	PointerEvents bool // false: pointer-events: none
+
+	// Background
+	BgColor  color.NRGBA
+	BgLayers []BackgroundLayer
+
+	// Lists
+	ListStyleType     string // disc, circle, square, decimal, none, ...
+	ListStylePosition ListStylePosition
+	ListStyleImage    string
+
+	// Flexbox
+	FlexDirection  FlexDirection
+	FlexWrap       FlexWrap
+	FlexGrow       float64
+	FlexShrink     float64
+	FlexBasis      Length // Auto: use width/height; LengthContent
+	Order          int
+	JustifyContent Align
+	AlignItems     Align
+	AlignSelf      Align // AlignAuto by default
+	AlignContent   Align
+	JustifyItems   Align
+	JustifySelf    Align  // AlignAuto by default
+	RowGap         Length // Auto: normal
+	ColumnGap      Length
+
+	// Grid
+	GridTemplateColumns []TrackEntry
+	GridTemplateRows    []TrackEntry
+	GridAutoColumns     []TrackSize
+	GridAutoRows        []TrackSize
+	GridAutoFlow        GridAutoFlow
+	GridAreas           [][]string // grid-template-areas rows
+	GridColumnStart     GridLine
+	GridColumnEnd       GridLine
+	GridRowStart        GridLine
+	GridRowEnd          GridLine
+
+	// Tables
+	BorderCollapse bool
+	BorderSpacingX float64
+	BorderSpacingY float64
+	TableFixed     bool // table-layout: fixed
+	CaptionBottom  bool
+
+	// Content is the text of a ::before/::after/::marker box.
+	Content string
+
+	// Replaced elements: the natural size of an image, video poster, canvas
+	// or the like, when known (HasNatural).
+	HasNatural            bool
+	NaturalW, NaturalH    float64
+	ControlText           string // the text shown in a form control (its value or placeholder)
+	ControlPlaceholder    bool   // ControlText is a placeholder
+	Transform             *Transform
+	transformOriginIgnore bool
+}
+
+// Transform is a 2D affine transform (CSS matrix(a, b, c, d, e, f)) applied
+// around the box's center.
+type Transform struct {
+	A, B, C, D, E, F float64
+	// Translation percentages, of the border box size.
+	PctX, PctY float64
+}
+
+// NewStyle returns the initial style (display inline, as for an unknown
+// element).
+func NewStyle() *Style {
+	s := &Style{
+		Display:         DisplayInline,
+		ZAuto:           true,
+		Width:           Auto,
+		Height:          Auto,
+		MinWidth:        Auto,
+		MinHeight:       Auto,
+		MaxWidth:        None,
+		MaxHeight:       None,
+		Inset:           [4]Length{Auto, Auto, Auto, Auto},
+		Opacity:         1,
+		FontFamily:      nil,
+		FontSize:        16,
+		FontWeight:      400,
+		Color:           color.NRGBA{A: 255},
+		TabSize:         8,
+		PointerEvents:   true,
+		ListStyleType:   "disc",
+		FlexShrink:      1,
+		FlexBasis:       Auto,
+		AlignSelf:       AlignAuto,
+		JustifySelf:     AlignAuto,
+		RowGap:          Auto,
+		ColumnGap:       Auto,
+		GridColumnStart: GridLine{Auto: true}, GridColumnEnd: GridLine{Auto: true},
+		GridRowStart: GridLine{Auto: true}, GridRowEnd: GridLine{Auto: true},
+		BorderSpacingX: 0, BorderSpacingY: 0,
+	}
+	return s
+}
+
+// Inherit returns a new style with the inherited properties of parent and
+// the others initial, as for an anonymous box or a text run.
+func Inherit(parent *Style) *Style {
+	s := NewStyle()
+	if parent == nil {
+		return s
+	}
+	s.Visibility = parent.Visibility
+	s.FontFamily = parent.FontFamily
+	s.FontSize = parent.FontSize
+	s.FontWeight = parent.FontWeight
+	s.Italic = parent.Italic
+	s.LineHeight = parent.LineHeight
+	s.LineHeightNum = parent.LineHeightNum
+	s.LetterSpacing = parent.LetterSpacing
+	s.WordSpacing = parent.WordSpacing
+	s.TextTransform = parent.TextTransform
+	s.WhiteSpace = parent.WhiteSpace
+	s.WordBreak = parent.WordBreak
+	s.OverflowWrap = parent.OverflowWrap
+	s.TextAlign = parent.TextAlign
+	s.TextIndent = parent.TextIndent
+	s.Color = parent.Color
+	s.TabSize = parent.TabSize
+	s.RTL = parent.RTL
+	s.PointerEvents = parent.PointerEvents
+	s.ListStyleType = parent.ListStyleType
+	s.ListStylePosition = parent.ListStylePosition
+	s.BorderCollapse = parent.BorderCollapse
+	s.BorderSpacingX = parent.BorderSpacingX
+	s.BorderSpacingY = parent.BorderSpacingY
+	s.CaptionBottom = parent.CaptionBottom
+	return s
+}
+
+func (s *Style) isPositioned() bool { return s.Position != PositionStatic }
+
+func (s *Style) isOutOfFlow() bool {
+	return s.Position == PositionAbsolute || s.Position == PositionFixed
+}
+
+func (s *Style) isScrollContainer() bool {
+	return s.OverflowX.IsScroll() || s.OverflowY.IsScroll()
+}
+
+func (s *Style) clips() bool { return s.OverflowX != OverflowVisible || s.OverflowY != OverflowVisible }
+
+// Font returns the font face of a style and whether it is synthesized
+// oblique (no italic face).
+func (s *Style) Font() (*font.Font, bool) {
+	return font.Lookup(s.FontFamily, s.FontWeight, s.Italic)
+}

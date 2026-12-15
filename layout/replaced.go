@@ -1,0 +1,362 @@
+package layout
+
+import (
+	"math"
+	"strconv"
+	"strings"
+
+	"golang.org/x/net/html"
+
+	"panda/layout/font"
+)
+
+// Replaced elements (CSS 2.1 §10.3.2, §10.6.2) and form controls, sized
+// like Chrome's defaults: text fields by their size attribute and the
+// font's average character width, textareas by cols and rows, checkboxes
+// 13x13 and so on.
+
+// natural returns the natural content size of a replaced element; hasW
+// and hasH say which dimensions it has, ratio its aspect ratio (0: none).
+func (lc *lctx) natural(b *Box, cbW float64) (w, h float64, hasW, hasH bool, ratio float64) {
+	st := b.Style
+	n := b.Node
+	if st.HasNatural {
+		w, h = st.NaturalW, st.NaturalH
+		if h > 0 {
+			ratio = w / h
+		}
+		return w, h, true, true, ratio
+	}
+	attrPx := func(k string) (float64, bool) {
+		v := strings.TrimSpace(attr(n, k))
+		v = strings.TrimSuffix(v, "px")
+		f, err := strconv.ParseFloat(v, 64)
+		if err != nil || f < 0 {
+			return 0, false
+		}
+		return f, true
+	}
+	if n == nil {
+		return 300, 150, true, true, 2
+	}
+	if n.Namespace == "svg" {
+		var vbRatio float64
+		if vb := strings.Fields(strings.ReplaceAll(attr(n, "viewBox"), ",", " ")); len(vb) == 4 {
+			vw, _ := strconv.ParseFloat(vb[2], 64)
+			vh, _ := strconv.ParseFloat(vb[3], 64)
+			if vw > 0 && vh > 0 {
+				vbRatio = vw / vh
+			}
+		}
+		aw, okW := attrPx("width")
+		ah, okH := attrPx("height")
+		switch {
+		case okW && okH:
+			return aw, ah, true, true, ratioOf(aw, ah)
+		case okW:
+			if vbRatio > 0 {
+				return aw, aw / vbRatio, true, true, vbRatio
+			}
+			return aw, 150, true, false, 0
+		case okH:
+			if vbRatio > 0 {
+				return ah * vbRatio, ah, true, true, vbRatio
+			}
+			return 300, ah, false, true, 0
+		case vbRatio > 0:
+			return 0, 0, false, false, vbRatio
+		}
+		return 300, 150, false, false, 0
+	}
+	switch n.Data {
+	case "img":
+		aw, okW := attrPx("width")
+		ah, okH := attrPx("height")
+		if okW && okH {
+			return aw, ah, true, true, ratioOf(aw, ah)
+		}
+		if alt := attr(n, "alt"); alt != "" {
+			m := lc.metrics(st)
+			return lc.measureText(alt, st) + 16, m.lh, true, true, 0
+		}
+		if okW {
+			return aw, 0, true, false, 0
+		}
+		if okH {
+			return 0, ah, false, true, 0
+		}
+		return 0, 0, true, true, 0
+	case "canvas":
+		aw, okW := attrPx("width")
+		ah, okH := attrPx("height")
+		if !okW {
+			aw = 300
+		}
+		if !okH {
+			ah = 150
+		}
+		return aw, ah, true, true, ratioOf(aw, ah)
+	case "video":
+		return 300, 150, true, true, 2
+	case "audio":
+		return 300, 54, true, true, 0
+	case "iframe", "embed", "object", "frame":
+		return 300, 150, true, true, 0
+	case "meter":
+		return 80, 16, true, true, 0
+	case "progress":
+		return 160, 16, true, true, 0
+	case "textarea":
+		m := lc.metrics(st)
+		avg, _ := lc.charWidths(st)
+		avg = math.Round(avg)
+		cols := intAttr(n, "cols", 20)
+		rows := intAttr(n, "rows", 2)
+		return float64(cols)*avg + 16, float64(rows) * m.lh, true, true, 0
+	case "select":
+		m := lc.metrics(st)
+		wmax := 0.0
+		walkOptions(n, func(o *html.Node) {
+			wmax = math.Max(wmax, lc.measureText(collapseSpace(textContent(o)), st))
+		})
+		size := intAttr(n, "size", 0)
+		if hasAttr(n, "multiple") && size == 0 {
+			size = 4
+		}
+		if size > 1 {
+			return math.Ceil(wmax) + 4, float64(size) * (m.lh + 2), true, true, 0
+		}
+		return math.Ceil(wmax) + 16, m.lh + 2, true, true, 0
+	case "input":
+		return lc.inputSize(b)
+	}
+	return 300, 150, true, true, 0
+}
+
+func ratioOf(w, h float64) float64 {
+	if w > 0 && h > 0 {
+		return w / h
+	}
+	return 0
+}
+
+func intAttr(n *html.Node, k string, def int) int {
+	v, err := strconv.Atoi(strings.TrimSpace(attr(n, k)))
+	if err != nil || v <= 0 {
+		return def
+	}
+	return v
+}
+
+func walkOptions(n *html.Node, f func(*html.Node)) {
+	for c := n.FirstChild; c != nil; c = c.NextSibling {
+		if c.Type != html.ElementNode {
+			continue
+		}
+		if c.Data == "option" {
+			f(c)
+		} else if c.Data == "optgroup" {
+			walkOptions(c, f)
+		}
+	}
+}
+
+func textContent(n *html.Node) string {
+	var sb strings.Builder
+	var walk func(*html.Node)
+	walk = func(n *html.Node) {
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			if c.Type == html.TextNode {
+				sb.WriteString(c.Data)
+			} else {
+				walk(c)
+			}
+		}
+	}
+	walk(n)
+	return sb.String()
+}
+
+func collapseSpace(s string) string { return strings.Join(strings.Fields(s), " ") }
+
+// charWidths returns the average and maximum character widths text
+// fields size by: a monospace font's advance, or Chrome's values for
+// Arial-like fonts (0.525em and 0.9em).
+func (lc *lctx) charWidths(st *Style) (avg, max float64) {
+	m := lc.metrics(st)
+	if m.f.Class() == font.Mono {
+		a := m.f.Advance('0', m.size)
+		return a, a
+	}
+	return 0.525 * m.size, 0.9 * m.size
+}
+
+func (lc *lctx) inputSize(b *Box) (w, h float64, hasW, hasH bool, ratio float64) {
+	n, st := b.Node, b.Style
+	m := lc.metrics(st)
+	typ := strings.ToLower(strings.TrimSpace(attr(n, "type")))
+	switch typ {
+	case "checkbox", "radio":
+		return 13, 13, true, true, 1
+	case "range":
+		return 129, 16, true, true, 0
+	case "color":
+		return 44, 23, true, true, 0
+	case "image":
+		return 0, 0, true, true, 0
+	case "file":
+		bw := lc.measureText("Choose File", st) + 16
+		return math.Ceil(bw + 5 + lc.measureText("No file chosen", st)), m.lh + 6, true, true, 0
+	case "submit", "reset", "button":
+		label := st.ControlText
+		if label == "" && !hasAttr(n, "value") {
+			switch typ {
+			case "submit":
+				label = "Submit"
+			case "reset":
+				label = "Reset"
+			}
+		}
+		return lc.measureText(label, st), m.lh, true, true, 0
+	}
+	avg, maxc := lc.charWidths(st)
+	avg, maxc = math.Round(avg), math.Round(maxc)
+	size := intAttr(n, "size", 20)
+	cw := math.Ceil(avg*float64(size)*64)/64 + (maxc - avg)
+	if maxc <= 0 {
+		cw = avg * float64(size)
+	}
+	return cw, m.lh, true, true, 0
+}
+
+// controlBaseline reports whether a replaced element aligns by its text
+// (text fields, selects, buttons) rather than its bottom edge.
+func controlBaseline(b *Box) bool {
+	n := b.Node
+	if n == nil || n.Namespace != "" {
+		return false
+	}
+	switch n.Data {
+	case "select":
+		return true
+	case "input":
+		switch strings.ToLower(attr(n, "type")) {
+		case "checkbox", "radio", "range", "image", "color":
+			return false
+		}
+		return true
+	}
+	return false
+}
+
+func (lc *lctx) replacedIntrinsicW(b *Box) float64 {
+	nw, nh, hasW, _, ratio := lc.natural(b, -1)
+	if hasW {
+		return nw
+	}
+	if h, ok := b.Style.Height.Resolve(-1); ok && ratio > 0 {
+		_ = nh
+		return h * ratio
+	}
+	if ratio > 0 {
+		return 0
+	}
+	return 300
+}
+
+func (lc *lctx) layoutReplaced(b *Box, c cons) {
+	st := b.Style
+	nw, nh, hasW, hasH, ratio := lc.natural(b, c.cbW)
+	if st.AspectRatio > 0 {
+		ratio = st.AspectRatio
+	}
+	var cw, ch float64
+	w, wok := b.specW(c.cbW)
+	h, hok := b.specH(c.cbH)
+	if c.w >= 0 {
+		w, wok = c.w, true
+	}
+	if c.h >= 0 {
+		h, hok = c.h, true
+	}
+	if wok {
+		cw = w - b.bpH()
+	}
+	if hok {
+		ch = h - b.bpV()
+	}
+	switch {
+	case wok && hok:
+	case wok:
+		switch {
+		case ratio > 0:
+			ch = cw / ratio
+		case hasH:
+			ch = nh
+		default:
+			ch = 150
+		}
+	case hok:
+		switch {
+		case ratio > 0:
+			cw = ch * ratio
+		case hasW:
+			cw = nw
+		default:
+			cw = 300
+		}
+	default:
+		switch {
+		case hasW && hasH:
+			cw, ch = nw, nh
+		case hasW && ratio > 0:
+			cw, ch = nw, nw/ratio
+		case hasH && ratio > 0:
+			cw, ch = nh*ratio, nh
+		case ratio > 0:
+			avail := c.cbW
+			if c.shrink && c.availW > 0 {
+				avail = c.availW
+			}
+			if avail < 0 {
+				avail = 300
+			}
+			cw = math.Max(0, avail-b.mH()-b.bpH())
+			ch = cw / ratio
+		default:
+			cw, ch = nw, nh
+			if !hasW {
+				cw = 300
+			}
+			if !hasH {
+				ch = 150
+			}
+		}
+	}
+	bw := b.clampW(math.Max(0, cw)+b.bpH(), c.cbW)
+	bh := b.clampH(math.Max(0, ch)+b.bpV(), c.cbH)
+	if !wok && !hok && ratio > 0 && bw != cw+b.bpH() && st.MaxHeight.Kind == LengthNone && st.MinHeight.Kind != LengthFixed {
+		bh = b.clampH((bw-b.bpH())/ratio+b.bpV(), c.cbH)
+	}
+	b.W, b.H = bw, bh
+	if !b.inlineLevel && c.w < 0 && c.cbW >= 0 && !c.shrink {
+		ml, mr := st.Margin[Left].IsAuto(), st.Margin[Right].IsAuto()
+		free := c.cbW - b.W - b.mH()
+		switch {
+		case ml && mr && free > 0:
+			b.Margin[Left] += free / 2
+			b.Margin[Right] += free / 2
+		case ml:
+			b.Margin[Left] += free
+		}
+	}
+	b.hasBaseline = false
+	if controlBaseline(b) {
+		m := lc.metrics(st)
+		inner := b.H - b.bpV()
+		a, _ := m.leading()
+		top := b.Border[Top] + b.Padding[Top] + math.Max(0, (inner-m.lh)/2)
+		b.baseline, b.hasBaseline = top+a, true
+		b.firstBL, b.hasFirstBL = b.baseline, true
+	}
+}

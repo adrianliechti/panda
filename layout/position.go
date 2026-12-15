@@ -1,0 +1,229 @@
+package layout
+
+import "math"
+
+// Absolutely positioned boxes (CSS 2.1 §10.3.7, §10.6.4, css-position-3):
+// laid out after the in-flow content, against the padding box of the
+// nearest positioned ancestor (the viewport for position: fixed), from
+// their insets or their static position. And scrollable overflow
+// (css-overflow-3): scroll sizes and the document size.
+
+func (lc *lctx) positionOutOfFlow(b *Box) {
+	for _, ch := range b.Children {
+		if ch.isOutOfFlow() {
+			lc.placeAbs(ch)
+		}
+		lc.positionOutOfFlow(ch)
+	}
+}
+
+// containerOf returns the box whose border box an out-of-flow box's
+// position is relative to: its nearest non-inline ancestor.
+func containerOf(b *Box) *Box {
+	p := b.Parent
+	for p != nil && p.IsInline() {
+		p = p.Parent
+	}
+	return p
+}
+
+// cbRect returns the containing block of an absolutely or fixed
+// positioned box in document coordinates.
+func (lc *lctx) cbRect(b *Box) (Rect, bool) {
+	if b.Style.Position == PositionFixed {
+		return Rect{0, 0, lc.vw, lc.vh}, true
+	}
+	for p := b.Parent; p != nil; p = p.Parent {
+		if p.Style.isPositioned() || p.Style.Transform != nil {
+			r := p.PaddingBox()
+			if p.IsInline() {
+				r = p.BorderBox()
+				if len(p.Frags) > 0 {
+					f0 := p.Frags[0].Rect
+					r.X, r.Y = f0.X+p.Border[Left], f0.Y+p.Border[Top]
+				}
+			}
+			if !p.IsInline() && p.Style.isScrollContainer() {
+				r.X -= p.scrollX
+				r.Y -= p.scrollY
+			}
+			return r, p.fixed
+		}
+	}
+	return Rect{0, 0, lc.vw, lc.vh}, false
+}
+
+func (lc *lctx) placeAbs(b *Box) {
+	st := b.Style
+	cont := containerOf(b)
+	if cont == nil {
+		return
+	}
+	cr, cbFixed := lc.cbRect(b)
+	cbW, cbH := cr.W, cr.H
+	b.edges(cbW)
+	left, okL := st.Inset[Left].Resolve(cbW)
+	right, okR := st.Inset[Right].Resolve(cbW)
+	top, okT := st.Inset[Top].Resolve(cbH)
+	bottom, okB := st.Inset[Bottom].Resolve(cbH)
+	c := cons{cbW: cbW, cbH: cbH, w: -1, h: -1, shrink: true}
+	_, wSpec := b.specW(cbW)
+	avail := cbW - b.mH()
+	if okL {
+		avail -= left
+	}
+	if okR {
+		avail -= right
+	}
+	c.availW = math.Max(0, avail) + b.mH()
+	if !wSpec && okL && okR && b.kind != kReplaced && st.Width.Kind == LengthAuto {
+		c.w = b.clampW(math.Max(0, cbW-left-right-b.mH()), cbW)
+	}
+	_, hSpec := b.specH(cbH)
+	if !hSpec && okT && okB && b.kind != kReplaced && st.Height.IsAuto() {
+		c.h = b.clampH(math.Max(0, cbH-top-bottom-b.mV()), cbH)
+	}
+	lc.layout(b, c, nil, 0, 0)
+	// container origin (scrolled) in document coordinates
+	cx, cy := cont.ax-cont.scrollX, cont.ay-cont.scrollY
+	sx, sy := cx+b.static.x, cy+b.static.y
+	if !b.static.set {
+		sx, sy = cx+cont.Border[Left]+cont.Padding[Left], cy+cont.Border[Top]+cont.Padding[Top]
+	}
+	if b.Style.Position == PositionFixed && !cbFixed && cont.fixed {
+		// static position inside a fixed ancestor: already viewport-relative
+	}
+	var x, y float64
+	switch {
+	case okL && okR && st.Margin[Left].IsAuto() && st.Margin[Right].IsAuto():
+		free := cbW - left - right - b.W
+		if free > 0 {
+			b.Margin[Left], b.Margin[Right] = free/2, free/2
+		}
+		x = cr.X + left + b.Margin[Left]
+	case okL:
+		x = cr.X + left + b.Margin[Left]
+	case okR:
+		x = cr.X + cbW - right - b.Margin[Right] - b.W
+	default:
+		x = sx + b.Margin[Left]
+	}
+	switch {
+	case okT && okB && st.Margin[Top].IsAuto() && st.Margin[Bottom].IsAuto():
+		free := cbH - top - bottom - b.H
+		if free > 0 {
+			b.Margin[Top], b.Margin[Bottom] = free/2, free/2
+		}
+		y = cr.Y + top + b.Margin[Top]
+	case okT:
+		y = cr.Y + top + b.Margin[Top]
+	case okB:
+		y = cr.Y + cbH - bottom - b.Margin[Bottom] - b.H
+	default:
+		y = sy + b.Margin[Top]
+	}
+	b.x, b.y = x-cx, y-cy
+	b.static.set = true
+	lc.absPass(b, cx, cy, cont.fixed || b.Style.Position == PositionFixed)
+}
+
+// overflow computes scroll sizes; it returns the extent (right, bottom) of
+// b and its descendants as seen by its ancestors.
+func (lc *lctx) overflow(b *Box) (float64, float64) {
+	r := b.BorderBox()
+	x1, y1 := r.Right(), r.Bottom()
+	if b.IsInline() {
+		for _, ch := range b.Children {
+			cx, cy := lc.overflow(ch)
+			x1, y1 = math.Max(x1, cx), math.Max(y1, cy)
+		}
+		return x1, y1
+	}
+	pb := b.PaddingBox()
+	ex, ey := pb.Right(), pb.Bottom()
+	for _, ln := range b.Lines {
+		ex = math.Max(ex, ln.X+ln.W*0)
+		ey = math.Max(ey, ln.Y+ln.H+b.Padding[Bottom])
+	}
+	for _, ch := range b.Children {
+		if ch.Style.Position == PositionFixed && !b.fixed {
+			lc.overflow(ch)
+			continue
+		}
+		cx, cy := lc.overflow(ch)
+		if ch.IsInline() || ch.inFlow() {
+			cy += b.Padding[Bottom]
+			if !ch.IsInline() {
+				cy += math.Max(0, ch.Margin[Bottom])
+			}
+		}
+		ex, ey = math.Max(ex, cx), math.Max(ey, cy)
+	}
+	if b.Style.isScrollContainer() {
+		ex += b.scrollX
+		ey += b.scrollY
+	}
+	b.ScrollW = math.Max(pb.W, ex-pb.X)
+	b.ScrollH = math.Max(pb.H, ey-pb.Y)
+	if b.Style.clips() {
+		if b.Style.OverflowX != OverflowVisible {
+			ex = x1
+		}
+		if b.Style.OverflowY != OverflowVisible {
+			ey = y1
+		}
+	}
+	return math.Max(x1, ex), math.Max(y1, ey)
+}
+
+// firstBaseline returns the baseline of b's first line relative to its
+// border box, descending into block children.
+func firstBaseline(b *Box) (float64, bool) {
+	if b.inlineFC {
+		if len(b.Lines) > 0 {
+			return b.Lines[0].rb, true
+		}
+		return 0, false
+	}
+	if b.kind != kBlock && b.kind != kCell {
+		if b.hasFirstBL {
+			return b.firstBL, true
+		}
+		return 0, false
+	}
+	for _, ch := range b.Children {
+		if !ch.inFlow() || ch.IsInline() {
+			continue
+		}
+		if v, ok := firstBaseline(ch); ok {
+			return ch.y + v, true
+		}
+	}
+	return 0, false
+}
+
+// placeMarker positions a list item's outside marker left of its first
+// line; (ox, oy) is the item's border-box origin.
+func (lc *lctx) placeMarker(b *Box, ox, oy float64) {
+	mk := b.Marker
+	m := lc.metrics(b.Style)
+	mk.Font, mk.Oblique, mk.Size = m.f, m.oblique, m.size
+	text := mk.Text + " "
+	if mk.Bullet != 0 {
+		text = "• "
+	}
+	w := lc.measureText(text, b.Style)
+	bl, ok := firstBaseline(b)
+	if !ok {
+		a, _ := m.leading()
+		bl = b.Border[Top] + b.Padding[Top] + a
+	}
+	mk.X = ox + b.Border[Left] + b.Padding[Left] - w
+	mk.Y = oy + bl
+	if mk.Bullet != 0 {
+		// Chrome draws a disc of about a third of an em, centered on the
+		// x-height
+		d := math.Round(m.size * 0.35)
+		mk.BulletR = Rect{mk.X + (lc.measureText("•", b.Style)-d)/2, mk.Y - m.xh/2 - d/2, d, d}
+	}
+}

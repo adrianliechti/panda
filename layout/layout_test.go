@@ -1,0 +1,277 @@
+package layout_test
+
+import (
+	"math"
+	"testing"
+
+	"panda/layout"
+	"panda/layout/layouttest"
+)
+
+type doc struct {
+	t    *testing.T
+	tree *layout.Tree
+	find func(string) layout.Rect
+	box  func(string) *layout.Box
+}
+
+func lay(t *testing.T, src string) *doc {
+	t.Helper()
+	root, s := layouttest.Parse(src)
+	tree := layout.Layout(root, s, layout.Options{ViewportWidth: 800, ViewportHeight: 600})
+	d := &doc{t: t, tree: tree}
+	d.box = func(id string) *layout.Box {
+		n := layouttest.Find(root, id)
+		if n == nil {
+			t.Fatalf("no #%s", id)
+		}
+		return tree.Box(n)
+	}
+	d.find = func(id string) layout.Rect {
+		n := layouttest.Find(root, id)
+		if n == nil {
+			t.Fatalf("no #%s", id)
+		}
+		return tree.BoundingRect(n)
+	}
+	return d
+}
+
+func (d *doc) eq(what string, got, want float64) {
+	d.t.Helper()
+	if math.Abs(got-want) > 0.01 {
+		d.t.Errorf("%s = %v, want %v", what, got, want)
+	}
+}
+
+func (d *doc) rect(id string, x, y, w, h float64) {
+	d.t.Helper()
+	r := d.find(id)
+	if math.Abs(r.X-x) > 0.01 || math.Abs(r.Y-y) > 0.01 || math.Abs(r.W-w) > 0.01 || math.Abs(r.H-h) > 0.01 {
+		d.t.Errorf("#%s = %v, want {%v %v %v %v}", id, r, x, y, w, h)
+	}
+}
+
+const sans = `<style>body { margin: 0; font-family: Arial; font-size: 16px }</style>`
+
+func TestBlockWidths(t *testing.T) {
+	d := lay(t, sans+`<div id=a style="width:600px">
+		<div id=content style="width:100px;height:40px;padding:5px 6px"></div>
+		<div id=border style="box-sizing:border-box;width:100px;height:40px;padding:5px 6px"></div>
+		<div id=fill style="padding:0 30px"><div id=fillc style="height:10px"></div></div>
+		<div id=center style="width:200px;margin:0 auto;height:10px"></div>
+		<div id=pct style="width:50%;height:0;padding-bottom:25%"></div>
+		<div id=max style="width:300px;max-width:100px;padding:0 10px;height:10px"></div>
+		<div id=min style="box-sizing:border-box;width:10px;min-width:100px;padding:0 10px;height:10px"></div>
+	</div>`)
+	d.rect("content", 0, 0, 112, 50)
+	d.rect("border", 0, 50, 100, 40)
+	d.rect("fill", 0, 90, 600, 10)
+	d.rect("fillc", 30, 90, 540, 10)
+	d.rect("center", 200, 100, 200, 10)
+	d.rect("pct", 0, 110, 300, 150)
+	d.rect("max", 0, 260, 120, 10)
+	d.rect("min", 0, 270, 100, 10)
+}
+
+func TestMarginCollapse(t *testing.T) {
+	d := lay(t, sans+`<div id=outer style="margin-top:10px">
+		<div id=first style="margin-top:30px;height:10px;margin-bottom:20px"></div>
+		<div id=second style="margin-top:15px;height:10px;margin-bottom:-5px"></div>
+		<div id=empty style="margin-top:40px;margin-bottom:10px"></div>
+		<div id=third style="height:10px"></div>
+	</div>
+	<div id=after style="height:10px;margin-top:5px"></div>`)
+	// outer's 10px and first's 30px collapse to 30
+	d.rect("outer", 0, 30, 800, 10+20+10+35+10)
+	d.rect("first", 0, 30, 800, 10)
+	d.rect("second", 0, 60, 800, 10)
+	// -5, 40 and 10 collapse through the empty block: 40 - 5 = 35
+	d.rect("third", 0, 105, 800, 10)
+	d.rect("after", 0, 120, 800, 10)
+}
+
+func TestInlineText(t *testing.T) {
+	d := lay(t, sans+`<div id=one>one</div><div id=two>one<br>two</div>
+		<div id=wrap style="width:100px">Hello, World! AVATAR Te</div>
+		<span id=s1>Hello, World!</span><span id=s2> AVATAR Te</span>`)
+	d.rect("one", 0, 0, 800, 18)
+	d.rect("two", 0, 18, 800, 36)
+	r := d.find("wrap")
+	d.eq("wrap height", r.H, 36) // "Hello, World!" "AVATAR Te"
+	s1, s2 := d.find("s1"), d.find("s2")
+	d.eq("s1 width", s1.W, 91.296875)
+	d.eq("s2 left", s2.X, 91.296875)
+	d.eq("s2 width", s2.W, 83.890625)
+	d.eq("span height", s1.H, 17)
+}
+
+func TestLineHeightAndAlign(t *testing.T) {
+	d := lay(t, sans+`<div id=lh style="line-height:24px">x<span id=ib style="display:inline-block;width:1px;height:0"></span></div>
+		<div id=big>x<span id=bigs style="font-size:32px">X</span></div>
+		<div id=sub>x<sub><span id=subs>2</span></sub></div>
+		<div id=img>x<img id=im style="width:20px;height:20px"></div>
+		<div id=c style="text-align:center;width:200px"><span id=cs style="display:inline-block;width:50px;height:10px"></span></div>
+		<div id=r style="text-align:right;width:200px"><span id=rs style="display:inline-block;width:50px;height:10px"></span></div>`)
+	d.eq("lh height", d.find("lh").H, 24)
+	d.eq("ib top", d.find("ib").Y-d.find("lh").Y, 17)
+	d.eq("big height", d.find("big").H, 37)
+	d.eq("sub height", d.find("sub").H, 21.2)
+	d.eq("img line", d.find("img").H, 24)
+	d.eq("center", d.find("cs").X, 75)
+	d.eq("right", d.find("rs").X, 150)
+}
+
+func TestInlineBlockShrink(t *testing.T) {
+	d := lay(t, sans+`<div id=w style="width:600px"><div id=ib style="display:inline-block;padding:0 24px"><div style="width:50px;height:10px"></div></div></div>
+		<div><div id=ib2 style="display:inline-block">wide wide wide<br>x</div><div id=ib3 style="display:inline-block">wide wide wide</div></div>`)
+	d.eq("shrink width", d.find("ib").W, 98)
+	d.eq("widest line", d.find("ib2").W, d.find("ib3").W)
+}
+
+func TestFlex(t *testing.T) {
+	d := lay(t, sans+`
+	<div style="display:flex;width:300px;box-sizing:border-box;padding:0 50px">
+		<div id=a style="flex:1;height:10px"></div><div id=b style="flex:1;height:10px"></div></div>
+	<div style="display:flex;width:600px"><div id=g style="flex:1;height:10px"></div><div id=f style="width:200px;height:20px"></div></div>
+	<div style="display:flex;width:400px;justify-content:space-between;align-items:center;height:50px">
+		<div id=j1 style="width:50px;height:10px"></div><div id=j2 style="width:50px;height:20px"></div><div id=j3 style="width:50px;height:30px"></div></div>
+	<div style="display:flex;flex-wrap:wrap;width:250px;gap:10px 20px">
+		<div id=w1 style="width:100px;height:10px"></div><div id=w2 style="width:100px;height:10px"></div><div id=w3 style="width:100px;height:10px"></div></div>
+	<div style="display:flex;width:300px"><div id=sh1 style="width:200px;height:5px"></div><div id=sh2 style="width:200px;flex-shrink:2;height:5px"></div></div>
+	<div style="display:flex;flex-direction:column;height:100px"><div id=c1 style="flex:1"></div><div id=c2 style="height:20px"></div></div>
+	<div style="display:flex;width:300px"><div id=o1 style="order:2;width:10px;height:5px"></div><div id=o2 style="order:1;width:10px;height:5px"></div></div>
+	<div style="display:flex"><div id=st style="width:10px">a<br>b</div><div id=st2 style="width:10px"></div></div>`)
+	d.eq("a width", d.find("a").W, 100)
+	d.eq("b x", d.find("b").X, 150)
+	d.eq("grow", d.find("g").W, 400)
+	d.eq("stretch height", d.find("g").H, 10) // explicit height
+	d.eq("j2 x", d.find("j2").X, 175)
+	d.eq("j3 x", d.find("j3").X, 350)
+	d.eq("j1 center y", d.find("j1").Y-d.find("j2").Y, 5)
+	d.eq("w3 wraps", d.find("w3").Y-d.find("w1").Y, 20)
+	d.eq("w2 x", d.find("w2").X, 120)
+	// shrink: 100 overflow, weighted 200*1 : 200*2
+	d.eq("sh1", d.find("sh1").W, 200-100.0/3)
+	d.eq("sh2", d.find("sh2").W, 200-200.0/3)
+	d.eq("column grow", d.find("c1").H, 80)
+	d.eq("order", d.find("o2").X, 0)
+	d.eq("order2", d.find("o1").X, 10)
+	d.eq("stretch", d.find("st2").H, 36)
+}
+
+func TestGrid(t *testing.T) {
+	d := lay(t, sans+`
+	<div style="display:grid;grid-template-columns:1fr 1fr;width:200px;padding:6px 20px">
+		<div id=a style="height:10px"></div><div id=b style="height:10px"></div><div id=c style="height:30px"></div></div>
+	<div style="display:grid;grid-template-columns:100px repeat(2, 1fr);gap:10px;width:400px">
+		<div id=d style="grid-column:2 / 4;height:5px"></div><div id=e style="height:5px"></div><div id=f style="grid-row:1;grid-column:1;height:5px"></div></div>
+	<div style="display:grid;grid-template-columns:repeat(auto-fill, 100px);width:350px">
+		<div id=g1 style="height:5px"></div><div id=g2></div><div id=g3></div><div id=g4 style="height:5px"></div></div>
+	<div style="display:grid;grid-template-columns:auto 1fr;width:300px">
+		<div id=h1>Hello</div><div id=h2>x</div></div>
+	<div style="display:grid;grid-template-areas:'head head' 'side main';grid-template-columns:50px 1fr;width:200px">
+		<div id=ar1 style="grid-area:head;height:5px"></div><div id=ar2 style="grid-area:main;height:5px"></div><div id=ar3 style="grid-area:side;height:5px"></div></div>`)
+	ga := d.find("a")
+	d.eq("a x", ga.X, 20)
+	d.eq("a y", ga.Y, 6)
+	d.eq("a w", ga.W, 100)
+	d.eq("b x", d.find("b").X, 120)
+	d.eq("c y", d.find("c").Y, 16)
+	d.eq("d x", d.find("d").X, 110)
+	d.eq("d w", d.find("d").W, 290)
+	d.eq("f x", d.find("f").X, 0)
+	d.eq("e row", d.find("e").Y-d.find("d").Y, 15)
+	d.eq("g4 wraps", d.find("g4").Y-d.find("g1").Y, 5)
+	d.eq("auto track", d.find("h2").X, d.find("h1").W)
+	d.eq("area main x", d.find("ar2").X, 50)
+	d.eq("area main y", d.find("ar2").Y-d.find("ar1").Y, 5)
+	d.eq("area side x", d.find("ar3").X, 0)
+}
+
+func TestPositioned(t *testing.T) {
+	d := lay(t, sans+`<div style="height:100px"></div>
+	<div id=cb style="position:relative;padding:15px;height:50px;width:300px">
+		<div id=inset style="position:absolute;top:0;left:0;width:5px;height:5px"></div>
+		<div id=static style="position:absolute;width:5px;height:5px"></div>
+		<div id=br style="position:absolute;right:10px;bottom:10px;width:5px;height:5px"></div>
+		<div id=stretch style="position:absolute;left:10px;right:10px;top:0;bottom:0"></div>
+		<div id=rel style="position:relative;left:7px;top:3px;height:5px"></div>
+	</div>
+	<div id=fixed style="position:fixed;bottom:0;right:0;width:20px;height:20px"></div>`)
+	d.rect("inset", 0, 100, 5, 5)
+	d.rect("static", 15, 115, 5, 5)
+	d.rect("br", 330-15, 100+80-15, 5, 5)
+	d.rect("stretch", 10, 100, 310, 80)
+	d.rect("rel", 22, 118, 300, 5)
+	d.rect("fixed", 780, 580, 20, 20)
+}
+
+func TestFloats(t *testing.T) {
+	d := lay(t, sans+`<div id=c style="width:300px">
+		<div id=f style="float:left;width:100px;height:50px"></div>first<br style="clear:both"><span id=n>next</span></div>
+	<div style="width:300px"><div id=fl style="float:left;width:100px;height:30px"></div><div id=fr style="float:right;width:50px;height:30px"></div><div id=bfc style="overflow:hidden;height:10px"></div></div>
+	<div id=cont style="overflow:hidden"><div style="float:left;height:40px;width:10px"></div></div>`)
+	d.eq("clear", d.find("n").Y-d.find("c").Y, 50)
+	d.eq("container", d.find("c").H, 50+18)
+	d.eq("bfc x", d.find("bfc").X, 100)
+	d.eq("bfc w", d.find("bfc").W, 150)
+	d.eq("fr x", d.find("fr").X, 250)
+	d.eq("contains floats", d.find("cont").H, 40)
+}
+
+func TestTable(t *testing.T) {
+	d := lay(t, sans+`<table id=t style="border-spacing:0"><tr><td id=a style="padding:0">aaaa</td><td id=b style="padding:0;width:100px">b</td></tr>
+		<tr><td id=c colspan=2 style="padding:0;height:30px">c</td></tr></table>`)
+	a, b, c := d.find("a"), d.find("b"), d.find("c")
+	d.eq("b x", b.X, a.W)
+	d.eq("b w", b.W, 100)
+	d.eq("c w", c.W, a.W+100)
+	d.eq("c y", c.Y, 18)
+	d.eq("table h", d.find("t").H, 48)
+}
+
+func TestReplacedAndControls(t *testing.T) {
+	d := lay(t, `<style>body{margin:0}.bare{padding:0;border:0;margin:0}</style>
+		<div><canvas id=cv></canvas></div><div><canvas id=cv2 width=200 height=40></canvas></div>
+		<div><input id=in></div><div><input id=in1 size=1></div><div><input id=in40 size=40></div>
+		<div><input id=cb type=checkbox class=bare></div><div><textarea id=ta></textarea></div>
+		<div><svg id=svg></svg></div>`)
+	d.eq("canvas w", d.find("cv").W, 300)
+	d.eq("canvas h", d.find("cv").H, 150)
+	d.eq("canvas2", d.find("cv2").W, 200)
+	in := d.find("in")
+	d.eq("input w", in.W, 153)
+	d.eq("input h", in.H, 21)
+	d.eq("input1 w", d.find("in1").W, 20)
+	d.eq("input40 w", d.find("in40").W, 293)
+	d.eq("checkbox", d.find("cb").W, 13)
+	d.eq("svg", d.find("svg").W, 300)
+}
+
+func TestDisplayContentsAndNone(t *testing.T) {
+	d := lay(t, sans+`<div id=p style="padding:7px"><div style="display:contents;padding:50px"><div id=c style="height:10px"></div></div><div style="display:none" id=none></div></div>`)
+	d.rect("c", 7, 7, 786, 10)
+	if d.box("none") != nil {
+		t.Error("display:none has a box")
+	}
+}
+
+func TestOverflowScrollSize(t *testing.T) {
+	d := lay(t, sans+`<div id=s style="overflow:auto;width:100px;height:50px"><div style="width:300px;height:200px"></div></div>`)
+	b := d.box("s")
+	d.eq("scrollW", b.ScrollW, 300)
+	d.eq("scrollH", b.ScrollH, 200)
+	d.eq("doc height", d.tree.Height, 600)
+}
+
+func TestWhiteSpace(t *testing.T) {
+	d := lay(t, sans+`<div id=pre style="white-space:pre">a
+b
+c</div><div id=nowrap style="white-space:nowrap;width:10px">aaa bbb ccc</div>
+<div id=pl style="white-space:pre-line">a   b
+c</div>`)
+	d.eq("pre", d.find("pre").H, 54)
+	d.eq("nowrap", d.find("nowrap").H, 18)
+	d.eq("pre-line", d.find("pl").H, 36)
+}

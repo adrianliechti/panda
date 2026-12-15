@@ -1,0 +1,286 @@
+package layout
+
+import (
+	"math"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+
+	"panda/layout/font"
+)
+
+// Text processing for inline layout (css-text-3): white space collapsing
+// and transformation, text-transform, segmentation at soft wrap
+// opportunities, and measurement.
+
+type textData struct {
+	generated string // the text of generated content
+}
+
+// fmetrics are the font metrics of a style.
+type fmetrics struct {
+	f       *font.Font
+	oblique bool
+	size    float64
+	asc     float64 // rounded ascent and descent: the content area
+	desc    float64
+	lh      float64 // line-height in px
+	xh      float64
+	space   float64 // advance of a space
+}
+
+// leading returns the ascent and descent of the box's line-height box
+// (CSS 2.1 §10.8.1: half the leading above, half below).
+func (m *fmetrics) leading() (a, d float64) {
+	l := m.lh - (m.asc + m.desc)
+	a = m.asc + math.Floor(l/2)
+	return a, m.lh - a
+}
+
+func (lc *lctx) metrics(st *Style) *fmetrics {
+	if lc.fm == nil {
+		lc.fm = map[*Style]*fmetrics{}
+	}
+	if m, ok := lc.fm[st]; ok {
+		return m
+	}
+	f, obl := font.Lookup(st.FontFamily, st.FontWeight, st.Italic)
+	size := st.FontSize
+	if size < 0 {
+		size = 0
+	}
+	fm := f.Metrics(size)
+	m := &fmetrics{f: f, oblique: obl, size: size, asc: fm.Ascent, desc: fm.Descent, xh: fm.XHeight}
+	switch {
+	case st.LineHeight > 0:
+		m.lh = st.LineHeight
+	case st.LineHeightNum > 0:
+		m.lh = st.LineHeightNum * size
+	default:
+		m.lh = fm.LineHeight
+	}
+	m.space = f.Advance(' ', size) + st.WordSpacing + st.LetterSpacing
+	lc.fm[st] = m
+	return m
+}
+
+// seg is a unit of text between soft wrap opportunities: a word and the
+// spaces after it.
+type seg struct {
+	start, wordEnd, end     int // byte offsets in the item's text
+	src, srcWordEnd, srcEnd int
+	w, sw                   float64 // widths of the word and of the trailing spaces
+	spaces                  int     // trailing space count (for justification)
+	brk                     bool    // a soft wrap opportunity after the segment
+	forced                  bool    // a forced break (preserved newline) after it
+}
+
+// processText collapses and transforms the white space of src for style st
+// and splits it into segments. prevSpace carries whether the text before
+// ended with a collapsible space (or a line start).
+func processText(src string, st *Style, prevSpace *bool) (string, []seg) {
+	ws := st.WhiteSpace
+	collapse := ws.collapsesSpaces()
+	keepNL := ws.preservesNewlines()
+	wrap := ws.wraps()
+	var out strings.Builder
+	out.Grow(len(src))
+	var segs []seg
+	cur := seg{start: 0, src: 0}
+	inSpaces := false // the current segment has trailing spaces
+	hasWord := false
+	var prev rune = -1
+	var prev2 rune = -1
+	capNext := true
+	closeSeg := func(srcAt int, brk, forced bool) {
+		if !inSpaces {
+			cur.wordEnd = out.Len()
+			cur.srcWordEnd = srcAt
+		}
+		cur.end = out.Len()
+		cur.srcEnd = srcAt
+		cur.brk = brk
+		cur.forced = forced
+		segs = append(segs, cur)
+		cur = seg{start: out.Len(), src: srcAt}
+		inSpaces = false
+		hasWord = false
+	}
+	for i := 0; i < len(src); {
+		r, n := utf8.DecodeRuneInString(src[i:])
+		isNL := r == '\n' || r == '\r' && !keepNL
+		if r == '\r' && keepNL {
+			// CR LF counts as one newline
+			if i+1 < len(src) && src[i+1] == '\n' {
+				i++
+				continue
+			}
+			isNL = true
+		}
+		isSpace := r == ' ' || r == '\t' || r == '\f' && collapse || isNL && !keepNL
+		switch {
+		case isNL && keepNL:
+			// (pre-line: the spaces before the newline hang at the line end)
+			closeSeg(i, false, true)
+			cur.src = i + n
+			*prevSpace = true
+			prev, prev2 = -1, -1
+			capNext = true
+		case isSpace && collapse:
+			if *prevSpace {
+				break
+			}
+			if !inSpaces {
+				cur.wordEnd = out.Len()
+				cur.srcWordEnd = i
+				inSpaces = true
+			}
+			out.WriteByte(' ')
+			cur.spaces++
+			*prevSpace = true
+			prev2, prev = prev, ' '
+			capNext = true
+		case isSpace: // preserved
+			if !inSpaces {
+				cur.wordEnd = out.Len()
+				cur.srcWordEnd = i
+				inSpaces = true
+			}
+			if r == '\t' {
+				out.WriteByte('\t')
+			} else {
+				out.WriteByte(' ')
+			}
+			cur.spaces++
+			*prevSpace = false
+			prev2, prev = prev, ' '
+			capNext = true
+		default:
+			if inSpaces {
+				closeSeg(i, wrap, false)
+			} else if hasWord && wrap && breakBetween(prev2, prev, r, st.WordBreak) {
+				closeSeg(i, true, false)
+			}
+			switch st.TextTransform {
+			case TextTransformUppercase:
+				r = unicode.ToUpper(r)
+			case TextTransformLowercase:
+				r = unicode.ToLower(r)
+			case TextTransformCapitalize:
+				if capNext && unicode.IsLetter(r) {
+					r = unicode.ToTitle(r)
+				}
+			}
+			if unicode.IsLetter(r) || unicode.IsDigit(r) {
+				capNext = false
+			}
+			out.WriteRune(r)
+			hasWord = true
+			*prevSpace = false
+			prev2, prev = prev, r
+			if r == 0x200b && wrap { // zero width space
+				closeSeg(i+n, true, false)
+			}
+		}
+		i += n
+	}
+	if out.Len() > cur.start || len(segs) == 0 && out.Len() > 0 {
+		closeSeg(len(src), wrap && inSpaces, false)
+	} else if len(segs) > 0 && inSpaces {
+		segs[len(segs)-1].brk = wrap
+	}
+	return out.String(), segs
+}
+
+// breakBetween reports a soft wrap opportunity between two characters of a
+// word (UAX #14, roughly): around ideographs, after hyphens and slashes
+// before letters, anywhere with word-break: break-all.
+func breakBetween(p2, p, c rune, wb WordBreak) bool {
+	if p < 0 {
+		return false
+	}
+	if wb == WordBreakBreakAll && (unicode.IsLetter(p) || unicode.IsDigit(p)) && (unicode.IsLetter(c) || unicode.IsDigit(c)) {
+		return true
+	}
+	if (font.IsCJK(p) || font.IsCJK(c)) && wb != WordBreakKeepAll {
+		return !noBreakBefore(c) && !noBreakAfter(p)
+	}
+	switch p {
+	case '-', 0x2010, 0x2013:
+		return unicode.IsLetter(c) && p2 >= 0 && (unicode.IsLetter(p2) || unicode.IsDigit(p2))
+	case '/':
+		return unicode.IsLetter(c) && p2 >= 0 && p2 != '/' && p2 != ':'
+	case 0x2014: // em dash
+		return true
+	case '?', '!':
+		return unicode.IsLetter(c)
+	}
+	return false
+}
+
+func noBreakBefore(c rune) bool {
+	return strings.ContainsRune("、。，．：；？！）」』】〉》〕｝〗〙〛ー・ぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮヵヶ)]}.,;:!?%’”", c)
+}
+
+func noBreakAfter(c rune) bool {
+	return strings.ContainsRune("「『（【〈《〔｛〖〘〚([{‘“$", c)
+}
+
+// measureSegs sets the widths of the segments of text.
+func measureSegs(text string, segs []seg, m *fmetrics, st *Style) {
+	run := m.f.NewRun(m.size)
+	run.LetterSpacing = st.LetterSpacing
+	run.WordSpacing = st.WordSpacing
+	x := 0.0
+	pos := 0
+	advance := func(end int) float64 {
+		for pos < end {
+			r, n := utf8.DecodeRuneInString(text[pos:])
+			if r == '\t' {
+				x += m.space * st.TabSize
+				run.Break()
+			} else {
+				x += run.Next(r)
+			}
+			pos += n
+		}
+		return x
+	}
+	for i := range segs {
+		s := &segs[i]
+		x0 := snap(advance(s.start))
+		x1 := snap(advance(s.wordEnd))
+		x2 := snap(advance(s.end))
+		s.w = x1 - x0
+		s.sw = x2 - x1
+	}
+}
+
+// snap rounds to Chrome's layout unit, 1/64 px.
+func snap(x float64) float64 { return math.Round(x*64) / 64 }
+
+// measureText returns the width of s in style st.
+func (lc *lctx) measureText(s string, st *Style) float64 {
+	m := lc.metrics(st)
+	run := m.f.NewRun(m.size)
+	run.LetterSpacing = st.LetterSpacing
+	run.WordSpacing = st.WordSpacing
+	w := 0.0
+	for _, r := range s {
+		if r == '\t' {
+			w += m.space * st.TabSize
+			continue
+		}
+		w += run.Next(r)
+	}
+	return snap(w)
+}
+
+// MeasureText returns the width of s in a style's font (for canvas
+// measureText and the like).
+func MeasureText(s string, st *Style) float64 {
+	lc := &lctx{}
+	return lc.measureText(s, st)
+}
+
+func utf8DecodeRune(s string) (rune, int) { return utf8.DecodeRuneInString(s) }

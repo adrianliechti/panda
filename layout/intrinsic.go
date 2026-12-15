@@ -1,0 +1,173 @@
+package layout
+
+import "math"
+
+// Intrinsic sizes (css-sizing-3): the min-content and max-content
+// contributions of boxes, as border-box widths, for shrink-to-fit widths,
+// flex bases, grid tracks and table columns. Percentages count as auto.
+
+func (lc *lctx) intrinsic(b *Box) (float64, float64) {
+	if b.intrValid {
+		return b.minC, b.maxC
+	}
+	mn, mx := lc.computeIntrinsic(b)
+	b.minC, b.maxC, b.intrValid = mn, mx, true
+	return mn, mx
+}
+
+// fixedBP returns the horizontal borders and non-percentage padding.
+func fixedBP(st *Style) float64 {
+	return st.Border[Left] + st.Border[Right] + st.Padding[Left].Or(0, 0) + st.Padding[Right].Or(0, 0)
+}
+
+func fixedM(st *Style) float64 {
+	return st.Margin[Left].Or(0, 0) + st.Margin[Right].Or(0, 0)
+}
+
+// contentIntrinsic returns the min- and max-content sizes of b's content,
+// ignoring its own width (flex items' automatic minimum size).
+func (lc *lctx) contentIntrinsic(b *Box) (float64, float64) {
+	if b.Style.Width.Fixed() && b.kind != kInline {
+		return lc.computeIntrinsicW(b, true)
+	}
+	return lc.intrinsic(b)
+}
+
+func (lc *lctx) computeIntrinsic(b *Box) (float64, float64) {
+	return lc.computeIntrinsicW(b, false)
+}
+
+func (lc *lctx) computeIntrinsicW(b *Box, ignoreWidth bool) (float64, float64) {
+	st := b.Style
+	bp := fixedBP(st)
+	toBorder := func(v float64) float64 {
+		if st.BoxSizing == BorderBox {
+			return math.Max(v, bp)
+		}
+		return v + bp
+	}
+	clamp := func(w float64) float64 {
+		if v, ok := st.MaxWidth.Resolve(-1); ok {
+			w = math.Min(w, toBorder(v))
+		}
+		if v, ok := st.MinWidth.Resolve(-1); ok {
+			w = math.Max(w, toBorder(v))
+		}
+		return math.Max(w, bp)
+	}
+	if v, ok := st.Width.Resolve(-1); ok && b.kind != kInline && !ignoreWidth {
+		w := clamp(toBorder(v))
+		return w, w
+	}
+	var mn, mx float64
+	switch b.kind {
+	case kReplaced:
+		w := lc.replacedIntrinsicW(b)
+		if st.Width.HasPct() || st.MaxWidth.HasPct() {
+			mn = 0 // a percentage of an unknown width: compressible
+			return clamp(bp), clamp(w + bp)
+		}
+		return clamp(w + bp), clamp(w + bp)
+	case kFlex:
+		mn, mx = lc.flexIntrinsic(b)
+	case kGrid:
+		mn, mx = lc.gridIntrinsic(b)
+	case kTable:
+		mn, mx = lc.tableIntrinsic(b)
+	case kInline, kText:
+		mn, mx = 0, 0
+	default:
+		if b.inlineFC {
+			mn, mx = lc.inlineIntrinsic(b)
+		} else {
+			floatsW := 0.0
+			for _, ch := range b.Children {
+				if ch.isOutOfFlow() {
+					continue
+				}
+				cmn, cmx := lc.intrinsic(ch)
+				m := fixedM(ch.Style)
+				if ch.isFloat() {
+					floatsW += cmx + m
+					mn = math.Max(mn, cmn+m)
+					mx = math.Max(mx, floatsW)
+					continue
+				}
+				if ch.Style.Clear != ClearNone {
+					floatsW = 0
+				}
+				mn = math.Max(mn, cmn+m)
+				mx = math.Max(mx, cmx+m)
+			}
+		}
+	}
+	if b.kind == kInline {
+		return mn, mx
+	}
+	if st.Width.Kind == LengthMinContent {
+		mx = mn
+	}
+	return clamp(mn + bp), clamp(mx + bp)
+}
+
+// inlineIntrinsic returns the min- and max-content widths of inline
+// content: the widest unbreakable run and the widest line.
+func (lc *lctx) inlineIntrinsic(b *Box) (float64, float64) {
+	d := lc.prepareInline(b, -1)
+	indent := b.Style.TextIndent.Or(0, 0)
+	mn, mx := 0.0, 0.0
+	run, runSW := 0.0, 0.0 // the current unbreakable run, its trailing spaces
+	line, lineSW := indent, 0.0
+	endRun := func() {
+		mn = math.Max(mn, run)
+		run, runSW = 0, 0
+	}
+	endLine := func() {
+		mx = math.Max(mx, line)
+		line, lineSW = 0, 0
+	}
+	floatsW := 0.0
+	for _, a := range d.atoms {
+		switch a.kind {
+		case iFloat:
+			fb := d.items[a.it].box
+			fmn, fmx := lc.intrinsic(fb)
+			m := fixedM(fb.Style)
+			mn = math.Max(mn, fmn+m)
+			floatsW += fmx + m
+			continue
+		case iAbs:
+			continue
+		case iAtomic:
+			ab := d.items[a.it].box
+			amn, amx := lc.intrinsic(ab)
+			m := fixedM(ab.Style)
+			if a.brkBefore {
+				endRun()
+			}
+			run += runSW + amn + m
+			runSW = 0
+			line += lineSW + amx + m
+			lineSW = 0
+			if a.brk {
+				endRun()
+			}
+			continue
+		}
+		run += runSW + a.w
+		runSW = a.sw
+		line += lineSW + a.w
+		lineSW = a.sw
+		if a.brk || a.forced {
+			endRun()
+		}
+		if a.forced {
+			endLine()
+		}
+	}
+	endRun()
+	endLine()
+	return snapUp(mn), snapUp(mx + floatsW)
+}
+
+func snapUp(x float64) float64 { return math.Ceil(x*64-1e-6) / 64 }

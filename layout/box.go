@@ -1,0 +1,314 @@
+package layout
+
+import (
+	"math"
+
+	"golang.org/x/net/html"
+
+	"panda/layout/font"
+)
+
+// Rect is a rectangle in CSS px.
+type Rect struct{ X, Y, W, H float64 }
+
+// Right returns the right edge.
+func (r Rect) Right() float64 { return r.X + r.W }
+
+// Bottom returns the bottom edge.
+func (r Rect) Bottom() float64 { return r.Y + r.H }
+
+// Empty reports whether r has no area.
+func (r Rect) Empty() bool { return r.W <= 0 || r.H <= 0 }
+
+// Contains reports whether the point is inside r (right and bottom edges
+// excluded).
+func (r Rect) Contains(x, y float64) bool {
+	return x >= r.X && x < r.X+r.W && y >= r.Y && y < r.Y+r.H
+}
+
+// Union returns the smallest rectangle containing r and o; an empty-sized
+// rectangle with no position counts as nothing.
+func (r Rect) Union(o Rect) Rect {
+	x0, y0 := math.Min(r.X, o.X), math.Min(r.Y, o.Y)
+	x1, y1 := math.Max(r.Right(), o.Right()), math.Max(r.Bottom(), o.Bottom())
+	return Rect{x0, y0, x1 - x0, y1 - y0}
+}
+
+// Intersect returns the intersection of r and o (zero size if disjoint).
+func (r Rect) Intersect(o Rect) Rect {
+	x0, y0 := math.Max(r.X, o.X), math.Max(r.Y, o.Y)
+	x1, y1 := math.Min(r.Right(), o.Right()), math.Min(r.Bottom(), o.Bottom())
+	if x1 < x0 {
+		x1 = x0
+	}
+	if y1 < y0 {
+		y1 = y0
+	}
+	return Rect{x0, y0, x1 - x0, y1 - y0}
+}
+
+// Translate moves r.
+func (r Rect) Translate(dx, dy float64) Rect { return Rect{r.X + dx, r.Y + dy, r.W, r.H} }
+
+type kind uint8
+
+const (
+	kBlock    kind = iota // block container (flow or flow-root)
+	kInline               // inline box
+	kText                 // text run
+	kBreak                // <br>
+	kReplaced             // replaced element or form control
+	kFlex
+	kGrid
+	kTable
+	kRowGroup
+	kRow
+	kCell // a table cell: a block container
+	kColumn
+)
+
+// Box is a box of the box tree. Geometry is in CSS px; positions in the
+// document (the initial containing block's origin), after the scroll
+// offsets of scroll containers.
+type Box struct {
+	Node   *html.Node // nil for anonymous boxes; the element for generated ones
+	Style  *Style
+	Pseudo string // "before", "after" or "marker" for generated content
+	Parent *Box
+	// Children are the child boxes in tree order (out-of-flow ones
+	// included).
+	Children []*Box
+
+	kind        kind
+	inlineLevel bool // inline-level (atomic unless kInline/kText/kBreak)
+	inlineFC    bool // a block container whose children are inline-level
+	anonymous   bool
+	bfcRoot     bool // establishes a block formatting context
+	cont        *Box // the first box of a split inline (block-in-inline)
+	container   *Box // inline-level boxes: the block container of their line
+
+	// Used box model values.
+	Margin, Border, Padding [4]float64
+
+	x, y   float64 // border box, relative to the containing box (see absPass)
+	W, H   float64 // border box size
+	ax, ay float64 // document position of the border box
+
+	// Lines are the line boxes of a block container with inline content.
+	Lines []Line
+	// Frags are the fragments of inline boxes and text runs, one per line.
+	Frags []Frag
+
+	// Overflow: the scrollable overflow rectangle, relative to the padding
+	// box origin (ScrollW/ScrollH are its size, at least the padding box).
+	ScrollW, ScrollH float64
+	scrollX, scrollY float64
+
+	baseline    float64 // distance from the border-box top to the box's baseline
+	hasBaseline bool
+	fixed       bool // position: fixed, or inside one
+	text        *textData
+
+	// marker of a list item (outside), painted, not laid out
+	Marker *Marker
+
+	// layout cache
+	lastCons   cons
+	lastValid  bool
+	intrValid  bool
+	minC, maxC float64
+	static     staticPos
+	endStrut   strut
+	firstBL    float64 // first line's baseline (flex/grid/table alignment)
+	hasFirstBL bool
+	noStart    bool // a continuation: no start edge
+	noEnd      bool // split before its end: no end edge
+}
+
+// Marker is a list item's outside marker.
+type Marker struct {
+	Text    string
+	X, Y    float64 // document position of the text's baseline start
+	Font    *font.Font
+	Oblique bool
+	Size    float64
+	Bullet  rune // a drawn bullet (disc, circle, square), 0 for text
+	BulletR Rect
+	Style   *Style
+}
+
+// Line is a line box.
+type Line struct {
+	X, Y, W, H float64 // document coordinates
+	Baseline   float64 // document y of the baseline
+	rx, ry, rb float64 // relative to the container's border box
+}
+
+// Frag is a fragment of an inline box or text run on one line. For text,
+// Rect is the content area (ascent + descent of its font); for an inline
+// box its border box on that line.
+type Frag struct {
+	Rect
+	Line     int     // index in the container's Lines
+	Baseline float64 // document y
+	// Text runs: the rendered (collapsed, transformed) text and its range
+	// of the node's data.
+	Text       string
+	Start, End int
+	// WordGap is the extra width of each space of justified text.
+	WordGap float64
+	// Inline boxes: whether the fragment has the box's start and end edges.
+	First, Last bool
+	// positions relative to the container's border box, set by layout
+	rx, ry, rb float64
+}
+
+// Kind names, for debugging.
+func (b *Box) Kind() string {
+	switch b.kind {
+	case kInline:
+		return "inline"
+	case kText:
+		return "text"
+	case kBreak:
+		return "br"
+	case kReplaced:
+		return "replaced"
+	case kFlex:
+		return "flex"
+	case kGrid:
+		return "grid"
+	case kTable:
+		return "table"
+	case kRowGroup:
+		return "row-group"
+	case kRow:
+		return "row"
+	case kCell:
+		return "cell"
+	case kColumn:
+		return "column"
+	}
+	return "block"
+}
+
+// IsText reports whether b is a text run.
+func (b *Box) IsText() bool { return b.kind == kText }
+
+// IsInline reports whether b is a non-atomic inline box (or text or a
+// line break), whose geometry is its fragments.
+func (b *Box) IsInline() bool { return b.kind == kInline || b.kind == kText || b.kind == kBreak }
+
+// IsReplaced reports whether b is a replaced element or form control.
+func (b *Box) IsReplaced() bool { return b.kind == kReplaced }
+
+// Anonymous reports whether b was generated without an element.
+func (b *Box) Anonymous() bool { return b.anonymous }
+
+// Fixed reports whether b is fixed-positioned or inside such a box: its
+// document position is relative to the viewport, which doesn't scroll.
+func (b *Box) Fixed() bool { return b.fixed }
+
+// Continuation returns the first box of an inline split by a block, nil
+// for others.
+func (b *Box) Continuation() *Box { return b.cont }
+
+// Container returns the block container of an inline-level box's line.
+func (b *Box) Container() *Box { return b.container }
+
+// BorderBox returns the border box in document coordinates. For inline
+// boxes, the union of their fragments.
+func (b *Box) BorderBox() Rect {
+	if b.IsInline() {
+		var r Rect
+		for i, f := range b.Frags {
+			if i == 0 {
+				r = f.Rect
+			} else {
+				r = r.Union(f.Rect)
+			}
+		}
+		return r
+	}
+	return Rect{b.ax, b.ay, b.W, b.H}
+}
+
+// PaddingBox returns the padding box in document coordinates.
+func (b *Box) PaddingBox() Rect {
+	r := b.BorderBox()
+	return Rect{r.X + b.Border[Left], r.Y + b.Border[Top], math.Max(0, r.W-b.Border[Left]-b.Border[Right]), math.Max(0, r.H-b.Border[Top]-b.Border[Bottom])}
+}
+
+// ContentBox returns the content box in document coordinates.
+func (b *Box) ContentBox() Rect {
+	r := b.PaddingBox()
+	return Rect{r.X + b.Padding[Left], r.Y + b.Padding[Top], math.Max(0, r.W-b.Padding[Left]-b.Padding[Right]), math.Max(0, r.H-b.Padding[Top]-b.Padding[Bottom])}
+}
+
+// MarginBox returns the margin box in document coordinates.
+func (b *Box) MarginBox() Rect {
+	r := b.BorderBox()
+	return Rect{r.X - b.Margin[Left], r.Y - b.Margin[Top], r.W + b.Margin[Left] + b.Margin[Right], r.H + b.Margin[Top] + b.Margin[Bottom]}
+}
+
+// Rects returns the box's border boxes: one per fragment for inline boxes.
+func (b *Box) Rects() []Rect {
+	if b.IsInline() {
+		out := make([]Rect, 0, len(b.Frags))
+		for _, f := range b.Frags {
+			out = append(out, f.Rect)
+		}
+		return out
+	}
+	return []Rect{b.BorderBox()}
+}
+
+// ScrollOffset returns the scroll offset applied to b's contents.
+func (b *Box) ScrollOffset() (x, y float64) { return b.scrollX, b.scrollY }
+
+// Baseline returns the document y of b's first or last line's baseline,
+// ok false if it has none.
+func (b *Box) Baseline() (float64, bool) { return b.ay + b.baseline, b.hasBaseline }
+
+// IsScrollContainer reports whether b clips and scrolls its overflow.
+func (b *Box) IsScrollContainer() bool {
+	return b.Style != nil && b.Style.isScrollContainer() && !b.IsInline()
+}
+
+// ClientSize returns the padding box size without scrollbars.
+func (b *Box) ClientSize() (w, h float64) {
+	if b.IsInline() {
+		return 0, 0
+	}
+	return math.Max(0, b.W-b.Border[Left]-b.Border[Right]), math.Max(0, b.H-b.Border[Top]-b.Border[Bottom])
+}
+
+// Walk calls f for b and its descendants in tree order until f returns
+// false for a box (whose descendants are then skipped).
+func (b *Box) Walk(f func(*Box) bool) {
+	if !f(b) {
+		return
+	}
+	for _, c := range b.Children {
+		c.Walk(f)
+	}
+}
+
+func (b *Box) add(c *Box) {
+	c.Parent = b
+	b.Children = append(b.Children, c)
+}
+
+func (b *Box) isFloat() bool {
+	return b.Style.Float != FloatNone && !b.Style.isOutOfFlow() && b.Parent != nil && !b.inFlexOrGrid()
+}
+
+func (b *Box) isOutOfFlow() bool { return b.Style.isOutOfFlow() }
+
+func (b *Box) inFlexOrGrid() bool {
+	p := b.Parent
+	return p != nil && (p.kind == kFlex || p.kind == kGrid)
+}
+
+// isInFlowBlock: a block-level in-flow box.
+func (b *Box) inFlow() bool { return !b.isOutOfFlow() && !b.isFloat() }

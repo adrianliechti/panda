@@ -1,0 +1,712 @@
+package layout
+
+import (
+	"math"
+	"sort"
+)
+
+// Flex layout (css-flexbox-1 §9): flex base sizes, line breaking,
+// resolving flexible lengths with min/max violations, cross sizes with
+// stretching, justify-content, align-items/self/content, gaps, order,
+// auto margins and baseline alignment.
+
+type flexItem struct {
+	b                *Box
+	base, hypo, main float64 // border-box main sizes
+	minM, maxM       float64
+	grow, shrink     float64
+	frozen           bool
+	m0, m1           float64 // main-axis margins
+	a0, a1           bool    // auto main margins
+	c0, c1           float64 // cross-axis margins
+	ac0, ac1         bool
+	cross            float64 // border-box cross size
+	pos, cpos        float64 // margin-box start offsets in the content box
+	align            Align
+	bl               float64 // baseline from the margin-box cross start
+	hasBL            bool
+}
+
+type flexLine struct {
+	items      []*flexItem
+	cross, pos float64
+	maxBL      float64
+}
+
+func (it *flexItem) outerHypo() float64 { return it.hypo + it.m0 + it.m1 }
+func (it *flexItem) outerMain() float64 { return it.main + it.m0 + it.m1 }
+
+func (lc *lctx) flexGaps(b *Box, cw, ch float64, row bool) (mainGap, crossGap float64) {
+	cg := b.Style.ColumnGap.Or(cw, 0)
+	rg := b.Style.RowGap.Or(ch, 0)
+	if b.Style.ColumnGap.IsAuto() {
+		cg = 0
+	}
+	if b.Style.RowGap.IsAuto() {
+		rg = 0
+	}
+	if row {
+		return cg, rg
+	}
+	return rg, cg
+}
+
+func flexOrder(b *Box) []*Box {
+	var items []*Box
+	for _, ch := range b.Children {
+		if ch.isOutOfFlow() {
+			continue
+		}
+		items = append(items, ch)
+	}
+	sort.SliceStable(items, func(i, j int) bool { return items[i].Style.Order < items[j].Style.Order })
+	return items
+}
+
+func (lc *lctx) layoutFlex(b *Box, c cons) {
+	st := b.Style
+	row := st.FlexDirection == FlexRow || st.FlexDirection == FlexRowReverse
+	b.W = lc.resolveWidth(b, c)
+	cw := math.Max(0, b.W-b.bpH())
+	defH, hasDefH := lc.definiteH(b, c)
+	ch := -1.0
+	if hasDefH {
+		ch = math.Max(0, defH-b.bpV())
+	}
+	ox, oy := b.Border[Left]+b.Padding[Left], b.Border[Top]+b.Padding[Top]
+	mainGap, crossGap := lc.flexGaps(b, cw, ch, row)
+	// abs-pos children: static position at the content box start
+	for _, x := range b.Children {
+		if x.isOutOfFlow() {
+			x.static = staticPos{x: ox, y: oy, set: true}
+		}
+	}
+	boxes := flexOrder(b)
+	availMain := cw
+	if !row {
+		availMain = ch
+		if !hasDefH {
+			availMain = math.Inf(1)
+			if v, ok := st.MaxHeight.Resolve(c.cbH); ok {
+				availMain = math.Max(0, b.toBorderH(v)-b.bpV())
+			}
+		}
+	}
+	crossAvail := ch
+	if !row {
+		crossAvail = cw
+	}
+	items := make([]*flexItem, len(boxes))
+	for i, ib := range boxes {
+		items[i] = lc.flexBase(ib, row, cw, ch, availMain, crossAvail, st)
+	}
+	// lines
+	var lines []*flexLine
+	if st.FlexWrap == FlexNoWrap || math.IsInf(availMain, 1) {
+		lines = []*flexLine{{items: items}}
+	} else {
+		cur := &flexLine{}
+		used := 0.0
+		for _, it := range items {
+			w := it.outerHypo()
+			if len(cur.items) > 0 && used+mainGap+w > availMain+0.001 {
+				lines = append(lines, cur)
+				cur = &flexLine{}
+				used = 0
+			}
+			if len(cur.items) > 0 {
+				used += mainGap
+			}
+			used += w
+			cur.items = append(cur.items, it)
+		}
+		if len(cur.items) > 0 || len(lines) == 0 {
+			lines = append(lines, cur)
+		}
+	}
+	// the container's main size, for an auto-height column container
+	containerMain := availMain
+	if math.IsInf(availMain, 1) || !row && !hasDefH {
+		m := 0.0
+		for _, ln := range lines {
+			s := 0.0
+			for i, it := range ln.items {
+				if i > 0 {
+					s += mainGap
+				}
+				s += it.outerHypo()
+			}
+			m = math.Max(m, s)
+		}
+		if math.IsInf(availMain, 1) {
+			containerMain = m
+		} else {
+			containerMain = math.Min(m, availMain)
+		}
+		if !row {
+			containerMain = b.clampH(containerMain+b.bpV(), c.cbH) - b.bpV()
+		}
+	}
+	for _, ln := range lines {
+		resolveFlexible(ln.items, containerMain, mainGap)
+	}
+	// cross sizes
+	for _, ln := range lines {
+		for _, it := range ln.items {
+			lc.flexCross(it, row, cw, ch, crossAvail)
+		}
+	}
+	// line cross sizes (baseline alignment included)
+	for _, ln := range lines {
+		maxBL, maxBelow := 0.0, 0.0
+		for _, it := range ln.items {
+			oc := it.cross + it.c0 + it.c1
+			if row && (it.align == AlignBaseline || it.align == AlignLastBaseline) && !it.ac0 && !it.ac1 {
+				bl := it.c0 + it.cross
+				if v, ok := flexItemBaseline(it.b); ok {
+					bl = it.c0 + v
+				}
+				it.bl, it.hasBL = bl, true
+				maxBL = math.Max(maxBL, bl)
+				maxBelow = math.Max(maxBelow, oc-bl)
+				continue
+			}
+			ln.cross = math.Max(ln.cross, oc)
+		}
+		ln.maxBL = maxBL
+		ln.cross = math.Max(ln.cross, maxBL+maxBelow)
+	}
+	containerCross := crossAvail
+	crossDefinite := (row && hasDefH) || !row
+	if len(lines) == 1 && crossDefinite && !math.IsInf(containerCross, 1) && containerCross >= 0 {
+		lines[0].cross = containerCross
+	}
+	sumCross := 0.0
+	for i, ln := range lines {
+		if i > 0 {
+			sumCross += crossGap
+		}
+		sumCross += ln.cross
+	}
+	if !crossDefinite {
+		containerCross = sumCross
+		if row {
+			containerCross = b.clampH(sumCross+b.bpV(), c.cbH) - b.bpV()
+		}
+	}
+	// align-content
+	free := containerCross - sumCross
+	lpos, lgap := distribute(st.AlignContent, free, len(lines), true, st.FlexWrap != FlexNoWrap)
+	if st.AlignContent == AlignNormal || st.AlignContent == AlignStretch {
+		if free > 0 && st.FlexWrap != FlexNoWrap {
+			add := free / float64(len(lines))
+			for _, ln := range lines {
+				ln.cross += add
+			}
+		}
+	}
+	p := lpos
+	for i, ln := range lines {
+		if i > 0 {
+			p += crossGap + lgap
+		}
+		ln.pos = p
+		p += ln.cross
+	}
+	if st.FlexWrap == FlexWrapReverse {
+		for _, ln := range lines {
+			ln.pos = containerCross - ln.pos - ln.cross
+		}
+	}
+	// stretch, then cross positions
+	for _, ln := range lines {
+		for _, it := range ln.items {
+			if it.align == AlignStretch && !it.ac0 && !it.ac1 && lc.crossAuto(it.b, row) {
+				target := math.Max(0, ln.cross-it.c0-it.c1)
+				if row {
+					target = it.b.clampH(target, ch)
+				} else {
+					target = it.b.clampW(target, cw)
+				}
+				if target != it.cross || true {
+					it.cross = target
+					if row {
+						lc.layout(it.b, cons{cbW: cw, cbH: ch, w: it.main, h: target, defH: true}, nil, 0, 0)
+					} else {
+						lc.layout(it.b, cons{cbW: cw, cbH: ch, w: target, h: it.main}, nil, 0, 0)
+					}
+				}
+			}
+			oc := it.cross + it.c0 + it.c1
+			free := ln.cross - oc
+			switch {
+			case it.ac0 && it.ac1:
+				it.cpos = ln.pos + math.Max(0, free)/2
+			case it.ac0:
+				it.cpos = ln.pos + math.Max(0, free)
+			case it.ac1:
+				it.cpos = ln.pos
+			default:
+				switch it.align {
+				case AlignEnd:
+					it.cpos = ln.pos + free
+				case AlignCenter:
+					it.cpos = ln.pos + free/2
+				case AlignBaseline, AlignLastBaseline:
+					if it.hasBL {
+						it.cpos = ln.pos + ln.maxBL - it.bl
+					} else {
+						it.cpos = ln.pos
+					}
+				default:
+					it.cpos = ln.pos
+				}
+				if st.FlexWrap == FlexWrapReverse && (it.align == AlignStretch || it.align == AlignStart || it.align == AlignNormal) {
+					it.cpos = ln.pos + free
+					if it.align == AlignStretch || it.align == AlignNormal {
+						it.cpos = ln.pos
+					}
+				}
+			}
+		}
+	}
+	// main axis positions
+	reverse := st.FlexDirection == FlexRowReverse || st.FlexDirection == FlexColumnReverse
+	for _, ln := range lines {
+		used := 0.0
+		autos := 0
+		for i, it := range ln.items {
+			if i > 0 {
+				used += mainGap
+			}
+			used += it.outerMain()
+			if it.a0 {
+				autos++
+			}
+			if it.a1 {
+				autos++
+			}
+		}
+		free := containerMain - used
+		start, between := 0.0, 0.0
+		if autos > 0 && free > 0 {
+			each := free / float64(autos)
+			for _, it := range ln.items {
+				if it.a0 {
+					it.m0 += each
+				}
+				if it.a1 {
+					it.m1 += each
+				}
+			}
+		} else {
+			jc := st.JustifyContent
+			if reverse && (jc == AlignStart || jc == AlignNormal) {
+				jc = AlignNormal
+			}
+			start, between = distribute(jc, free, len(ln.items), false, true)
+		}
+		p := start
+		for i, it := range ln.items {
+			if i > 0 {
+				p += mainGap + between
+			}
+			it.pos = p
+			p += it.outerMain()
+		}
+		if reverse {
+			for _, it := range ln.items {
+				it.pos = containerMain - it.pos - it.outerMain()
+			}
+		}
+	}
+	// place
+	b.hasBaseline, b.hasFirstBL = false, false
+	for li, ln := range lines {
+		for _, it := range ln.items {
+			if row {
+				it.b.x = ox + it.pos + it.m0
+				it.b.y = oy + it.cpos + it.c0
+			} else {
+				it.b.y = oy + it.pos + it.m0
+				it.b.x = ox + it.cpos + it.c0
+			}
+			if li == 0 && !b.hasFirstBL {
+				if v, ok := flexItemBaseline(it.b); ok {
+					b.firstBL = it.b.y + v
+				} else {
+					b.firstBL = it.b.y + it.b.H
+				}
+				b.hasFirstBL = true
+				b.baseline, b.hasBaseline = b.firstBL, true
+			}
+		}
+	}
+	if hasDefH {
+		b.H = defH
+	} else if row {
+		b.H = b.clampH(containerCross+b.bpV(), c.cbH)
+	} else {
+		b.H = b.clampH(containerMain+b.bpV(), c.cbH)
+	}
+}
+
+func flexItemBaseline(b *Box) (float64, bool) {
+	if b.hasFirstBL {
+		return b.firstBL, true
+	}
+	if b.hasBaseline {
+		return b.baseline, true
+	}
+	return 0, false
+}
+
+// distribute returns the offset of the first of n things and the extra
+// space between them for a justify/align-content value and free space.
+func distribute(a Align, free float64, n int, content, wrap bool) (start, between float64) {
+	switch a {
+	case AlignEnd, AlignRight:
+		return free, 0
+	case AlignCenter:
+		return free / 2, 0
+	case AlignSpaceBetween:
+		if n > 1 && free > 0 {
+			return 0, free / float64(n-1)
+		}
+		return 0, 0
+	case AlignSpaceAround:
+		if n > 0 && free > 0 {
+			return free / float64(n) / 2, free / float64(n)
+		}
+		if free < 0 {
+			return free / 2, 0
+		}
+	case AlignSpaceEvenly:
+		if n > 0 && free > 0 {
+			return free / float64(n+1), free / float64(n+1)
+		}
+		if free < 0 {
+			return free / 2, 0
+		}
+	}
+	return 0, 0
+}
+
+// crossAuto reports whether an item's cross size is auto.
+func (lc *lctx) crossAuto(b *Box, row bool) bool {
+	if row {
+		return b.Style.Height.IsAuto()
+	}
+	return b.Style.Width.IsAuto()
+}
+
+func itemAlign(b *Box, container *Style) Align {
+	a := b.Style.AlignSelf
+	if a == AlignAuto {
+		a = container.AlignItems
+	}
+	switch a {
+	case AlignNormal:
+		return AlignStretch
+	case AlignLeft:
+		return AlignStart
+	case AlignRight:
+		return AlignEnd
+	}
+	return a
+}
+
+// flexBase computes an item's flex base size and hypothetical main size.
+func (lc *lctx) flexBase(ib *Box, row bool, cw, ch, availMain, crossAvail float64, cst *Style) *flexItem {
+	st := ib.Style
+	ib.edges(cw)
+	it := &flexItem{b: ib, grow: st.FlexGrow, shrink: st.FlexShrink, align: itemAlign(ib, cst)}
+	if row {
+		it.m0, it.m1 = ib.Margin[Left], ib.Margin[Right]
+		it.a0, it.a1 = st.Margin[Left].IsAuto(), st.Margin[Right].IsAuto()
+		it.c0, it.c1 = ib.Margin[Top], ib.Margin[Bottom]
+		it.ac0, it.ac1 = st.Margin[Top].IsAuto(), st.Margin[Bottom].IsAuto()
+	} else {
+		it.m0, it.m1 = ib.Margin[Top], ib.Margin[Bottom]
+		it.a0, it.a1 = st.Margin[Top].IsAuto(), st.Margin[Bottom].IsAuto()
+		it.c0, it.c1 = ib.Margin[Left], ib.Margin[Right]
+		it.ac0, it.ac1 = st.Margin[Left].IsAuto(), st.Margin[Right].IsAuto()
+	}
+	mainBase := availMain
+	if math.IsInf(mainBase, 1) {
+		mainBase = -1
+	}
+	toBorder := ib.toBorderW
+	if !row {
+		toBorder = ib.toBorderH
+	}
+	base, ok := 0.0, false
+	basis := st.FlexBasis
+	if basis.Kind == LengthFixed {
+		if v, ok2 := basis.Resolve(mainBase); ok2 {
+			base, ok = toBorder(v), true
+		}
+	}
+	if !ok && (basis.Kind == LengthAuto || basis.Kind == LengthFixed) {
+		if row {
+			base, ok = ib.specW(cw)
+		} else {
+			base, ok = ib.specH(ch)
+		}
+	}
+	contentMain := func() float64 {
+		if row {
+			if ib.kind == kReplaced && ib.Style.Height.Fixed() {
+				lc.layout(ib, cons{cbW: cw, cbH: ch, w: -1, h: -1, shrink: true, availW: cw}, nil, 0, 0)
+				return ib.W
+			}
+			_, mx := lc.intrinsic(ib)
+			return mx
+		}
+		w := -1.0
+		if it.align == AlignStretch && ib.Style.Width.IsAuto() && !it.ac0 && !it.ac1 {
+			w = math.Max(0, cw-it.c0-it.c1)
+		}
+		cc := cons{cbW: cw, cbH: ch, w: w, h: -1, shrink: w < 0, availW: math.Max(0, cw)}
+		lc.layout(ib, cc, nil, 0, 0)
+		return ib.H
+	}
+	if !ok {
+		if !row && ib.Style.AspectRatio > 0 {
+			// definite cross size and a ratio
+		}
+		base = contentMain()
+	}
+	it.base = base
+	// min and max main sizes
+	minM, maxM := 0.0, math.Inf(1)
+	var minL, maxL Length
+	if row {
+		minL, maxL = st.MinWidth, st.MaxWidth
+	} else {
+		minL, maxL = st.MinHeight, st.MaxHeight
+	}
+	refMain := cw
+	if !row {
+		refMain = ch
+	}
+	if v, ok := maxL.Resolve(refMain); ok {
+		maxM = toBorder(v)
+	}
+	if v, ok := minL.Resolve(refMain); ok {
+		minM = toBorder(v)
+	} else if minL.IsAuto() && !st.isScrollContainer() {
+		// the automatic minimum size: the content size, no larger than a
+		// specified size
+		var content float64
+		if row {
+			if ib.kind == kReplaced {
+				content = ib.toBorderW(lc.replacedIntrinsicW(ib))
+				if ib.Style.Width.HasPct() {
+					content = ib.bpH()
+				}
+			} else {
+				content, _ = lc.contentIntrinsic(ib)
+			}
+		} else {
+			if ok && basis.Kind != LengthAuto || ok {
+				// a definite basis: the content height still bounds it
+			}
+			content = lc.flexContentHeight(it, cw, ch)
+		}
+		if spec, ok := mainSpec(ib, row, cw, ch); ok {
+			content = math.Min(content, spec)
+		}
+		minM = math.Min(content, maxM)
+	}
+	it.minM, it.maxM = minM, maxM
+	it.hypo = math.Max(minM, math.Min(base, maxM))
+	return it
+}
+
+func mainSpec(b *Box, row bool, cw, ch float64) (float64, bool) {
+	if row {
+		return b.specW(cw)
+	}
+	return b.specH(ch)
+}
+
+// flexContentHeight returns the content height of a column item at its
+// cross size.
+func (lc *lctx) flexContentHeight(it *flexItem, cw, ch float64) float64 {
+	ib := it.b
+	if ib.kind == kReplaced {
+		lc.layout(ib, cons{cbW: cw, cbH: -1, w: -1, h: -1, shrink: true, availW: cw}, nil, 0, 0)
+		return ib.H
+	}
+	w := -1.0
+	if it.align == AlignStretch && ib.Style.Width.IsAuto() && !it.ac0 && !it.ac1 {
+		w = math.Max(0, cw-it.c0-it.c1)
+	}
+	lc.layout(ib, cons{cbW: cw, cbH: -1, w: w, h: -1, shrink: w < 0, availW: math.Max(0, cw), ignoreH: true}, nil, 0, 0)
+	return ib.H
+}
+
+// resolveFlexible distributes free space on a line (css-flexbox-1 §9.7).
+func resolveFlexible(items []*flexItem, avail, gap float64) {
+	if len(items) == 0 {
+		return
+	}
+	used := gap * float64(len(items)-1)
+	for _, it := range items {
+		used += it.outerHypo()
+	}
+	growing := avail-used > 0
+	for _, it := range items {
+		it.main = it.hypo
+		it.frozen = false
+		if growing && (it.grow == 0 || it.base > it.hypo) || !growing && (it.shrink == 0 || it.base < it.hypo) {
+			it.frozen = true
+		}
+		if math.IsInf(avail, 1) {
+			it.frozen = true
+		}
+	}
+	initialFree := 0.0
+	first := true
+	for iter := 0; iter < 20; iter++ {
+		free := avail - gap*float64(len(items)-1)
+		sumF := 0.0
+		unfrozen := 0
+		for _, it := range items {
+			if it.frozen {
+				free -= it.main + it.m0 + it.m1
+			} else {
+				free -= it.base + it.m0 + it.m1
+				unfrozen++
+				if growing {
+					sumF += it.grow
+				} else {
+					sumF += it.shrink
+				}
+			}
+		}
+		if unfrozen == 0 {
+			break
+		}
+		if first {
+			initialFree = free
+			first = false
+		}
+		if sumF < 1 {
+			if v := initialFree * sumF; math.Abs(v) < math.Abs(free) {
+				free = v
+			}
+		}
+		if growing {
+			for _, it := range items {
+				if !it.frozen && sumF > 0 {
+					it.main = it.base + free*it.grow/sumF
+				}
+			}
+		} else {
+			sumScaled := 0.0
+			for _, it := range items {
+				if !it.frozen {
+					sumScaled += it.shrink * it.base
+				}
+			}
+			for _, it := range items {
+				if !it.frozen {
+					if sumScaled > 0 {
+						it.main = it.base + free*(it.shrink*it.base)/sumScaled
+					} else {
+						it.main = it.base
+					}
+				}
+			}
+		}
+		total := 0.0
+		for _, it := range items {
+			if it.frozen {
+				continue
+			}
+			clamped := math.Max(it.minM, math.Min(it.main, it.maxM))
+			total += clamped - it.main
+		}
+		for _, it := range items {
+			if it.frozen {
+				continue
+			}
+			clamped := math.Max(it.minM, math.Min(it.main, it.maxM))
+			switch {
+			case total == 0:
+				it.main = clamped
+				it.frozen = true
+			case total > 0 && clamped > it.main, total < 0 && clamped < it.main:
+				it.main = clamped
+				it.frozen = true
+			}
+		}
+	}
+	for _, it := range items {
+		if it.main < 0 {
+			it.main = 0
+		}
+	}
+}
+
+// flexCross lays out an item at its main size and finds its cross size.
+func (lc *lctx) flexCross(it *flexItem, row bool, cw, ch, crossAvail float64) {
+	ib := it.b
+	if row {
+		lc.layout(ib, cons{cbW: cw, cbH: ch, w: it.main, h: -1}, nil, 0, 0)
+		it.cross = ib.H
+		return
+	}
+	w := -1.0
+	stretch := it.align == AlignStretch && ib.Style.Width.IsAuto() && !it.ac0 && !it.ac1
+	if stretch {
+		w = ib.clampW(math.Max(0, cw-it.c0-it.c1), cw)
+	}
+	lc.layout(ib, cons{cbW: cw, cbH: ch, w: w, h: it.main, shrink: w < 0, availW: math.Max(0, cw-it.c0-it.c1)}, nil, 0, 0)
+	it.cross = ib.W
+}
+
+// flexIntrinsic returns a flex container's min- and max-content widths
+// (content box).
+func (lc *lctx) flexIntrinsic(b *Box) (float64, float64) {
+	st := b.Style
+	row := st.FlexDirection == FlexRow || st.FlexDirection == FlexRowReverse
+	gap := st.ColumnGap.Or(0, 0)
+	if st.ColumnGap.IsAuto() {
+		gap = 0
+	}
+	mn, mx := 0.0, 0.0
+	n := 0
+	for _, ch := range flexOrder(b) {
+		cmn, cmx := lc.intrinsic(ch)
+		m := fixedM(ch.Style)
+		if row {
+			if v, ok := ch.Style.FlexBasis.Resolve(-1); ok && ch.Style.FlexBasis.Kind == LengthFixed && ch.Style.FlexGrow == 0 {
+				bv := v + fixedBP(ch.Style)
+				if ch.Style.BoxSizing == BorderBox {
+					bv = v
+				}
+				cmx = math.Max(cmn, bv)
+			}
+			if n > 0 {
+				mx += gap
+				if st.FlexWrap == FlexNoWrap {
+					mn += gap
+				}
+			}
+			mx += cmx + m
+			if st.FlexWrap == FlexNoWrap {
+				mn += cmn + m
+			} else {
+				mn = math.Max(mn, cmn+m)
+			}
+		} else {
+			mn = math.Max(mn, cmn+m)
+			mx = math.Max(mx, cmx+m)
+		}
+		n++
+	}
+	return mn, mx
+}

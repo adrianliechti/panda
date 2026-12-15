@@ -1,0 +1,698 @@
+package paint
+
+import (
+	"image"
+	"image/color"
+	"image/draw"
+	"math"
+
+	xdraw "golang.org/x/image/draw"
+	"golang.org/x/net/html"
+
+	"panda/layout"
+)
+
+// radii are corner radii in device pixels: top-left, top-right,
+// bottom-right, bottom-left, each horizontal and vertical.
+type radii [4][2]float64
+
+func (r *radii) zero() bool {
+	for _, c := range r {
+		if c[0] > 0 && c[1] > 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// shrink returns the radii of an inner edge inset by t, rt, b, l.
+func (r radii) shrink(t, rt, b, l float64) radii {
+	sub := func(v, d float64) float64 { return math.Max(0, v-d) }
+	return radii{
+		{sub(r[0][0], l), sub(r[0][1], t)},
+		{sub(r[1][0], rt), sub(r[1][1], t)},
+		{sub(r[2][0], rt), sub(r[2][1], b)},
+		{sub(r[3][0], l), sub(r[3][1], b)},
+	}
+}
+
+// boxRadii resolves a style's border radii for a border box of w×h CSS
+// px, scaled down where they overlap (CSS Backgrounds §5.5), in device
+// pixels; inline fragments lose the corners of a missing edge.
+func (p *painter) boxRadii(st *layout.Style, w, h float64, first, last bool) radii {
+	var r radii
+	any := false
+	for i, c := range st.Radius {
+		rx, ry := res(c.X, w), res(c.Y, h)
+		if c.Y.Px == 0 && c.Y.Pct == 0 {
+			ry = res(c.X, h) // a single value
+		}
+		if rx <= 0 || ry <= 0 {
+			continue
+		}
+		r[i] = [2]float64{rx, ry}
+		any = true
+	}
+	if !any {
+		return r
+	}
+	if !first {
+		r[0], r[3] = [2]float64{}, [2]float64{}
+	}
+	if !last {
+		r[1], r[2] = [2]float64{}, [2]float64{}
+	}
+	f := 1.0
+	ratio := func(l, s float64) {
+		if s > 0 && l/s < f {
+			f = l / s
+		}
+	}
+	ratio(w, r[0][0]+r[1][0])
+	ratio(w, r[3][0]+r[2][0])
+	ratio(h, r[0][1]+r[3][1])
+	ratio(h, r[1][1]+r[2][1])
+	for i := range r {
+		r[i][0] *= f * p.s
+		r[i][1] *= f * p.s
+	}
+	return r
+}
+
+// decorations paints a box's (or inline fragment's) background and
+// borders; bg false paints only the borders (the background went to the
+// canvas).
+func (p *painter) decorations(dst *image.RGBA, b *layout.Box, r layout.Rect, first, last, bg bool) {
+	st := b.Style
+	if r.W <= 0 && r.H <= 0 {
+		return
+	}
+	hasBorder := false
+	for i := range 4 {
+		if b.Border[i] > 0 && st.BorderSt[i] > layout.BorderHidden && st.BorderCol[i].A > 0 {
+			hasBorder = true
+		}
+	}
+	if !hasBorder && (!bg || !hasBackground(st)) {
+		return
+	}
+	o := p.frect(b, r)
+	// snap the border box to device pixels
+	sr := o.snap()
+	o = frect{float64(sr.Min.X), float64(sr.Min.Y), float64(sr.Max.X), float64(sr.Max.Y)}
+	rad := p.boxRadii(st, r.W, r.H, first, last)
+	bw := p.borderWidths(b, first, last)
+	native := nativeControl(b)
+	if native {
+		for i := range bw {
+			if bw[i] > 0 {
+				bw[i] = math.Max(1, math.Round(p.s))
+			}
+		}
+		if rad.zero() {
+			rv := 2 * p.s
+			rad = radii{{rv, rv}, {rv, rv}, {rv, rv}, {rv, rv}}
+		}
+	}
+	if bg && hasBackground(st) {
+		p.background(dst, b, o, rad, bw)
+	}
+	if hasBorder {
+		p.borders(dst, b, o, rad, bw, first, last, native)
+	}
+}
+
+// borderWidths returns the used border widths in device pixels, snapped
+// like Chrome (at least one device pixel when non-zero).
+func (p *painter) borderWidths(b *layout.Box, first, last bool) [4]float64 {
+	var w [4]float64
+	for i := range 4 {
+		v := b.Border[i]
+		if v <= 0 || b.Style.BorderSt[i] <= layout.BorderHidden {
+			continue
+		}
+		if i == layout.Left && !first || i == layout.Right && !last {
+			continue
+		}
+		d := math.Floor(v * p.s)
+		if d < 1 {
+			d = 1
+		}
+		w[i] = d
+	}
+	return w
+}
+
+// nativeControl reports whether a box is a form control with the UA's
+// inset/outset border, painted in Chrome's native look (1px gray border,
+// small radius).
+func nativeControl(b *layout.Box) bool {
+	n := b.Node
+	if n == nil || n.Type != html.ElementNode || n.Namespace != "" {
+		return false
+	}
+	switch n.Data {
+	case "input", "select", "textarea", "button":
+	default:
+		return false
+	}
+	s := b.Style.BorderSt
+	return (s[0] == layout.BorderInset || s[0] == layout.BorderOutset) && s[0] == s[1] && s[1] == s[2] && s[2] == s[3]
+}
+
+// background paints background-color and background-image layers.
+func (p *painter) background(dst *image.RGBA, b *layout.Box, o frect, rad radii, bw [4]float64) {
+	st := b.Style
+	clipArea := layout.AreaBorder
+	if n := len(st.BgLayers); n > 0 {
+		clipArea = st.BgLayers[n-1].Clip
+	}
+	if c := st.BgColor; c.A > 0 {
+		area, ar := p.area(b, o, rad, bw, clipArea)
+		p.fillRounded(dst, area, ar, p.col(c))
+	}
+	if len(st.BgLayers) > 0 {
+		p.backgroundLayers(dst, b, layout.Rect{}, image.Rectangle{}, true)
+	}
+}
+
+// area returns a box area (border, padding or content box) in device
+// pixels with its radii.
+func (p *painter) area(b *layout.Box, o frect, rad radii, bw [4]float64, which uint8) (frect, radii) {
+	switch which {
+	case layout.AreaPadding:
+		return o.inset(bw[0], bw[1], bw[2], bw[3]), rad.shrink(bw[0], bw[1], bw[2], bw[3])
+	case layout.AreaContent:
+		t, r, bt, l := bw[0]+b.Padding[0]*p.s, bw[1]+b.Padding[1]*p.s, bw[2]+b.Padding[2]*p.s, bw[3]+b.Padding[3]*p.s
+		return o.inset(t, r, bt, l), rad.shrink(t, r, bt, l)
+	}
+	return o, rad
+}
+
+// backgroundLayers paints the background images of a box, bottom layer
+// first. For the canvas (own false) they cover the canvas area.
+func (p *painter) backgroundLayers(dst *image.RGBA, b *layout.Box, _ layout.Rect, canvasArea image.Rectangle, own bool) {
+	st := b.Style
+	bb := b.BorderBox()
+	o := p.frect(b, bb)
+	sr := o.snap()
+	o = frect{float64(sr.Min.X), float64(sr.Min.Y), float64(sr.Max.X), float64(sr.Max.Y)}
+	rad := p.boxRadii(st, bb.W, bb.H, true, true)
+	bw := p.borderWidths(b, true, true)
+	for i := len(st.BgLayers) - 1; i >= 0; i-- {
+		l := &st.BgLayers[i]
+		var img image.Image
+		if l.Gradient == nil {
+			if l.URL == "" || p.opt.URLImage == nil {
+				continue
+			}
+			img = p.opt.URLImage(l.URL)
+			if img == nil || img.Bounds().Empty() {
+				continue
+			}
+		}
+		pos, _ := p.area(b, o, rad, bw, l.Origin)
+		clip, crad := p.area(b, o, rad, bw, l.Clip)
+		if !own {
+			clip = frect{float64(canvasArea.Min.X), float64(canvasArea.Min.Y), float64(canvasArea.Max.X), float64(canvasArea.Max.Y)}
+			crad = radii{}
+		}
+		if pos.empty() || clip.empty() {
+			continue
+		}
+		// tile size
+		var nw, nh float64 // natural size in device px
+		if img != nil {
+			nw, nh = float64(img.Bounds().Dx())*p.s, float64(img.Bounds().Dy())*p.s
+		} else {
+			nw, nh = pos.w(), pos.h()
+		}
+		tw, th := nw, nh
+		switch l.SizeKind {
+		case layout.SizeCover, layout.SizeContain:
+			if img != nil && nw > 0 && nh > 0 {
+				sx, sy := pos.w()/nw, pos.h()/nh
+				f := math.Max(sx, sy)
+				if l.SizeKind == layout.SizeContain {
+					f = math.Min(sx, sy)
+				}
+				tw, th = nw*f, nh*f
+			} else {
+				tw, th = pos.w(), pos.h()
+			}
+		case layout.SizeExplicit:
+			wAuto, hAuto := l.W.IsAuto(), l.H.IsAuto()
+			if !wAuto {
+				tw = res(l.W, pos.w()/p.s) * p.s
+			}
+			if !hAuto {
+				th = res(l.H, pos.h()/p.s) * p.s
+			}
+			if wAuto && !hAuto && nh > 0 {
+				tw = th * nw / nh
+				if img == nil {
+					tw = pos.w()
+				}
+			} else if hAuto && !wAuto && nw > 0 {
+				th = tw * nh / nw
+				if img == nil {
+					th = pos.h()
+				}
+			}
+		}
+		if tw < 0.5 || th < 0.5 {
+			continue
+		}
+		x0 := pos.x0 + l.X.Px*p.s + l.X.Pct/100*(pos.w()-tw)
+		y0 := pos.y0 + l.Y.Px*p.s + l.Y.Pct/100*(pos.h()-th)
+		// the area painted
+		area := frect{x0, y0, x0 + tw, y0 + th}
+		if l.RepeatX {
+			area.x0, area.x1 = clip.x0, clip.x1
+		}
+		if l.RepeatY {
+			area.y0, area.y1 = clip.y0, clip.y1
+		}
+		area = frect{math.Max(area.x0, clip.x0), math.Max(area.y0, clip.y0), math.Min(area.x1, clip.x1), math.Min(area.y1, clip.y1)}
+		ar := area.snap().Intersect(dst.Bounds())
+		if ar.Empty() {
+			continue
+		}
+		// the tile, scaled
+		itw, ith := max(1, int(math.Round(tw))), max(1, int(math.Round(th)))
+		if itw*ith > 4096*4096 {
+			continue
+		}
+		var tile *image.RGBA
+		if img != nil {
+			tile = image.NewRGBA(image.Rect(0, 0, itw, ith))
+			xdraw.ApproxBiLinear.Scale(tile, tile.Bounds(), img, img.Bounds(), xdraw.Src, nil)
+			if itw <= img.Bounds().Dx() && ith <= img.Bounds().Dy() && (itw*2 < img.Bounds().Dx() || ith*2 < img.Bounds().Dy()) {
+				xdraw.CatmullRom.Scale(tile, tile.Bounds(), img, img.Bounds(), xdraw.Src, nil)
+			}
+		} else {
+			tile = gradientImage(l.Gradient, itw, ith)
+		}
+		layer := image.NewRGBA(ar)
+		ix0, iy0 := int(math.Round(x0)), int(math.Round(y0))
+		startX, startY := ix0, iy0
+		if l.RepeatX {
+			startX = ix0 - ((ix0-ar.Min.X)/itw+1)*itw
+		}
+		if l.RepeatY {
+			startY = iy0 - ((iy0-ar.Min.Y)/ith+1)*ith
+		}
+		for ty := startY; ty < ar.Max.Y; ty += ith {
+			for tx := startX; tx < ar.Max.X; tx += itw {
+				tr := image.Rect(tx, ty, tx+itw, ty+ith).Intersect(ar)
+				if !tr.Empty() {
+					draw.Draw(layer, tr, tile, image.Pt(tr.Min.X-tx, tr.Min.Y-ty), draw.Src)
+				}
+				if !l.RepeatX {
+					break
+				}
+			}
+			if !l.RepeatY {
+				break
+			}
+		}
+		var mask image.Image
+		if !crad.zero() {
+			mask = p.roundedMask(ar, clip, crad)
+		}
+		if p.alpha < 1 {
+			if mask == nil {
+				mask = image.NewUniform(color.Alpha{A: uint8(math.Round(p.alpha * 255))})
+			} else {
+				scaleAlpha(mask.(*image.Alpha), p.alpha)
+			}
+		}
+		if mask != nil {
+			draw.DrawMask(dst, ar, layer, ar.Min, mask, ar.Min, draw.Over)
+		} else {
+			draw.Draw(dst, ar, layer, ar.Min, draw.Over)
+		}
+	}
+}
+
+func scaleAlpha(m *image.Alpha, a float64) {
+	for i, v := range m.Pix {
+		m.Pix[i] = uint8(float64(v)*a + 0.5)
+	}
+}
+
+// fillRounded fills a rectangle with rounded corners.
+func (p *painter) fillRounded(dst *image.RGBA, r frect, rad radii, c color.NRGBA) {
+	if r.empty() || c.A == 0 {
+		return
+	}
+	if rad.zero() {
+		fillRect(dst, r.snap(), c)
+		return
+	}
+	var pa path
+	pa.roundRect(r, rad, false)
+	p.fillPath(dst, &pa, c)
+}
+
+// roundedMask rasterizes a rounded rectangle into an alpha mask covering
+// bounds.
+func (p *painter) roundedMask(bounds image.Rectangle, r frect, rad radii) *image.Alpha {
+	var pa path
+	pa.roundRect(r, rad, false)
+	return p.maskPath(bounds, &pa)
+}
+
+// borders paints the border of a box.
+func (p *painter) borders(dst *image.RGBA, b *layout.Box, o frect, rad radii, bw [4]float64, first, last, native bool) {
+	st := b.Style
+	var cols [4]color.NRGBA
+	for i := range 4 {
+		cols[i] = p.col(st.BorderCol[i])
+		if native {
+			cols[i] = p.col(color.NRGBA{0x76, 0x76, 0x76, 0xff})
+			continue
+		}
+		switch st.BorderSt[i] {
+		case layout.BorderInset, layout.BorderGroove:
+			if i == layout.Top || i == layout.Left {
+				cols[i] = darken(cols[i])
+			}
+		case layout.BorderOutset, layout.BorderRidge:
+			if i == layout.Bottom || i == layout.Right {
+				cols[i] = darken(cols[i])
+			}
+		}
+	}
+	in := o.inset(bw[0], bw[1], bw[2], bw[3])
+	inRad := rad.shrink(bw[0], bw[1], bw[2], bw[3])
+	same := true
+	for i := 1; i < 4; i++ {
+		if bw[i] > 0 && bw[0] > 0 && cols[i] != cols[0] {
+			same = false
+		}
+	}
+	plain := true
+	for i := range 4 {
+		if bw[i] > 0 && st.BorderSt[i] != layout.BorderSolid && !native {
+			plain = false
+		}
+	}
+	if plain && same && !rad.zero() {
+		c := cols[0]
+		for i := range 4 {
+			if bw[i] > 0 {
+				c = cols[i]
+				break
+			}
+		}
+		var pa path
+		pa.roundRect(o, rad, false)
+		pa.roundRect(in, inRad, true)
+		p.fillPath(dst, &pa, c)
+		return
+	}
+	if rad.zero() && plain {
+		// rectangles, with diagonal joins where colors differ
+		for i := range 4 {
+			if bw[i] <= 0 || cols[i].A == 0 {
+				continue
+			}
+			if same {
+				var r image.Rectangle
+				switch i {
+				case layout.Top:
+					r = frect{o.x0, o.y0, o.x1, in.y0}.snap()
+				case layout.Bottom:
+					r = frect{o.x0, in.y1, o.x1, o.y1}.snap()
+				case layout.Left:
+					r = frect{o.x0, in.y0, in.x0, in.y1}.snap()
+				case layout.Right:
+					r = frect{in.x1, in.y0, o.x1, in.y1}.snap()
+				}
+				fillRect(dst, r, cols[i])
+				continue
+			}
+			var pa path
+			sidePoly(&pa, o, in, i)
+			p.fillPath(dst, &pa, cols[i])
+		}
+		return
+	}
+	// general case: each side's part of the ring, styled
+	for i := range 4 {
+		if bw[i] <= 0 || cols[i].A == 0 {
+			continue
+		}
+		var ring path
+		ring.roundRect(o, rad, false)
+		ring.roundRect(in, inRad, true)
+		bounds := o.snap().Intersect(dst.Bounds())
+		if bounds.Empty() {
+			return
+		}
+		m := p.maskPath(bounds, &ring)
+		var side path
+		sidePoly(&side, o, in, i)
+		sm := p.maskPath(bounds, &side)
+		mulMask(m, sm)
+		bs := st.BorderSt[i]
+		if native {
+			bs = layout.BorderSolid
+		}
+		switch bs {
+		case layout.BorderDashed, layout.BorderDotted:
+			dashMask(m, o, bw[i], i, bs == layout.BorderDotted)
+		case layout.BorderDouble:
+			if bw[i] >= 3 {
+				third := bw[i] / 3
+				var mid path
+				oo := o.inset(third, third, third, third)
+				ii := o.inset(bw[0]-third, bw[1]-third, bw[2]-third, bw[3]-third)
+				mid.roundRect(oo, rad.shrink(third, third, third, third), false)
+				mid.roundRect(ii, rad.shrink(bw[0]-third, bw[1]-third, bw[2]-third, bw[3]-third), true)
+				mm := p.maskPath(bounds, &mid)
+				subMask(m, mm)
+			}
+		}
+		draw.DrawMask(dst, bounds, image.NewUniform(cols[i]), image.Point{}, m, bounds.Min, draw.Over)
+	}
+}
+
+// sidePoly adds the trapezoid of a border side between the outer and
+// inner rectangles.
+func sidePoly(pa *path, o, in frect, side int) {
+	switch side {
+	case layout.Top:
+		pa.moveTo(o.x0, o.y0)
+		pa.lineTo(o.x1, o.y0)
+		pa.lineTo(in.x1, in.y0)
+		pa.lineTo(in.x0, in.y0)
+	case layout.Right:
+		pa.moveTo(o.x1, o.y0)
+		pa.lineTo(o.x1, o.y1)
+		pa.lineTo(in.x1, in.y1)
+		pa.lineTo(in.x1, in.y0)
+	case layout.Bottom:
+		pa.moveTo(o.x1, o.y1)
+		pa.lineTo(o.x0, o.y1)
+		pa.lineTo(in.x0, in.y1)
+		pa.lineTo(in.x1, in.y1)
+	case layout.Left:
+		pa.moveTo(o.x0, o.y1)
+		pa.lineTo(o.x0, o.y0)
+		pa.lineTo(in.x0, in.y0)
+		pa.lineTo(in.x0, in.y1)
+	}
+	pa.close()
+}
+
+// dashMask removes the gaps of a dashed or dotted side from a mask.
+func dashMask(m *image.Alpha, o frect, w float64, side int, dotted bool) {
+	b := m.Bounds()
+	dash := 3 * w
+	gap := 3 * w
+	if dotted {
+		dash, gap = w, w
+	}
+	if dash < 1 {
+		dash, gap = 1, 1
+	}
+	period := dash + gap
+	horiz := side == layout.Top || side == layout.Bottom
+	length := o.w()
+	if !horiz {
+		length = o.h()
+	}
+	// stretch the period so that the side starts and ends with a dash
+	if n := math.Round((length + gap) / period); n >= 1 {
+		period = (length + gap) / n
+		dash = period - gap
+	}
+	for y := b.Min.Y; y < b.Max.Y; y++ {
+		for x := b.Min.X; x < b.Max.X; x++ {
+			var t float64
+			if horiz {
+				t = float64(x) + 0.5 - o.x0
+			} else {
+				t = float64(y) + 0.5 - o.y0
+			}
+			if math.Mod(t, period) >= dash {
+				m.Pix[(y-b.Min.Y)*m.Stride+(x-b.Min.X)] = 0
+			}
+		}
+	}
+}
+
+func mulMask(a, b *image.Alpha) {
+	for i := range a.Pix {
+		a.Pix[i] = uint8((uint32(a.Pix[i])*uint32(b.Pix[i]) + 127) / 255)
+	}
+}
+
+func subMask(a, b *image.Alpha) {
+	for i := range a.Pix {
+		v := int(a.Pix[i]) - int(b.Pix[i])
+		a.Pix[i] = uint8(max(v, 0))
+	}
+}
+
+// darken returns the darker shade of a 3D border style.
+func darken(c color.NRGBA) color.NRGBA {
+	if c.R == 0 && c.G == 0 && c.B == 0 {
+		return color.NRGBA{0x4c, 0x4c, 0x4c, c.A}
+	}
+	return color.NRGBA{uint8(float64(c.R) * 0.65), uint8(float64(c.G) * 0.65), uint8(float64(c.B) * 0.65), c.A}
+}
+
+// gradientImage renders a gradient into a w×h image.
+func gradientImage(g *layout.Gradient, w, h int) *image.RGBA {
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	stops := resolveStops(g.Stops)
+	if len(stops) == 0 {
+		return img
+	}
+	fw, fh := float64(w), float64(h)
+	var dx, dy, length float64
+	var rx, ry float64
+	if g.Radial {
+		rx, ry = fw/2*math.Sqrt2, fh/2*math.Sqrt2
+		if rx <= 0 || ry <= 0 {
+			return img
+		}
+	} else {
+		a := g.Angle * math.Pi / 180
+		dx, dy = math.Sin(a), -math.Cos(a)
+		length = math.Abs(fw*dx) + math.Abs(fh*dy)
+		if length <= 0 {
+			length = 1
+		}
+	}
+	// a lookup table of 1024 colors along the gradient line
+	const n = 1024
+	var lut [n + 1]color.RGBA
+	for i := 0; i <= n; i++ {
+		lut[i] = stopColor(stops, float64(i)/n)
+	}
+	repeatLen := 1.0
+	if g.Repeating && len(stops) > 1 {
+		first, last := stops[0].Pos, stops[len(stops)-1].Pos
+		if last-first > 0.001 {
+			repeatLen = last - first
+		}
+	}
+	for y := 0; y < h; y++ {
+		py := float64(y) + 0.5 - fh/2
+		row := img.Pix[y*img.Stride:]
+		for x := 0; x < w; x++ {
+			px := float64(x) + 0.5 - fw/2
+			var t float64
+			if g.Radial {
+				t = math.Hypot(px/rx, py/ry)
+			} else {
+				t = (px*dx+py*dy)/length + 0.5
+			}
+			if g.Repeating && len(stops) > 1 {
+				t = stops[0].Pos + math.Mod(t-stops[0].Pos, repeatLen)
+				if t < stops[0].Pos {
+					t += repeatLen
+				}
+			}
+			i := int(math.Round(math.Max(0, math.Min(1, t)) * n))
+			c := lut[i]
+			row[4*x], row[4*x+1], row[4*x+2], row[4*x+3] = c.R, c.G, c.B, c.A
+		}
+	}
+	return img
+}
+
+// resolveStops fills in unspecified stop positions (CSS Images §3.5.3).
+func resolveStops(in []layout.GradientStop) []layout.GradientStop {
+	if len(in) == 0 {
+		return nil
+	}
+	s := append([]layout.GradientStop(nil), in...)
+	if s[0].Pos < 0 {
+		s[0].Pos = 0
+	}
+	if n := len(s) - 1; s[n].Pos < 0 {
+		s[n].Pos = 1
+	}
+	maxPos := s[0].Pos
+	for i := range s {
+		if s[i].Pos >= 0 {
+			if s[i].Pos < maxPos {
+				s[i].Pos = maxPos
+			}
+			maxPos = s[i].Pos
+		}
+	}
+	for i := 1; i < len(s); i++ {
+		if s[i].Pos >= 0 {
+			continue
+		}
+		j := i
+		for s[j].Pos < 0 {
+			j++
+		}
+		a, b := s[i-1].Pos, s[j].Pos
+		for k := i; k < j; k++ {
+			s[k].Pos = a + (b-a)*float64(k-i+1)/float64(j-i+1)
+		}
+	}
+	return s
+}
+
+func stopColor(s []layout.GradientStop, t float64) color.RGBA {
+	if t <= s[0].Pos {
+		return premul(s[0].Color)
+	}
+	for i := 1; i < len(s); i++ {
+		if t <= s[i].Pos {
+			a, b := s[i-1], s[i]
+			f := 0.0
+			if b.Pos > a.Pos {
+				f = (t - a.Pos) / (b.Pos - a.Pos)
+			}
+			// interpolate in premultiplied space
+			ca, cb := premul(a.Color), premul(b.Color)
+			mix := func(x, y uint8) uint8 { return uint8(math.Round(float64(x)*(1-f) + float64(y)*f)) }
+			return color.RGBA{mix(ca.R, cb.R), mix(ca.G, cb.G), mix(ca.B, cb.B), mix(ca.A, cb.A)}
+		}
+	}
+	return premul(s[len(s)-1].Color)
+}
+
+func premul(c color.NRGBA) color.RGBA {
+	r, g, b, a := c.RGBA()
+	return color.RGBA{uint8(r >> 8), uint8(g >> 8), uint8(b >> 8), uint8(a >> 8)}
+}
+
+// res resolves a length against a base, 0 when it cannot.
+func res(l layout.Length, base float64) float64 {
+	v, ok := l.Resolve(base)
+	if !ok {
+		return 0
+	}
+	return v
+}

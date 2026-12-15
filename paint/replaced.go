@@ -1,0 +1,489 @@
+package paint
+
+import (
+	"image"
+	"image/color"
+	"image/draw"
+	"math"
+	"strconv"
+	"strings"
+
+	xdraw "golang.org/x/image/draw"
+	"golang.org/x/net/html"
+
+	"panda/layout"
+	"panda/layout/font"
+)
+
+var (
+	controlGray   = color.NRGBA{0x76, 0x76, 0x76, 0xff}
+	controlBlue   = color.NRGBA{0x00, 0x75, 0xff, 0xff}
+	controlTrack  = color.NRGBA{0xef, 0xef, 0xef, 0xff}
+	placeholderFg = color.NRGBA{0x75, 0x75, 0x75, 0xff}
+	white         = color.NRGBA{0xff, 0xff, 0xff, 0xff}
+)
+
+func attr(n *html.Node, name string) (string, bool) {
+	for _, a := range n.Attr {
+		if a.Namespace == "" && a.Key == name {
+			return a.Val, true
+		}
+	}
+	return "", false
+}
+
+// replaced paints the content of a replaced element.
+func (p *painter) replaced(dst *image.RGBA, b *layout.Box) {
+	n := b.Node
+	if n == nil {
+		return
+	}
+	cb := b.ContentBox()
+	cr := p.frect(b, cb)
+	if p.opt.Image != nil {
+		if img := p.opt.Image(n); img != nil && !img.Bounds().Empty() {
+			p.drawImage(dst, img, cr)
+			return
+		}
+	}
+	switch n.Data {
+	case "input":
+		p.input(dst, b, cr)
+	case "select":
+		p.selectBox(dst, b, cr)
+	case "textarea":
+		p.textBlock(dst, b, cr, b.Style.ControlText)
+	case "progress", "meter":
+		p.bar(dst, b, cr)
+	case "img":
+		if alt, ok := attr(n, "alt"); ok && alt != "" && cb.W > 0 && cb.H > 0 {
+			p.textBlock(dst, b, cr, alt)
+		}
+	}
+}
+
+// drawImage draws an image scaled to fill a rectangle.
+func (p *painter) drawImage(dst *image.RGBA, img image.Image, r frect) {
+	dr := r.snap()
+	if dr.Empty() || !dr.Overlaps(dst.Bounds()) {
+		return
+	}
+	sb := img.Bounds()
+	var opts *xdraw.Options
+	if p.alpha < 1 {
+		opts = &xdraw.Options{DstMask: image.NewUniform(color.Alpha{A: uint8(math.Round(p.alpha * 255))})}
+	}
+	if dr.Dx() == sb.Dx() && dr.Dy() == sb.Dy() {
+		if opts != nil {
+			draw.DrawMask(dst, dr, img, sb.Min, opts.DstMask, image.Point{}, draw.Over)
+		} else {
+			draw.Draw(dst, dr, img, sb.Min, draw.Over)
+		}
+		return
+	}
+	// scale only the visible part
+	vis := dr.Intersect(dst.Bounds())
+	fx := float64(sb.Dx()) / float64(dr.Dx())
+	fy := float64(sb.Dy()) / float64(dr.Dy())
+	sr := image.Rect(
+		sb.Min.X+int(math.Floor(float64(vis.Min.X-dr.Min.X)*fx)),
+		sb.Min.Y+int(math.Floor(float64(vis.Min.Y-dr.Min.Y)*fy)),
+		sb.Min.X+int(math.Ceil(float64(vis.Max.X-dr.Min.X)*fx)),
+		sb.Min.Y+int(math.Ceil(float64(vis.Max.Y-dr.Min.Y)*fy)))
+	sr = sr.Intersect(sb)
+	// map sr back to destination pixels
+	tr := image.Rect(
+		dr.Min.X+int(math.Round(float64(sr.Min.X-sb.Min.X)/fx)),
+		dr.Min.Y+int(math.Round(float64(sr.Min.Y-sb.Min.Y)/fy)),
+		dr.Min.X+int(math.Round(float64(sr.Max.X-sb.Min.X)/fx)),
+		dr.Min.Y+int(math.Round(float64(sr.Max.Y-sb.Min.Y)/fy)))
+	if tr.Empty() || sr.Empty() {
+		return
+	}
+	var sc xdraw.Interpolator = xdraw.ApproxBiLinear
+	if fx > 2 || fy > 2 {
+		sc = xdraw.CatmullRom // downscaling: smoother
+	}
+	sc.Scale(dst, tr, img, sr, xdraw.Over, opts)
+}
+
+// controlFont returns the font and size (device px) of a control's text.
+func (p *painter) controlFont(st *layout.Style) (*font.Font, bool, float64) {
+	f, obl := st.Font()
+	return f, obl, st.FontSize * p.s
+}
+
+// centeredBaseline returns the baseline that centers a line of text
+// vertically in r.
+func (p *painter) centeredBaseline(f *font.Font, size float64, r frect) float64 {
+	m := f.Metrics(size)
+	return r.y0 + math.Round((r.h()-(m.Ascent+m.Descent))/2) + m.Ascent
+}
+
+func (p *painter) input(dst *image.RGBA, b *layout.Box, r frect) {
+	n := b.Node
+	typ, _ := attr(n, "type")
+	typ = strings.ToLower(strings.TrimSpace(typ))
+	st := b.Style
+	switch typ {
+	case "hidden":
+		return
+	case "checkbox", "radio":
+		checked := false
+		if p.opt.Checked != nil {
+			checked = p.opt.Checked(n)
+		} else {
+			_, checked = attr(n, "checked")
+		}
+		p.checkbox(dst, r, typ == "radio", checked)
+		return
+	case "range":
+		p.rangeControl(dst, b, r)
+		return
+	case "color":
+		v, _ := attr(n, "value")
+		c := parseHex(v)
+		box := r.inset(2*p.s, 2*p.s, 2*p.s, 2*p.s)
+		fillRect(dst, box.snap(), p.col(c))
+		return
+	case "file":
+		f, obl, size := p.controlFont(st)
+		y := p.centeredBaseline(f, size, r)
+		btn := "Choose File"
+		bw := measure(f, size, btn) + 12*p.s
+		bh := math.Min(r.h(), size*1.4)
+		br := frect{r.x0, r.y0 + (r.h()-bh)/2, r.x0 + bw, r.y0 + (r.h()+bh)/2}
+		p.fillRounded(dst, br, uniformRadii(2*p.s), p.col(controlTrack))
+		p.strokeRounded(dst, br, uniformRadii(2*p.s), p.col(controlGray), math.Max(1, p.s))
+		p.drawString(dst, btn, f, obl, size, nil, br.x0+6*p.s, y, 0, p.col(st.Color))
+		p.drawString(dst, "No file chosen", f, obl, size, nil, br.x1+4*p.s, y, 0, p.col(st.Color))
+		return
+	case "image":
+		if alt, ok := attr(n, "alt"); ok {
+			p.textBlock(dst, b, r, alt)
+		}
+		return
+	}
+	text := st.ControlText
+	if text == "" {
+		return
+	}
+	if typ == "password" && !st.ControlPlaceholder {
+		text = strings.Repeat("•", len([]rune(text)))
+	}
+	f, obl, size := p.controlFont(st)
+	c := st.Color
+	if st.ControlPlaceholder {
+		c = placeholderFg
+	}
+	y := p.centeredBaseline(f, size, r)
+	x := r.x0
+	switch typ {
+	case "submit", "reset", "button":
+		w := measure(f, size, text)
+		x = r.x0 + math.Max(0, (r.w()-w)/2)
+	}
+	clip := dst.SubImage(r.inset(0, -1, 0, -1).snap()).(*image.RGBA)
+	p.drawString(clip, text, f, obl, size, st, x, y, 0, p.col(c))
+}
+
+func measure(f *font.Font, size float64, s string) float64 {
+	return f.Measure(s, size)
+}
+
+func uniformRadii(v float64) radii { return radii{{v, v}, {v, v}, {v, v}, {v, v}} }
+
+// strokeRounded draws the outline of a rounded rectangle.
+func (p *painter) strokeRounded(dst *image.RGBA, r frect, rad radii, c color.NRGBA, w float64) {
+	var pa path
+	pa.roundRect(r, rad, false)
+	pa.roundRect(r.inset(w, w, w, w), rad.shrink(w, w, w, w), true)
+	p.fillPath(dst, &pa, c)
+}
+
+// checkbox draws a checkbox or radio button in Chrome's look.
+func (p *painter) checkbox(dst *image.RGBA, r frect, radio, checked bool) {
+	sz := math.Min(r.w(), r.h())
+	if sz <= 0 {
+		return
+	}
+	box := frect{r.x0 + (r.w()-sz)/2, r.y0 + (r.h()-sz)/2, 0, 0}
+	box.x1, box.y1 = box.x0+sz, box.y0+sz
+	lw := math.Max(1, p.s)
+	rad := uniformRadii(2 * p.s)
+	if radio {
+		rad = uniformRadii(sz / 2)
+	}
+	if !checked {
+		p.fillRounded(dst, box, rad, p.col(white))
+		p.strokeRounded(dst, box, rad, p.col(controlGray), lw)
+		return
+	}
+	if radio {
+		p.fillRounded(dst, box, rad, p.col(white))
+		p.strokeRounded(dst, box, rad, p.col(controlBlue), lw)
+		in := box.inset(sz*0.25, sz*0.25, sz*0.25, sz*0.25)
+		p.fillRounded(dst, in, uniformRadii(in.w()/2), p.col(controlBlue))
+		return
+	}
+	p.fillRounded(dst, box, rad, p.col(controlBlue))
+	// the check mark
+	var pa path
+	w := sz * 0.12
+	x0, y0 := box.x0+sz*0.22, box.y0+sz*0.52
+	x1, y1 := box.x0+sz*0.42, box.y0+sz*0.72
+	x2, y2 := box.x0+sz*0.80, box.y0+sz*0.30
+	pa.moveTo(x0-w*0.7, y0+w*0.7)
+	pa.lineTo(x0+w*0.7, y0-w*0.7)
+	pa.lineTo(x1, y1-w*1.4)
+	pa.lineTo(x2-w*0.7, y2-w*0.7)
+	pa.lineTo(x2+w*0.7, y2+w*0.7)
+	pa.lineTo(x1, y1+w*0.6)
+	pa.close()
+	p.fillPath(dst, &pa, p.col(white))
+}
+
+func (p *painter) rangeControl(dst *image.RGBA, b *layout.Box, r frect) {
+	n := b.Node
+	lo, hi, v := 0.0, 100.0, 50.0
+	if s, ok := attr(n, "min"); ok {
+		if f, err := strconv.ParseFloat(s, 64); err == nil {
+			lo = f
+		}
+	}
+	if s, ok := attr(n, "max"); ok {
+		if f, err := strconv.ParseFloat(s, 64); err == nil {
+			hi = f
+		}
+	}
+	v = lo + (hi-lo)/2
+	if s, ok := attr(n, "value"); ok {
+		if f, err := strconv.ParseFloat(s, 64); err == nil {
+			v = f
+		}
+	}
+	frac := 0.5
+	if hi > lo {
+		frac = math.Max(0, math.Min(1, (v-lo)/(hi-lo)))
+	}
+	th := 4 * p.s
+	cy := (r.y0 + r.y1) / 2
+	thumb := 16 * p.s
+	track := frect{r.x0, cy - th/2, r.x1, cy + th/2}
+	tx := r.x0 + thumb/2 + frac*(r.w()-thumb)
+	p.fillRounded(dst, frect{track.x0, track.y0, tx, track.y1}, uniformRadii(th/2), p.col(controlBlue))
+	p.fillRounded(dst, frect{tx, track.y0, track.x1, track.y1}, uniformRadii(th/2), p.col(controlTrack))
+	p.strokeRounded(dst, frect{tx, track.y0, track.x1, track.y1}, uniformRadii(th/2), p.col(color.NRGBA{0xb2, 0xb2, 0xb2, 0xff}), math.Max(1, p.s))
+	tr := frect{tx - thumb/2, cy - thumb/2, tx + thumb/2, cy + thumb/2}
+	p.fillRounded(dst, tr, uniformRadii(thumb/2), p.col(controlBlue))
+}
+
+func (p *painter) bar(dst *image.RGBA, b *layout.Box, r frect) {
+	n := b.Node
+	val, hasVal := attr(n, "value")
+	v, _ := strconv.ParseFloat(strings.TrimSpace(val), 64)
+	lo, hi := 0.0, 1.0
+	if s, ok := attr(n, "min"); ok && n.Data == "meter" {
+		lo, _ = strconv.ParseFloat(s, 64)
+	}
+	if s, ok := attr(n, "max"); ok {
+		if f, err := strconv.ParseFloat(s, 64); err == nil && f > 0 {
+			hi = f
+		}
+	}
+	frac := 0.0
+	if hi > lo {
+		frac = math.Max(0, math.Min(1, (v-lo)/(hi-lo)))
+	}
+	rad := uniformRadii(math.Min(r.h()/2, 5*p.s))
+	fill := controlBlue
+	if n.Data == "meter" {
+		fill = color.NRGBA{0x10, 0x7c, 0x10, 0xff}
+		rad = uniformRadii(math.Min(r.h()/2, 2*p.s))
+	}
+	p.fillRounded(dst, r, rad, p.col(controlTrack))
+	p.strokeRounded(dst, r, rad, p.col(color.NRGBA{0xb2, 0xb2, 0xb2, 0xff}), math.Max(1, p.s))
+	if n.Data == "progress" && !hasVal {
+		return // indeterminate
+	}
+	if frac > 0 {
+		fr := r
+		fr.x1 = r.x0 + r.w()*frac
+		p.fillRounded(dst, fr, rad, p.col(fill))
+	}
+}
+
+func (p *painter) selectBox(dst *image.RGBA, b *layout.Box, r frect) {
+	st := b.Style
+	f, obl, size := p.controlFont(st)
+	text := st.ControlText
+	_, multiple := attr(b.Node, "multiple")
+	if sz, ok := attr(b.Node, "size"); ok {
+		if v, err := strconv.Atoi(sz); err == nil && v > 1 {
+			multiple = true
+		}
+	}
+	clip := dst.SubImage(r.snap()).(*image.RGBA)
+	if multiple {
+		// a list box: the options, one per line
+		m := f.Metrics(size)
+		y := r.y0 + m.Ascent
+		for _, o := range options(b.Node) {
+			p.drawString(clip, o, f, obl, size, nil, r.x0+2*p.s, y, 0, p.col(st.Color))
+			y += m.LineHeight + 2*p.s
+			if y-m.Ascent > r.y1 {
+				break
+			}
+		}
+		return
+	}
+	y := p.centeredBaseline(f, size, r)
+	if text != "" {
+		p.drawString(clip, text, f, obl, size, st, r.x0, y, 0, p.col(st.Color))
+	}
+	// the arrow
+	aw := 8 * p.s
+	ax := r.x1 - aw - 2*p.s
+	ay := (r.y0+r.y1)/2 - aw/4
+	var pa path
+	lw := 1.5 * p.s
+	pa.moveTo(ax, ay)
+	pa.lineTo(ax+aw/2, ay+aw/2)
+	pa.lineTo(ax+aw, ay)
+	pa.lineTo(ax+aw, ay+lw)
+	pa.lineTo(ax+aw/2, ay+aw/2+lw)
+	pa.lineTo(ax, ay+lw)
+	pa.close()
+	p.fillPath(dst, &pa, p.col(st.Color))
+}
+
+func options(n *html.Node) []string {
+	var out []string
+	var walk func(c *html.Node)
+	walk = func(c *html.Node) {
+		for ch := c.FirstChild; ch != nil; ch = ch.NextSibling {
+			if ch.Type != html.ElementNode {
+				continue
+			}
+			if ch.Data == "option" {
+				var sb strings.Builder
+				for t := ch.FirstChild; t != nil; t = t.NextSibling {
+					if t.Type == html.TextNode {
+						sb.WriteString(t.Data)
+					}
+				}
+				out = append(out, strings.Join(strings.Fields(sb.String()), " "))
+			} else if ch.Data == "optgroup" {
+				walk(ch)
+			}
+		}
+	}
+	walk(n)
+	return out
+}
+
+// textBlock draws wrapped text in a rectangle (textarea, alt text).
+func (p *painter) textBlock(dst *image.RGBA, b *layout.Box, r frect, text string) {
+	st := b.Style
+	if text == "" || r.empty() {
+		return
+	}
+	f, obl, size := p.controlFont(st)
+	c := st.Color
+	if st.ControlPlaceholder && b.Node != nil && b.Node.Data == "textarea" {
+		c = placeholderFg
+	}
+	m := f.Metrics(size)
+	lh := m.LineHeight
+	clip := dst.SubImage(r.snap()).(*image.RGBA)
+	y := r.y0 + m.Ascent + math.Floor((lh-(m.Ascent+m.Descent))/2)
+	for _, para := range strings.Split(text, "\n") {
+		words := strings.Fields(para)
+		line := ""
+		flush := func() {
+			p.drawString(clip, line, f, obl, size, st, r.x0, y, 0, p.col(c))
+			y += lh
+			line = ""
+		}
+		if len(words) == 0 {
+			y += lh
+		}
+		for _, w := range words {
+			try := w
+			if line != "" {
+				try = line + " " + w
+			}
+			if line != "" && measure(f, size, try) > r.w() {
+				flush()
+				try = w
+			}
+			line = try
+		}
+		if line != "" {
+			flush()
+		}
+		if y-m.Ascent > r.y1 {
+			break
+		}
+	}
+}
+
+// marker paints a list item's outside marker.
+func (p *painter) marker(dst *image.RGBA, b *layout.Box) {
+	mk := b.Marker
+	if mk == nil {
+		return
+	}
+	st := mk.Style
+	if st == nil {
+		st = b.Style
+	}
+	if st.Visibility != layout.Visible {
+		return
+	}
+	c := p.col(st.Color)
+	if st.ListStyleImage != "" && p.opt.URLImage != nil {
+		if img := p.opt.URLImage(st.ListStyleImage); img != nil && !img.Bounds().Empty() {
+			w, h := float64(img.Bounds().Dx()), float64(img.Bounds().Dy())
+			x := p.fx(b, mk.X) - (w+8)*p.s
+			y := p.fy(b, mk.Y) - h*p.s
+			p.drawImage(dst, img, frect{x, y, x + w*p.s, y + h*p.s})
+			return
+		}
+	}
+	if mk.Bullet != 0 {
+		r := p.frect(b, mk.BulletR)
+		switch mk.Bullet {
+		case '▪':
+			fillRect(dst, r.snap(), c)
+		case '◦':
+			var pa path
+			lw := math.Max(1, p.s)
+			pa.ellipse(r, false)
+			pa.ellipse(r.inset(lw, lw, lw, lw), true)
+			p.fillPath(dst, &pa, c)
+		default:
+			var pa path
+			pa.ellipse(r, false)
+			p.fillPath(dst, &pa, c)
+		}
+		return
+	}
+	if mk.Text == "" || mk.Font == nil {
+		return
+	}
+	p.drawString(dst, mk.Text, mk.Font, mk.Oblique, mk.Size*p.s, nil, p.fx(b, mk.X), p.fy(b, mk.Y), 0, c)
+}
+
+// parseHex parses #rrggbb (the value of a color input).
+func parseHex(s string) color.NRGBA {
+	s = strings.TrimPrefix(strings.TrimSpace(s), "#")
+	if len(s) != 6 {
+		return color.NRGBA{A: 0xff}
+	}
+	v, err := strconv.ParseUint(s, 16, 32)
+	if err != nil {
+		return color.NRGBA{A: 0xff}
+	}
+	return color.NRGBA{uint8(v >> 16), uint8(v >> 8), uint8(v), 0xff}
+}

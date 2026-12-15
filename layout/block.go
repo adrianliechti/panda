@@ -1,0 +1,450 @@
+package layout
+
+import "math"
+
+// Block formatting (CSS 2.1 §9.4.1, §10.3, §10.6): block-level boxes stack
+// vertically; adjoining vertical margins collapse (§8.3.1); floats are
+// placed in their block formatting context and shorten the line boxes next
+// to them (§9.5).
+
+// strut accumulates collapsing margins: the largest positive and the most
+// negative.
+type strut struct{ pos, neg float64 }
+
+func (s *strut) add(m float64) {
+	if m > s.pos {
+		s.pos = m
+	}
+	if m < s.neg {
+		s.neg = m
+	}
+}
+
+func (s *strut) addStrut(o strut) {
+	s.add(o.pos)
+	s.add(o.neg)
+}
+
+func (s strut) sum() float64 { return s.pos + s.neg }
+
+// layoutFlow lays out a block container.
+func (lc *lctx) layoutFlow(b *Box, c cons, f *floats, fx, fy float64) {
+	b.W = lc.resolveWidth(b, c)
+	cw := math.Max(0, b.W-b.bpH())
+	defH, hasDefH := lc.definiteH(b, c)
+	ox, oy := b.Border[Left]+b.Padding[Left], b.Border[Top]+b.Padding[Top]
+	cbH := -1.0
+	if hasDefH {
+		cbH = math.Max(0, defH-b.bpV())
+	}
+	if b.bfcRoot || f == nil {
+		f = &floats{}
+		fx, fy = 0, 0
+	} else {
+		fx += b.Margin[Left]
+	}
+	// (fx, fy): b's border-box origin in BFC coordinates
+	var contentH float64
+	b.hasBaseline = false
+	if b.inlineFC {
+		contentH = lc.layoutInline(b, cw, cbH, f, fx+ox, fy+oy)
+	} else {
+		contentH = lc.layoutBlockChildren(b, cw, cbH, f, fx+ox, fy+oy)
+	}
+	if b.bfcRoot {
+		if fb := f.bottom(); fb > oy+contentH {
+			contentH = fb - oy
+		}
+	}
+	if hasDefH {
+		b.H = defH
+	} else {
+		b.H = b.clampH(contentH+b.bpV(), c.cbH)
+	}
+	if b.kind == kBlock && b.Node != nil && isTag(b.Node, "button") {
+		lc.centerButton(b, contentH)
+	}
+}
+
+// centerButton centers a button's content vertically, as browsers do.
+func (lc *lctx) centerButton(b *Box, contentH float64) {
+	free := b.H - b.bpV() - contentH
+	if free <= 0 {
+		return
+	}
+	d := free / 2
+	for i := range b.Lines {
+		b.Lines[i].ry += d
+		b.Lines[i].rb += d
+	}
+	b.baseline += d
+	b.firstBL += d
+	shiftInline(b, d)
+	for _, ch := range b.Children {
+		if !ch.IsInline() {
+			ch.y += d
+		}
+	}
+}
+
+func shiftInline(b *Box, d float64) {
+	for _, ch := range b.Children {
+		if ch.IsInline() {
+			for i := range ch.Frags {
+				ch.Frags[i].ry += d
+				ch.Frags[i].rb += d
+			}
+			shiftInline(ch, d)
+		} else if ch.inlineLevel {
+			ch.y += d
+		}
+	}
+}
+
+// topCollapses reports whether b's top margin collapses with its first
+// child's.
+func (b *Box) topCollapses() bool {
+	return !b.bfcRoot && !b.inlineFC && b.Border[Top] == 0 && b.Padding[Top] == 0 &&
+		(b.kind == kBlock || b.kind == kCell)
+}
+
+// bottomCollapses reports whether b's bottom margin collapses with its last
+// child's.
+func (b *Box) bottomCollapses() bool {
+	return !b.bfcRoot && !b.inlineFC && b.Border[Bottom] == 0 && b.Padding[Bottom] == 0 &&
+		b.Style.Height.IsAuto() && (b.kind == kBlock || b.kind == kCell)
+}
+
+// topStrut returns the margins collapsing at b's top edge: its own and
+// those of its first children, when adjoining.
+func (lc *lctx) topStrut(b *Box, cbW float64) strut {
+	var s strut
+	s.add(b.Style.Margin[Top].Or(cbW, 0))
+	if b.Style.Margin[Top].IsAuto() {
+		s = strut{}
+	}
+	if b.kind == kReplaced || b.kind == kTable || b.kind == kFlex || b.kind == kGrid {
+		return s
+	}
+	if b.bfcRoot || b.inlineFC || b.Style.Border[Top] != 0 || b.Style.Padding[Top].Or(cbW, 0) != 0 {
+		return s
+	}
+	cw := cbW
+	if w, ok := b.Style.Width.Resolve(cbW); ok {
+		cw = w
+	}
+	for _, ch := range b.Children {
+		if !ch.inFlow() || ch.IsInline() {
+			continue
+		}
+		if ch.Style.Clear != ClearNone {
+			break
+		}
+		s.addStrut(lc.topStrut(ch, cw))
+		if !lc.collapsesThrough(ch, cw) {
+			break
+		}
+		s.add(ch.Style.Margin[Bottom].Or(cw, 0))
+	}
+	return s
+}
+
+// collapsesThrough reports whether b's top and bottom margins are
+// adjoining: an empty block with no height.
+func (lc *lctx) collapsesThrough(b *Box, cbW float64) bool {
+	st := b.Style
+	if b.bfcRoot || b.kind != kBlock || b.inlineLevel {
+		return false
+	}
+	if st.Border[Top] != 0 || st.Border[Bottom] != 0 || st.Padding[Top].Or(cbW, 0) != 0 || st.Padding[Bottom].Or(cbW, 0) != 0 {
+		return false
+	}
+	if h, ok := st.Height.Resolve(-1); ok && h != 0 || st.Height.HasPct() {
+		return false
+	}
+	if h, ok := st.MinHeight.Resolve(-1); ok && h > 0 {
+		return false
+	}
+	if b.inlineFC {
+		return !hasLineContent(b)
+	}
+	for _, ch := range b.Children {
+		if !ch.inFlow() {
+			continue
+		}
+		if !lc.collapsesThrough(ch, cbW) {
+			return false
+		}
+	}
+	return true
+}
+
+// hasLineContent reports whether inline content produces non-empty lines.
+func hasLineContent(b *Box) bool {
+	for _, ch := range b.Children {
+		switch ch.kind {
+		case kText:
+			if !isWhitespaceText(ch) {
+				return true
+			}
+		case kBreak:
+			return true
+		case kInline:
+			if ch.Style.Border[Left]+ch.Style.Border[Right] > 0 || !zeroLen(ch.Style.Padding[Left]) || !zeroLen(ch.Style.Padding[Right]) ||
+				!zeroLen(ch.Style.Margin[Left]) || !zeroLen(ch.Style.Margin[Right]) || hasLineContent(ch) {
+				return true
+			}
+		default:
+			if ch.inFlow() {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func zeroLen(l Length) bool { return l.Kind != LengthFixed || l.Px == 0 && l.Pct == 0 }
+
+// layoutBlockChildren lays out block-level children; (cx, cy) is b's
+// content box origin in BFC coordinates. It returns the content height.
+func (lc *lctx) layoutBlockChildren(b *Box, cw, cbH float64, f *floats, cx, cy float64) float64 {
+	ox, oy := b.Border[Left]+b.Padding[Left], b.Border[Top]+b.Padding[Top]
+	top := b.topCollapses()
+	y := 0.0
+	var pending strut
+	first := true
+	var last *Box
+	for _, ch := range b.Children {
+		if ch.isOutOfFlow() {
+			ch.static = staticPos{x: ox, y: oy + y + pending.sum(), set: true}
+			if ch.inlineLevel && ch.Style.Display.IsInlineLevel() {
+				ch.static.y = oy + y + pending.sum()
+			}
+			continue
+		}
+		if ch.isFloat() {
+			lc.placeFloat(ch, cw, f, cx, cy+y+pending.sum(), ox, oy, cx, cy)
+			continue
+		}
+		ts := lc.topStrut(ch, cw)
+		var off float64
+		collapseWithParent := first && top && ch.Style.Clear == ClearNone
+		if collapseWithParent {
+			off = 0
+		} else {
+			s := pending
+			s.addStrut(ts)
+			off = y + s.sum()
+		}
+		if ch.Style.Clear != ClearNone {
+			if cl, ok := f.clearY(ch.Style.Clear); ok && cy+off < cl {
+				off = cl - cy
+				pending = strut{}
+			}
+		}
+		chc := cons{cbW: cw, cbH: cbH, w: -1, h: -1}
+		shiftX := 0.0
+		if ch.bfcRoot && len(f.list) > 0 {
+			// A box establishing a BFC doesn't overlap floats: it goes beside
+			// them, narrowed, or below them.
+			for tries := 0; tries < 50; tries++ {
+				l, r := f.avail(cy+off, cy+off+1, cx, cx+cw)
+				if l == cx && r == cx+cw {
+					break
+				}
+				need := 0.0
+				if w, ok := ch.specW(cw); ok {
+					ch.edges(cw)
+					need = w + ch.mH()
+				}
+				if r-l >= need || r-l >= cw {
+					shiftX = l - cx
+					chc.availW = r - l
+					if ch.Style.Width.IsAuto() {
+						ch.edges(cw)
+						chc.w = math.Max(0, r-l-ch.mH())
+						if ch.kind == kTable {
+							chc.w = -1
+							chc.shrink = true
+						}
+					}
+					break
+				}
+				nb, ok := f.nextBottom(cy + off)
+				if !ok {
+					break
+				}
+				off = nb - cy
+			}
+		}
+		lc.layout(ch, chc, f, cx+shiftX, cy+off)
+		ch.x = ox + shiftX + ch.Margin[Left]
+		ch.y = oy + off
+		if lc.collapsesThrough(ch, cw) {
+			if !collapseWithParent {
+				pending.addStrut(ts)
+				pending.add(ch.Margin[Bottom])
+			}
+			continue
+		}
+		first = false
+		y = off + ch.H
+		pending = lc.bottomStrut(ch)
+		last = ch
+		if !b.hasBaseline || true {
+			if bl, ok := lastBaseline(ch); ok {
+				b.baseline = oy + off + bl
+				b.hasBaseline = true
+			}
+		}
+	}
+	_ = last
+	if b.bottomCollapses() {
+		b.endStrut = pending
+		return y
+	}
+	b.endStrut = strut{}
+	return y + pending.sum()
+}
+
+// bottomStrut returns the margins collapsing at b's bottom edge.
+func (lc *lctx) bottomStrut(b *Box) strut {
+	s := b.endStrut
+	if !b.bottomCollapses() {
+		s = strut{}
+	}
+	s.add(b.Margin[Bottom])
+	return s
+}
+
+// lastBaseline returns the distance from b's border-box top to its last
+// line's baseline.
+func lastBaseline(b *Box) (float64, bool) {
+	if b.hasBaseline {
+		return b.baseline, true
+	}
+	return 0, false
+}
+
+// placeFloat lays out a float and places it in the float context. (fx, fy)
+// is the position the float would have in BFC coordinates (fy its top);
+// (ox, oy) is the container content origin relative to its border box and
+// (cx, cy) the content origin in BFC coordinates.
+func (lc *lctx) placeFloat(ch *Box, cw float64, f *floats, fx, fy, ox, oy, cx, cy float64) {
+	lc.layout(ch, cons{cbW: cw, cbH: -1, w: -1, h: -1, shrink: true, availW: cw}, nil, 0, 0)
+	mw, mh := ch.W+ch.mH(), ch.H+ch.mV()
+	if ch.Style.Clear != ClearNone {
+		if cl, ok := f.clearY(ch.Style.Clear); ok && fy < cl {
+			fy = cl
+		}
+	}
+	right := ch.Style.Float == FloatRight
+	x, y := f.place(right, mw, mh, fy, fx, fx+cw)
+	ch.x = x - cx + ox + ch.Margin[Left]
+	ch.y = y - cy + oy + ch.Margin[Top]
+}
+
+// floats is the float context of a block formatting context: the margin
+// boxes of its floats in its coordinates.
+type floats struct {
+	list []floatBox
+	top  float64 // a float's top can't be above an earlier float's
+}
+
+type floatBox struct {
+	x0, y0, x1, y1 float64
+	right          bool
+}
+
+// avail narrows [left, right] by the floats overlapping [y0, y1).
+func (f *floats) avail(y0, y1, left, right float64) (float64, float64) {
+	if f == nil {
+		return left, right
+	}
+	if y1 <= y0 {
+		y1 = y0 + 0.01
+	}
+	l, r := left, right
+	for _, fb := range f.list {
+		if fb.y1 <= y0 || fb.y0 >= y1 || fb.y1 <= fb.y0 {
+			continue
+		}
+		if fb.right {
+			if fb.x0 < r {
+				r = fb.x0
+			}
+		} else if fb.x1 > l {
+			l = fb.x1
+		}
+	}
+	return l, r
+}
+
+// nextBottom returns the lowest float bottom below y... the nearest float
+// bottom after y.
+func (f *floats) nextBottom(y float64) (float64, bool) {
+	best, ok := math.Inf(1), false
+	for _, fb := range f.list {
+		if fb.y1 > y && fb.y1 < best {
+			best, ok = fb.y1, true
+		}
+	}
+	return best, ok
+}
+
+// place puts a float of margin-box size w x h at or below y within
+// [left, right], returning its margin-box position.
+func (f *floats) place(right bool, w, h, y, left, rightEdge float64) (float64, float64) {
+	if y < f.top {
+		y = f.top
+	}
+	for i := 0; i < 1000; i++ {
+		l, r := f.avail(y, y+math.Max(h, 0.01), left, rightEdge)
+		if r-l >= w || (l == left && r == rightEdge) {
+			x := l
+			if right {
+				x = r - w
+			}
+			f.list = append(f.list, floatBox{x, y, x + w, y + h, right})
+			f.top = y
+			return x, y
+		}
+		nb, ok := f.nextBottom(y)
+		if !ok {
+			break
+		}
+		y = nb
+	}
+	x := left
+	if right {
+		x = rightEdge - w
+	}
+	f.list = append(f.list, floatBox{x, y, x + w, y + h, right})
+	f.top = y
+	return x, y
+}
+
+// clearY returns the bottom of the floats a clear value clears.
+func (f *floats) clearY(c Clear) (float64, bool) {
+	if f == nil {
+		return 0, false
+	}
+	y, ok := math.Inf(-1), false
+	for _, fb := range f.list {
+		if c == ClearBoth || c == ClearLeft && !fb.right || c == ClearRight && fb.right {
+			if fb.y1 > y {
+				y, ok = fb.y1, true
+			}
+		}
+	}
+	return y, ok
+}
+
+// bottom returns the lowest float bottom (0 without floats).
+func (f *floats) bottom() float64 {
+	y := 0.0
+	for _, fb := range f.list {
+		y = math.Max(y, fb.y1)
+	}
+	return y
+}
