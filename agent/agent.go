@@ -33,6 +33,10 @@ type Options struct {
 	// AllowedDomains, if not empty, restricts navigations to these hosts and
 	// their subdomains. BlockedDomains are never navigated to.
 	AllowedDomains, BlockedDomains []string
+	// AllowFileURLs permits navigating to file: URLs. Only for local tools
+	// (cmd/panda): an agent driving a remote session must not read the
+	// server's files.
+	AllowFileURLs bool
 }
 
 // Session drives the tabs of one browser.
@@ -301,6 +305,11 @@ func (s *Session) checkURL(raw string) error {
 	case "http", "https":
 	case "about", "data":
 		return nil
+	case "file":
+		if s.opts.AllowFileURLs {
+			return nil
+		}
+		return fmt.Errorf("scheme %q is not allowed", u.Scheme)
 	default:
 		return fmt.Errorf("scheme %q is not allowed", u.Scheme)
 	}

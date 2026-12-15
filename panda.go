@@ -8,7 +8,8 @@
 //	panda/markdown  page content as Markdown
 //	panda/ax        accessibility tree
 //
-// and the commands cmd/cdp and cmd/mcp.
+// and the commands cmd/panda (fetch a page as Markdown, text, HTML or agent
+// state from the shell), cmd/cdp and cmd/mcp.
 package panda
 
 // User agents. The browser's whole device profile (navigator, screen,
