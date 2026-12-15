@@ -1,8 +1,8 @@
 package js
 
 import (
-	"slices"
 	"math/big"
+	"slices"
 	"strconv"
 
 	"panda/js/parser"

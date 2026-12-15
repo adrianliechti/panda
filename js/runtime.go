@@ -187,6 +187,9 @@ type realm struct {
 	modules   map[string]*moduleRecord
 	// jobsDisabled drops the realm's jobs (SetJobsEnabled)
 	jobsDisabled bool
+	// callbacksDisabled drops promise reactions and microtasks whose
+	// callback is a script function of the realm (SetCallbacksEnabled)
+	callbacksDisabled bool
 	// moduleAliases maps (referrer, specifier) to loaded modules;
 	// moduleFetches holds in-flight fetches (api_module.go).
 	moduleAliases map[modKey]*moduleRecord

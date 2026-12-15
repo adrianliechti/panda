@@ -328,6 +328,9 @@ const (
 func (re *Realm) EnqueueJob(fn func() error) {
 	r := re.rt
 	r.enqueueJobIn(re.in(), func() {
+		if re.callbacksDisabled {
+			return
+		}
 		if err := fn(); err != nil {
 			r.throwGoError(err)
 		}

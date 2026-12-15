@@ -196,6 +196,9 @@ func (r *Runtime) triggerReactions(reactions []*promiseReaction, arg Value) {
 
 // promiseReactionJob implements §27.2.2.1 NewPromiseReactionJob.
 func (r *Runtime) promiseReactionJob(re *promiseReaction, argument Value) {
+	if re.native == nil && re.handler.k == KindObject && callbacksDisabled(re.handler.obj()) {
+		return // HTML: the handler's realm can no longer run script
+	}
 	var result Value
 	var exc *Exception
 	switch {
@@ -624,4 +627,21 @@ func (c *promiseCapability) resolveValue(r *Runtime) Value {
 func (c *promiseCapability) rejectValue(r *Runtime) Value {
 	c.resolveValue(r)
 	return c.reject
+}
+
+// callbacksDisabled reports whether f is an ECMAScript function (bound
+// functions: their target) of a realm whose callbacks are disabled
+// (Realm.SetCallbacksEnabled).
+func callbacksDisabled(f *Object) bool {
+	for depth := 0; f != nil && depth < 1000; depth++ {
+		switch d := f.internal.(type) {
+		case *closure:
+			return d.realm != nil && d.realm.callbacksDisabled
+		case *boundFunc:
+			f = d.target
+			continue
+		}
+		return false
+	}
+	return false
 }

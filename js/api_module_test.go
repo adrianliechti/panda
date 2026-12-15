@@ -649,3 +649,50 @@ func TestBatch7ImportMetaJobsScheduler(t *testing.T) {
 		t.Errorf("after task: %s", st)
 	}
 }
+
+func TestRegExpInterrupt(t *testing.T) {
+	rt := New()
+	rt.SetDeadline(time.Now().Add(100 * time.Millisecond))
+	start := time.Now()
+	_, err := rt.Realm().RunScript("re.js", `/(a+)+$/.test("a".repeat(40) + "b")`)
+	var ie *InterruptedError
+	if !errors.As(err, &ie) || time.Since(start) > 2*time.Second {
+		t.Fatalf("deadline: %v after %v", err, time.Since(start))
+	}
+	rt.SetDeadline(time.Time{})
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		rt.Interrupt("stop")
+	}()
+	_, err = rt.Realm().RunScript("re2.js", `"x".repeat(30).replace(/(x+x+)+y/g, "")`)
+	if !errors.As(err, &ie) {
+		t.Fatalf("interrupt: %v", err)
+	}
+}
+
+func TestSetCallbacksEnabled(t *testing.T) {
+	rt := New()
+	a, b := rt.Realm(), rt.NewRealm()
+	h := mustRun(t, b, `() => globalThis.ran = true`)
+	bound := mustRun(t, b, `(function () { globalThis.ranBound = true }).bind(null)`)
+	rejected := mustRun(t, b, `Promise.reject(new Error('x'))`)
+	asyncB := mustRun(t, b, `async () => { await null; throw new Error('y') }`)
+	b.SetCallbacksEnabled(false)
+	a.Global().Set("h", h)
+	a.Global().Set("hb", bound)
+	a.Global().Set("rejected", rejected)
+	a.Global().Set("asyncB", asyncB)
+	mustRun(t, a, `
+		globalThis.out = [];
+		Promise.resolve().then(h);
+		Promise.resolve().then(hb);
+		(async () => { out.push(await rejected.catch(() => 'caught')) })();
+		asyncB().then(() => out.push('resolved'), e => out.push('rejected ' + e.message));`)
+	rt.RunJobs()
+	if got := mustRun(t, a, `out.sort().join()`).String(); got != "caught,rejected y" {
+		t.Errorf("a: %s", got)
+	}
+	if got := mustRun(t, b, `[globalThis.ran, globalThis.ranBound].join()`).String(); got != "," {
+		t.Errorf("dead realm callbacks ran: %s", got)
+	}
+}

@@ -170,6 +170,7 @@ var workloads = []struct{ name, src string }{
 	{"AppendChild", `const p = document.createElement("ul"), c = document.createElement("li"); function run(n) { for (let i = 0; i < n; i++) p.appendChild(c); }`},
 	// plain JavaScript
 	{"Fib", `function fib(x) { return x < 2 ? x : fib(x - 1) + fib(x - 2) } function run(n) { for (let i = 0; i < n; i++) fib(15) }`},
+	{"SmallObjects", `function run(n) { let arr = [], t = 0; for (let i = 0; i < n; i++) { arr.push({i, s: "x"}); if (arr.length === 100000) { t += arr.length; arr = [] } } return t + arr.length }`},
 	{"ObjectAlloc", `function run(n) { let t = 0; for (let i = 0; i < n; i++) { const o = {a: i, b: i + 1, c: [i]}; t += o.a + o.b + o.c[0] } return t }`},
 	{"ArrayPushSum", `function run(n) { const a = []; for (let i = 0; i < n; i++) a.push(i); let s = 0; for (const v of a) s += v; return s }`},
 	{"StringConcat", `function run(n) { let s = ""; for (let i = 0; i < n; i++) { s += "ab"; if (s.length > 1000) s = "" } return s.length }`},

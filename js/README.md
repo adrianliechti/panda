@@ -84,6 +84,10 @@ page, an HTML event loop, ES modules). It is documented in [doc.go](doc.go)
   realm costs about 90 µs and 1.6k allocations.
 - **Calls** of ordinary functions reuse pooled frames and register buffers;
   native calls reuse pooled `Call` records.
+- **Object literals** with static keys are created by one instruction with
+  the final shape cached per instruction, in a single allocation (object
+  and slots): about 140 ns and 176 bytes for `{i, s}`. An object is 120
+  bytes; arrays keep elements densely.
 - **RegExp**: compiled to a flat program for a backtracking VM with an
   explicit stack (no recursion, no closures, no allocation per exec).
   Literal merging, auto-possessive quantifiers, literal-prefix,
