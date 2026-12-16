@@ -53,10 +53,8 @@ func encGetEncoding(label string) string {
 	case "":
 		return ""
 	}
-	for i := 0; i < len(label); i++ {
-		if label[i] >= 0x80 {
-			return ""
-		}
+	if !encLabelChars(label) { // js_codec.go
+		return ""
 	}
 	_, name := charset.Lookup(label)
 	return encCanonical[name]

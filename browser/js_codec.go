@@ -15,6 +15,8 @@ import (
 
 	"golang.org/x/net/html/charset"
 	"golang.org/x/text/encoding"
+	"golang.org/x/text/encoding/charmap"
+	"golang.org/x/text/encoding/htmlindex"
 	"golang.org/x/text/transform"
 	"panda/js"
 )
@@ -610,11 +612,26 @@ func encodingName(label string) string {
 	case "x-user-defined":
 		return "x-user-defined"
 	}
+	if !encLabelChars(label) {
+		return ""
+	}
 	_, name := charset.Lookup(label)
 	if name == "" || name == "replacement" {
 		return ""
 	}
 	return strings.ToLower(name)
+}
+
+// encLabelChars reports whether a trimmed label has only the characters
+// labels are made of (printable ASCII). charset.Lookup trims Unicode
+// spaces too, so " \vutf-8" or "\u00a0utf-8" would otherwise match.
+func encLabelChars(label string) bool {
+	for i := 0; i < len(label); i++ {
+		if label[i] <= 0x20 || label[i] >= 0x7F {
+			return false
+		}
+	}
+	return true
 }
 
 type textDecoder struct {
@@ -626,6 +643,8 @@ type textDecoder struct {
 	// UTF-16 state
 	lead     int // -1: none
 	leadSurr rune
+	// single-byte
+	cm *charmap.Charmap
 	// legacy
 	enc     encoding.Encoding
 	tr      transform.Transformer
@@ -637,6 +656,12 @@ func newTextDecoder(name string) *textDecoder {
 	switch name {
 	case "utf-8", "utf-16le", "utf-16be", "x-user-defined":
 	default:
+		if e, err := htmlindex.Get(name); err == nil {
+			if cm, ok := e.(*charmap.Charmap); ok {
+				d.kind, d.cm = "single", cm
+				break
+			}
+		}
 		enc, _ := charset.Lookup(name)
 		if enc == nil {
 			return nil
@@ -756,6 +781,24 @@ func (d *textDecoder) decode(p []byte, flush, fatal bool) (string, bool) {
 			} else {
 				sb.WriteRune(0xF780 + rune(b) - 0x80)
 			}
+		}
+	case "single":
+		for _, b := range p {
+			if b < 0x80 {
+				sb.WriteByte(b)
+				continue
+			}
+			r := d.cm.DecodeByte(b)
+			if r == utf8.RuneError && b <= 0x9F {
+				// The Encoding standard's indexes map these bytes to the
+				// C1 controls; x/text leaves them undefined.
+				r = rune(b)
+			}
+			if r == utf8.RuneError {
+				emitErr()
+				continue
+			}
+			sb.WriteRune(r)
 		}
 	default:
 		src := append(d.pending, p...)
