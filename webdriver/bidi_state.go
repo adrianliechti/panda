@@ -101,6 +101,15 @@ func (ss *Session) idOfLocked(f browser.Frame, def string) string {
 	if def == "" {
 		def = newHexID() // like Chrome's frame ids (and panda's page ids)
 	}
+	if len(ss.frameIDs) >= ss.frameIDsSweep {
+		// forget discarded frames (a Frame holds on to its documents)
+		for g := range ss.frameIDs {
+			if g.Discarded() {
+				delete(ss.frameIDs, g)
+			}
+		}
+		ss.frameIDsSweep = max(64, 2*len(ss.frameIDs))
+	}
 	ss.frameIDs[f] = def
 	return def
 }
@@ -301,6 +310,7 @@ func (ss *Session) onFrameEvent(ps *pageState, e browser.FrameEvent) {
 		realms := ss.dropRealmsLocked(b, nil)
 		b.closed = true
 		delete(ss.bidi.ctxs, id)
+		delete(ss.frameIDs, e.Frame)
 		ss.mu.Unlock()
 		for _, r := range realms {
 			ss.emit("script.realmDestroyed", id, map[string]any{"realm": r})
@@ -392,6 +402,7 @@ func (ss *Session) onPageClosed(ps *pageState) {
 		realms = append(realms, ss.dropRealmsLocked(b, nil)...)
 		b.closed = true
 		delete(ss.bidi.ctxs, b.id)
+		delete(ss.frameIDs, b.frame)
 	}
 	ss.mu.Unlock()
 	for _, r := range realms {

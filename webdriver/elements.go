@@ -36,6 +36,22 @@ type elemRef struct {
 	c      *browser.Context
 	n      *html.Node
 	shadow bool
+	// gone: c was discarded; c and n are dropped (they would hold on to
+	// the document) and its page's id is kept to report a stale reference
+	gone bool
+	page string
+}
+
+// maxGoneElems bounds the references kept for discarded documents.
+const maxGoneElems = 1 << 16
+
+// staleIn reports whether r is an element of a document c's page
+// discarded.
+func (r *elemRef) staleIn(c *browser.Context) bool {
+	if r.gone {
+		return r.page == c.Page().ID
+	}
+	return r.c != c && r.c.Page() == c.Page() && r.c.Disposed()
 }
 
 // ref returns the reference id of n, a node seen from c (on c's loop).
@@ -47,14 +63,9 @@ func (ss *Session) ref(c *browser.Context, n *html.Node, shadow bool) string {
 	if id, ok := ss.elemIDs[k]; ok {
 		return id
 	}
-	if len(ss.elems) >= 4096 && len(ss.elems)%1024 == 0 {
-		// forget the elements of discarded documents of this page
-		for id, r := range ss.elems {
-			if r.c.Page() == c.Page() && r.c.Disposed() {
-				delete(ss.elems, id)
-				delete(ss.elemIDs, elemKey{r.c, r.n})
-			}
-		}
+	if !ss.elemDocs[owner] {
+		ss.retireElemsLocked()
+		ss.elemDocs[owner] = true
 	}
 	id := ss.newElemIDLocked(owner)
 	ss.elems[id] = &elemRef{c: owner, n: n, shadow: shadow}
@@ -106,6 +117,39 @@ func ownerContext(c *browser.Context, n *html.Node) *browser.Context {
 	return c
 }
 
+// retireElemsLocked turns the references to elements of discarded
+// documents into ones that only report a stale element.
+func (ss *Session) retireElemsLocked() {
+	var gone map[*browser.Context]bool
+	for c := range ss.elemDocs {
+		if c.Disposed() {
+			if gone == nil {
+				gone = map[*browser.Context]bool{}
+			}
+			gone[c] = true
+			delete(ss.elemDocs, c)
+		}
+	}
+	if gone == nil {
+		return
+	}
+	if ss.goneElems > maxGoneElems {
+		for id, r := range ss.elems {
+			if r.gone {
+				delete(ss.elems, id)
+			}
+		}
+		ss.goneElems = 0
+	}
+	for id, r := range ss.elems {
+		if !r.gone && gone[r.c] {
+			delete(ss.elemIDs, elemKey{r.c, r.n})
+			ss.elems[id] = &elemRef{shadow: r.shadow, gone: true, page: r.c.Page().ID}
+			ss.goneElems++
+		}
+	}
+}
+
 func (ss *Session) lookup(id string) *elemRef {
 	ss.mu.Lock()
 	defer ss.mu.Unlock()
@@ -118,8 +162,8 @@ func (ss *Session) element(c *browser.Context, id string) (*html.Node, error) {
 	if r == nil || r.shadow {
 		return nil, errorf(errNoSuchElement, "no such element: element %s is unknown", id)
 	}
-	if r.c != c {
-		if r.c.Page() == c.Page() && r.c.Disposed() {
+	if r.gone || r.c != c {
+		if r.staleIn(c) {
 			return nil, staleErr()
 		}
 		return nil, errorf(errNoSuchElement, "no such element: element %s does not belong to the current browsing context", id)
@@ -140,8 +184,8 @@ func (ss *Session) shadowRoot(c *browser.Context, id string) (*html.Node, error)
 	if r == nil || !r.shadow {
 		return nil, errorf(errNoSuchShadowRoot, "no such shadow root: %s is unknown", id)
 	}
-	if r.c != c {
-		if r.c.Page() == c.Page() && r.c.Disposed() {
+	if r.gone || r.c != c {
+		if r.staleIn(c) {
 			return nil, errorf(errDetachedShadowRoot, "detached shadow root")
 		}
 		return nil, errorf(errNoSuchShadowRoot, "no such shadow root: it does not belong to the current browsing context")

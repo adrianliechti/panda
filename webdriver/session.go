@@ -46,6 +46,14 @@ type Session struct {
 
 	bidi     *bidiState // nil unless the session speaks WebDriver BiDi
 	bidiOnly bool       // created with session.new: it ends with its connection
+
+	// frameIDsSweep: the size of frameIDs at which idOfLocked next drops
+	// discarded frames
+	frameIDsSweep int
+	// elemDocs: the documents elems refers to; goneElems: the references
+	// to elements of discarded documents (elements.go)
+	elemDocs  map[*browser.Context]bool
+	goneElems int
 }
 
 type timeouts struct {
@@ -590,6 +598,7 @@ func (s *Server) startSession(req map[string]any, host string, bidiOnly bool) (*
 		prompts:  map[string]string{},
 		elems:    map[string]*elemRef{},
 		elemIDs:  map[elemKey]string{},
+		elemDocs: map[*browser.Context]bool{},
 		frameIDs: map[browser.Frame]string{},
 	}
 	if v, ok := req["pageLoadStrategy"].(string); ok {

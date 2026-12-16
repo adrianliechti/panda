@@ -381,7 +381,7 @@ func (ss *Session) deserialize(c *browser.Context, re *realm, raws ...json.RawMe
 // sharedNode resolves a node's shared id in document c.
 func (ss *Session) sharedNode(c *browser.Context, id string) (*html.Node, error) {
 	r := ss.lookup(id)
-	if r == nil || r.c != c || r.c.Disposed() {
+	if r == nil || r.gone || r.c != c || r.c.Disposed() {
 		return nil, errorf(errNoSuchNode, "no such node: %s", id)
 	}
 	return r.n, nil
