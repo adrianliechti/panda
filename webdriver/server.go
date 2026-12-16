@@ -423,3 +423,11 @@ func newID() string {
 	h := hex.EncodeToString(b)
 	return h[:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:]
 }
+
+// newHexID returns 32 uppercase hex digits, the shape of Chrome's frame and
+// user context ids.
+func newHexID() string {
+	b := make([]byte, 16)
+	_, _ = rand.Read(b)
+	return strings.ToUpper(hex.EncodeToString(b))
+}

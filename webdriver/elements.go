@@ -56,10 +56,22 @@ func (ss *Session) ref(c *browser.Context, n *html.Node, shadow bool) string {
 			}
 		}
 	}
-	id := newID()
+	id := ss.newElemIDLocked(owner)
 	ss.elems[id] = &elemRef{c: owner, n: n, shadow: shadow}
 	ss.elemIDs[k] = id
 	return id
+}
+
+// newElemIDLocked returns a new element id shaped like Chrome's sharedIds,
+// f.<browsing context>.d.<document>.e.<n>: WebdriverIO reads the document
+// part to notice that a context navigated.
+func (ss *Session) newElemIDLocked(c *browser.Context) string {
+	f := c.Frame()
+	if f.IsZero() || c.LoaderID() == "" {
+		return newID()
+	}
+	ss.elemSeq++
+	return "f." + ss.idOfLocked(f, "") + ".d." + c.LoaderID() + ".e." + strconv.Itoa(ss.elemSeq)
 }
 
 // ownerContext finds the document of n among the page's browsing contexts

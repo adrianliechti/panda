@@ -220,6 +220,9 @@ func TestBiDiWithClassicSession(t *testing.T) {
 	}
 	sid := str(nodes[0].(map[string]any)["sharedId"])
 	eq(t, "sharedId = element id", sid, d.find("css selector", ".para"))
+	if !strings.HasPrefix(sid, "f."+handle+".d.") || !strings.Contains(sid, ".e.") {
+		t.Errorf("sharedId %q is not shaped like Chrome's (f.<context>.d.<document>.e.<n>)", sid)
+	}
 	r := c.call("script.callFunction", map[string]any{
 		"functionDeclaration": "el => el.textContent", "target": map[string]any{"context": handle},
 		"arguments": []any{map[string]any{"sharedId": sid}}, "awaitPromise": false,
@@ -241,15 +244,20 @@ func TestBiDiWithClassicSession(t *testing.T) {
 	eq(t, "log text", lg["text"], "hi 1 {a: 2}")
 	eq(t, "log args", len(lg["args"].([]any)), 3)
 	eq(t, "log source", lg["source"].(map[string]any)["context"], handle)
+	evalIn(c, handle, "setTimeout(() => { throw new Error('late') }, 0); 1")
+	lg = c.event("log.entryAdded", func(p map[string]any) bool { return p["type"] == "javascript" })
+	eq(t, "uncaught text", lg["text"], "Uncaught Error: late")
 
-	// A prompt opened by a classic click is reported and answered over BiDi.
-	d.ok("POST", d.s("/element/"+d.find("css selector", "#al")+"/click"), map[string]any{})
+	// With BiDi, the default handler (dismiss) closes a prompt as it opens,
+	// as Chrome does.
+	d.ok("POST", d.s("/element/"+d.find("css selector", "#pr")+"/click"), map[string]any{})
 	p := c.event("browsingContext.userPromptOpened", nil)
-	eq(t, "prompt", []any{p["type"], p["message"], p["context"]}, []any{"alert", "hi there", handle})
-	c.call("browsingContext.handleUserPrompt", map[string]any{"context": handle, "accept": true})
+	eq(t, "prompt", []any{p["type"], p["message"], p["defaultValue"], p["context"], p["handler"]},
+		[]any{"prompt", "name?", "def", handle, "dismiss"})
 	closed := c.event("browsingContext.userPromptClosed", nil)
-	eq(t, "accepted", closed["accepted"], true)
+	eq(t, "accepted", closed["accepted"], false)
 	d.fail("GET", d.s("/alert/text"), nil, errNoSuchAlert)
+	eq(t, "prompt result", d.ok("GET", d.s("/element/"+d.find("css selector", "#out")+"/text"), nil), "null")
 
 	// Unknown commands and bad arguments.
 	c.fail("browsingContext.nope", nil, "unknown command")
@@ -334,6 +342,17 @@ func TestBiDiOnlySession(t *testing.T) {
 		"functionDeclaration": "o => o", "target": map[string]any{"context": id}, "awaitPromise": false,
 		"arguments": []any{map[string]any{"handle": h}},
 	}, "no such handle")
+
+	// With the ignore handler a prompt waits for handleUserPrompt.
+	evalIn(c, id, "setTimeout(() => { window.answer = prompt('q?', 'd') }, 0)")
+	p := c.event("browsingContext.userPromptOpened", func(p map[string]any) bool { return p["context"] == id })
+	eq(t, "handler", p["handler"], "ignore")
+	c.call("browsingContext.handleUserPrompt", map[string]any{"context": id, "accept": true, "userText": "typed"})
+	closed := c.event("browsingContext.userPromptClosed", nil)
+	eq(t, "closed", []any{closed["accepted"], closed["userText"]}, []any{true, "typed"})
+	_, v = remote(evalIn(c, id, "window.answer")["result"])
+	eq(t, "prompt answer", v, "typed")
+	c.fail("browsingContext.handleUserPrompt", map[string]any{"context": id}, "no such alert")
 
 	// Preload scripts run in new documents.
 	c.call("script.addPreloadScript", map[string]any{"functionDeclaration": "() => { window.preloaded = 'yes' }"})

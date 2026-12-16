@@ -99,7 +99,7 @@ func (ss *Session) idOfLocked(f browser.Frame, def string) string {
 		return id
 	}
 	if def == "" {
-		def = newID()
+		def = newHexID() // like Chrome's frame ids (and panda's page ids)
 	}
 	ss.frameIDs[f] = def
 	return def

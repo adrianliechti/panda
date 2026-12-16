@@ -93,10 +93,18 @@ func (ss *Session) onException(ps *pageState, e browser.ExceptionEvent) {
 		"type":       "javascript",
 		"level":      "error",
 		"source":     src,
-		"text":       e.Message,
+		"text":       uncaught(e.Message),
 		"timestamp":  timestamp(),
 		"stackTrace": map[string]any{"callFrames": parseStack(e.Stack)},
 	})
+}
+
+// uncaught words an uncaught exception's text as Chrome does.
+func uncaught(msg string) string {
+	if strings.HasPrefix(msg, "Uncaught") {
+		return msg
+	}
+	return "Uncaught " + msg
 }
 
 // ---------------------------------------------------------------------------

@@ -38,6 +38,7 @@ type Session struct {
 	frame    browser.Frame // current browsing context; zero: cur's top-level one
 	elems    map[string]*elemRef
 	elemIDs  map[elemKey]string
+	elemSeq  int                      // numbers element ids
 	frameIDs map[browser.Frame]string // browsing context ids (window handles of top-level ones)
 	input    *inputState
 	scripts  bool            // JavaScript enabled
@@ -247,9 +248,9 @@ func (ps *pageState) onEvent(ev browser.Event) {
 			params["defaultValue"] = e.DefaultPrompt
 		}
 		ss.emit("browsingContext.userPromptOpened", pr.ctx, params)
-		// BiDi sessions handle prompts as they open; classic ones at the
-		// next command.
-		if ss.bidiOnly && handler != "ignore" {
+		// With BiDi, the handler applies as the prompt opens (as in
+		// Chrome); classic-only sessions handle prompts at the next command.
+		if handler != "ignore" {
 			_ = ps.answer(handler == "accept")
 		}
 	}

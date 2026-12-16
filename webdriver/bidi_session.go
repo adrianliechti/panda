@@ -56,7 +56,7 @@ func init() {
 			}
 			bo.Transport, bo.HTTPClient = tr, nil
 		}
-		u := &userCtx{id: newID(), b: browser.New(bo)}
+		u := &userCtx{id: newHexID(), b: browser.New(bo)}
 		ss.mu.Lock()
 		ss.bidi.users[u.id] = u
 		ss.mu.Unlock()
