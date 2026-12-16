@@ -599,7 +599,8 @@ type Style struct {
 	// each word (ligature name) takes 1em and paints nothing.
 	IconFont bool
 	// NativeAppearance: a form control painted in the platform's look
-	// (appearance: auto, and no author background, border or radius).
+	// (appearance: auto, and no author background, border or radius),
+	// or an iframe with the UA's border.
 	NativeAppearance bool
 }
 

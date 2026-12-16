@@ -613,13 +613,16 @@ func (s *lyStyler) compute(es *cssElemStyle, n *html.Node, pseudo string) *layou
 	return st
 }
 
-// nativeAppearance reports whether a form control keeps its native look:
+// nativeAppearance reports whether a form control keeps its native look
+// (or an iframe its UA border):
 // appearance is not none and the author has set none of the properties
 // that make Chrome paint it with CSS instead (background, border, border
 // radius).
 func (s *lyStyler) nativeAppearance(es *cssElemStyle, n *html.Node, get func(string) string) bool {
 	switch n.Data {
 	case "input", "button", "select", "textarea", "progress", "meter":
+	case "iframe":
+		get = func(string) string { return "" } // has no appearance
 	default:
 		return false
 	}
@@ -627,6 +630,9 @@ func (s *lyStyler) nativeAppearance(es *cssElemStyle, n *html.Node, get func(str
 		return false
 	}
 	for _, p := range authorStyledControlProps {
+		if n.Data == "iframe" && strings.HasPrefix(p, "background") {
+			continue
+		}
 		if _, _, m, ok := s.c.cssDeclFor(es, p); ok && (m == nil || !m.ua) {
 			return false
 		}

@@ -37,6 +37,9 @@ type Context struct {
 	mimeType string
 	disposed bool
 
+	// inFrameViewport: laying out for a child frame's viewport (frames.go)
+	inFrameViewport bool
+
 	idleEmitted     bool
 	readyState      string
 	timeOrigin      time.Time

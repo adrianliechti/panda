@@ -1402,6 +1402,17 @@ func (c *Context) frameViewport() (float64, float64, bool) {
 	if o.disposed || !o.isRendered(el) {
 		return 0, 0, true
 	}
+	// the element's laid-out content box, as in Chrome
+	if !o.inFrameViewport {
+		o.inFrameViewport = true
+		b := o.layoutTree().Box(el)
+		o.inFrameViewport = false
+		if b != nil {
+			cb := b.ContentBox()
+			return math.Floor(cb.W), math.Floor(cb.H), true
+		}
+	}
+	// otherwise its size attributes and inline style
 	w, h := 300.0, 150.0
 	dim := func(s string, def float64) float64 {
 		s = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(strings.ToLower(s)), "px"))
