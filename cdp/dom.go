@@ -1,6 +1,7 @@
 package cdp
 
 import (
+	"math"
 	"strings"
 
 	"golang.org/x/net/html"
@@ -419,13 +420,20 @@ func domGetBoxModel(r *request) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		if n.Type != html.ElementNode || !c.IsVisible(n) {
+		if n.Type == html.TextNode && n.Parent != nil {
+			n = n.Parent
+		}
+		if n.Type != html.ElementNode {
 			return nil, serverError("Could not compute box model.")
 		}
-		x, y, w, h := c.Box(n)
-		q := quadOf(x, y, w, h)
+		content, padding, border, margin, ok := c.BoxModel(n)
+		if !ok {
+			return nil, serverError("Could not compute box model.")
+		}
+		q := func(r [4]float64) []float64 { return quadOf(r[0], r[1], r[2], r[3]) }
 		return map[string]any{"model": map[string]any{
-			"content": q, "padding": q, "border": q, "margin": q, "width": w, "height": h,
+			"content": q(content), "padding": q(padding), "border": q(border), "margin": q(margin),
+			"width": int(math.Round(border[2])), "height": int(math.Round(border[3])),
 		}}, nil
 	})
 }
@@ -443,11 +451,18 @@ func domGetContentQuads(r *request) (any, error) {
 		if n.Type == html.TextNode && n.Parent != nil {
 			n = n.Parent
 		}
-		if n.Type != html.ElementNode || !c.IsVisible(n) {
+		if n.Type != html.ElementNode {
 			return nil, serverError("Could not compute content quads.")
 		}
-		x, y, w, h := c.Box(n)
-		return map[string]any{"quads": [][]float64{quadOf(x, y, w, h)}}, nil
+		rects := c.ContentQuads(n)
+		if len(rects) == 0 {
+			return nil, serverError("Could not compute content quads.")
+		}
+		quads := make([][]float64, len(rects))
+		for i, r := range rects {
+			quads[i] = quadOf(r[0], r[1], r[2], r[3])
+		}
+		return map[string]any{"quads": quads}, nil
 	})
 }
 
@@ -464,6 +479,7 @@ func domScrollIntoView(r *request) (any, error) {
 		if !c.IsConnected(n) {
 			return nil, serverError("Node is detached from document")
 		}
+		c.ScrollIntoView(n)
 		return nil, nil
 	})
 }

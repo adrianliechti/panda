@@ -270,10 +270,10 @@ max-block-size - L none none,min-content,max-content,fit-content,stretch,-webkit
 max-height - L none none,min-content,max-content,fit-content,stretch,-webkit-fill-available
 max-inline-size - L none none,min-content,max-content,fit-content,stretch,-webkit-fill-available
 max-width - L none none,min-content,max-content,fit-content,stretch,-webkit-fill-available
-min-block-size - L 0px auto,min-content,max-content,fit-content,stretch,-webkit-fill-available
-min-height - L 0px auto,min-content,max-content,fit-content,stretch,-webkit-fill-available
-min-inline-size - L 0px auto,min-content,max-content,fit-content,stretch,-webkit-fill-available
-min-width - L 0px auto,min-content,max-content,fit-content,stretch,-webkit-fill-available
+min-block-size - L auto auto,min-content,max-content,fit-content,stretch,-webkit-fill-available
+min-height - L auto auto,min-content,max-content,fit-content,stretch,-webkit-fill-available
+min-inline-size - L auto auto,min-content,max-content,fit-content,stretch,-webkit-fill-available
+min-width - L auto auto,min-content,max-content,fit-content,stretch,-webkit-fill-available
 mix-blend-mode - k normal normal,multiply,screen,overlay,darken,lighten,color-dodge,color-burn,hard-light,soft-light,difference,exclusion,hue,saturation,color,luminosity,plus-lighter
 object-fit - k fill fill,contain,cover,none,scale-down
 object-position - a 50%_50%

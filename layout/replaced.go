@@ -348,6 +348,8 @@ func (lc *lctx) layoutReplaced(b *Box, c cons) {
 			b.Margin[Right] += free / 2
 		case ml:
 			b.Margin[Left] += free
+		case !mr:
+			webkitShift(b, free)
 		}
 	}
 	b.hasBaseline = false

@@ -244,7 +244,11 @@ func (p *Page) profile() Profile {
 	if p.viewportW > 0 {
 		w, h = p.viewportW, p.viewportH
 	}
-	return DeriveProfile(ua, p.b.opts.Languages, w, h)
+	prof := DeriveProfile(ua, p.b.opts.Languages, w, h)
+	if p.deviceScale > 0 {
+		prof.DevicePixelRatio = p.deviceScale
+	}
+	return prof
 }
 
 // Profile returns the device profile the page presents.

@@ -1,19 +1,15 @@
 package cdp
 
 import (
-	"bytes"
+	"context"
 	"encoding/base64"
 	"errors"
-	"image"
-	"image/color"
-	"image/draw"
-	"image/jpeg"
-	"image/png"
 	"net"
 	"net/url"
 	"os"
 	"strings"
 	"syscall"
+	"time"
 
 	"panda/js"
 
@@ -126,15 +122,37 @@ func init() {
 
 	// Emulation
 	handlers["Emulation.setDeviceMetricsOverride"] = func(r *request) (any, error) {
-		var p struct{ Width, Height int }
+		var p struct {
+			Width, Height     int
+			DeviceScaleFactor float64
+		}
 		if err := r.decode(&p); err != nil {
 			return nil, err
 		}
-		r.s.target.page.SetViewport(p.Width, p.Height)
+		if p.Width < 0 || p.Height < 0 || p.Width > 10000000 || p.Height > 10000000 {
+			return nil, serverError("Width and height values must be positive, not greater than 10000000")
+		}
+		if p.DeviceScaleFactor < 0 {
+			return nil, serverError("deviceScaleFactor must be non-negative")
+		}
+		pg := r.s.target.page
+		if p.Width == 0 || p.Height == 0 {
+			// 0 keeps the default for that dimension
+			w, h := pg.Viewport()
+			if p.Width == 0 {
+				p.Width = w
+			}
+			if p.Height == 0 {
+				p.Height = h
+			}
+		}
+		pg.SetViewport(p.Width, p.Height)
+		pg.SetDeviceScaleFactor(p.DeviceScaleFactor)
 		return nil, nil
 	}
 	handlers["Emulation.clearDeviceMetricsOverride"] = func(r *request) (any, error) {
 		r.s.target.page.SetViewport(0, 0)
+		r.s.target.page.SetDeviceScaleFactor(0)
 		return nil, nil
 	}
 	handlers["Emulation.setUserAgentOverride"] = setUserAgent
@@ -279,13 +297,31 @@ func pageCreateIsolatedWorld(r *request) (any, error) {
 }
 
 func pageLayoutMetrics(r *request) (any, error) {
-	w, h := viewportOf(r.s.target)
-	lv := map[string]any{"pageX": 0, "pageY": 0, "clientWidth": w, "clientHeight": h}
-	vv := map[string]any{"offsetX": 0, "offsetY": 0, "pageX": 0, "pageY": 0, "clientWidth": w, "clientHeight": h, "scale": 1, "zoom": 1}
-	cs := map[string]any{"x": 0, "y": 0, "width": w, "height": h}
+	var m browser.LayoutMetrics
+	if err := r.s.target.page.Do(func(c *browser.Context) {
+		if c != nil {
+			m = c.LayoutMetrics()
+		}
+	}); err != nil {
+		return nil, serverError(err.Error())
+	}
+	if m.ViewportW <= 0 {
+		w, h := viewportOf(r.s.target)
+		m = browser.LayoutMetrics{ViewportW: float64(w), ViewportH: float64(h), ContentW: float64(w), ContentH: float64(h), DeviceScale: 1}
+	}
+	// the legacy fields are in device pixels, the css* ones in CSS px
+	metrics := func(f float64) (lv, vv, cs map[string]any) {
+		lv = map[string]any{"pageX": int(m.ScrollX), "pageY": int(m.ScrollY), "clientWidth": int(m.ViewportW * f), "clientHeight": int(m.ViewportH * f)}
+		vv = map[string]any{"offsetX": 0, "offsetY": 0, "pageX": m.ScrollX, "pageY": m.ScrollY,
+			"clientWidth": m.ViewportW * f, "clientHeight": m.ViewportH * f, "scale": 1, "zoom": 1}
+		cs = map[string]any{"x": 0, "y": 0, "width": m.ContentW * f, "height": m.ContentH * f}
+		return
+	}
+	lv, vv, cs := metrics(m.DeviceScale)
+	clv, cvv, ccs := metrics(1)
 	return map[string]any{
 		"layoutViewport": lv, "visualViewport": vv, "contentSize": cs,
-		"cssLayoutViewport": lv, "cssVisualViewport": vv, "cssContentSize": cs,
+		"cssLayoutViewport": clv, "cssVisualViewport": cvv, "cssContentSize": ccs,
 	}, nil
 }
 
@@ -310,35 +346,46 @@ func viewportOf(t *target) (int, int) {
 	return int(w), int(h)
 }
 
-// pageScreenshot returns a blank image: panda has no renderer, but clients
-// that take screenshots as part of their flow keep working.
+// pageScreenshot renders the page (panda/paint).
 func pageScreenshot(r *request) (any, error) {
 	var p struct {
-		Format  string
-		Quality int
-		Clip    *struct{ Width, Height float64 }
+		Format                string
+		Quality               int
+		Clip                  *struct{ X, Y, Width, Height, Scale float64 }
+		FromSurface           *bool
+		CaptureBeyondViewport bool
 	}
 	if err := r.decode(&p); err != nil {
 		return nil, err
 	}
-	w, h := viewportOf(r.s.target)
-	if p.Clip != nil && p.Clip.Width > 0 && p.Clip.Height > 0 {
-		w, h = int(p.Clip.Width), int(p.Clip.Height)
+	switch p.Format {
+	case "", "png", "jpeg":
+	case "webp":
+		p.Format = "png" // no WebP encoder: PNG, which clients decode too
+	default:
+		return nil, serverError("Invalid image format")
 	}
-	w, h = min(max(w, 1), 8192), min(max(h, 1), 8192)
-	img := image.NewRGBA(image.Rect(0, 0, w, h))
-	draw.Draw(img, img.Bounds(), &image.Uniform{color.White}, image.Point{}, draw.Src)
-	var buf bytes.Buffer
-	if p.Format == "jpeg" {
-		q := p.Quality
-		if q <= 0 {
-			q = 80
+	o := browser.ScreenshotOptions{Format: p.Format, Quality: p.Quality}
+	if p.Clip != nil {
+		if p.Clip.Width <= 0 || p.Clip.Height <= 0 {
+			return nil, serverError("Cannot take screenshot with 0 width.")
 		}
-		_ = jpeg.Encode(&buf, img, &jpeg.Options{Quality: q})
-	} else {
-		_ = png.Encode(&buf, img)
+		o.Clip = &browser.Rect{X: p.Clip.X, Y: p.Clip.Y, Width: p.Clip.Width, Height: p.Clip.Height}
+		if p.Clip.Scale > 0 && p.Clip.Scale != 1 {
+			f := r.s.target.page.DeviceScaleFactor()
+			if f <= 0 {
+				f = 1
+			}
+			o.Scale = f * p.Clip.Scale
+		}
 	}
-	return map[string]any{"data": base64.StdEncoding.EncodeToString(buf.Bytes())}, nil
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	data, err := r.s.target.page.Screenshot(ctx, o)
+	if err != nil {
+		return nil, serverError(err.Error())
+	}
+	return map[string]any{"data": base64.StdEncoding.EncodeToString(data)}, nil
 }
 
 func setUserAgent(r *request) (any, error) {

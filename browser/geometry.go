@@ -439,3 +439,26 @@ func (c *Context) retargetNode(n, scope *html.Node) *html.Node {
 	}
 	return n
 }
+
+// LayoutMetrics are the viewport and document sizes in CSS px.
+type LayoutMetrics struct {
+	ViewportW, ViewportH float64 // the layout viewport
+	ScrollX, ScrollY     float64 // the window's scroll position
+	ContentW, ContentH   float64 // the document's scrollable size
+	DeviceScale          float64 // device pixels per CSS px
+}
+
+// LayoutMetrics returns the viewport, scroll position and document size
+// (laying the document out).
+func (c *Context) LayoutMetrics() LayoutMetrics {
+	vw, vh := c.viewport()
+	m := LayoutMetrics{ViewportW: vw, ViewportH: vh, ContentW: vw, ContentH: vh, DeviceScale: 1}
+	m.ScrollX, m.ScrollY = c.windowScroll()
+	if t := c.layoutTree(); t != nil {
+		m.ContentW, m.ContentH = max(vw, t.Width), max(vh, t.Height)
+	}
+	if f := c.page.deviceScale; f > 0 {
+		m.DeviceScale = f
+	}
+	return m
+}

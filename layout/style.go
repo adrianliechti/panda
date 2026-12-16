@@ -521,6 +521,7 @@ type Style struct {
 	WordBreak     WordBreak
 	OverflowWrap  OverflowWrap
 	TextAlign     TextAlign
+	WebkitAlign   WebkitAlign // text-align: -webkit-left/center/right (aligns block children too)
 	TextIndent    Length
 	VerticalAlign VerticalAlign
 	VerticalLen   Length // for VALength (percent of line-height)
@@ -589,7 +590,36 @@ type Style struct {
 	ControlPlaceholder    bool      // ControlText is a placeholder
 	Transform             *Transform
 	transformOriginIgnore bool
+	// ClipKind and ClipBox are the clip property (rect(top, right,
+	// bottom, left), on absolutely positioned boxes) or a clip-path
+	// inset(top right bottom left).
+	ClipKind ClipKind
+	ClipBox  [4]Length
+	// IconFont: the text is in an icon web font panda does not load;
+	// each word (ligature name) takes 1em and paints nothing.
+	IconFont bool
 }
+
+// WebkitAlign is a text-align of -webkit-left, -webkit-center or
+// -webkit-right, which also aligns block-level children narrower than
+// their container (as Chrome's <center> and align attributes do).
+type WebkitAlign uint8
+
+const (
+	WebkitNone WebkitAlign = iota
+	WebkitLeft
+	WebkitCenter
+	WebkitRight
+)
+
+// ClipKind says how a box clips itself and its descendants.
+type ClipKind uint8
+
+const (
+	ClipNone     ClipKind = iota
+	ClipRectKind          // the clip property's rect()
+	ClipInset             // clip-path: inset()
+)
 
 // Transform is a 2D affine transform (CSS matrix(a, b, c, d, e, f)) applied
 // around the box's center.
@@ -597,6 +627,8 @@ type Transform struct {
 	A, B, C, D, E, F float64
 	// Translation percentages, of the border box size.
 	PctX, PctY float64
+	// Origin is the transform origin (zero: the center).
+	Origin [2]Length
 }
 
 // NewStyle returns the initial style (display inline, as for an unknown
@@ -654,6 +686,7 @@ func Inherit(parent *Style) *Style {
 	s.WordBreak = parent.WordBreak
 	s.OverflowWrap = parent.OverflowWrap
 	s.TextAlign = parent.TextAlign
+	s.WebkitAlign = parent.WebkitAlign
 	s.TextIndent = parent.TextIndent
 	s.Color = parent.Color
 	s.TabSize = parent.TabSize
@@ -665,6 +698,7 @@ func Inherit(parent *Style) *Style {
 	s.BorderSpacingX = parent.BorderSpacingX
 	s.BorderSpacingY = parent.BorderSpacingY
 	s.CaptionBottom = parent.CaptionBottom
+	s.IconFont = parent.IconFont
 	return s
 }
 

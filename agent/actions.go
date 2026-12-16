@@ -754,3 +754,55 @@ func (s *Session) Find(ctx context.Context, selector string, attrs []string, max
 	})
 	return sb.String(), err
 }
+
+// ScreenshotOptions say what Screenshot captures.
+type ScreenshotOptions struct {
+	ID       int  // an element id from the state (0: the viewport)
+	FullPage bool // the whole page, at most MaxHeight CSS px tall
+	// Format is "png" or "jpeg" (default: png, jpeg for full pages);
+	// Quality is the JPEG quality (default 80).
+	Format  string
+	Quality int
+	// MaxHeight caps full-page captures (default 8000 CSS px).
+	MaxHeight float64
+}
+
+// Screenshot renders the active tab. It returns the encoded image and its
+// MIME type.
+func (s *Session) Screenshot(ctx context.Context, o ScreenshotOptions) ([]byte, string, error) {
+	t := s.Active()
+	bo := browser.ScreenshotOptions{Format: o.Format, Quality: o.Quality, FullPage: o.FullPage, MaxHeight: o.MaxHeight}
+	if bo.Format == "" {
+		bo.Format = "png"
+		if o.FullPage {
+			bo.Format = "jpeg"
+		}
+	}
+	if bo.Format == "jpg" {
+		bo.Format = "jpeg"
+	}
+	if bo.Format != "png" && bo.Format != "jpeg" {
+		return nil, "", fmt.Errorf("unknown image format %q (png or jpeg)", o.Format)
+	}
+	if bo.Quality <= 0 {
+		bo.Quality = 80
+	}
+	if bo.MaxHeight <= 0 {
+		bo.MaxHeight = 8000
+	}
+	if o.ID > 0 {
+		err := t.do(func(c *browser.Context) error {
+			n, err := t.node(c, o.ID)
+			bo.Element = n
+			return err
+		})
+		if err != nil {
+			return nil, "", err
+		}
+	}
+	data, err := t.Page.Screenshot(ctx, bo)
+	if err != nil {
+		return nil, "", err
+	}
+	return data, "image/" + bo.Format, nil
+}

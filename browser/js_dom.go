@@ -1479,7 +1479,7 @@ func (c *Context) installElement(elem *class) {
 	c.selSetLength(elem.proto, "closest", 1)
 
 	c.installElementGeometry(elem) // geometry.go
-	c.installPointerCapture(elem) // events_ui.go
+	c.installPointerCapture(elem)  // events_ui.go
 	elem.method("getAnimations", func(call *js.Call) (js.Value, error) { return vm.NewArray().Value(), nil })
 	elem.method("requestFullscreen", func(call *js.Call) (js.Value, error) { return c.resolvedPromise(js.Undefined), nil })
 	elem.method("requestPointerLock", func(call *js.Call) (js.Value, error) { return c.resolvedPromise(js.Undefined), nil })

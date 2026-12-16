@@ -29,7 +29,7 @@ type layoutState struct {
 
 // lyState is a document's layout inputs and caches beyond the DOM and CSS.
 type lyState struct {
-	epoch  int                      // bumped when an input changes (scroll offsets, image sizes)
+	epoch  int                       // bumped when an input changes (scroll offsets, image sizes)
 	scroll map[*html.Node][2]float64 // element scroll offsets
 	images map[string]image.Image    // decoded images (screenshots)
 	styles map[*html.Node]lyEntry
@@ -173,13 +173,15 @@ func (c *Context) BoxModel(n *html.Node) (content, padding, border, margin [4]fl
 	if b == nil {
 		return
 	}
+	xf := b.Xform()
 	conv := func(r layout.Rect) [4]float64 {
-		v := c.toViewport(b, r)
+		v := c.toViewport(b, xf.Rect(r))
 		return [4]float64{v.x, v.y, v.w, v.h}
 	}
 	if b.IsInline() {
-		r := conv(c.layoutTree().BoundingRect(n))
-		return r, r, r, r, true
+		r := c.toViewport(b, c.layoutTree().BoundingRect(n)) // transformed already
+		v := [4]float64{r.x, r.y, r.w, r.h}
+		return v, v, v, v, true
 	}
 	return conv(b.ContentBox()), conv(b.PaddingBox()), conv(b.BorderBox()), conv(b.MarginBox()), true
 }

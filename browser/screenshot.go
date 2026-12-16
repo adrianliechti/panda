@@ -5,11 +5,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"image"
 	"image/color"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -34,8 +34,13 @@ type ScreenshotOptions struct {
 	Clip *Rect
 	// FullPage captures the whole document (when Clip is nil).
 	FullPage bool
-	// Selector captures the bounding box of the first matching element.
+	// Selector captures the bounding box of the first matching element;
+	// Element captures that element's.
 	Selector string
+	Element  *html.Node
+	// MaxHeight caps the height of a FullPage capture in CSS px (0: no
+	// cap but the painter's pixel limit).
+	MaxHeight float64
 	// Scale is the device scale factor (0: the page's, see
 	// SetDeviceScaleFactor).
 	Scale float64
@@ -132,13 +137,19 @@ func (c *Context) screenshot(o ScreenshotOptions, fetched map[string]image.Image
 		opt.Scale = c.page.deviceScale
 	}
 	switch {
-	case o.Selector != "":
-		n, err := c.QuerySelector(c.doc, o.Selector)
-		if err != nil {
-			return nil, err
+	case o.Selector != "" || o.Element != nil:
+		n := o.Element
+		if n == nil {
+			var err error
+			if n, err = c.QuerySelector(c.doc, o.Selector); err != nil {
+				return nil, err
+			}
 		}
 		if n == nil {
 			return nil, errNoElement
+		}
+		if !c.isConnected(n) {
+			return nil, errors.New("screenshot: the element is not in the document")
 		}
 		c.ScrollIntoView(n)
 		sx, sy = c.windowScroll()
@@ -155,6 +166,9 @@ func (c *Context) screenshot(o ScreenshotOptions, fetched map[string]image.Image
 		opt.FullPage = true
 		vw, vh := c.viewport()
 		opt.Clip = layout.Rect{W: max(vw, tree.Width), H: max(vh, tree.Height)}
+		if o.MaxHeight > 0 && opt.Clip.H > o.MaxHeight {
+			opt.Clip.H = o.MaxHeight
+		}
 		opt.ScrollX, opt.ScrollY = 0, 0
 	}
 	opt.Image = func(n *html.Node) image.Image { return c.paintImage(n) }
@@ -399,4 +413,15 @@ func renderSVGDocument(b []byte) image.Image {
 		return s
 	}
 	return nil
+}
+
+// Viewport returns the page's viewport size in CSS px.
+func (p *Page) Viewport() (w, h int) {
+	_ = p.Do(func(*Context) {
+		w, h = p.b.opts.ViewportWidth, p.b.opts.ViewportHeight
+		if p.viewportW > 0 {
+			w, h = p.viewportW, p.viewportH
+		}
+	})
+	return w, h
 }

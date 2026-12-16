@@ -1,0 +1,577 @@
+package browser
+
+import (
+	"strconv"
+	"strings"
+	"unicode/utf8"
+
+	"golang.org/x/net/html"
+)
+
+// Presentational hints (HTML §15, "Rendering"): attributes such as
+// bgcolor, width, align, border and <font color> map to CSS declarations
+// in the author origin with zero specificity, before all author rules.
+// Quirks-mode documents also get the quirks UA rules for tables and forms.
+
+// cssHintBlock returns the presentational hints of an HTML element as a
+// declaration block (nil if it has none).
+func (c *Context) cssHintBlock(n *html.Node) *cssDeclBlock {
+	if n.Namespace != "" || len(n.Attr) == 0 && !cssHintsFromTable(n.Data) {
+		return nil
+	}
+	text := c.cssHintText(n)
+	if text == "" {
+		return nil
+	}
+	st := c.cssState()
+	if st.hints == nil {
+		st.hints = map[*html.Node]*cssInlineCache{}
+	}
+	if hc := st.hints[n]; hc != nil && hc.text == text {
+		return hc.block
+	}
+	b := cssParseInlineStyle(text, false)
+	st.hints[n] = &cssInlineCache{text: text, block: b}
+	return b
+}
+
+// cssHintsFromTable reports whether an element can get hints from its
+// table's attributes (cellpadding, border).
+func cssHintsFromTable(tag string) bool { return tag == "td" || tag == "th" }
+
+// cssHintText builds the declarations of n's presentational hints.
+func (c *Context) cssHintText(n *html.Node) string {
+	var sb strings.Builder
+	decl := func(prop, val string) {
+		sb.WriteString(prop)
+		sb.WriteString(": ")
+		sb.WriteString(val)
+		sb.WriteString("; ")
+	}
+	get := func(name string) (string, bool) { return getAttr(n, name) }
+	color := func(attr, prop string) {
+		if v, ok := get(attr); ok {
+			if col, ok := cssLegacyColor(v); ok {
+				decl(prop, col)
+			}
+		}
+	}
+	dim := func(attr, prop string, nonZero bool) {
+		if v, ok := get(attr); ok {
+			if d, ok := cssHTMLDimension(v, nonZero); ok {
+				decl(prop, d)
+			}
+		}
+	}
+	pixels := func(attr string, props ...string) {
+		if v, ok := get(attr); ok {
+			if px, ok := cssHTMLNonNegInt(v); ok {
+				for _, p := range props {
+					decl(p, strconv.Itoa(px)+"px")
+				}
+			}
+		}
+	}
+	background := func() {
+		if v, ok := get("background"); ok && strings.TrimSpace(v) != "" {
+			decl("background-image", cssURLString(strings.TrimSpace(v)))
+		}
+	}
+	blockAlign := func() {
+		if v, ok := get("align"); ok {
+			switch strings.ToLower(strings.TrimSpace(v)) {
+			case "left":
+				decl("text-align", "-webkit-left")
+			case "right":
+				decl("text-align", "-webkit-right")
+			case "center", "middle":
+				decl("text-align", "-webkit-center")
+			case "justify":
+				decl("text-align", "justify")
+			}
+		}
+	}
+	valign := func() {
+		if v, ok := get("valign"); ok {
+			switch v := strings.ToLower(strings.TrimSpace(v)); v {
+			case "top", "middle", "bottom", "baseline":
+				decl("vertical-align", v)
+			}
+		}
+	}
+	replacedAlign := func() {
+		if v, ok := get("align"); ok {
+			switch strings.ToLower(strings.TrimSpace(v)) {
+			case "left":
+				decl("float", "left")
+			case "right":
+				decl("float", "right")
+			case "top":
+				decl("vertical-align", "top")
+			case "middle", "absmiddle", "abscenter", "center":
+				decl("vertical-align", "middle")
+			case "bottom", "baseline":
+				decl("vertical-align", "baseline")
+			case "texttop":
+				decl("vertical-align", "text-top")
+			case "absbottom":
+				decl("vertical-align", "bottom")
+			}
+		}
+	}
+	sizes := func(ratio bool) {
+		dim("width", "width", false)
+		dim("height", "height", false)
+		if !ratio {
+			return
+		}
+		w, wok := get("width")
+		h, hok := get("height")
+		if wok && hok {
+			wv, ok1 := cssHTMLNumber(w)
+			hv, ok2 := cssHTMLNumber(h)
+			if ok1 && ok2 && wv > 0 && hv > 0 && !strings.Contains(w, "%") && !strings.Contains(h, "%") {
+				decl("aspect-ratio", "auto "+cssNum(wv)+" / "+cssNum(hv))
+			}
+		}
+	}
+	space := func() {
+		pixels("hspace", "margin-left", "margin-right")
+		pixels("vspace", "margin-top", "margin-bottom")
+	}
+
+	switch n.Data {
+	case "body":
+		color("bgcolor", "background-color")
+		color("text", "color")
+		background()
+		pixels("marginheight", "margin-top", "margin-bottom")
+		pixels("topmargin", "margin-top")
+		pixels("bottommargin", "margin-bottom")
+		pixels("marginwidth", "margin-left", "margin-right")
+		pixels("leftmargin", "margin-left")
+		pixels("rightmargin", "margin-right")
+	case "table":
+		color("bgcolor", "background-color")
+		background()
+		dim("width", "width", true)
+		dim("height", "height", false)
+		pixels("cellspacing", "border-spacing")
+		if v, ok := get("align"); ok {
+			switch strings.ToLower(strings.TrimSpace(v)) {
+			case "left":
+				decl("float", "left")
+			case "right":
+				decl("float", "right")
+			case "center":
+				decl("margin-left", "auto")
+				decl("margin-right", "auto")
+			}
+		}
+		if v, ok := get("border"); ok {
+			px, ok := cssHTMLNonNegInt(v)
+			if !ok {
+				px = 1
+			}
+			decl("border-width", strconv.Itoa(px)+"px")
+			if px > 0 {
+				decl("border-style", "outset")
+			}
+		}
+	case "caption":
+		blockAlign()
+	case "thead", "tbody", "tfoot", "tr":
+		color("bgcolor", "background-color")
+		background()
+		blockAlign()
+		valign()
+		if n.Data == "tr" {
+			dim("height", "height", false)
+		}
+	case "td", "th":
+		color("bgcolor", "background-color")
+		background()
+		blockAlign()
+		valign()
+		dim("width", "width", true)
+		dim("height", "height", false)
+		if _, ok := get("nowrap"); ok {
+			decl("white-space", "nowrap")
+		}
+		if t := cssCellTable(n); t != nil {
+			if v, ok := getAttr(t, "cellpadding"); ok {
+				if px, ok := cssHTMLNonNegInt(v); ok {
+					decl("padding", strconv.Itoa(px)+"px")
+				}
+			}
+			if v, ok := getAttr(t, "border"); ok {
+				if px, ok := cssHTMLNonNegInt(v); !ok || px > 0 {
+					decl("border-width", "1px")
+					decl("border-style", "inset")
+				}
+			}
+		}
+	case "col", "colgroup":
+		dim("width", "width", true)
+		blockAlign()
+		valign()
+	case "div", "legend":
+		blockAlign()
+	case "p", "h1", "h2", "h3", "h4", "h5", "h6":
+		if v, ok := get("align"); ok {
+			switch v := strings.ToLower(strings.TrimSpace(v)); v {
+			case "left", "right", "center", "justify":
+				decl("text-align", v)
+			}
+		}
+	case "img":
+		sizes(true)
+		replacedAlign()
+		space()
+		if v, ok := get("border"); ok {
+			if px, ok := cssHTMLNonNegInt(v); ok {
+				decl("border-width", strconv.Itoa(px)+"px")
+				decl("border-style", "solid")
+			}
+		}
+	case "video", "canvas":
+		sizes(true)
+	case "iframe", "embed", "object":
+		sizes(false)
+		replacedAlign()
+		space()
+		if n.Data == "iframe" {
+			if v, ok := get("frameborder"); ok {
+				if v = strings.TrimSpace(v); v == "0" || strings.EqualFold(v, "no") {
+					decl("border-width", "0px")
+				}
+			}
+		}
+	case "input":
+		if strings.EqualFold(attr(n, "type"), "image") {
+			sizes(true)
+			replacedAlign()
+			space()
+		}
+	case "hr":
+		dim("width", "width", false)
+		color("color", "color")
+		if v, ok := get("color"); ok {
+			if col, ok := cssLegacyColor(v); ok {
+				decl("border-color", col)
+				decl("background-color", col)
+			}
+		}
+		if _, ok := get("noshade"); ok {
+			decl("border-style", "solid")
+			decl("border-color", "gray")
+			decl("background-color", "gray")
+		}
+		if v, ok := get("size"); ok {
+			if px, ok := cssHTMLNonNegInt(v); ok && px > 1 {
+				decl("height", strconv.Itoa(px-2)+"px")
+			}
+		}
+		if v, ok := get("align"); ok {
+			switch strings.ToLower(strings.TrimSpace(v)) {
+			case "left":
+				decl("margin-left", "0")
+				decl("margin-right", "auto")
+			case "right":
+				decl("margin-left", "auto")
+				decl("margin-right", "0")
+			case "center":
+				decl("margin-left", "auto")
+				decl("margin-right", "auto")
+			}
+		}
+	case "font":
+		color("color", "color")
+		if v, ok := get("face"); ok {
+			if f := cssFontFaceList(v); f != "" {
+				decl("font-family", f)
+			}
+		}
+		if v, ok := get("size"); ok {
+			if sz := cssLegacyFontSize(v); sz != "" {
+				decl("font-size", sz)
+			}
+		}
+	case "basefont":
+	case "ol", "ul", "li":
+		if v, ok := get("type"); ok {
+			if t := cssListType(n.Data, v); t != "" {
+				decl("list-style-type", t)
+			}
+		}
+	case "pre", "listing", "xmp":
+		if _, ok := get("wrap"); ok && n.Data == "pre" {
+			decl("white-space", "pre-wrap")
+		}
+	case "marquee":
+		color("bgcolor", "background-color")
+		sizes(false)
+	}
+	return sb.String()
+}
+
+// cssCellTable returns the table a cell belongs to.
+func cssCellTable(n *html.Node) *html.Node {
+	p := n.Parent // tr
+	for i := 0; p != nil && i < 2; i++ {
+		p = p.Parent
+		if p != nil && p.Type == html.ElementNode && p.Namespace == "" && p.Data == "table" {
+			return p
+		}
+	}
+	return nil
+}
+
+// cssQuirksTableBlock holds quirks mode's UA rules (Chrome's quirks.css).
+var cssQuirksBlocks = map[string]string{
+	"table":    "white-space: normal; line-height: normal; font-weight: normal; font-size: medium; font-variant: normal; font-style: normal; text-align: start",
+	"form":     "margin-block-end: 1em",
+	"textarea": "box-sizing: border-box",
+}
+
+// cssQuirksBlock returns the quirks-mode UA declarations of n, if any.
+func (c *Context) cssQuirksBlock(n *html.Node) *cssDeclBlock {
+	text := cssQuirksBlocks[n.Data]
+	if n.Data == "input" && !strings.EqualFold(attr(n, "type"), "image") {
+		text = "box-sizing: border-box"
+	}
+	if text == "" || n.Namespace != "" || !c.cssQuirksMode(n) {
+		return nil
+	}
+	st := c.cssState()
+	if st.quirkBlocks == nil {
+		st.quirkBlocks = map[string]*cssDeclBlock{}
+	}
+	if b := st.quirkBlocks[text]; b != nil {
+		return b
+	}
+	b := cssParseInlineStyle(text, false)
+	st.quirkBlocks[text] = b
+	return b
+}
+
+// cssLegacyColor parses a legacy color value (HTML's "rules for parsing a
+// legacy colour value") into a CSS color.
+func cssLegacyColor(v string) (string, bool) {
+	v = strings.Trim(v, " \t\n\f\r")
+	if v == "" || strings.EqualFold(v, "transparent") {
+		return "", false
+	}
+	if cssIsAlphaWord(v) {
+		if _, ok := cssNamedColors[strings.ToLower(v)]; ok {
+			return strings.ToLower(v), true
+		}
+	}
+	if len(v) == 4 && v[0] == '#' && cssIsHexString(v[1:]) {
+		return strings.ToLower(v), true
+	}
+	var b strings.Builder
+	for _, r := range v {
+		if r > 0xFFFF {
+			b.WriteString("00")
+		} else if r < utf8.RuneSelf {
+			b.WriteByte(byte(r))
+		} else {
+			b.WriteByte('0')
+		}
+	}
+	s := b.String()
+	if len(s) > 128 {
+		s = s[:128]
+	}
+	s = strings.TrimPrefix(s, "#")
+	buf := []byte(s)
+	for i, ch := range buf {
+		if !cssIsHexByte(ch) {
+			buf[i] = '0'
+		}
+	}
+	for len(buf) == 0 || len(buf)%3 != 0 {
+		buf = append(buf, '0')
+	}
+	l := len(buf) / 3
+	comps := [3][]byte{buf[:l], buf[l : 2*l], buf[2*l:]}
+	if l > 8 {
+		for i := range comps {
+			comps[i] = comps[i][l-8:]
+		}
+		l = 8
+	}
+	for l > 2 && comps[0][0] == '0' && comps[1][0] == '0' && comps[2][0] == '0' {
+		for i := range comps {
+			comps[i] = comps[i][1:]
+		}
+		l--
+	}
+	if l > 2 {
+		for i := range comps {
+			comps[i] = comps[i][:2]
+		}
+	}
+	out := "#"
+	for _, c := range comps {
+		x, _ := strconv.ParseUint(string(c), 16, 8)
+		out += strconv.FormatUint(x>>4, 16) + strconv.FormatUint(x&15, 16)
+	}
+	return out, true
+}
+
+func cssIsAlphaWord(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i] | 0x20
+		if c < 'a' || c > 'z' {
+			return false
+		}
+	}
+	return s != ""
+}
+
+func cssIsHexByte(c byte) bool {
+	return c >= '0' && c <= '9' || c|0x20 >= 'a' && c|0x20 <= 'f'
+}
+
+func cssIsHexString(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if !cssIsHexByte(s[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// cssHTMLNumber parses the leading number of a dimension value.
+func cssHTMLNumber(v string) (float64, bool) {
+	v = strings.TrimLeft(v, " \t\n\f\r")
+	i := 0
+	for i < len(v) && v[i] >= '0' && v[i] <= '9' {
+		i++
+	}
+	if i == 0 {
+		return 0, false
+	}
+	j := i
+	if j < len(v) && v[j] == '.' {
+		j++
+		for j < len(v) && v[j] >= '0' && v[j] <= '9' {
+			j++
+		}
+		if j == i+1 {
+			j = i
+		}
+	}
+	f, err := strconv.ParseFloat(v[:j], 64)
+	return f, err == nil
+}
+
+// cssHTMLDimension parses a dimension value ("85%", "200", "200px") into
+// a CSS length; nonZero rejects zero.
+func cssHTMLDimension(v string, nonZero bool) (string, bool) {
+	f, ok := cssHTMLNumber(v)
+	if !ok || nonZero && f == 0 {
+		return "", false
+	}
+	t := strings.TrimLeft(v, " \t\n\f\r")
+	i := 0
+	for i < len(t) && (t[i] >= '0' && t[i] <= '9' || t[i] == '.') {
+		i++
+	}
+	if i < len(t) && t[i] == '%' {
+		return cssNum(f) + "%", true
+	}
+	return cssNum(f) + "px", true
+}
+
+// cssHTMLNonNegInt parses a non-negative integer (trailing garbage
+// ignored).
+func cssHTMLNonNegInt(v string) (int, bool) {
+	v = strings.TrimLeft(v, " \t\n\f\r")
+	v = strings.TrimPrefix(v, "+")
+	i := 0
+	for i < len(v) && v[i] >= '0' && v[i] <= '9' {
+		i++
+	}
+	if i == 0 || i > 9 {
+		return 0, false
+	}
+	x, err := strconv.Atoi(v[:i])
+	return x, err == nil
+}
+
+// cssLegacyFontSize maps <font size> to a font-size keyword.
+func cssLegacyFontSize(v string) string {
+	v = strings.TrimLeft(v, " \t\n\f\r")
+	mode := byte(0)
+	if v != "" && (v[0] == '+' || v[0] == '-') {
+		mode, v = v[0], v[1:]
+	}
+	x, ok := cssHTMLNonNegInt(v)
+	if !ok {
+		return ""
+	}
+	switch mode {
+	case '+':
+		x = 3 + x
+	case '-':
+		x = 3 - x
+	}
+	x = min(max(x, 1), 7)
+	return [...]string{"", "x-small", "small", "medium", "large", "x-large", "xx-large", "xxx-large"}[x]
+}
+
+// cssFontFaceList turns a <font face> list into a safe font-family value.
+func cssFontFaceList(v string) string {
+	var out []string
+	for _, f := range strings.Split(v, ",") {
+		f = strings.TrimSpace(f)
+		if f == "" {
+			continue
+		}
+		switch strings.ToLower(f) {
+		case "serif", "sans-serif", "monospace", "cursive", "fantasy", "system-ui":
+			out = append(out, strings.ToLower(f))
+			continue
+		}
+		f = strings.Map(func(r rune) rune {
+			if r == '"' || r == '\\' || r == '\n' || r == '\r' || r == ';' || r == '{' || r == '}' {
+				return -1
+			}
+			return r
+		}, f)
+		out = append(out, `"`+f+`"`)
+	}
+	return strings.Join(out, ", ")
+}
+
+// cssListType maps a list's type attribute.
+func cssListType(tag, v string) string {
+	switch v {
+	case "1":
+		return "decimal"
+	case "a":
+		return "lower-alpha"
+	case "A":
+		return "upper-alpha"
+	case "i":
+		return "lower-roman"
+	case "I":
+		return "upper-roman"
+	}
+	switch strings.ToLower(v) {
+	case "disc", "circle", "square":
+		return strings.ToLower(v)
+	case "none":
+		return "none"
+	}
+	return ""
+}
+
+// cssURLString quotes a URL for url().
+func cssURLString(u string) string {
+	r := strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", "", "\r", "", "\f", "")
+	return `url("` + r.Replace(u) + `")`
+}

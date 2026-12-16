@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net/http"
@@ -203,6 +204,13 @@ func TestMCPBrowsing(t *testing.T) {
 	r = h.ok("browser_back", nil)
 	if !strings.Contains(r, "navigated to "+srv.URL+"/") {
 		t.Errorf("back: %s", r)
+	}
+	shot, err := cs.CallTool(ctx, &sdk.CallToolParams{Name: "browser_screenshot", Arguments: map[string]any{}})
+	if err != nil || shot.IsError || len(shot.Content) != 1 {
+		t.Fatalf("screenshot: %v %+v", err, shot)
+	}
+	if img, ok := shot.Content[0].(*sdk.ImageContent); !ok || img.MIMEType != "image/png" || !bytes.HasPrefix(img.Data, []byte("\x89PNG")) {
+		t.Errorf("screenshot content: %T", shot.Content[0])
 	}
 	if tabs := h.ok("browser_tabs", nil); !strings.Contains(tabs, srv.URL) {
 		t.Errorf("tabs: %s", tabs)

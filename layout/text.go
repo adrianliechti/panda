@@ -228,6 +228,25 @@ func noBreakAfter(c rune) bool {
 
 // measureSegs sets the widths of the segments of text.
 func measureSegs(text string, segs []seg, m *fmetrics, st *Style) {
+	if st.IconFont {
+		// an icon font's ligature: a 1em glyph per word
+		for i := range segs {
+			s := &segs[i]
+			s.w, s.sw = 0, 0
+			if s.wordEnd > s.start {
+				s.w = snap(m.size)
+			}
+			for _, r := range text[s.wordEnd:s.end] {
+				if r == '\t' {
+					s.sw += m.space * st.TabSize
+				} else {
+					s.sw += m.space
+				}
+			}
+			s.sw = snap(s.sw)
+		}
+		return
+	}
 	run := m.f.NewRun(m.size)
 	run.LetterSpacing = st.LetterSpacing
 	run.WordSpacing = st.WordSpacing
@@ -262,6 +281,15 @@ func snap(x float64) float64 { return math.Round(x*64) / 64 }
 // measureText returns the width of s in style st.
 func (lc *lctx) measureText(s string, st *Style) float64 {
 	m := lc.metrics(st)
+	if st.IconFont {
+		w := 0.0
+		for _, word := range strings.Fields(s) {
+			if word != "" {
+				w += m.size
+			}
+		}
+		return snap(w + float64(strings.Count(s, " "))*m.space)
+	}
 	run := m.f.NewRun(m.size)
 	run.LetterSpacing = st.LetterSpacing
 	run.WordSpacing = st.WordSpacing

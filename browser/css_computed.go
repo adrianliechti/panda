@@ -120,8 +120,39 @@ func (c *Context) cssComputedValue(n *html.Node, pseudo, name string) string {
 		return c.cssTransformMatrix(es, v)
 	case "width", "height":
 		return c.cssResolvedSize(es, name, v)
+	case "min-width", "min-height":
+		// auto resolves to 0px except for flex and grid items (as Chrome)
+		if v == "auto" && !c.cssIsFlexOrGridItem(es) {
+			return "0px"
+		}
 	}
 	return v
+}
+
+// cssIsFlexOrGridItem reports whether es is the style of a flex or grid
+// item (an in-flow child of a flex or grid container).
+func (c *Context) cssIsFlexOrGridItem(es *cssElemStyle) bool {
+	if es.pseudo != "" && es.pseudo != "before" && es.pseudo != "after" {
+		return false
+	}
+	switch c.cssGet(es, "position") {
+	case "absolute", "fixed":
+		return false
+	}
+	ps := es
+	if es.pseudo == "" {
+		ps = c.cssParentStyle(es)
+	} else {
+		ps = c.cssStyleOf(es.n, "")
+	}
+	for ps != nil && c.cssGet(ps, "display") == "contents" {
+		ps = c.cssParentStyle(ps)
+	}
+	if ps == nil {
+		return false
+	}
+	d := c.cssGet(ps, "display")
+	return strings.Contains(d, "flex") || strings.Contains(d, "grid")
 }
 
 // cssComputedShorthand serializes a shorthand from its computed longhands.
@@ -1485,24 +1516,50 @@ func (c *Context) cssTransformMatrix(es *cssElemStyle, spec string) string {
 	if spec == "none" || spec == "" {
 		return spec
 	}
-	fs := c.cssFontSize(es)
 	var bw, bh float64
 	if es.pseudo == "" && c.isRendered(es.n) {
 		bw, bh = c.boxSize(es.n)
 	}
-	m := cssIdentity()
+	m, ok := c.cssTransformCompose(es, spec, bw, bh)
+	if !ok {
+		return spec
+	}
+	n := func(x float64) string {
+		if math.Abs(x) < 1e-12 {
+			return "0"
+		}
+		return cssNum(x)
+	}
+	if m[2][0] == 0 && m[3][0] == 0 && m[2][1] == 0 && m[3][1] == 0 && m[0][2] == 0 && m[1][2] == 0 &&
+		m[2][2] == 1 && m[3][2] == 0 && m[2][3] == 0 && m[3][3] == 1 {
+		return "matrix(" + n(m[0][0]) + ", " + n(m[1][0]) + ", " + n(m[0][1]) + ", " + n(m[1][1]) + ", " +
+			n(m[0][3]) + ", " + n(m[1][3]) + ")"
+	}
+	parts := make([]string, 16)
+	for i := 0; i < 16; i++ {
+		parts[i] = n(m[i%4][i/4])
+	}
+	return "matrix3d(" + strings.Join(parts, ", ") + ")"
+}
+
+// cssTransformCompose composes a transform list into a matrix, for a
+// border box of bw×bh (percentages); ok false if it does not parse.
+func (c *Context) cssTransformCompose(es *cssElemStyle, spec string, bw, bh float64) (m cssMat4, ok bool) {
+	fs := c.cssFontSize(es)
+	m = cssIdentity()
+	fail := func() (cssMat4, bool) { return m, false }
 	for _, f := range cssTrimWS(cssParseComponents(spec)) {
 		if f.isWS() {
 			continue
 		}
 		if !f.fn {
-			return spec
+			return fail()
 		}
 		var args []cssValue
 		for _, a := range cssSplitCommas(f.children) {
 			a = cssTrimWS(a)
 			if len(a) != 1 {
-				return spec
+				return fail()
 			}
 			args = append(args, a[0])
 		}
@@ -1540,23 +1597,23 @@ func (c *Context) cssTransformMatrix(es *cssElemStyle, spec string) string {
 		switch strings.ToLower(f.tok.value) {
 		case "matrix":
 			if len(args) != 6 {
-				return spec
+				return fail()
 			}
 			var v [6]float64
 			for i := range v {
 				if v[i], ok = num(i); !ok {
-					return spec
+					return fail()
 				}
 			}
 			t[0][0], t[1][0], t[0][1], t[1][1], t[0][3], t[1][3] = v[0], v[1], v[2], v[3], v[4], v[5]
 		case "matrix3d":
 			if len(args) != 16 {
-				return spec
+				return fail()
 			}
 			for i := 0; i < 16; i++ {
 				x, ok := num(i)
 				if !ok {
-					return spec
+					return fail()
 				}
 				t[i%4][i/4] = x
 			}
@@ -1632,7 +1689,7 @@ func (c *Context) cssTransformMatrix(es *cssElemStyle, spec string) string {
 				a, ok = angle(3)
 			}
 			if !ok {
-				return spec
+				return fail()
 			}
 			l := math.Sqrt(x*x + y*y + z*z)
 			if l == 0 {
@@ -1667,27 +1724,12 @@ func (c *Context) cssTransformMatrix(es *cssElemStyle, spec string) string {
 				t[3][2] = -1 / math.Max(d, 1)
 			}
 		default:
-			return spec
+			return fail()
 		}
 		if !ok {
-			return spec
+			return fail()
 		}
 		m = m.mul(t)
 	}
-	n := func(x float64) string {
-		if math.Abs(x) < 1e-12 {
-			return "0"
-		}
-		return cssNum(x)
-	}
-	if m[2][0] == 0 && m[3][0] == 0 && m[2][1] == 0 && m[3][1] == 0 && m[0][2] == 0 && m[1][2] == 0 &&
-		m[2][2] == 1 && m[3][2] == 0 && m[2][3] == 0 && m[3][3] == 1 {
-		return "matrix(" + n(m[0][0]) + ", " + n(m[1][0]) + ", " + n(m[0][1]) + ", " + n(m[1][1]) + ", " +
-			n(m[0][3]) + ", " + n(m[1][3]) + ")"
-	}
-	parts := make([]string, 16)
-	for i := 0; i < 16; i++ {
-		parts[i] = n(m[i%4][i/4])
-	}
-	return "matrix3d(" + strings.Join(parts, ", ") + ")"
+	return m, true
 }

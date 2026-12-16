@@ -230,12 +230,15 @@ func (lc *lctx) layoutTable(b *Box, c cons) {
 			b.Margin[Right] += free / 2
 		} else if ml && free > 0 {
 			b.Margin[Left] += free
+		} else if !ml && !mr {
+			webkitShift(b, free)
 		}
 	}
 	// column widths
 	avail := W - bp - sp
 	cols := make([]float64, g.ncols)
 	switch {
+	case avail >= sumMax-sp && lc.tableDistribute(g, cols, mins, maxs, avail):
 	case avail >= sumMax-sp:
 		extra := avail - (sumMax - sp)
 		tot := sumMax - sp
@@ -433,4 +436,75 @@ func shiftContent(b *Box, d float64) {
 	}
 	b.baseline += d
 	b.firstBL += d
+}
+
+// tableDistribute sizes the columns of an auto-layout table wider than
+// its columns' max widths (as browsers do): percentage columns take
+// their share of the width, the rest grows auto columns (in proportion
+// to their max widths), else fixed-width columns. false: no column has a
+// width, the plain proportional distribution applies.
+func (lc *lctx) tableDistribute(g *tgrid, cols, mins, maxs []float64, avail float64) bool {
+	const (
+		cAuto = iota
+		cFixed
+		cPct
+	)
+	kind := make([]uint8, len(cols))
+	pct := make([]float64, len(cols))
+	any := false
+	for _, c := range g.cells {
+		if c.cspan != 1 || c.col >= len(cols) {
+			continue
+		}
+		w := c.b.Style.Width
+		if w.Kind != LengthFixed {
+			continue
+		}
+		any = true
+		if w.Pct > 0 {
+			kind[c.col] = cPct
+			pct[c.col] = math.Max(pct[c.col], w.Pct)
+		} else if kind[c.col] == cAuto {
+			kind[c.col] = cFixed
+		}
+	}
+	if !any {
+		return false
+	}
+	rest := avail
+	for i := range cols {
+		if kind[i] == cPct {
+			cols[i] = math.Max(mins[i], pct[i]*avail/100)
+		} else {
+			cols[i] = maxs[i]
+		}
+		rest -= cols[i]
+	}
+	if rest < 0 {
+		return false
+	}
+	for _, want := range []uint8{cAuto, cFixed, cPct} {
+		tot, n := 0.0, 0
+		for i := range cols {
+			if kind[i] == want {
+				tot += maxs[i]
+				n++
+			}
+		}
+		if n == 0 {
+			continue
+		}
+		for i := range cols {
+			if kind[i] != want {
+				continue
+			}
+			if tot > 0 {
+				cols[i] += rest * maxs[i] / tot
+			} else {
+				cols[i] += rest / float64(n)
+			}
+		}
+		return true
+	}
+	return true
 }

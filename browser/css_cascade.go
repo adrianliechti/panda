@@ -44,6 +44,8 @@ type cssState struct {
 	blooms       map[*html.Node]*cssBloom     // ancestor filters (css_match.go)
 	pseudoStyles map[cssStyleKey]*cssElemStyle
 	inline       map[*html.Node]*cssInlineCache
+	hints        map[*html.Node]*cssInlineCache // presentational hints (css_hints.go)
+	quirkBlocks  map[string]*cssDeclBlock
 	// style invalidation (css_invalidate.go)
 	accounted  int  // the mutationVersion the cached styles reflect
 	dropAll    bool // a mutation dropped every style
@@ -128,6 +130,8 @@ dialog:not([open]) { display: none; }
 dialog:popover-open { display: block; }
 li { display: list-item; text-align: match-parent; }
 table { display: table; box-sizing: border-box; border-spacing: 2px; border-collapse: separate; text-indent: initial; }
+table, td, th { border-color: gray; }
+thead, tbody, tfoot, tr { border-color: inherit; }
 caption { display: table-caption; text-align: -webkit-center; }
 colgroup { display: table-column-group; }
 col { display: table-column; }
@@ -887,6 +891,15 @@ func (c *Context) cssMatch(n *html.Node, pseudo string) []cssMatched {
 			}
 		}
 		st.candBuf = buf
+		if pseudo == "" && connected {
+			if b := c.cssQuirksBlock(n); b != nil {
+				out = append(out, cssMatched{block: b, ua: true, spec: cssSpec(0, 0, 1), order: 1 << 29})
+			}
+			// presentational hints: author level, before every author rule
+			if b := c.cssHintBlock(n); b != nil {
+				out = append(out, cssMatched{block: b, layer: -1, order: -1})
+			}
+		}
 	} else if n.Namespace == "svg" {
 		if !connected {
 			return out

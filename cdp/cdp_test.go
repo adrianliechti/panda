@@ -1,9 +1,13 @@
 package cdp
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	jpegpkg "image/jpeg"
+	pngpkg "image/png"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -169,6 +173,45 @@ func TestCDPFlow(t *testing.T) {
 	if box["model"] == nil {
 		t.Fatalf("box: %v", box)
 	}
+
+	m := box["model"].(map[string]any)
+	if w := m["width"].(float64); w <= 0 || w > 100 {
+		t.Fatalf("box width: %v", m)
+	}
+	cq := c.call(sid, "DOM.getContentQuads", map[string]any{"nodeId": q["nodeId"]})
+	if qs := cq["quads"].([]any); len(qs) != 1 || len(qs[0].([]any)) != 8 {
+		t.Fatalf("content quads: %v", cq)
+	}
+
+	// screenshots and metrics
+	c.call(sid, "Emulation.setDeviceMetricsOverride", map[string]any{"width": 400, "height": 300, "deviceScaleFactor": 2, "mobile": false})
+	lm := c.call(sid, "Page.getLayoutMetrics", nil)
+	if v := lm["cssLayoutViewport"].(map[string]any); v["clientWidth"] != float64(400) || v["clientHeight"] != float64(300) {
+		t.Fatalf("layout metrics: %v", lm)
+	}
+	if v := lm["contentSize"].(map[string]any); v["width"] != float64(800) {
+		t.Fatalf("content size: %v", lm)
+	}
+	shot := c.call(sid, "Page.captureScreenshot", map[string]any{"format": "png"})
+	png, err := base64.StdEncoding.DecodeString(shot["data"].(string))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := pngpkg.DecodeConfig(bytes.NewReader(png))
+	if err != nil || cfg.Width != 800 || cfg.Height != 600 {
+		t.Fatalf("screenshot: %v %+v", err, cfg)
+	}
+	shot = c.call(sid, "Page.captureScreenshot", map[string]any{"format": "jpeg", "quality": 50,
+		"clip": map[string]any{"x": 0, "y": 0, "width": 100, "height": 50, "scale": 1}})
+	jpg, _ := base64.StdEncoding.DecodeString(shot["data"].(string))
+	if cfg, err := jpegpkg.DecodeConfig(bytes.NewReader(jpg)); err != nil || cfg.Width != 200 || cfg.Height != 100 {
+		t.Fatalf("clip screenshot: %v %+v", err, cfg)
+	}
+	ev = c.call(sid, "Runtime.evaluate", map[string]any{"expression": "devicePixelRatio", "returnByValue": true})
+	if v := ev["result"].(map[string]any)["value"]; v != float64(2) {
+		t.Fatalf("devicePixelRatio: %v", ev)
+	}
+	c.call(sid, "Emulation.clearDeviceMetricsOverride", nil)
 
 	ax := c.call(sid, "Accessibility.queryAXTree", map[string]any{"nodeId": root, "accessibleName": "Go", "role": "button"})
 	if n := ax["nodes"].([]any); len(n) != 1 {

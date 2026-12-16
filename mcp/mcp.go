@@ -42,11 +42,13 @@ type Options struct {
 }
 
 // Instructions are sent to clients as the server's usage guide.
-const Instructions = `panda is a headless browser for agents (no rendering, no screenshots).
+const Instructions = `panda is a headless browser for agents.
 
 Workflow: browser_navigate to a URL, read browser_state, then act on elements by their [id] with browser_click, browser_type and browser_select. Every action reports what happened ("navigated to …", "page changed", "no change") and, when the page changed, includes the new state, so you rarely need to call browser_state yourself.
 
 State format: "[12] button \"Save\"" is an interactive element with id 12; "*[13]" marks elements that are new since your last look; "## Title" is a heading; other lines are visible text. Ids expire when the page navigates: always use ids from the latest state.
+
+browser_screenshot shows how the page looks (layout, images, colors); it is approximate and costs more context than text, so prefer browser_state and browser_markdown for reading.
 
 To read long content use browser_markdown (chunked: pass start_from_char to continue); to locate something use browser_search (text) or browser_find (CSS selector, returns clickable ids) before reading everything.
 
@@ -227,6 +229,12 @@ type evalIn struct {
 	Expression string `json:"expression" jsonschema:"JavaScript to run in the page; the value of the last expression (awaited if a promise) is returned as JSON. 'return' statements are allowed"`
 }
 
+type screenshotIn struct {
+	ID       int    `json:"id,omitempty" jsonschema:"element id from the latest browser_state: capture only that element"`
+	FullPage bool   `json:"full_page,omitempty" jsonschema:"capture the whole page instead of the viewport (at most 8000 px tall)"`
+	Format   string `json:"format,omitempty" jsonschema:"png or jpeg (default png; jpeg for full pages)"`
+}
+
 type tabIn struct {
 	TabID string `json:"tab_id" jsonschema:"tab id from browser_tabs"`
 }
@@ -375,6 +383,18 @@ func (h *handlers) register(srv *sdk.Server) {
 				return text(res), nil, nil
 			})
 	}
+
+	add(h, srv, &sdk.Tool{Name: "browser_screenshot", Title: "Screenshot", Annotations: readOnly,
+		Description: "Render the page (the viewport, the whole page or one element) and return it as an image. Use it to check what the page looks like; read content with browser_state or browser_markdown."},
+		func(ctx context.Context, in screenshotIn) (*sdk.CallToolResult, any, error) {
+			ctx, cancel := h.ctx(ctx)
+			defer cancel()
+			data, mime, err := h.s.Screenshot(ctx, agent.ScreenshotOptions{ID: in.ID, FullPage: in.FullPage, Format: in.Format})
+			if err != nil {
+				return nil, nil, err
+			}
+			return &sdk.CallToolResult{Content: []sdk.Content{&sdk.ImageContent{Data: data, MIMEType: mime}}}, nil, nil
+		})
 
 	add(h, srv, &sdk.Tool{Name: "browser_tabs", Title: "List tabs", Annotations: readOnly,
 		Description: "List open tabs with their ids, URLs and titles."},

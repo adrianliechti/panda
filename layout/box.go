@@ -253,14 +253,15 @@ func (b *Box) MarginBox() Rect {
 
 // Rects returns the box's border boxes: one per fragment for inline boxes.
 func (b *Box) Rects() []Rect {
+	xf := b.Xform()
 	if b.IsInline() {
 		out := make([]Rect, 0, len(b.Frags))
 		for _, f := range b.Frags {
-			out = append(out, f.Rect)
+			out = append(out, xf.Rect(f.Rect))
 		}
 		return out
 	}
-	return []Rect{b.BorderBox()}
+	return []Rect{xf.Rect(b.BorderBox())}
 }
 
 // ScrollOffset returns the scroll offset applied to b's contents.

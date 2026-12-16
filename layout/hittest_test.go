@@ -44,11 +44,11 @@ func TestHitTestOrder(t *testing.T) {
 		want string
 	}{
 		{10, 10, "a"},
-		{60, 60, "b"},  // fixed z 20 over abs z 10
+		{60, 60, "b"}, // fixed z 20 over abs z 10
 		{120, 120, "b"},
 		{210, 10, "body"}, // negative z under the body's flow? body has no background: the root canvas
 		{260, 10, "flow"}, // in-flow block over the negative z box
-		{10, 160, "ov"}, // abs over the earlier relative parent's label
+		{10, 160, "ov"},   // abs over the earlier relative parent's label
 		{510, 10, "body"}, // pointer-events none
 	}
 	for _, c := range cases {

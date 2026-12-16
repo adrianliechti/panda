@@ -803,8 +803,8 @@ func parsePathData(d string) svgPath {
 	var p svgPath
 	toks := pathTokens(d)
 	var cmd byte
-	var cx, cy, sx, sy float64   // current point, subpath start
-	var lcx, lcy float64         // last control point
+	var cx, cy, sx, sy float64 // current point, subpath start
+	var lcx, lcy float64       // last control point
 	var lastCmd byte
 	i := 0
 	num := func() (float64, bool) {

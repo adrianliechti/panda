@@ -23,11 +23,11 @@ type lyEntry struct {
 // lyStyler implements layout.Styler, FlatTree, PseudoStyler and Scroller
 // for one layout pass.
 type lyStyler struct {
-	c              *Context
-	st             *cssState
-	old, styles    map[*html.Node]lyEntry // the previous layout's entries, this one's
-	oldPseudo      map[cssStyleKey]lyEntry
-	pseudo         map[cssStyleKey]lyEntry
+	c           *Context
+	st          *cssState
+	old, styles map[*html.Node]lyEntry // the previous layout's entries, this one's
+	oldPseudo   map[cssStyleKey]lyEntry
+	pseudo      map[cssStyleKey]lyEntry
 }
 
 func (s *lyStyler) Style(n *html.Node) *layout.Style {
@@ -183,7 +183,7 @@ var lyDisplays = map[string]layout.Display{
 	"table-header-group": layout.DisplayTableHeaderGroup, "table-footer-group": layout.DisplayTableFooterGroup,
 	"table-row": layout.DisplayTableRow, "table-cell": layout.DisplayTableCell,
 	"table-column-group": layout.DisplayTableColumnGroup, "table-column": layout.DisplayTableColumn,
-	"table-caption": layout.DisplayTableCaption,
+	"table-caption":   layout.DisplayTableCaption,
 	"block flow-root": layout.DisplayFlowRoot, "inline flow-root": layout.DisplayInlineBlock,
 	"block flex": layout.DisplayFlex, "inline flex": layout.DisplayInlineFlex, "block grid": layout.DisplayGrid,
 	"inline grid": layout.DisplayInlineGrid, "block flow": layout.DisplayBlock, "inline flow": layout.DisplayInline,
@@ -346,6 +346,7 @@ func (s *lyStyler) compute(es *cssElemStyle, n *html.Node, pseudo string) *layou
 
 	// text
 	st.FontFamily = lyFamilies(get("font-family"))
+	st.IconFont = len(st.FontFamily) > 0 && lyIsIconFont(st.FontFamily[0])
 	if w, err := strconv.Atoi(get("font-weight")); err == nil {
 		st.FontWeight = w
 	}
@@ -405,12 +406,21 @@ func (s *lyStyler) compute(es *cssElemStyle, n *html.Node, pseudo string) *layou
 		st.OverflowWrap = layout.OverflowWrapAnywhere
 	}
 	st.RTL = get("direction") == "rtl"
-	switch get("text-align") {
+	ta := get("text-align")
+	switch ta {
+	case "-webkit-left":
+		st.WebkitAlign = layout.WebkitLeft
+	case "-webkit-center":
+		st.WebkitAlign = layout.WebkitCenter
+	case "-webkit-right":
+		st.WebkitAlign = layout.WebkitRight
+	}
+	switch ta {
 	case "left", "-webkit-left":
 		st.TextAlign = layout.TextAlignLeft
 	case "right", "-webkit-right":
 		st.TextAlign = layout.TextAlignRight
-	case "center", "-webkit-center":
+	case "center", "-webkit-center", "-internal-center":
 		st.TextAlign = layout.TextAlignCenter
 	case "justify":
 		st.TextAlign = layout.TextAlignJustify
@@ -579,9 +589,8 @@ func (s *lyStyler) compute(es *cssElemStyle, n *html.Node, pseudo string) *layou
 	st.TableFixed = get("table-layout") == "fixed"
 	st.CaptionBottom = get("caption-side") == "bottom"
 
-	if tr := get("transform"); tr != "none" && tr != "" {
-		st.Transform = &layout.Transform{A: 1, D: 1}
-	}
+	st.Transform = s.transform(es, get, fs)
+	s.clip(st, es, get, fs)
 	if pseudo == "" && (n.Namespace == "" || n.Namespace == "svg" && n.Data == "svg") {
 		switch get("object-fit") {
 		case "contain":
@@ -1233,4 +1242,102 @@ func lyGradientAngle(f []string) float64 {
 		}
 	}
 	return 180
+}
+
+// transform maps the transform, translate, scale and rotate properties.
+func (s *lyStyler) transform(es *cssElemStyle, get func(string) string, fs float64) *layout.Transform {
+	var list []string
+	if v := get("translate"); v != "" && v != "none" {
+		list = append(list, "translate("+strings.Join(lyFields(v)[:min(2, len(lyFields(v)))], ", ")+")")
+	}
+	if v := get("rotate"); v != "" && v != "none" {
+		if f := lyFields(v); len(f) == 1 {
+			list = append(list, "rotate("+f[0]+")")
+		}
+	}
+	if v := get("scale"); v != "" && v != "none" {
+		list = append(list, "scale("+strings.Join(lyFields(v)[:min(2, len(lyFields(v)))], ", ")+")")
+	}
+	if v := get("transform"); v != "" && v != "none" {
+		list = append(list, v)
+	}
+	if len(list) == 0 {
+		return nil
+	}
+	spec := strings.Join(list, " ")
+	t := &layout.Transform{A: 1, D: 1}
+	m0, ok := s.c.cssTransformCompose(es, spec, 0, 0)
+	if !ok {
+		return t // still a stacking context and containing block
+	}
+	mx, _ := s.c.cssTransformCompose(es, spec, 100, 0)
+	my, _ := s.c.cssTransformCompose(es, spec, 0, 100)
+	t.A, t.B, t.C, t.D, t.E, t.F = m0[0][0], m0[1][0], m0[0][1], m0[1][1], m0[0][3], m0[1][3]
+	t.PctX, t.PctY = mx[0][3]-m0[0][3], my[1][3]-m0[1][3]
+	if o := lyFields(get("transform-origin")); len(o) >= 2 {
+		x, y := o[0], o[1]
+		if x == "top" || x == "bottom" || y == "left" || y == "right" {
+			x, y = y, x
+		}
+		t.Origin = [2]layout.Length{s.position(es, x, fs), s.position(es, y, fs)}
+		if t.Origin == ([2]layout.Length{}) {
+			t.Origin[0] = layout.Px(0.0001) // 0 0 (zero means the center)
+		}
+	}
+	return t
+}
+
+// clip maps the clip property (absolutely positioned boxes) and
+// clip-path: inset().
+func (s *lyStyler) clip(st *layout.Style, es *cssElemStyle, get func(string) string, fs float64) {
+	st.ClipKind = layout.ClipNone
+	if v := get("clip"); strings.HasPrefix(v, "rect(") && strings.HasSuffix(v, ")") {
+		args := strings.FieldsFunc(v[5:len(v)-1], func(r rune) bool { return r == ',' || r == ' ' })
+		if len(args) == 4 {
+			st.ClipKind = layout.ClipRectKind
+			for i, a := range args {
+				if a == "auto" {
+					st.ClipBox[i] = layout.Auto
+				} else {
+					st.ClipBox[i] = s.length(es, a, fs)
+				}
+			}
+			return
+		}
+	}
+	if v := get("clip-path"); strings.HasPrefix(v, "inset(") && strings.HasSuffix(v, ")") {
+		inner := v[6 : len(v)-1]
+		if i := strings.Index(inner, " round "); i >= 0 {
+			inner = inner[:i]
+		}
+		args := lyFields(inner)
+		if len(args) == 0 || len(args) > 4 {
+			return
+		}
+		var l [4]layout.Length
+		for i, a := range args {
+			l[i] = s.length(es, a, fs)
+		}
+		switch len(args) {
+		case 1:
+			l[1], l[2], l[3] = l[0], l[0], l[0]
+		case 2:
+			l[2], l[3] = l[0], l[1]
+		case 3:
+			l[3] = l[1]
+		}
+		st.ClipKind, st.ClipBox = layout.ClipInset, l
+	}
+}
+
+// lyIsIconFont reports whether a font family is an icon web font (whose
+// ligatures and private-use glyphs panda cannot draw).
+func lyIsIconFont(f string) bool {
+	f = strings.ToLower(f)
+	for _, k := range []string{"icon", "material symbols", "awesome", "glyph", "fontello", "icomoon", "feather", "ionicons", "bootstrap-icons", "remixicon", "codicon", "dashicons"} {
+		if strings.Contains(f, k) {
+			return true
+		}
+	}
+	return false
 }

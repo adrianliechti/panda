@@ -335,10 +335,31 @@ func (lc *lctx) resolveWidth(b *Box, c cons) float64 {
 		case mr:
 			b.Margin[Right] += free
 		default:
-			b.Margin[Right] += free // over-constrained (ltr)
+			if !webkitShift(b, free) {
+				b.Margin[Right] += free // over-constrained (ltr)
+			}
 		}
 	}
 	return w
+}
+
+// webkitShift places a block-level box without auto margins as its
+// parent's text-align: -webkit-center or -webkit-right says (Chrome).
+func webkitShift(b *Box, free float64) bool {
+	p := b.Parent
+	if p == nil || p.Style == nil || free <= 0 || b.Style.isOutOfFlow() || b.Style.Float != FloatNone {
+		return false
+	}
+	switch p.Style.WebkitAlign {
+	case WebkitCenter:
+		b.Margin[Left] += free / 2
+		b.Margin[Right] += free / 2
+		return true
+	case WebkitRight:
+		b.Margin[Left] += free
+		return true
+	}
+	return false
 }
 
 // definiteH returns b's border-box height if known before laying out its
@@ -479,7 +500,7 @@ func (t *Tree) TextRects(n *html.Node, start, end int) []Rect {
 		if x1 < x0 {
 			x1 = x0
 		}
-		out = append(out, Rect{x0, f.Y, x1 - x0, f.H})
+		out = append(out, b.Xform().Rect(Rect{x0, f.Y, x1 - x0, f.H}))
 	}
 	return out
 }

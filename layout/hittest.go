@@ -28,9 +28,10 @@ type DisplayItem struct {
 	Kind    ItemKind
 	Box     *Box
 	Frag    int  // fragment index for ItemInline and ItemText
-	Clip    Rect // the clip from ancestors' overflow, if Clipped
+	Clip    Rect // the clip (from overflow, clip and clip-path), if Clipped, transformed
 	Clipped bool
 	Opacity float64 // for ItemPushOpacity
+	Xform   Xform   // the box's transform (Identity if none)
 }
 
 type paintList struct {
@@ -40,6 +41,7 @@ type paintList struct {
 type clipInfo struct {
 	r  Rect
 	ok bool
+	xf Xform // the transform of the boxes below
 }
 
 type plBuilder struct {
@@ -54,7 +56,7 @@ func (t *Tree) DisplayList() []DisplayItem {
 	}
 	if t.paint == nil {
 		pb := &plBuilder{clips: map[*Box]clipInfo{}}
-		pb.computeClips(t.Root, clipInfo{})
+		pb.computeClips(t.Root, clipInfo{xf: Identity})
 		pb.stackingContext(t.Root)
 		t.paint = &paintList{items: pb.items}
 	}
@@ -64,8 +66,21 @@ func (t *Tree) DisplayList() []DisplayItem {
 // computeClips records the clip of each box: the intersection of its
 // ancestors' clipping padding boxes.
 func (pb *plBuilder) computeClips(b *Box, c clipInfo) {
-	if b.Style.Position == PositionFixed {
-		c = clipInfo{} // the viewport is a fixed box's clip
+	if b.Style.Position == PositionFixed && !c.xf.IsIdentity() {
+		// a transformed ancestor is the containing block: keep its clip
+	} else if b.Style.Position == PositionFixed {
+		c = clipInfo{xf: c.xf} // the viewport is a fixed box's clip
+	}
+	if b.Style.Transform != nil {
+		c.xf = b.ownXform().Then(c.xf)
+	}
+	// clip and clip-path clip the box itself and its descendants
+	if r, ok := b.ownClip(); ok {
+		r = c.xf.Rect(r)
+		if c.ok {
+			r = c.r.Intersect(r)
+		}
+		c.r, c.ok = r, true
 	}
 	pb.clips[b] = c
 	cc := c
@@ -77,10 +92,11 @@ func (pb *plBuilder) computeClips(b *Box, c clipInfo) {
 		if b.Style.OverflowY == OverflowVisible {
 			r.Y, r.H = -1e9, 2e9
 		}
+		r = c.xf.Rect(r)
 		if cc.ok {
 			r = cc.r.Intersect(r)
 		}
-		cc = clipInfo{r, true}
+		cc.r, cc.ok = r, true
 	}
 	for _, ch := range b.Children {
 		pb.computeClips(ch, cc)
@@ -89,7 +105,7 @@ func (pb *plBuilder) computeClips(b *Box, c clipInfo) {
 
 func (pb *plBuilder) emit(kind ItemKind, b *Box, frag int) {
 	c := pb.clips[b]
-	pb.items = append(pb.items, DisplayItem{Kind: kind, Box: b, Frag: frag, Clip: c.r, Clipped: c.ok})
+	pb.items = append(pb.items, DisplayItem{Kind: kind, Box: b, Frag: frag, Clip: c.r, Clipped: c.ok, Xform: c.xf})
 }
 
 // isLayer reports whether a descendant box paints as its own (pseudo)
@@ -314,6 +330,12 @@ func (t *Tree) hitTest(x, y, sx, sy float64, first bool) []*Box {
 		}
 		if it.Clipped && !it.Clip.Contains(px, py) {
 			continue
+		}
+		if !it.Xform.IsIdentity() {
+			var ok bool
+			if px, py, ok = it.Xform.Inverse(px, py); !ok {
+				continue
+			}
 		}
 		r := it.Rect()
 		if r.W <= 0 && r.H <= 0 {

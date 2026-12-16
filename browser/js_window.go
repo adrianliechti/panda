@@ -61,11 +61,11 @@ func (c *Context) installWindow() {
 	prof := c.page.profile() // outer size, position and pixel ratio agree with screen
 	for name, v := range map[string]float64{"innerWidth": vw, "innerHeight": vh,
 		"outerWidth": float64(prof.OuterWidth), "outerHeight": float64(prof.OuterHeight),
-		"devicePixelRatio": prof.DevicePixelRatio,
-		"screenX":          0, "screenY": float64(prof.AvailTop), "screenLeft": 0, "screenTop": float64(prof.AvailTop)} {
+		"screenX": 0, "screenY": float64(prof.AvailTop), "screenLeft": 0, "screenTop": float64(prof.AvailTop)} {
 		v := v
 		rw(name, func() js.Value { return js.Number(v) })
 	}
+	rw("devicePixelRatio", func() js.Value { return js.Number(c.page.profile().DevicePixelRatio) })
 	nameVal := ""
 	_ = defineAccessorProp(w, "name", newFn(vm, "", func(*js.Call) (js.Value, error) { return js.Str(nameVal), nil }), newFn(vm, "", func(call *js.Call) (js.Value, error) { nameVal = call.String(0); return js.Undefined, nil }), true, true)
 	status := ""

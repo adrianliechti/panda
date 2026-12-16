@@ -167,6 +167,22 @@ func (p *painter) item(it *layout.DisplayItem) {
 		return
 	}
 	dst := p.dst.SubImage(clip).(*image.RGBA)
+	if xf := it.Xform; !xf.IsIdentity() {
+		if xf.K <= 0 || math.IsNaN(xf.K) {
+			return
+		}
+		// paint in the transformed coordinates: x' = K*x + E maps to
+		// device pixels as (x - ox')*s'
+		s0, ox0, oy0 := p.s, p.ox, p.oy
+		var sx, sy float64
+		if b.Fixed() {
+			sx, sy = p.opt.ScrollX, p.opt.ScrollY
+		}
+		p.s = s0 * xf.K
+		p.ox = (ox0 - xf.E - (1-xf.K)*sx) / xf.K
+		p.oy = (oy0 - xf.F - (1-xf.K)*sy) / xf.K
+		defer func() { p.s, p.ox, p.oy = s0, ox0, oy0 }()
+	}
 	switch it.Kind {
 	case layout.ItemBox:
 		bb := b.BorderBox()

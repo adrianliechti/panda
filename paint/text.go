@@ -188,8 +188,8 @@ func outline(dst *image.RGBA, r image.Rectangle, c color.NRGBA) {
 // text paints a text fragment with its decorations.
 func (p *painter) text(dst *image.RGBA, b *layout.Box, fr *layout.Frag) {
 	st := b.Style
-	if fr.Text == "" || st.FontSize <= 0 {
-		return
+	if fr.Text == "" || st.FontSize <= 0 || st.IconFont {
+		return // icon fonts: panda has no glyphs for their ligatures
 	}
 	f, obl := st.Font()
 	size := st.FontSize * p.s
