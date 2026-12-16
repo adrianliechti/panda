@@ -297,10 +297,19 @@ func (f *frame) navigate(req *navRequest, initiator *Context) {
 	cur := f.ctx
 	if u.Scheme == "javascript" {
 		if cur != nil && !cur.disposed {
-			src, _ := url.PathUnescape(strings.TrimPrefix(u.String(), "javascript:"))
+			src := percentDecode(strings.TrimPrefix(u.String(), "javascript:"))
 			p.post(func() {
-				if !cur.disposed {
-					cur.runScriptSource(src, "javascript:")
+				if cur.disposed {
+					return
+				}
+				seq := f.navSeq
+				v, err := cur.runScriptSource(src, "javascript:")
+				// A string result becomes the frame's new document, at
+				// the URL of the one it replaces, unless the script
+				// started another navigation.
+				if s, ok := exportValue(v).(string); ok && err == nil && f.ctx == cur && !f.discarded && f.navSeq == seq {
+					cu := *cur.url
+					f.navigate(&navRequest{url: &cu, content: &s, replace: true, histIndex: -1}, cur)
 				}
 			})
 		}
@@ -1188,7 +1197,7 @@ func (c *Context) windowOpen(call *js.Call) (js.Value, error) {
 	entry := c.incumbent()
 	u := aboutBlankURL
 	if strings.TrimSpace(raw) != "" {
-		r, err := entry.resolve(raw)
+		r, err := entry.resolveNav(raw)
 		if err != nil {
 			return js.Undefined, js.DOMException("SyntaxError", "Failed to execute 'open' on 'Window': Unable to open a window with invalid URL '"+raw+"'.")
 		}

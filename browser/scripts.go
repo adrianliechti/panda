@@ -190,12 +190,41 @@ func (c *Context) startFetch(u *url.URL) *scriptFetch {
 }
 
 func (c *Context) resolve(ref string) (*url.URL, error) {
+	// The URL parser drops leading and trailing C0 controls and spaces,
+	// and ASCII tabs and newlines anywhere.
+	ref = strings.TrimFunc(ref, func(r rune) bool { return r <= ' ' })
+	if strings.ContainsAny(ref, "\t\n\r") {
+		ref = strings.Map(func(r rune) rune {
+			if r == '\t' || r == '\n' || r == '\r' {
+				return -1
+			}
+			return r
+		}, ref)
+	}
 	base := c.baseURL()
-	r, err := url.Parse(strings.TrimSpace(ref))
+	r, err := url.Parse(ref)
 	if err != nil {
+		// Go rejects some input the WHATWG parser accepts.
+		if w := c.parseURLW(ref); w != nil {
+			return w.toNetURL(), nil
+		}
 		return nil, err
 	}
 	return base.ResolveReference(r), nil
+}
+
+// resolveNav resolves a navigation URL (location setters, window.open):
+// it fails, like the WHATWG parser, on input that isn't a valid URL even
+// where Go's lenient parser would accept it.
+func (c *Context) resolveNav(ref string) (*url.URL, error) {
+	w := c.parseURLW(ref)
+	if w == nil {
+		return nil, errInvalidURL
+	}
+	if u, err := c.resolve(ref); err == nil {
+		return u, nil
+	}
+	return w.toNetURL(), nil
 }
 
 func (c *Context) baseURL() *url.URL {
