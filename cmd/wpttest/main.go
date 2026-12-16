@@ -137,6 +137,7 @@ func main() {
 	limit := flag.Int("n", 0, "run at most this many tests (0: all)")
 	host := flag.String("host", "web-platform.test", "the WPT server's browser_host")
 	summary := flag.Bool("summary", false, "print the summary of the wptreport.json files given as arguments and exit")
+	extra := flag.String("url", "", "debug: also run these comma-separated test URLs (paths on the WPT server) even if the manifest lacks them")
 	flag.Parse()
 	if *dir == "" {
 		fmt.Fprintln(os.Stderr, "wpttest: set -dir or WPT_DIR to a WPT checkout")
@@ -188,6 +189,15 @@ func main() {
 			continue
 		}
 		selected = append(selected, t)
+	}
+	for _, u := range strings.Split(*extra, ",") {
+		if u = strings.TrimSpace(u); u != "" {
+			if !strings.HasPrefix(u, "/") {
+				u = "/" + u
+			}
+			p, _, _ := strings.Cut(u, "?")
+			selected = append(selected, testCase{path: strings.TrimPrefix(p, "/"), url: u})
+		}
 	}
 	if *limit > 0 && len(selected) > *limit {
 		selected = selected[:*limit]
