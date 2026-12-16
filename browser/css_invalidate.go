@@ -193,6 +193,7 @@ type cssInvalidator struct {
 	all      bool // drop every style
 	sheets   bool // the style sheets of a tree may have changed
 	scanOnly bool // only look for sheet changes
+	inert    bool // the change cannot change what any selector matches
 	visits   int  // elements visited to drop styles
 	budget   int
 }
@@ -270,7 +271,8 @@ func (inv *cssInvalidator) record(rec *mutationRecord) {
 			return
 		}
 		if !inv.attrMatters(t, rec) {
-			return // no selector reads it
+			inv.inert = true // no selector reads it, in :has() neither
+			return
 		}
 		inv.elementChanged(t)
 	case "characterData":
@@ -323,12 +325,13 @@ func (inv *cssInvalidator) attrMatters(t *html.Node, rec *mutationRecord) bool {
 				changed = true
 			}
 		})
-		return changed || inv.refHas('[', "class")
+		return changed || inv.attrSelsChange("class", old, rec.oldValue != nil, cur, has)
 	case "id":
-		return inv.refHas('#', strings.ToLower(old)) || inv.refHas('#', strings.ToLower(cur)) || inv.refHas('[', "id")
+		return inv.refHas('#', strings.ToLower(old)) || inv.refHas('#', strings.ToLower(cur)) ||
+			inv.attrSelsChange("id", old, rec.oldValue != nil, cur, has)
 	}
 	lname := strings.ToLower(name)
-	if inv.refHas('[', lname) {
+	if inv.attrSelsChange(lname, old, rec.oldValue != nil, cur, has) {
 		return true
 	}
 	if strings.HasPrefix(lname, "data-") || strings.HasPrefix(lname, "aria-") || strings.HasPrefix(lname, "on") {
@@ -345,14 +348,15 @@ func (inv *cssInvalidator) attrMatters(t *html.Node, rec *mutationRecord) bool {
 	return true
 }
 
-// cssRefs are the class names, ids and attribute names selectors name
-// (ASCII-lowercased).
+// cssRefs are the class names and ids selectors name, and their attribute
+// selectors by attribute name (ASCII-lowercased).
 type cssRefs struct {
-	classes, ids, attrs map[string]bool
+	classes, ids map[string]bool
+	attrs        map[string][]*simpleSel
 }
 
 func newCSSRefs() *cssRefs {
-	return &cssRefs{classes: map[string]bool{}, ids: map[string]bool{}, attrs: map[string]bool{}}
+	return &cssRefs{classes: map[string]bool{}, ids: map[string]bool{}, attrs: map[string][]*simpleSel{}}
 }
 
 // add collects the names of a selector list.
@@ -370,7 +374,8 @@ func (r *cssRefs) add(l *selectorList) {
 				case skID:
 					r.ids[strings.ToLower(s.name)] = true
 				case skAttr:
-					r.attrs[strings.ToLower(s.name)] = true
+					ln := strings.ToLower(s.name)
+					r.attrs[ln] = append(r.attrs[ln], s)
 				}
 				r.add(s.list)
 			}
@@ -378,26 +383,52 @@ func (r *cssRefs) add(l *selectorList) {
 	}
 }
 
-// refHas reports whether a compiled scope's selectors name a class ('.'),
-// an id ('#') or an attribute ('['), given lowercased.
+// refHas reports whether a compiled scope's selectors name a class ('.')
+// or an id ('#'), given lowercased.
 func (inv *cssInvalidator) refHas(kind byte, name string) bool {
 	has := func(r *cssRefs) bool {
 		if r == nil {
 			return false
 		}
-		switch kind {
-		case '.':
+		if kind == '.' {
 			return r.classes[name]
-		case '#':
-			return r.ids[name]
 		}
-		return r.attrs[name]
+		return r.ids[name]
 	}
 	if has(inv.c.cssUAScope().refs) {
 		return true
 	}
 	for _, sc := range inv.st.scopes {
 		if has(sc.refs) {
+			return true
+		}
+	}
+	return false
+}
+
+// attrSelsChange reports whether an attribute selector naming the
+// attribute (lname) matches one of its values and not the other: a
+// [class*=icon] does not make every class change matter. (The values are
+// compared both ways of case, as the element's namespace decides that.)
+func (inv *cssInvalidator) attrSelsChange(lname, old string, had bool, cur string, has bool) bool {
+	change := func(r *cssRefs) bool {
+		if r == nil {
+			return false
+		}
+		for _, s := range r.attrs[lname] {
+			for _, ci := range [2]bool{false, true} {
+				if (had && selAttrValueMatches(s, old, ci)) != (has && selAttrValueMatches(s, cur, ci)) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	if change(inv.c.cssUAScope().refs) {
+		return true
+	}
+	for _, sc := range inv.st.scopes {
+		if change(sc.refs) {
 			return true
 		}
 	}
@@ -526,7 +557,7 @@ func (a *cssHasAnchor) matches(e *html.Node) bool {
 // those of the anchors whose descendants (or siblings) changed, with their
 // subtrees and following siblings.
 func (inv *cssInvalidator) hasAnchors(rec *mutationRecord) {
-	if inv.all || inv.scanOnly {
+	if inv.all || inv.scanOnly || inv.inert {
 		return
 	}
 	var anchors []cssHasAnchor
