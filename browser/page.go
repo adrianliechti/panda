@@ -703,15 +703,16 @@ func (p *Page) requestFinished() {
 }
 
 func (p *Page) checkNetworkIdle() {
-	if !p.loaded || p.inflight > 0 {
+	if !p.loaded || p.inflight > 0 || p.ctx == nil {
 		return
 	}
 	p.idleGen++
 	gen := p.idleGen
-	c := p.ctx
+	loaderID := p.ctx.loaderID // not the context: the timer must not keep it
 	time.AfterFunc(500*time.Millisecond, func() {
 		p.post(func() {
-			if gen != p.idleGen || c != p.ctx || c.idleEmitted {
+			c := p.ctx
+			if gen != p.idleGen || c == nil || c.loaderID != loaderID || c.idleEmitted {
 				return
 			}
 			c.idleEmitted = true

@@ -734,6 +734,7 @@ func (f *frame) discard() {
 	if f.ctx != nil {
 		f.ctx.dispose()
 	}
+	delete(f.page.frameHist, f) // its session history goes with it
 	f.page.emit(FrameEvent{Kind: FrameDestroyed, Frame: Frame{f}})
 }
 

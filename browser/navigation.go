@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"weak"
 
 	"golang.org/x/net/html"
 	"panda/js"
@@ -33,15 +34,97 @@ var navigationSource string
 
 // historyEntry is a session history entry.
 type historyEntry struct {
-	url        *url.URL
-	emptyFrag  bool     // the URL ends with an empty fragment ("#")
-	state      js.Value // classic history API state (a structured clone), nil: null
-	stateRealm *Context
-	navState   js.Value // navigation API state (a structured clone), nil: undefined
-	navRealm   *Context
-	key, id    string
-	ctx        *Context // the entry's document
-	initial    bool     // the initial about:blank document
+	url       *url.URL
+	emptyFrag bool       // the URL ends with an empty fragment ("#")
+	state     entryState // classic history API state, undefined: null
+	navState  entryState // navigation API state
+	key, id   string
+	// doc is the entry's document. It is held weakly: entries outlive their
+	// document (a later traversal loads it anew), and a discarded document
+	// must not stay in memory for them. docOrigin keeps its origin.
+	doc       weak.Pointer[Context]
+	docOrigin string
+	initial   bool // the initial about:blank document
+}
+
+// ctx returns the entry's document, nil once it has been collected.
+func (e *historyEntry) ctx() *Context { return e.doc.Value() }
+
+// setCtx makes c the entry's document.
+func (e *historyEntry) setCtx(c *Context) {
+	e.doc = weak.Make(c)
+	if c != nil {
+		e.docOrigin = c.origin()
+	}
+}
+
+// entryState is a history entry's state value (a structured clone): a value
+// of the realm that stored it while that document is around, then a copy
+// held outside any realm (release), so that the entry does not keep a
+// discarded document's realm.
+type entryState struct {
+	v     js.Value
+	realm *Context
+	kept  *keptValue
+}
+
+// newEntryState returns state v of realm.
+func newEntryState(v js.Value, realm *Context) entryState {
+	s := entryState{v: v, realm: realm}
+	if realm != nil && realm.disposed {
+		s.release(realm)
+	}
+	return s
+}
+
+func (s entryState) isUndefined() bool { return s.kept == nil && s.v.IsUndefined() }
+
+// in returns the state as a value of c's realm.
+func (s entryState) in(c *Context) js.Value {
+	if s.kept != nil {
+		return c.unkeep(s.kept)
+	}
+	return c.adoptValue(s.realm, s.v)
+}
+
+// pair returns the state and its realm, for a navRequest or a navFire made
+// by c.
+func (s entryState) pair(c *Context) (js.Value, *Context) {
+	if s.kept != nil {
+		return c.unkeep(s.kept), c
+	}
+	return s.v, s.realm
+}
+
+// release copies the state out of c's realm when it is c's (c is being
+// discarded).
+func (s *entryState) release(c *Context) {
+	if s.realm != c || c == nil {
+		return
+	}
+	if !s.v.IsUndefined() {
+		s.kept = keepValue(s.v)
+	}
+	s.v, s.realm = js.Undefined, nil
+}
+
+// releaseDocument drops the references the page's session histories hold
+// to document c, which is being discarded: its entries keep its origin,
+// and states stored by it are copied out of its realm.
+func (p *Page) releaseDocument(c *Context) {
+	release := func(h *sessionHistory) {
+		for _, e := range h.entries {
+			if e.ctx() == c {
+				e.docOrigin = c.origin()
+			}
+			e.state.release(c)
+			e.navState.release(c)
+		}
+	}
+	release(&p.hist)
+	for _, h := range p.frameHist {
+		release(h)
+	}
 }
 
 // sessionHistory is a navigable's list of session history entries.
@@ -61,14 +144,19 @@ func newEntryID() string {
 
 func newHistoryEntry(u *url.URL, c *Context) *historyEntry {
 	nu := *u
-	return &historyEntry{url: &nu, key: newEntryID(), id: newEntryID(), ctx: c}
+	e := &historyEntry{url: &nu, key: newEntryID(), id: newEntryID()}
+	e.setCtx(c)
+	return e
 }
 
 func (e *historyEntry) href() string { return hrefOf(e.url, e.emptyFrag) }
 
 func (e *historyEntry) origin() string {
-	if e.ctx != nil {
-		return e.ctx.origin()
+	if c := e.ctx(); c != nil {
+		return c.origin()
+	}
+	if e.docOrigin != "" {
+		return e.docOrigin
 	}
 	return urlOrigin(e.url)
 }
@@ -141,13 +229,13 @@ func (h *sessionHistory) replace(e *historyEntry) *historyEntry {
 
 // adopt points the entries of document old at its replacement nc (a
 // traversal reloaded one of them).
-func (h *sessionHistory) adopt(old, nc *Context) {
-	if old == nil {
+func (h *sessionHistory) adopt(old weak.Pointer[Context], nc *Context) {
+	if old == (weak.Pointer[Context]{}) {
 		return
 	}
 	for _, e := range h.entries {
-		if e.ctx == old {
-			e.ctx = nc
+		if e.doc == old {
+			e.setCtx(nc)
 		}
 	}
 }
@@ -181,11 +269,6 @@ func (p *Page) frameHistory(f *frame) *sessionHistory {
 	}
 	h := p.frameHist[f]
 	if h == nil {
-		for k := range p.frameHist {
-			if k.discarded {
-				delete(p.frameHist, k)
-			}
-		}
 		h = &sessionHistory{idx: -1}
 		p.frameHist[f] = h
 	}
@@ -194,13 +277,13 @@ func (p *Page) frameHistory(f *frame) *sessionHistory {
 		return h
 	}
 	cur := h.current()
-	if cur != nil && cur.ctx == c {
+	if cur != nil && cur.ctx() == c {
 		return h
 	}
 	switch t := h.pending; {
 	case t != nil && h.indexOf(t) >= 0 && sameDocumentURL(t.url, c.url):
-		h.adopt(t.ctx, c)
-		t.ctx = c
+		h.adopt(t.doc, c)
+		t.setCtx(c)
 		h.idx = h.indexOf(t)
 	default:
 		e := newHistoryEntry(c.url, c)
@@ -237,8 +320,8 @@ func (p *Page) commitHistory(req *navRequest, c *Context, u *url.URL) string {
 	}
 	if t != nil {
 		if i := h.indexOf(t); i >= 0 {
-			h.adopt(t.ctx, c)
-			t.ctx = c
+			h.adopt(t.doc, c)
+			t.setCtx(c)
 			t.url = u
 			h.idx = i
 			return "traverse"
@@ -246,17 +329,17 @@ func (p *Page) commitHistory(req *navRequest, c *Context, u *url.URL) string {
 	}
 	cur := h.current()
 	if req.reload && cur != nil {
-		cur.ctx = c
+		cur.setCtx(c)
 		cur.url = u
 		if !req.navState.IsUndefined() {
-			cur.navState, cur.navRealm = req.navState, req.navRealm
+			cur.navState = newEntryState(req.navState, req.navRealm)
 		}
 		return "reload"
 	}
 	e := newHistoryEntry(u, c)
 	e.initial = req.initialBlank
 	if !req.navState.IsUndefined() {
-		e.navState, e.navRealm = req.navState, req.navRealm
+		e.navState = newEntryState(req.navState, req.navRealm)
 	}
 	if req.replace || cur == nil || cur.initial {
 		h.replace(e)
@@ -269,10 +352,10 @@ func (p *Page) commitHistory(req *navRequest, c *Context, u *url.URL) string {
 // restoreClassicState is "restore the history object state": history.state
 // becomes a fresh deserialization of the entry's classic state.
 func (c *Context) restoreClassicState(e *historyEntry) js.Value {
-	if e == nil || e.state.IsUndefined() {
+	if e == nil || e.state.isUndefined() {
 		return js.Null
 	}
-	v := c.adoptValue(e.stateRealm, e.state)
+	v := e.state.in(c)
 	if c.helpers.structuredClone != nil {
 		if cl, err := c.helpers.structuredClone(js.Undefined, v); err == nil {
 			return cl
@@ -307,7 +390,8 @@ func (c *Context) adoptValue(src *Context, v js.Value) js.Value {
 			}
 			return arr.Value()
 		case "Date":
-			r := toValue(c.realm, exportValue(o.Value()))
+			t, _ := o.DateValue()
+			r := c.realm.NewDate(t).Value()
 			seen[o] = r
 			return r
 		}
@@ -319,6 +403,86 @@ func (c *Context) adoptValue(src *Context, v js.Value) js.Value {
 		return out.Value()
 	}
 	return walk(v)
+}
+
+// keptValue is a state value copied out of a discarded document's realm:
+// what adoptValue carries between realms (primitives, arrays, dates and
+// objects' own keys), with shared and cyclic references kept.
+type keptValue struct {
+	kind byte     // 0: a primitive, 'a': array, 'd': date, 'o': object
+	prim js.Value // a primitive
+	date float64  // a date's time value
+	keys []string // an object's keys
+	vals []*keptValue
+}
+
+func keepValue(v js.Value) *keptValue {
+	seen := map[*js.Object]*keptValue{}
+	var walk func(v js.Value) *keptValue
+	walk = func(v js.Value) *keptValue {
+		o, ok := asObj(v)
+		if !ok {
+			return &keptValue{prim: v}
+		}
+		if k, ok := seen[o]; ok {
+			return k
+		}
+		k := &keptValue{kind: 'o'}
+		seen[o] = k
+		switch o.ClassName() {
+		case "Array":
+			k.kind = 'a'
+			n := int(toInt(jsGet(o, "length")))
+			k.vals = make([]*keptValue, n)
+			for i := range n {
+				k.vals[i] = walk(jsGet(o, strconv.Itoa(i)))
+			}
+		case "Date":
+			k.kind = 'd'
+			k.date, _ = o.DateValue()
+		default:
+			for _, key := range keysOf(o) {
+				k.keys = append(k.keys, key)
+				k.vals = append(k.vals, walk(jsGet(o, key)))
+			}
+		}
+		return k
+	}
+	return walk(v)
+}
+
+// unkeep makes a value of c's realm from a kept one.
+func (c *Context) unkeep(k *keptValue) js.Value {
+	seen := map[*keptValue]js.Value{}
+	var walk func(k *keptValue) js.Value
+	walk = func(k *keptValue) js.Value {
+		if k.kind == 0 {
+			return k.prim
+		}
+		if v, ok := seen[k]; ok {
+			return v
+		}
+		switch k.kind {
+		case 'a':
+			arr := c.realm.NewArray()
+			seen[k] = arr.Value()
+			for i, x := range k.vals {
+				_ = arr.Set(strconv.Itoa(i), walk(x))
+			}
+			return arr.Value()
+		case 'd':
+			v := c.realm.NewDate(k.date).Value()
+			seen[k] = v
+			return v
+		}
+		o := c.realm.NewObject()
+		seen[k] = o.Value()
+		for i, key := range k.keys {
+			_ = o.Set(key, walk(k.vals[i]))
+		}
+		return o.Value()
+	}
+	return walk(k)
 }
 
 // ---------------------------------------------------------------------------
@@ -383,7 +547,7 @@ func (c *Context) navEntries() ([]*historyEntry, int) {
 	}
 	h := c.histFor()
 	cur := h.current()
-	if cur == nil || cur.ctx != c {
+	if cur == nil || cur.ctx() != c {
 		return nil, -1
 	}
 	o := c.origin()
@@ -403,7 +567,7 @@ func (c *Context) navCurrent() *historyEntry {
 	if c.navDisabled() || !c.fullyActive() {
 		return nil
 	}
-	if e := c.histFor().current(); e != nil && e.ctx == c {
+	if e := c.histFor().current(); e != nil && e.ctx() == c {
 		return e
 	}
 	return nil
@@ -533,7 +697,7 @@ func (c *Context) navEntryInfo(e *historyEntry) js.Value {
 	_ = o.Set("id", js.Str(e.id))
 	_ = o.Set("key", js.Str(e.key))
 	_ = o.Set("url", js.Str(e.href()))
-	_ = o.Set("sameDocument", js.Bool(e.ctx == c))
+	_ = o.Set("sameDocument", js.Bool(e.ctx() == c))
 	return o.Value()
 }
 
@@ -686,7 +850,7 @@ func (c *Context) navigateFragment(req *navRequest) {
 	replace := req.replace
 	navState, navRealm := req.navState, req.navRealm
 	if navState.IsUndefined() && cur != nil {
-		navState, navRealm = cur.navState, cur.navRealm
+		navState, navRealm = cur.navState.pair(c)
 	}
 	typ := "push"
 	if replace {
@@ -703,7 +867,7 @@ func (c *Context) navigateFragment(req *navRequest) {
 	oldFrag, oldHas := fragmentOf(c.url, c.emptyFragment)
 	e := newHistoryEntry(&u, c)
 	e.emptyFrag = empty
-	e.navState, e.navRealm = navState, navRealm
+	e.navState = newEntryState(navState, navRealm)
 	var disposed []*historyEntry
 	if replace || (cur != nil && cur.initial) {
 		if old := h.replace(e); old != nil {
@@ -745,13 +909,13 @@ func (c *Context) urlAndHistoryUpdate(u *url.URL, emptyFrag bool, state *js.Valu
 	cur := h.current()
 	e := newHistoryEntry(u, c)
 	e.emptyFrag = emptyFrag
-	e.navState, e.navRealm = navState, navRealm
+	e.navState = newEntryState(navState, navRealm)
 	if state != nil {
 		if !(*state).IsNull() && !(*state).IsUndefined() {
-			e.state, e.stateRealm = *state, c
+			e.state = newEntryState(*state, c)
 		}
 	} else if cur != nil {
-		e.state, e.stateRealm = cur.state, cur.stateRealm
+		e.state = cur.state
 	}
 	typ := "push"
 	var disposed []*historyEntry
@@ -797,9 +961,10 @@ func (c *Context) traverseTo(h *sessionHistory, e *historyEntry, browserUI bool)
 	if !c.fullyActive() {
 		return
 	}
-	sameDoc := e.ctx == c
+	sameDoc := e.ctx() == c
+	navState, navRealm := e.navState.pair(c)
 	ok := c.fireNavigate(navFire{typ: "traverse", url: e.url, emptyFrag: e.emptyFrag, sameDocument: sameDoc, dest: e,
-		navState: e.navState, navRealm: e.navRealm,
+		navState: navState, navRealm: navRealm,
 		cancelable: sameDoc && c.isTopTraversable() && !browserUI, canIntercept: sameDoc && canRewriteURL(c.url, e.url)})
 	if !ok || !c.fullyActive() {
 		return
@@ -1008,14 +1173,14 @@ func (c *Context) installNavigationNatives(n *js.Object) {
 	}))
 	_ = n.Set("navGetState", newFn(vm, "navGetState", func(call *js.Call) (js.Value, error) {
 		e := find(call.String(0))
-		if e == nil || e.navState.IsUndefined() {
+		if e == nil || e.navState.isUndefined() {
 			return js.Undefined, nil
 		}
-		return c.adoptValue(e.navRealm, e.navState), nil
+		return e.navState.in(c), nil
 	}))
 	_ = n.Set("navSetState", newFn(vm, "navSetState", func(call *js.Call) (js.Value, error) {
 		if e := find(call.String(0)); e != nil {
-			e.navState, e.navRealm = call.Arg(1), c
+			e.navState = newEntryState(call.Arg(1), c)
 		}
 		return js.Undefined, nil
 	}))
@@ -1050,8 +1215,8 @@ func (c *Context) installNavigationNatives(n *js.Object) {
 			emptyFragment: c.emptyFragment}
 		if call.Bool(1) {
 			req.navState, req.navRealm = call.Arg(0), c
-		} else if cur := c.histFor().current(); cur != nil && !cur.navState.IsUndefined() {
-			req.navState, req.navRealm = cur.navState, cur.navRealm
+		} else if cur := c.histFor().current(); cur != nil && !cur.navState.isUndefined() {
+			req.navState, req.navRealm = cur.navState.pair(c)
 		}
 		c.requestNavigation(req)
 		return js.Undefined, nil

@@ -1432,10 +1432,16 @@ func (r *Runtime) toPropertyKeyValue(v Value) Value {
 // ---------------------------------------------------------------------------
 // private names (§7.3.31 PrivateElementFind etc.)
 
+// newPrivateSymbol creates a private name. The runtime's atom table keeps
+// the Symbol naming the new atom for as long as the runtime lives, so the
+// private name value is a copy of it: the copy carries the class's private
+// methods (OpSetPrivateMethod), and those, with their realm, go away with
+// the class instead of staying reachable from the table.
 func (r *Runtime) newPrivateSymbol(name Atom) Value {
 	s := r.atoms.newSymbol(r.atoms.toString(name))
 	s.private = true
-	return symVal(s)
+	pn := *s
+	return symVal(&pn)
 }
 
 func (r *Runtime) privateDesc(sym *Symbol) string {
