@@ -33,6 +33,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"runtime/pprof"
 	"sort"
 	"strings"
 	"sync"
@@ -138,6 +139,7 @@ func main() {
 	host := flag.String("host", "web-platform.test", "the WPT server's browser_host")
 	summary := flag.Bool("summary", false, "print the summary of the wptreport.json files given as arguments and exit")
 	extra := flag.String("url", "", "debug: also run these comma-separated test URLs (paths on the WPT server) even if the manifest lacks them")
+	cpuProfile := flag.String("cpuprofile", "", "debug: write a CPU profile of the run to this file")
 	flag.Parse()
 	if *dir == "" {
 		fmt.Fprintln(os.Stderr, "wpttest: set -dir or WPT_DIR to a WPT checkout")
@@ -210,6 +212,16 @@ func main() {
 		return
 	}
 	fmt.Fprintf(os.Stderr, "wpttest: %d tests (%d intl/rtl and %d out-of-scope excluded), %d jobs\n", len(selected), nIntl, nScope, *jobs)
+	if *cpuProfile != "" {
+		f, err := os.Create(*cpuProfile)
+		if err != nil {
+			fatal(err)
+		}
+		if err := pprof.StartCPUProfile(f); err != nil {
+			fatal(err)
+		}
+		defer pprof.StopCPUProfile()
+	}
 
 	transport, err := newTransport(root, *host)
 	if err != nil {
