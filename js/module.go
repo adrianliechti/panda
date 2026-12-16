@@ -163,6 +163,15 @@ func (r *Runtime) linkModule(m *moduleRecord) {
 		return
 	}
 	m.status = modLinking
+	// A failed link leaves the module unlinked (§16.2.1.5.3 Link step 4),
+	// so the next import links it again instead of reading the requested
+	// modules it never got to.
+	linked := false
+	defer func() {
+		if !linked {
+			m.status = modUnlinked
+		}
+	}()
 	for _, req := range m.info.requests {
 		dep := r.loadModule(req, m.name)
 		m.requested[req] = dep
@@ -190,6 +199,7 @@ func (r *Runtime) linkModule(m *moduleRecord) {
 		}
 	}
 	m.status = modLinked
+	linked = true
 	r.initModuleEnvironment(m)
 }
 

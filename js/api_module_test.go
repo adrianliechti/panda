@@ -194,6 +194,42 @@ func TestLoadModuleSyncLoader(t *testing.T) {
 	}
 }
 
+// A module whose link failed is linked again by the next import instead
+// of being used half-linked (it used to crash reading its star exports).
+func TestModuleRelinkAfterFailedLink(t *testing.T) {
+	r := New()
+	re := r.Realm()
+	src := map[string]string{
+		"a": `import "missing"; export * from "b";`,
+		"b": `export const x = 1;`,
+		"c": `import { nope } from "b"; export * from "b";`,
+	}
+	r.SetModuleLoader(func(spec, ref string) (string, string, error) {
+		if s, ok := src[spec]; ok {
+			return spec, s, nil
+		}
+		return "", "", errors.New("404 " + spec)
+	})
+	for i, c := range []struct{ name, src, want string }{
+		{"m1", `import * as ns from "a";`, "404 missing"},
+		{"m2", `import * as ns from "a";`, "404 missing"},
+		{"m3", `import * as ns from "c";`, "does not provide an export named 'nope'"},
+		{"m4", `import * as ns from "c";`, "does not provide an export named 'nope'"},
+	} {
+		if _, err := re.RunModule(c.name, c.src); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%d: err = %v, want %q", i, err, c.want)
+		}
+	}
+	src["missing"] = ``
+	ns, err := re.RunModule("m5", `import * as ns from "a"; export const k = Object.keys(ns).join();`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if k, _ := ns.Get("k"); k.String() != "x" {
+		t.Errorf("k = %v", k)
+	}
+}
+
 func TestModuleRequests(t *testing.T) {
 	reqs, err := ModuleRequests(`import a from "a"; import {b} from "b"; export * from "c"; export {d} from "d"; import "a"; export const x = 1;`)
 	if err != nil {
