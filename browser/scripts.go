@@ -462,6 +462,7 @@ func (c *Context) whenScriptReady(r *scriptRun, fn func()) {
 func (c *Context) afterParsing() {
 	c.dispatchSimple(c.wrap(c.doc), "DOMContentLoaded", true, false)
 	c.page.emit(LifecycleEvent{Name: "DOMContentLoaded", LoaderID: c.loaderID})
+	c.emitFrame(FrameDOMContentLoaded)
 	if c.disposed {
 		return
 	}
@@ -476,6 +477,7 @@ func (c *Context) afterParsing() {
 		ev := c.newEventObject("PageTransitionEvent", "pageshow", false, false)
 		c.setEventField(ev, "persisted", false)
 		c.dispatch(c.window, ev)
+		c.emitFrame(FrameLoaded)
 		c.page.onDocumentLoaded(c)
 	})
 }

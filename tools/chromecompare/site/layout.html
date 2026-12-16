@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Layout sampler</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 15px/1.5 Arial, Helvetica, sans-serif; color: #1f2933; background: #f5f7fa; }
+  header { display: flex; align-items: center; justify-content: space-between; padding: 12px 32px; background: #102a43; color: #fff; }
+  header nav a { color: #bcccdc; margin-left: 20px; text-decoration: none; }
+  header nav a.active { color: #fff; border-bottom: 2px solid #f0b429; padding-bottom: 2px; }
+  .logo { font-weight: bold; font-size: 20px; letter-spacing: .5px; }
+  main { max-width: 1100px; margin: 24px auto; padding: 0 24px; }
+  .hero { display: grid; grid-template-columns: 2fr 1fr; gap: 24px; align-items: start; }
+  h1 { font-size: 32px; margin: 0 0 8px; }
+  .lead { color: #52606d; margin: 0 0 16px; }
+  .btn { display: inline-block; padding: 8px 16px; border-radius: 6px; background: #2680c2; color: #fff; text-decoration: none; margin-right: 8px; }
+  .btn.secondary { background: #fff; color: #2680c2; border: 1px solid #2680c2; }
+  aside { background: #fff; border: 1px solid #d9e2ec; border-radius: 8px; padding: 16px; box-shadow: 0 2px 6px rgba(16,42,67,.08); }
+  aside h3 { margin: 0 0 8px; font-size: 16px; }
+  aside ul { margin: 0; padding-left: 20px; }
+  .cards { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; margin: 24px 0; }
+  .card { background: #fff; border-radius: 8px; padding: 16px; border-top: 4px solid #3ebd93; position: relative; }
+  .card:nth-child(2) { border-top-color: #f0b429; }
+  .card:nth-child(3) { border-top-color: #ef4e4e; }
+  .badge { position: absolute; top: 12px; right: 12px; font-size: 11px; background: #e3f8ff; color: #0b69a3; padding: 2px 8px; border-radius: 10px; }
+  .card h4 { margin: 0 0 6px; }
+  .card p { margin: 0; color: #52606d; font-size: 14px; }
+  table { width: 100%; border-collapse: collapse; background: #fff; }
+  th, td { text-align: left; padding: 8px 12px; border-bottom: 1px solid #e4e7eb; }
+  th { background: #f0f4f8; font-weight: 600; }
+  td.num { text-align: right; font-variant-numeric: tabular-nums; }
+  .row { display: flex; gap: 24px; margin-top: 24px; }
+  form { flex: 1; background: #fff; padding: 16px; border-radius: 8px; }
+  label { display: block; margin: 8px 0 4px; font-weight: 600; font-size: 13px; }
+  input[type=text], select, textarea { width: 100%; padding: 6px 8px; border: 1px solid #bcccdc; border-radius: 4px; font: inherit; }
+  blockquote { flex: 1; margin: 0; padding: 16px 20px; border-left: 4px solid #9fb3c8; background: #fff; font-style: italic; color: #334e68; }
+  pre { background: #243b53; color: #d9e2ec; padding: 12px; border-radius: 6px; font: 13px/1.4 "Courier New", monospace; overflow: hidden; }
+  .float-img { float: right; width: 120px; height: 80px; margin: 0 0 8px 16px; background: linear-gradient(135deg, #47a3f3, #2186eb); border-radius: 6px; }
+  footer { text-align: center; color: #829ab1; font-size: 13px; padding: 24px; }
+</style></head>
+<body>
+<header><span class="logo">Sampler</span><nav><a class="active" href="#">Home</a><a href="#">Docs</a><a href="#">Pricing</a><a href="#">About</a></nav></header>
+<main>
+  <section class="hero">
+    <div>
+      <h1>Rendering comparison</h1>
+      <p class="lead">A page with the layout features most sites use: flexbox, grid, positioned badges, tables, forms, floats and preformatted text.</p>
+      <a class="btn" href="#">Get started</a><a class="btn secondary" href="#">Learn more</a>
+    </div>
+    <aside><h3>Checklist</h3><ul><li>Flex header</li><li>Two-column grid</li><li>Card grid with badges</li><li>Collapsed table borders</li></ul></aside>
+  </section>
+  <section class="cards">
+    <div class="card"><span class="badge">new</span><h4>Speed</h4><p>Pages load and run scripts without a GPU or a separate process.</p></div>
+    <div class="card"><span class="badge">beta</span><h4>Protocols</h4><p>CDP, WebDriver classic and WebDriver BiDi on one binary.</p></div>
+    <div class="card"><span class="badge">soon</span><h4>Agents</h4><p>An MCP server exposes the page to language models.</p></div>
+  </section>
+  <table>
+    <thead><tr><th>Client</th><th>Protocol</th><th class="num">Checks</th><th class="num">Time (ms)</th></tr></thead>
+    <tbody>
+      <tr><td>Selenium</td><td>Classic</td><td class="num">64</td><td class="num">1,890</td></tr>
+      <tr><td>WebdriverIO</td><td>BiDi</td><td class="num">27</td><td class="num">1,370</td></tr>
+      <tr><td>Puppeteer</td><td>BiDi</td><td class="num">40</td><td class="num">1,170</td></tr>
+    </tbody>
+  </table>
+  <div class="row">
+    <form><label for="n">Name</label><input id="n" type="text" value="Ada Lovelace">
+      <label for="s">Plan</label><select id="s"><option>Team</option><option>Enterprise</option></select>
+      <label for="m">Message</label><textarea id="m" rows="3">Hello there.</textarea></form>
+    <blockquote><div class="float-img"></div>The analytical engine weaves algebraic patterns just as the Jacquard loom weaves flowers and leaves. This paragraph wraps around a floated box to the right.</blockquote>
+  </div>
+  <pre>func main() {
+    fmt.Println("hello, panda")
+}</pre>
+</main>
+<footer>Layout sampler &middot; static test page</footer>
+</body></html>

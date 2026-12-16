@@ -34,9 +34,11 @@ type frameRealm struct {
 	children map[*html.Node]*frame
 
 	// origin and base override the document's for about:blank and srcdoc
-	// documents, which inherit them from their creator.
-	origin string
-	base   string
+	// documents, which inherit them from their creator; originKey
+	// identifies the origin (see Context.originKey).
+	origin    string
+	originKey string
+	base      string
 
 	// frames of this document in tree order, cached by mutation version.
 	list        []*frame

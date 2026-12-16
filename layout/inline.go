@@ -407,11 +407,11 @@ func (lc *lctx) finishLine(d *ifcData, b *Box, atoms []atom, stack *[]int, left,
 		}
 		it := &d.items[a.it]
 		ab := it.box
-		asc := ab.H + ab.Margin[Top] // bottom margin edge on the baseline
+		mh := ab.H + ab.mV()
+		asc := mh // bottom margin edge on the baseline
 		if bl, ok := atomicBaseline(ab); ok {
 			asc = ab.Margin[Top] + bl
 		}
-		mh := ab.H + ab.mV()
 		ps, pm := parentShift(it.parent)
 		switch ab.Style.VerticalAlign {
 		case VATop, VABottom:
@@ -586,7 +586,7 @@ func (lc *lctx) finishLine(d *ifcData, b *Box, atoms []atom, stack *[]int, left,
 			it := &d.items[a.it]
 			ab := it.box
 			if s, ok := atomicShift[a.it]; ok {
-				asc := ab.H + ab.Margin[Top]
+				asc := ab.H + ab.mV()
 				if bl, ok := atomicBaseline(ab); ok {
 					asc = ab.Margin[Top] + bl
 				}

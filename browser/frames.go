@@ -8,9 +8,11 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/net/html"
+	"panda/internal/jsport"
 	"panda/js"
 )
 
@@ -38,6 +40,7 @@ type frame struct {
 	delaying  *Context // document whose load event this frame delays
 	creating  bool     // building the initial about:blank document
 	group     int      // browsing context group of a top-level frame (noopener popups get their own)
+	fetching  int      // navigations whose document is being fetched or about to commit (Frame.Loading)
 }
 
 // pageFrames is the page-wide frame state (owned by the event loop).
@@ -185,11 +188,26 @@ func (c *Context) fallbackBaseURL() *url.URL {
 }
 
 func sameOrigin(a, b *Context) bool {
-	if a == b {
-		return true
+	return a == b || a.originKey() == b.originKey()
+}
+
+// opaqueOrigins numbers opaque origins.
+var opaqueOrigins atomic.Int64
+
+// originKey identifies c's origin for comparing it: its serialization, or
+// for an opaque origin ("null"), a key of its own, which about:blank and
+// srcdoc documents and workers share with their creator.
+func (c *Context) originKey() string {
+	if c.fr != nil && c.fr.originKey != "" {
+		return c.fr.originKey
 	}
-	oa, ob := a.origin(), b.origin()
-	return oa == ob && oa != "null"
+	o := c.origin()
+	if o != "null" {
+		return o
+	}
+	k := "null#" + strconv.FormatInt(opaqueOrigins.Add(1), 10)
+	c.fx().originKey = k
+	return k
 }
 
 func isAboutBlank(u *url.URL) bool {
@@ -207,12 +225,16 @@ func newLoaderID() string { return strings.ToUpper(newID()[:32]) }
 // newDocument creates the context for a document shown in f, discarding the
 // previous one. creator (the initiator) gives about:blank and srcdoc
 // documents their origin and base URL.
-func (f *frame) newDocument(u *url.URL, body []byte, mimeType string, creator *Context) *Context {
-	nc := newContext(f.page, u, body, mimeType, newLoaderID())
+func (f *frame) newDocument(u *url.URL, body []byte, mimeType string, creator *Context, loaderID string) *Context {
+	if loaderID == "" {
+		loaderID = newLoaderID()
+	}
+	nc := newContext(f.page, u, body, mimeType, loaderID)
 	r := nc.fx()
 	r.frame = f
 	if creator != nil && u.Scheme == "about" {
 		r.origin = creator.origin()
+		r.originKey = creator.originKey()
 		r.base = creator.baseURL().String()
 	}
 	old := f.ctx
@@ -224,13 +246,23 @@ func (f *frame) newDocument(u *url.URL, body []byte, mimeType string, creator *C
 	if old != nil && old.fr != nil && old.fr.initialBlank && old.realm != nil {
 		nc.adoptWindowListeners(old)
 	}
+	if !f.creating {
+		f.page.emit(FrameEvent{Kind: FrameCommitted, Frame: Frame{f}, URL: u.String(), LoaderID: loaderID, Context: nc})
+	}
 	return nc
+}
+
+// emitFrame emits a FrameEvent about c's browsing context.
+func (c *Context) emitFrame(kind FrameEventKind) {
+	if f := c.bctx(); f != nil && (c.fr == nil || !c.fr.initialBlank) {
+		c.page.emit(FrameEvent{Kind: kind, Frame: Frame{f}, URL: c.href(), LoaderID: c.loaderID})
+	}
 }
 
 // loadInitialBlank gives f its initial about:blank document synchronously.
 func (f *frame) loadInitialBlank(creator *Context) {
 	f.creating = true
-	nc := f.newDocument(aboutBlankURL, nil, "text/html", creator)
+	nc := f.newDocument(aboutBlankURL, nil, "text/html", creator, "")
 	nc.fx().initialBlank = true
 	nc.load()
 	f.creating = false
@@ -284,38 +316,54 @@ func (f *frame) navigate(req *navRequest, initiator *Context) {
 	f.navSeq++
 	seq := f.navSeq
 	f.delayOwnerLoad()
+	loaderID := newLoaderID()
+	p.emit(FrameEvent{Kind: FrameNavigating, Frame: Frame{f}, URL: u.String(), LoaderID: loaderID})
+	// superseded reports (and drops) a navigation a later one replaced.
+	superseded := func() bool {
+		if f.discarded || seq != f.navSeq {
+			p.emit(FrameEvent{Kind: FrameAborted, Frame: Frame{f}, URL: u.String(), LoaderID: loaderID})
+			return true
+		}
+		return false
+	}
 	if req.content != nil || u.Scheme == "about" {
 		body := ""
 		if req.content != nil {
 			body = *req.content
 		}
+		f.fetching++
 		p.post(func() {
-			if f.discarded || seq != f.navSeq {
+			f.fetching--
+			if superseded() {
 				return
 			}
-			f.commit(&fetchedDocument{url: u, status: 200, body: []byte(body), contentType: "text/html"}, initiator)
+			f.commit(&fetchedDocument{url: u, status: 200, body: []byte(body), contentType: "text/html", loaderID: loaderID}, initiator)
 		})
 		return
 	}
 	if req.method == "" {
 		req.method = http.MethodGet
 	}
-	loaderID := newLoaderID()
 	p.requestStarted()
 	if f.owner != nil {
 		frameLoadOwners.Store(loaderID, f.owner) // an iframe resource of its container (perf_nav.go)
 	}
+	f.fetching++
 	go func() {
 		res, err := p.fetchDocument(req, loaderID)
 		p.post(func() {
+			f.fetching--
 			frameLoadOwners.Delete(loaderID)
 			p.requestFinished()
-			if f.discarded || seq != f.navSeq {
+			if superseded() {
 				return
 			}
 			if err != nil {
 				p.log.Debug("frame navigation failed", "url", u.String(), "err", err)
-				res = &fetchedDocument{url: u, status: 0, contentType: "text/html"}
+				p.emit(FrameEvent{Kind: FrameFailed, Frame: Frame{f}, URL: u.String(), LoaderID: loaderID, Err: err})
+				res = &fetchedDocument{url: u, status: 0, contentType: "text/html"} // the error page
+			} else {
+				res.loaderID = loaderID
 			}
 			f.commit(res, initiator)
 		})
@@ -326,7 +374,7 @@ func (f *frame) commit(res *fetchedDocument, initiator *Context) {
 	f.inheritEncoding(res) // encoding.go
 	// perf_nav.go: the fetch timing goes to the new document's context.
 	f.page.nextNavTiming = res.timing
-	nc := f.newDocument(res.url, res.body, res.contentType, initiator)
+	nc := f.newDocument(res.url, res.body, res.contentType, initiator, res.loaderID)
 	f.page.nextNavTiming = nil
 	nc.charset = res.encoding
 	nc.load()
@@ -449,6 +497,7 @@ func (c *Context) openAuxiliary(req *navRequest, name string, noopener bool) *fr
 	}
 	pf.popups = append(pf.popups, f)
 	f.loadInitialBlank(c)
+	p.emit(FrameEvent{Kind: FrameCreated, Frame: Frame{f}, URL: "about:blank", Context: f.ctx})
 	if req != nil && req.url != nil {
 		if !isAboutBlank(req.url) {
 			f.navigate(req, c)
@@ -606,6 +655,7 @@ func (c *Context) createChildFrame(el *html.Node) {
 	if f.discarded {
 		return
 	}
+	c.page.emit(FrameEvent{Kind: FrameCreated, Frame: Frame{f}, URL: "about:blank", Context: f.ctx})
 	f.processAttributes(true)
 }
 
@@ -701,6 +751,8 @@ func (f *frame) discard() {
 	if f.ctx != nil {
 		f.ctx.dispose()
 	}
+	delete(f.page.frameHist, f) // its session history goes with it
+	f.page.emit(FrameEvent{Kind: FrameDestroyed, Frame: Frame{f}})
 }
 
 // discardChildFrames is called when c's document is unloaded.
@@ -780,7 +832,8 @@ func (c *Context) newWindowProxy(w *windowProxy) *js.Object {
 		fn(func(call *js.Call) (js.Value, error) { return js.Bool(w.Has(call.String(0))), nil }),
 		fn(func(call *js.Call) (js.Value, error) { return js.Bool(w.Delete(call.String(0))), nil }),
 		fn(func(call *js.Call) (js.Value, error) { return strArray(vm, w.Keys()).Value(), nil }),
-		fn(func(call *js.Call) (js.Value, error) {
+		// Not newFn: it would map the Window back to this very proxy.
+		jsport.NewFn(vm, "", func(call *js.Call) (js.Value, error) {
 			if s := w.target(); s != nil && sameOrigin(w.c, s) {
 				return s.window.Value(), nil
 			}
@@ -1052,7 +1105,7 @@ func (c *Context) postMessage(call *js.Call) {
 	switch targetOrigin {
 	case "*":
 	case "/":
-		if !sameOrigin(src, c) && src.origin() != c.origin() {
+		if !sameOrigin(src, c) {
 			return
 		}
 	default:
@@ -1366,6 +1419,17 @@ func (c *Context) frameViewport() (float64, float64, bool) {
 	if o.disposed || !o.isRendered(el) {
 		return 0, 0, true
 	}
+	// the element's laid-out content box, as in Chrome
+	if !o.inFrameViewport {
+		o.inFrameViewport = true
+		b := o.layoutTree().Box(el)
+		o.inFrameViewport = false
+		if b != nil {
+			cb := b.ContentBox()
+			return math.Floor(cb.W), math.Floor(cb.H), true
+		}
+	}
+	// otherwise its size attributes and inline style
 	w, h := 300.0, 150.0
 	dim := func(s string, def float64) float64 {
 		s = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(strings.ToLower(s)), "px"))
@@ -1452,7 +1516,7 @@ func (c *Context) installFrameHelpers() {
 	_ = c.native.Set("bcPost", newFn(c.realm, "bcPost", func(call *js.Call) (js.Value, error) {
 		name, value, origin := call.Arg(0), call.Arg(1), call.Arg(2)
 		for _, d := range append([]*Context{c.page.ctx}, c.page.frameContexts()...) {
-			if d == nil || d == c || d.disposed || d.realm == nil || d.native == nil || d.origin() != c.origin() {
+			if d == nil || d == c || d.disposed || d.realm == nil || d.native == nil || !sameOrigin(d, c) {
 				continue
 			}
 			deliver, ok := assertFunction(jsGet(d.native, "bcDeliver"))

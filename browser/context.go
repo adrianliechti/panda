@@ -37,6 +37,9 @@ type Context struct {
 	mimeType string
 	disposed bool
 
+	// inFrameViewport: laying out for a child frame's viewport (frames.go)
+	inFrameViewport bool
+
 	idleEmitted     bool
 	readyState      string
 	timeOrigin      time.Time
@@ -358,6 +361,7 @@ func (c *Context) dispose() {
 		f()
 	}
 	c.onDispose = nil
+	c.page.releaseDocument(c)
 	c.unmapWrappers()
 	if c.realm != nil {
 		// The realm's functions are no longer called back by promise jobs

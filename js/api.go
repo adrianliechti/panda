@@ -203,6 +203,15 @@ func (re *Realm) NewPromise() (p *Object, resolve, reject func(Value)) {
 	return cap.native, resolve, reject
 }
 
+// NewDate creates a Date with time value t (milliseconds since the epoch;
+// NaN: an invalid date).
+func (re *Realm) NewDate(t float64) *Object {
+	if !re.lazyDone[lazyDate] {
+		re.rt.realizeLazy(re.in(), lazyDate)
+	}
+	return &Object{shape: re.rt.rootShape, proto: re.dateProto, class: classDate, flags: objExtensible, internal: Number(timeClip(t))}
+}
+
 // NewArrayBuffer creates an ArrayBuffer backed by data (no copy).
 func (re *Realm) NewArrayBuffer(data []byte) *Object {
 	if !re.lazyDone[lazyTyped] {

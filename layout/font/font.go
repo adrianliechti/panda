@@ -62,7 +62,7 @@ type Font struct {
 	ascent, descent, lineGap float64 // font units, positive
 	xHeight, capHeight       float64
 	avgCharWidth             float64
-	maxAdvance               float64
+	maxCharWidth             float64 // the head table's bounding box width
 
 	// dense rune table for runes < denseRunes: glyph index and advance
 	dense []glyphInfo
@@ -236,7 +236,9 @@ func (f *Font) parse() error {
 		f.ascent = float64(i16(t, 4))
 		f.descent = -float64(i16(t, 6))
 		f.lineGap = float64(i16(t, 8))
-		f.maxAdvance = float64(u16(t, 10))
+	}
+	if t := tables["head"]; len(t) >= 44 {
+		f.maxCharWidth = float64(i16(t, 40)) - float64(i16(t, 36)) // xMax - xMin
 	}
 	if t := tables["OS/2"]; len(t) >= 78 {
 		f.avgCharWidth = float64(i16(t, 2))
@@ -308,7 +310,8 @@ type Metrics struct {
 	XHeight    float64
 	CapHeight  float64
 	// AvgCharWidth is the OS/2 average character width; MaxCharWidth the
-	// widest advance (form controls size by them).
+	// width of the font's bounding box (Skia's fMaxCharWidth). Text fields
+	// size by them.
 	AvgCharWidth, MaxCharWidth float64
 }
 
@@ -330,7 +333,7 @@ func (f *Font) Metrics(size float64) Metrics {
 		XHeight:      f.xHeight * s,
 		CapHeight:    f.capHeight * s,
 		AvgCharWidth: f.avgCharWidth * s,
-		MaxCharWidth: f.maxAdvance * s,
+		MaxCharWidth: f.maxCharWidth * s,
 	}
 	m.LineHeight = m.Ascent + m.Descent + m.LineGap
 	return m

@@ -195,7 +195,7 @@ func (c *Context) installWorkerNatives(n *js.Object) {
 		var ws *workerState
 		workerReg.Lock()
 		for _, x := range workerReg.list {
-			if x.shared && x.page == c.page && !x.terminated && x.url.String() == u && x.name == name && x.owner.origin() == c.origin() {
+			if x.shared && x.page == c.page && !x.terminated && x.url.String() == u && x.name == name && sameOrigin(x.owner, c) {
 				ws = x
 			}
 		}
@@ -475,6 +475,7 @@ func (ws *workerState) start(src string, u *url.URL) {
 	ws.ctx = c
 	if u.Scheme == "blob" { // a blob URL worker has its creator's origin
 		c.fx().origin = ws.owner.origin()
+		c.fx().originKey = ws.owner.originKey()
 	}
 	c.install() // worker.js reshapes the global for a worker realm
 	if ws.module {

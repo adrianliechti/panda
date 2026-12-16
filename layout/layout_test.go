@@ -111,6 +111,8 @@ func TestLineHeightAndAlign(t *testing.T) {
 		<div id=big>x<span id=bigs style="font-size:32px">X</span></div>
 		<div id=sub>x<sub><span id=subs>2</span></sub></div>
 		<div id=img>x<img id=im style="width:20px;height:20px"></div>
+		<div id=imgm><img style="width:20px;height:20px;margin:5px"></div>
+		<div id=ibm><span style="display:inline-block;overflow:hidden;width:20px;height:20px;margin-bottom:7px"></span></div>
 		<div id=c style="text-align:center;width:200px"><span id=cs style="display:inline-block;width:50px;height:10px"></span></div>
 		<div id=r style="text-align:right;width:200px"><span id=rs style="display:inline-block;width:50px;height:10px"></span></div>`)
 	d.eq("lh height", d.find("lh").H, 24)
@@ -118,6 +120,10 @@ func TestLineHeightAndAlign(t *testing.T) {
 	d.eq("big height", d.find("big").H, 37)
 	d.eq("sub height", d.find("sub").H, 21.2)
 	d.eq("img line", d.find("img").H, 24)
+	// the bottom margin edge of a replaced element (or of an inline-block
+	// without a baseline) sits on the baseline, the strut's descent below
+	d.eq("img margin line", d.find("imgm").H, 34)
+	d.eq("inline-block margin line", d.find("ibm").H, 31)
 	d.eq("center", d.find("cs").X, 75)
 	d.eq("right", d.find("rs").X, 150)
 }
@@ -240,11 +246,14 @@ func TestReplacedAndControls(t *testing.T) {
 	d.eq("canvas w", d.find("cv").W, 300)
 	d.eq("canvas h", d.find("cv").H, 150)
 	d.eq("canvas2", d.find("cv2").W, 200)
+	// text fields: round(avg char width) * size + round(bbox width) -
+	// round(avg) for Liberation Sans at 13.33px (8 and 25), plus padding
+	// and border, as Chrome sizes them with that font
 	in := d.find("in")
-	d.eq("input w", in.W, 153)
+	d.eq("input w", in.W, 185)
 	d.eq("input h", in.H, 21)
-	d.eq("input1 w", d.find("in1").W, 20)
-	d.eq("input40 w", d.find("in40").W, 293)
+	d.eq("input1 w", d.find("in1").W, 33)
+	d.eq("input40 w", d.find("in40").W, 345)
 	d.eq("checkbox", d.find("cb").W, 13)
 	d.eq("svg", d.find("svg").W, 300)
 }
