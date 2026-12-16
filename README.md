@@ -191,6 +191,10 @@ fmt.Println(res) // e.g. clicked [1] link "Learn more" -> navigated to …
 The module path is `panda`. To use it from another module, add a `replace`
 directive that points to a checkout.
 
+[`examples/desktop`](examples/desktop) does this: it's a minimal macOS
+browser, with panda rendering the pages inside a Cocoa window. It has its
+own `go.mod`, so it adds nothing to panda's dependencies.
+
 ## Packages
 
 | Package | Contents |
