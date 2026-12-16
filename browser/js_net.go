@@ -81,6 +81,7 @@ func (c *Context) installNetwork() {
 	c.installWebCrypto(n)
 	c.installCanvasNatives(n)
 	c.installCanvas2D(n)       // canvas2d.go
+	c.installImageBitmap(n)    // imagebitmap.go
 	c.installBlobURLNatives(n) // blob_urls.go
 	_ = n.Set("documentURL", newFn(vm, "documentURL", func(*js.Call) (js.Value, error) { return js.Str(c.baseURL().String()), nil }))
 	_ = n.Set("utf8Encode", newFn(vm, "utf8Encode", func(call *js.Call) (js.Value, error) {

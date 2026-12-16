@@ -498,11 +498,18 @@
     (G.HTMLImageElement && v instanceof G.HTMLImageElement) || (G.HTMLCanvasElement && v instanceof G.HTMLCanvasElement) ||
     (G.HTMLVideoElement && v instanceof G.HTMLVideoElement) || (G.SVGImageElement && v instanceof G.SVGImageElement) ||
     (G.ImageBitmap && v instanceof G.ImageBitmap) || OFFSCREEN.has(v) || (G.VideoFrame && v instanceof G.VideoFrame));
+  // ImageBitmap state: { handle (canvas2d.go cvImage), width, height, closed }.
+  const BITMAPS = new WeakMap();
   // The handle canvas2d.go reads an image source's pixels from.
   const sourceOf = (v) => {
     if (OFFSCREEN.has(v)) return OFFSCREEN.get(v).surface;
-    if (typeof N.imageBitmapHandle === 'function' && G.ImageBitmap && v instanceof G.ImageBitmap) return N.imageBitmapHandle(v);
+    if (BITMAPS.has(v)) return BITMAPS.get(v).handle;
     return v;
+  };
+  // A closed ImageBitmap can't be drawn or patterned.
+  const checkBitmap = (v, method, iface) => {
+    const b = BITMAPS.get(v);
+    if (b && b.closed) throw domErr(`Failed to execute '${method}' on '${iface}': The image source is detached.`, 'InvalidStateError');
   };
   // imageUsable: false while an img element isn't fully decodable; throws
   // InvalidStateError when its image is broken.
@@ -695,6 +702,7 @@
         if (((G.HTMLCanvasElement && image instanceof G.HTMLCanvasElement) || OFFSCREEN.has(image)) && (image.width === 0 || image.height === 0)) {
           throw domErr(`Failed to execute 'createPattern' on '${iface}': The image argument is a canvas element with a width or height of 0.`, 'InvalidStateError');
         }
+        checkBitmap(image, 'createPattern', iface);
         if (!imageUsable(image, 'createPattern', iface)) return null;
         return new CanvasPattern(KEY, { image: N.cvSnapshot(sourceOf(image)), rep, matrix: [1, 0, 0, 1, 0, 0] });
       },
@@ -788,6 +796,7 @@
           throw domErr(`Failed to execute 'drawImage' on '${iface}': The image argument is a canvas element with a width or height of 0.`, 'InvalidStateError');
         }
         const args = rest.map(Number);
+        checkBitmap(image, 'drawImage', iface);
         if (!imageUsable(image, 'drawImage', iface)) return;
         const src = sourceOf(image);
         const size = N.cvImageSize(src);
@@ -922,6 +931,152 @@
   }
   tag(OffscreenCanvas, 'OffscreenCanvas');
 
+  // ---------------------------------------------------------------- ImageBitmap
+  const bmState = (o) => { const s = BITMAPS.get(o); if (!s) throw new TypeError('Illegal invocation'); return s; };
+  class ImageBitmap {
+    constructor(k, handle, width, height) {
+      if (k !== KEY) illegal();
+      BITMAPS.set(this, { handle, width, height, closed: false });
+    }
+    get width() { const s = bmState(this); return s.closed ? 0 : s.width; }
+    get height() { const s = bmState(this); return s.closed ? 0 : s.height; }
+    close() { const s = bmState(this); s.closed = true; s.handle = null; }
+  }
+  tag(ImageBitmap, 'ImageBitmap');
+  const newBitmap = (handle, w, h) => new ImageBitmap(KEY, handle, w, h);
+  // Serializable and transferable (polyfill.js), also to other realms (worker.js).
+  if (N.cloneSym) {
+    define(ImageBitmap.prototype, N.cloneSym, function () {
+      const s = bmState(this);
+      if (s.closed) throw domErr('An ImageBitmap is detached and could not be cloned.', 'DataCloneError');
+      return newBitmap(s.handle, s.width, s.height);
+    });
+  }
+  if (N.transferSym) {
+    define(ImageBitmap.prototype, N.transferSym, function () {
+      const s = bmState(this);
+      const b = newBitmap(s.handle, s.width, s.height);
+      s.closed = true; s.handle = null;
+      return b;
+    });
+  }
+  if (N.detachedSym) {
+    Object.defineProperty(ImageBitmap.prototype, N.detachedSym, { get() { const s = BITMAPS.get(this); return !s || s.closed; }, configurable: true });
+  }
+  if (N.realmCloneSym && N.realmDecoders) {
+    define(ImageBitmap.prototype, N.realmCloneSym, function () {
+      const s = bmState(this);
+      if (s.closed) throw domErr('An ImageBitmap is detached and could not be cloned.', 'DataCloneError');
+      return { type: 'ImageBitmap', data: { pixels: N.cvImagePixels(s.handle), width: s.width, height: s.height } };
+    });
+    N.realmDecoders.ImageBitmap = (d) => newBitmap(N.cvImageFromPixels(d.pixels, d.width, d.height), d.width, d.height);
+  }
+
+  const BITMAP_ENUMS = {
+    colorSpaceConversion: ['ColorSpaceConversion', ['none', 'default']],
+    imageOrientation: ['ImageOrientation', ['from-image', 'flipY', 'none']],
+    premultiplyAlpha: ['PremultiplyAlpha', ['none', 'premultiply', 'default']],
+    resizeQuality: ['ResizeQuality', ['pixelated', 'low', 'medium', 'high']],
+  };
+  const bitmapOptions = (o, where) => {
+    if (o !== undefined && o !== null && !isObject(o)) throw new TypeError(`${where}: The provided value is not of type 'ImageBitmapOptions'.`);
+    const r = { colorSpaceConversion: 'default', imageOrientation: 'from-image', premultiplyAlpha: 'default', resizeHeight: undefined, resizeQuality: 'low', resizeWidth: undefined };
+    if (o === undefined || o === null) return r;
+    for (const k of ['colorSpaceConversion', 'imageOrientation', 'premultiplyAlpha', 'resizeHeight', 'resizeQuality', 'resizeWidth']) {
+      const v = o[k];
+      if (v === undefined) continue;
+      if (k === 'resizeWidth' || k === 'resizeHeight') {
+        const n = Number(v);
+        if (!Number.isFinite(n) || Math.trunc(n) < 0 || Math.trunc(n) > 4294967295) throw new TypeError(`${where}: Value is outside the 'unsigned long' value range.`);
+        r[k] = Math.trunc(n);
+      } else {
+        const str = String(v);
+        const [type, values] = BITMAP_ENUMS[k];
+        if (!values.includes(str)) throw new TypeError(`${where}: The provided value '${str}' is not a valid enum value of type ${type}.`);
+        r[k] = str;
+      }
+    }
+    return r;
+  };
+  const isBlob = (v) => G.Blob && v instanceof G.Blob;
+  const isImageDataObj = (v) => G.ImageData && v instanceof G.ImageData;
+  // makeBitmap crops and scales a source (a handle or element canvas2d.go
+  // reads) of size w×h; null when that fails.
+  const makeBitmap = (src, w, h, crop, o) => {
+    let [x, y, sw, sh] = crop || [0, 0, w, h];
+    if (sw < 0) { x += sw; sw = -sw; }
+    if (sh < 0) { y += sh; sh = -sh; }
+    let ow = sw, oh = sh;
+    if (o.resizeWidth !== undefined && o.resizeHeight !== undefined) { ow = o.resizeWidth; oh = o.resizeHeight; }
+    else if (o.resizeWidth !== undefined) { ow = o.resizeWidth; oh = Math.ceil(sh * o.resizeWidth / sw); }
+    else if (o.resizeHeight !== undefined) { oh = o.resizeHeight; ow = Math.ceil(sw * o.resizeHeight / sh); }
+    const handle = N.cvBitmap(src, x, y, sw, sh, ow, oh, o.imageOrientation === 'flipY', o.resizeQuality !== 'pixelated');
+    return handle ? newBitmap(handle, ow, oh) : null;
+  };
+  const inTask = (fn) => new Promise((resolve, reject) => {
+    setTimeoutRef(() => { try { resolve(fn()); } catch (e) { reject(e); } }, 0);
+  });
+  function createImageBitmap(image, ...rest) {
+    const where = `Failed to execute 'createImageBitmap' on '${typeof G.WorkerGlobalScope === 'function' && G instanceof G.WorkerGlobalScope ? 'WorkerGlobalScope' : 'Window'}'`;
+    try {
+      const n = arguments.length;
+      if (n < 1) throw new TypeError(`${where}: 1 argument required, but only 0 present.`);
+      if (n > 2 && n < 5) throw new TypeError(`${where}: Valid arities are: [1, 2, 5, 6], but ${n} arguments provided.`);
+      const isSource = isImageSource(image) || isBlob(image) || isImageDataObj(image);
+      if (!isSource) throw new TypeError(`${where}: The provided value is not of type '(Blob or HTMLCanvasElement or HTMLImageElement or HTMLVideoElement or ImageBitmap or ImageData or OffscreenCanvas or SVGImageElement or VideoFrame)'.`);
+      const crop = n >= 5 ? rest.slice(0, 4).map((v) => Number(v) | 0) : null;
+      const o = bitmapOptions(n >= 5 ? rest[4] : rest[0], where);
+      if (crop && (crop[2] === 0 || crop[3] === 0)) throw new RangeError(`${where}: The crop rect ${crop[2] === 0 ? 'width' : 'height'} is 0.`);
+      if (o.resizeWidth === 0 || o.resizeHeight === 0) throw domErr(`${where}: The resize ${o.resizeWidth === 0 ? 'width' : 'height'} is 0.`, 'InvalidStateError');
+      const bad = (why) => domErr(`${where}: ${why}`, 'InvalidStateError');
+      if (isBlob(image)) {
+        const bytes = N.blobBytes(image);
+        return inTask(() => {
+          const handle = N.cvDecode(bytes, image.type);
+          const size = handle && N.cvImageSize(handle);
+          const b = size && makeBitmap(handle, size[0], size[1], crop, o);
+          if (!b) throw bad('The source image could not be decoded.');
+          return b;
+        });
+      }
+      let src, w, h;
+      if (isImageDataObj(image)) {
+        if (image.data.buffer.detached) throw bad('The source data has been detached.');
+        w = image.width; h = image.height;
+        src = N.cvImageFromData(image.data, w, h);
+        if (!src) throw bad('The ImageBitmap could not be allocated.');
+      } else {
+        if (BITMAPS.has(image) && BITMAPS.get(image).closed) throw bad('The image source is detached.');
+        if (OFFSCREEN.has(image) && OFFSCREEN.get(image).detached) throw bad('The image source is detached.');
+        if ((G.HTMLCanvasElement && image instanceof G.HTMLCanvasElement) || OFFSCREEN.has(image)) {
+          if (image.width === 0 || image.height === 0) throw bad(`The image argument is a canvas element with a width or height of 0.`);
+        }
+        if ((G.HTMLVideoElement && image instanceof G.HTMLVideoElement) || (G.VideoFrame && image instanceof G.VideoFrame)) {
+          throw bad('The provided element has not retrieved data.');
+        }
+        if (G.HTMLImageElement && image instanceof G.HTMLImageElement && (!image.complete || !image.naturalWidth || !image.naturalHeight)) {
+          throw bad('No image can be retrieved from the provided element.');
+        }
+        src = sourceOf(image);
+        const size = N.cvImageSize(src);
+        if (!size || !size[0] || !size[1]) throw bad('No image can be retrieved from the provided element.');
+        [w, h] = size;
+        // Canvases are copied now, not when the promise settles.
+        if (!BITMAPS.has(image)) {
+          const big = (crop ? Math.abs(crop[2]) * Math.abs(crop[3]) : w * h) > 1 << 25;
+          if (!big) src = N.cvSnapshot(src) || src;
+        }
+      }
+      const b = makeBitmap(src, w, h, crop, o);
+      if (!b) throw bad('The ImageBitmap could not be allocated.');
+      return inTask(() => b);
+    } catch (e) {
+      return Promise.reject(e);
+    }
+  }
+  Object.defineProperty(createImageBitmap, 'length', { value: 1, configurable: true });
+  defineGlobal('createImageBitmap', createImageBitmap);
+
   // ---------------------------------------------------------------- HTMLCanvasElement
   const CP = typeof G.HTMLCanvasElement === 'function' ? G.HTMLCanvasElement.prototype : null;
   if (CP) {
@@ -1004,7 +1159,7 @@
 
   for (const [name, cls] of [['CanvasGradient', CanvasGradient], ['CanvasPattern', CanvasPattern], ['TextMetrics', TextMetrics],
     ['Path2D', Path2D], ['CanvasRenderingContext2D', CanvasRenderingContext2D],
-    ['OffscreenCanvasRenderingContext2D', OffscreenCanvasRenderingContext2D], ['OffscreenCanvas', OffscreenCanvas]]) {
+    ['OffscreenCanvasRenderingContext2D', OffscreenCanvasRenderingContext2D], ['OffscreenCanvas', OffscreenCanvas], ['ImageBitmap', ImageBitmap]]) {
     defineGlobal(name, cls);
   }
 })
