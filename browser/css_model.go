@@ -535,8 +535,10 @@ func cssParseLayerNames(vals []cssValue) ([]string, bool) {
 		for _, v := range part {
 			switch {
 			case expectIdent && v.isToken(tkIdent):
+				// the CSS-wide keywords are reserved (layer names are
+				// <ident>s, not <custom-ident>s: "default" is allowed)
 				switch strings.ToLower(v.tok.value) {
-				case "initial", "inherit", "unset", "default", "revert", "revert-layer":
+				case "initial", "inherit", "unset", "revert", "revert-layer":
 					return nil, false
 				}
 				sb.WriteString(cssEscapeIdent(v.tok.value))

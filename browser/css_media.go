@@ -786,7 +786,8 @@ func cssSupportsInParens(v *cssValue) (bool, bool) {
 					return false, true
 				}
 			}
-			_, err := compileSelector(cssSerializeValues(cssTrimWS(v.children)))
+			// (the source text: serializing would drop the sign of :nth-child(3n+1))
+			_, err := compileSelector(cssRawText(cssTrimWS(v.children)))
 			return err == nil, true
 		case "font-tech", "font-format":
 			arg := strings.ToLower(strings.TrimSpace(cssSerializeValues(v.children)))
