@@ -167,6 +167,18 @@ func init() {
 		return nil, nil
 	}
 	handlers["Emulation.canEmulate"] = func(r *request) (any, error) { return map[string]any{"result": true}, nil }
+	handlers["Emulation.setTimezoneOverride"] = func(r *request) (any, error) {
+		var p struct {
+			TimezoneID string `json:"timezoneId"`
+		}
+		if err := r.decode(&p); err != nil {
+			return nil, err
+		}
+		if err := r.s.target.page.SetTimeZone(p.TimezoneID); err != nil {
+			return nil, serverError("Invalid timezone ID")
+		}
+		return nil, nil
+	}
 
 	// Performance
 	handlers["Performance.getMetrics"] = func(r *request) (any, error) {

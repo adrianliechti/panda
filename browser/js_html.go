@@ -393,7 +393,7 @@ func (c *Context) installHTMLClasses() {
 	gfx.method("getScreenCTM", func(call *js.Call) (js.Value, error) { return js.Null, nil })
 	svgsvg := c.defineClass("SVGSVGElement", gfx, nil)
 	svgsvg.method("createSVGPoint", func(call *js.Call) (js.Value, error) {
-		v, _ := vm.RunScript("", `({x:0, y:0, matrixTransform(){ return this }})`)
+		v, _ := vm.RunBuiltin("", `({x:0, y:0, matrixTransform(){ return this }})`)
 		return v, nil
 	})
 	c.installSVGClasses(svg, gfx) // svg.go

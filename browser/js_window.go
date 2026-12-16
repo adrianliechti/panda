@@ -415,7 +415,7 @@ func (c *Context) installLocation() {
 	})
 	method("toString", func(call *js.Call) (js.Value, error) { return js.Str(c.url.String()), nil })
 	method("valueOf", func(call *js.Call) (js.Value, error) { return loc.Value(), nil })
-	anc, _ := vm.RunScript("", `(function(){ const l = []; l.contains = () => false; l.item = () => null; return l })()`)
+	anc, _ := vm.RunBuiltin("", `(function(){ const l = []; l.contains = () => false; l.item = () => null; return l })()`)
 	_ = defineData(loc, "ancestorOrigins", anc, false, false, true)
 }
 
@@ -536,7 +536,7 @@ func (c *Context) installScreen() *js.Object {
 		v := v
 		cl.getter(k, func(js.Value) (js.Value, error) { return js.Number(v), nil })
 	}
-	orient, _ := vm.RunScript("", `({type: "landscape-primary", angle: 0, addEventListener(){}, removeEventListener(){}, lock(){ return Promise.resolve() }, unlock(){}})`)
+	orient, _ := vm.RunBuiltin("", `({type: "landscape-primary", angle: 0, addEventListener(){}, removeEventListener(){}, lock(){ return Promise.resolve() }, unlock(){}})`)
 	cl.getter("orientation", func(js.Value) (js.Value, error) { return orient, nil })
 	return s
 }
@@ -891,7 +891,7 @@ func (c *Context) installPerformance() {
 	et := c.classes["EventTarget"]
 	cl := c.defineClass("Performance", et, nil)
 	perf := cl.instance()
-	origin := float64(c.timeOrigin.UnixMicro()) / 1000
+	origin := float64(c.timeOrigin.UnixMicro()/100) / 10 // coarsened like now()
 	cl.method("now", func(*js.Call) (js.Value, error) { return js.Number(c.now()), nil })
 	cl.getter("timeOrigin", func(js.Value) (js.Value, error) { return js.Number(origin), nil })
 	cl.method("toJSON", func(*js.Call) (js.Value, error) {

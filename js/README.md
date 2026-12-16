@@ -54,6 +54,16 @@ page, an HTML event loop, ES modules). It is documented in [doc.go](doc.go)
   AggregateError and SuppressedError, `cause`), DisposableStack,
   AsyncDisposableStack, globalThis, URI functions, `structuredClone`-ready
   hooks, `queueMicrotask`, `atob`/`btoa`, DOMException.
+- Date's local time zone is per runtime (`Runtime.SetTimeZone`, default
+  `time.Local`). `Date.prototype.toString` names the zone the way V8 does
+  ("GMT+0200 (Central European Summer Time)"), and zone IDs come out in
+  ICU's spelling (`Asia/Calcutta`; `TimeZoneID`, `CanonicalTimeZone`).
+- Embedder scripts: `CompileBuiltin` and `Realm.RunBuiltin` run platform
+  code written in JS. Its functions print as `function x() { [native code] }`
+  and its frames are left out of stack traces. `Realm.NameBuiltins` gives
+  anonymous built-in functions on the global object the names V8 shows
+  ("x", "get x"), and takes `prototype` and [[Construct]] from built-in
+  methods.
 - RegExp: all flags including `d`, `s`, `u`, `v` (set notation and string
   properties), `y`; named groups (duplicates in different alternatives),
   lookbehind, modifiers `(?i:...)`, Unicode property escapes (all of
@@ -128,15 +138,15 @@ The QuickJS-ng test files in `testdata/quickjs` run as subtests of
 | null_or_undefined.js | 0 | 1 |
 | test_base64.js | 1 | 0 |
 | test_bigint.js | 4 | 0 |
-| test_builtin.js | 26 | 4 |
+| test_builtin.js | 24 | 6 |
 | test_closure.js | 7 | 0 |
 | test_domexception.js | 4 | 0 |
 | test_language.js | 27 | 1 |
 | test_loop.js | 17 | 0 |
 | test_queue_microtask.js | 4 | 0 |
-| **Total** | **93** | **7** |
+| **Total** | **91** | **9** |
 
-Four failures are deliberate, because panda follows V8 (what pages see in
+Six failures are deliberate, because panda follows V8 (what pages see in
 Chrome) where QuickJS has its own conventions:
 
 - `null_or_undefined.js` expects QuickJS's wording "cannot read property
@@ -145,6 +155,13 @@ Chrome) where QuickJS has its own conventions:
   `test_exception_prepare_stack` and `test_exception_stack_size_limit`
   expect the position of `throw new Error()` at `Error`. V8, and panda,
   report the `new` token.
+- `test_builtin.js` / `test_function` expects QuickJS's multi-line
+  `function () {\n    [native code]\n}`. panda prints V8's one line,
+  `function max() { [native code] }`, with the function's name. Functions
+  of the embedder's own scripts (`CompileBuiltin`, `RunBuiltin`) read as
+  native too, and their frames stay out of stack traces.
+- `test_builtin.js` / `test_number` expects QuickJS's digits for
+  `(1.3).toString(7)`. panda gives V8's, `1.204620462046204621`.
 
 The other three:
 

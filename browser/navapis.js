@@ -86,32 +86,116 @@
   accessor('globalPrivacyControl', function () { return false; });
 
   // ---------------------------------------------------------------- plugins and MIME types
+  // HTML's "PDF viewer plugins": a browser with a built-in PDF viewer lists
+  // these five plugins, each with the two PDF MIME types, and reports
+  // pdfViewerEnabled; phones have no PDF viewer and empty lists.
   {
-    class Plugin { constructor() { illegal(); } }
-    class MimeType { constructor() { illegal(); } }
+    const mobile = /Android|iPhone|iPad|Mobile/.test(ua);
+    const PS = new WeakMap(); // Plugin -> {name, mimes}
+    const MS = new WeakMap(); // MimeType -> {type, plugin}
+    const readonly = (o, k, v, enumerable) => Object.defineProperty(o, k, { value: v, writable: false, enumerable, configurable: true });
+    const state = (map, o) => { const r = map.get(o); if (!r) throw new TypeError('Illegal invocation'); return r; };
+    class Plugin {
+      constructor(k) { if (k !== KEY) illegal(); }
+      get name() { return state(PS, this).name; }
+      get filename() { state(PS, this); return 'internal-pdf-viewer'; }
+      get description() { state(PS, this); return 'Portable Document Format'; }
+      get length() { return state(PS, this).mimes.length; }
+      item(i) { return state(PS, this).mimes[i >>> 0] || null; }
+      namedItem(n) { return state(PS, this).mimes.find((m) => MS.get(m).type === String(n)) || null; }
+      *[Symbol.iterator]() { yield* state(PS, this).mimes; }
+    }
+    class MimeType {
+      constructor(k) { if (k !== KEY) illegal(); }
+      get type() { return state(MS, this).type; }
+      get suffixes() { state(MS, this); return 'pdf'; }
+      get description() { state(MS, this); return 'Portable Document Format'; }
+      get enabledPlugin() { return state(MS, this).plugin; }
+    }
+    const LS = new WeakMap(); // PluginArray / MimeTypeArray -> items
     class PluginArray {
       constructor(k) { if (k !== KEY) illegal(); }
-      get length() { return 0; }
-      item() { return null; }
-      namedItem() { return null; }
+      get length() { return state(LS, this).length; }
+      item(i) { return state(LS, this)[i >>> 0] || null; }
+      namedItem(n) { return state(LS, this).find((p) => PS.get(p).name === String(n)) || null; }
       refresh() {}
-      *[Symbol.iterator]() {}
+      *[Symbol.iterator]() { yield* state(LS, this); }
     }
     class MimeTypeArray {
       constructor(k) { if (k !== KEY) illegal(); }
-      get length() { return 0; }
-      item() { return null; }
-      namedItem() { return null; }
-      *[Symbol.iterator]() {}
+      get length() { return state(LS, this).length; }
+      item(i) { return state(LS, this)[i >>> 0] || null; }
+      namedItem(n) { return state(LS, this).find((m) => MS.get(m).type === String(n)) || null; }
+      *[Symbol.iterator]() { yield* state(LS, this); }
     }
     for (const [cls, name] of [[Plugin, 'Plugin'], [MimeType, 'MimeType'], [PluginArray, 'PluginArray'], [MimeTypeArray, 'MimeTypeArray']]) {
       tag(cls, name);
       defineGlobal(name, cls);
     }
     const plugins = new PluginArray(KEY), mimeTypes = new MimeTypeArray(KEY);
+    const pluginList = [], mimeList = [];
+    if (!mobile) {
+      for (const type of ['application/pdf', 'text/pdf']) {
+        const m = new MimeType(KEY);
+        MS.set(m, { type, plugin: null });
+        mimeList.push(m);
+      }
+      for (const name of ['PDF Viewer', 'Chrome PDF Viewer', 'Chromium PDF Viewer', 'Microsoft Edge PDF Viewer', 'WebKit built-in PDF']) {
+        const p = new Plugin(KEY);
+        PS.set(p, { name, mimes: mimeList });
+        mimeList.forEach((m, i) => readonly(p, i, m, true));
+        mimeList.forEach((m) => readonly(p, MS.get(m).type, m, false));
+        pluginList.push(p);
+      }
+      // every MIME type is handled by the first plugin
+      for (const m of mimeList) MS.get(m).plugin = pluginList[0];
+    }
+    LS.set(plugins, pluginList);
+    LS.set(mimeTypes, mimeList);
+    pluginList.forEach((p, i) => readonly(plugins, i, p, true));
+    pluginList.forEach((p) => readonly(plugins, PS.get(p).name, p, false));
+    mimeList.forEach((m, i) => readonly(mimeTypes, i, m, true));
+    mimeList.forEach((m) => readonly(mimeTypes, MS.get(m).type, m, false));
     accessor('plugins', function () { return plugins; });
     accessor('mimeTypes', function () { return mimeTypes; });
-    accessor('pdfViewerEnabled', function () { return false; });
+    accessor('pdfViewerEnabled', function () { return pluginList.length > 0; });
+  }
+
+  // ---------------------------------------------------------------- window.chrome
+  // Chrome gives every page a chrome object with the legacy app, csi and
+  // loadTimes members (the extension APIs appear only for extensions).
+  if (chrome && typeof G.document === 'object' && !('chrome' in G)) {
+    const mobile = /Android|Mobile/.test(ua);
+    const timing = () => (G.performance && G.performance.timing) || {};
+    const secs = (ms) => (ms ? ms / 1000 : 0);
+    const obj = {};
+    if (!mobile) {
+      obj.app = {
+        isInstalled: false,
+        InstallState: { DISABLED: 'disabled', INSTALLED: 'installed', NOT_INSTALLED: 'not_installed' },
+        RunningState: { CANNOT_RUN: 'cannot_run', READY_TO_RUN: 'ready_to_run', RUNNING: 'running' },
+        getDetails: function () { return null; },
+        getIsInstalled: function () { return false; },
+        installState: function (cb) { if (typeof cb === 'function') setTimeout_(() => cb('not_installed'), 0); },
+        runningState: function () { return 'cannot_run'; },
+      };
+    }
+    obj.csi = function () {
+      const t = timing();
+      return { startE: t.navigationStart || 0, onloadT: t.loadEventEnd || 0, pageT: G.performance ? G.performance.now() : 0, tran: 15 };
+    };
+    obj.loadTimes = function () {
+      const t = timing();
+      const proto = (G.performance && G.performance.getEntriesByType && (G.performance.getEntriesByType('navigation')[0] || {}).nextHopProtocol) || 'http/1.1';
+      return {
+        requestTime: secs(t.requestStart || t.navigationStart), startLoadTime: secs(t.navigationStart),
+        commitLoadTime: secs(t.responseStart), finishDocumentLoadTime: secs(t.domContentLoadedEventEnd),
+        finishLoadTime: secs(t.loadEventEnd), firstPaintTime: secs(t.domContentLoadedEventEnd), firstPaintAfterLoadTime: 0,
+        navigationType: 'Other', wasFetchedViaSpdy: proto === 'h2', wasNpnNegotiated: proto === 'h2',
+        npnNegotiatedProtocol: proto === 'h2' ? 'h2' : 'unknown', wasAlternateProtocolAvailable: false, connectionInfo: proto,
+      };
+    };
+    Object.defineProperty(G, 'chrome', { value: obj, writable: true, enumerable: true, configurable: false });
   }
   if ('getBattery' in NP) delete NP.getBattery;
 

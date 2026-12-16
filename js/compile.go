@@ -15,6 +15,9 @@ type sourceInfo struct {
 	lines []int
 	// lineOffset/colOffset adjust positions (e.g. for Function constructor)
 	lineOffset int
+	// builtin marks the embedder's own platform code (CompileBuiltin): its
+	// functions read as native and its frames stay out of stack traces.
+	builtin bool
 }
 
 func (si *sourceInfo) position(off int) (int, int) {

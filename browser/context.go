@@ -402,6 +402,7 @@ func (c *Context) install() {
 	c.installPutForwards()
 	c.tagClasses()
 	c.runPolyfill()
+	c.realm.NameBuiltins() // anonymous natives read as V8's: "get x", "x"
 
 	inits, bindings, _ := c.page.config()
 	for _, b := range bindings {
@@ -587,7 +588,7 @@ func (c *Context) tagClasses() {
 	for name := range c.classes {
 		names = append(names, strconv.Quote(name))
 	}
-	_, _ = c.realm.RunScript("", `(function (names) {
+	_, _ = c.realm.RunBuiltin("", `(function (names) {
   // The engine's own tag on the global object hides Window.prototype's.
   if (Object.prototype.hasOwnProperty.call(globalThis, Symbol.toStringTag)) delete globalThis[Symbol.toStringTag];
   for (const n of names) {

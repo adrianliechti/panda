@@ -39,6 +39,7 @@ func runMCP(args []string) {
 	port := fs.Int("port", 0, "serve streamable HTTP at http://HOST:PORT/mcp instead of stdio")
 	host := fs.String("host", "127.0.0.1", "address to bind with -port")
 	ua := fs.String("user-agent", "", "user agent (default: panda.UserAgent, Chrome on macOS)")
+	tz := fs.String("timezone", "", "time zone, an IANA name such as Europe/Zurich (default: the system's)")
 	viewport := fs.String("viewport", "1440x900", "viewport size WxH")
 	navTimeout := fs.Duration("nav-timeout", 30*time.Second, "navigation timeout")
 	stateMax := fs.Int("state-max", 6000, "default character budget of browser_state")
@@ -48,6 +49,9 @@ func runMCP(args []string) {
 	fs.Var(&allow, "allow-domain", "only allow navigating to these domains and their subdomains (repeatable, comma-separated)")
 	fs.Var(&block, "block-domain", "never navigate to these domains (repeatable, comma-separated)")
 	_ = fs.Parse(args)
+	if err := browser.CheckTimeZone(*tz); err != nil {
+		fatalf("bad -timezone: %v", err)
+	}
 
 	logger := newLogger(*logLevel)
 	w, h, err := parseSize(*viewport)
@@ -56,6 +60,7 @@ func runMCP(args []string) {
 	}
 	b := browser.New(browser.Options{
 		UserAgent:         *ua,
+		TimeZone:          *tz,
 		NavigationTimeout: *navTimeout,
 		ViewportWidth:     w,
 		ViewportHeight:    h,

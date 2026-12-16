@@ -125,6 +125,7 @@ type Runtime struct {
 	main *realm
 
 	atoms     *atomTable
+	tz        *time.Location // the local time zone of Date (nil: time.Local)
 	rootShape *Shape
 	fnShape2  *Shape
 	checkFn   func() // r.checkInterrupt, allocated once
@@ -484,6 +485,8 @@ func (r *Runtime) collectStack(skipUntil *Object, limit int) []callSiteInfo {
 				continue // Web API frames are not shown, as in browsers
 			}
 			cs.native = true
+		} else if fr.code.source != nil && fr.code.source.builtin {
+			continue // nor are those of Web APIs written in JavaScript
 		}
 		sites = append(sites, cs)
 	}

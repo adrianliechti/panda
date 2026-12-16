@@ -1,0 +1,105 @@
+package browser
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"testing"
+	"time"
+)
+
+// TestFetchMetadata checks the request headers of navigations and of the
+// subresources a document loads against what Chrome sends.
+func TestFetchMetadata(t *testing.T) {
+	var mu sync.Mutex
+	got := map[string]http.Header{}
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		got["other"+r.URL.Path] = r.Header.Clone()
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/html")
+		w.Write([]byte(`<!doctype html><title>other</title>`))
+	}))
+	defer other.Close()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		got[r.URL.Path] = r.Header.Clone()
+		mu.Unlock()
+		switch r.URL.Path {
+		case "/":
+			w.Header().Set("Content-Type", "text/html")
+			w.Write([]byte(`<!doctype html><link rel=stylesheet href=/s.css><script src=/a.js></script>
+<img src=/i.png><iframe src=/f></iframe><a id=go href=/next>next</a>`))
+		case "/s.css":
+			w.Header().Set("Content-Type", "text/css")
+		case "/a.js":
+			w.Header().Set("Content-Type", "text/javascript")
+		case "/away":
+			http.Redirect(w, r, other.URL+"/landed", http.StatusFound)
+		default:
+			w.Header().Set("Content-Type", "text/html")
+			w.Write([]byte(`<!doctype html><title>x</title>`))
+		}
+	}))
+	defer srv.Close()
+	b := New(Options{UserAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+		LoadImages: true})
+	defer b.Close()
+	p := b.NewPage()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := p.Navigate(ctx, srv.URL+"/"); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.WaitIdle(ctx, 50*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	wait := func(path string) http.Header {
+		t.Helper()
+		for i := 0; i < 200; i++ {
+			mu.Lock()
+			h := got[path]
+			mu.Unlock()
+			if h != nil {
+				return h
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("no request for %s", path)
+		return nil
+	}
+	check := func(path, site, mode, user, dest string) {
+		t.Helper()
+		h := wait(path)
+		g := [4]string{h.Get("Sec-Fetch-Site"), h.Get("Sec-Fetch-Mode"), h.Get("Sec-Fetch-User"), h.Get("Sec-Fetch-Dest")}
+		if want := [4]string{site, mode, user, dest}; g != want {
+			t.Errorf("%s: Sec-Fetch-Site/Mode/User/Dest = %q, want %q", path, g, want)
+		}
+	}
+	check("/", "none", "navigate", "?1", "document")
+	check("/s.css", "same-origin", "no-cors", "", "style")
+	check("/a.js", "same-origin", "no-cors", "", "script")
+	check("/i.png", "same-origin", "no-cors", "", "image")
+	check("/f", "same-origin", "navigate", "", "iframe")
+	doc := wait("/")
+	if g := doc.Get("Accept"); g != "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7" {
+		t.Errorf("document Accept = %q", g)
+	}
+	if doc.Get("Upgrade-Insecure-Requests") != "1" {
+		t.Errorf("document Upgrade-Insecure-Requests = %q", doc.Get("Upgrade-Insecure-Requests"))
+	}
+	if wait("/f").Get("Upgrade-Insecure-Requests") != "1" {
+		t.Error("iframe navigation lacks Upgrade-Insecure-Requests")
+	}
+	// A link the user clicks is user-activated; a script navigation that
+	// redirects to another origin of the same site widens the site.
+	eval(t, p, `document.getElementById('go').click()`)
+	check("/next", "same-origin", "navigate", "?1", "document")
+	if err := p.WaitIdle(ctx, 50*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	eval(t, p, `location.href = '/away'`)
+	check("/away", "same-origin", "navigate", "", "document")
+	check("other/landed", "same-site", "navigate", "", "document")
+}

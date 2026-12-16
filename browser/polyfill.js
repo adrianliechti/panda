@@ -1182,13 +1182,18 @@
       connection: { effectiveType: '4g', downlink: 10, rtt: 50, saveData: false, addEventListener() {}, removeEventListener() {} },
       plugins: Object.assign([], { item: () => null, namedItem: () => null, refresh() {} }),
       mimeTypes: Object.assign([], { item: () => null, namedItem: () => null }),
+    };
+    for (const [k, v] of Object.entries(extra)) Object.defineProperty(Navigator.prototype, k, { get() { return v; }, configurable: true, enumerable: true });
+    // operations are data properties of the prototype, as WebIDL defines them
+    const ops = {
       vibrate: () => true,
       share: () => Promise.reject(new DOMException('Share canceled', 'AbortError')),
       canShare: () => false,
       registerProtocolHandler() {},
-      getGamepads: () => [],
+      // Chrome reports four empty gamepad slots
+      getGamepads: () => [null, null, null, null],
     };
-    for (const [k, v] of Object.entries(extra)) Object.defineProperty(Navigator.prototype, k, { get() { return v; }, configurable: true, enumerable: true });
+    for (const [k, v] of Object.entries(ops)) Object.defineProperty(Navigator.prototype, k, { value: v, writable: true, configurable: true, enumerable: true });
   }
   class Notification extends EventTarget {
     static permission = 'default';
@@ -1227,11 +1232,23 @@
     const months = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
     const days = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
     class DateTimeFormat {
-      constructor(locale, opts = {}) { this.o = opts; }
+      constructor(locale, opts = {}) {
+        opts = opts === undefined ? {} : Object(opts);
+        let zone = N.timeZone ? N.timeZone() : 'UTC';
+        if (opts.timeZone !== undefined) {
+          const f = N.zonedFields ? N.zonedFields(0, String(opts.timeZone)) : null;
+          if (!f) throw new RangeError('Invalid time zone specified: ' + String(opts.timeZone));
+          zone = f[8];
+        }
+        this.o = Object.assign({}, opts, { timeZone: zone });
+      }
       format(d = new Date()) {
-        d = new Date(d); const o = this.o; const utc = o.timeZone === 'UTC';
-        const Y = utc ? d.getUTCFullYear() : d.getFullYear(), M = utc ? d.getUTCMonth() : d.getMonth(), D = utc ? d.getUTCDate() : d.getDate();
-        const h = utc ? d.getUTCHours() : d.getHours(), m = utc ? d.getUTCMinutes() : d.getMinutes(), s = utc ? d.getUTCSeconds() : d.getSeconds(), wd = utc ? d.getUTCDay() : d.getDay();
+        d = new Date(d); const o = this.o;
+        if (isNaN(d.getTime())) throw new RangeError('Invalid time value');
+        // the time value's fields in the formatter's time zone
+        const z = N.zonedFields ? N.zonedFields(d.getTime(), o.timeZone) : null;
+        const Y = z ? z[0] : d.getFullYear(), M = z ? z[1] : d.getMonth(), D = z ? z[2] : d.getDate();
+        const h = z ? z[3] : d.getHours(), m = z ? z[4] : d.getMinutes(), s = z ? z[5] : d.getSeconds(), wd = z ? z[6] : d.getDay();
         const parts = [];
         const hasDate = o.year || o.month || o.day || o.weekday || o.dateStyle || (!o.hour && !o.minute && !o.second && !o.timeStyle);
         if (hasDate) {
@@ -1249,7 +1266,7 @@
       }
       formatToParts(d) { return [{ type: 'literal', value: this.format(d) }]; }
       formatRange(a, b) { return this.format(a) + ' – ' + this.format(b); }
-      resolvedOptions() { return Object.assign({ locale: 'en-US', calendar: 'gregory', numberingSystem: 'latn', timeZone: 'UTC' }, this.o); }
+      resolvedOptions() { return Object.assign({ locale: 'en-US', calendar: 'gregory', numberingSystem: 'latn' }, this.o); }
       static supportedLocalesOf(l) { return [].concat(l || []); }
     }
     class Collator {
@@ -1277,9 +1294,14 @@
     class DisplayNames { constructor(l, o = {}) { this.o = o; } of(c) { return c; } }
     class Locale { constructor(tag) { this.baseName = String(tag); const [l, r] = String(tag).split('-'); this.language = l; this.region = r; } toString() { return this.baseName; } maximize() { return this; } minimize() { return this; } }
     const intlClasses = { NumberFormat, DateTimeFormat, Collator, PluralRules, RelativeTimeFormat, ListFormat, Segmenter, DisplayNames, Locale };
-    // ECMA-402 also exposes these three constructors as ordinary functions.
+    // ECMA-402 also exposes these three constructors as ordinary functions:
+    // a function (a native one, as this file's are) that constructs.
     for (const ctor of [NumberFormat, DateTimeFormat, Collator]) {
-      const callable = new Proxy(ctor, { apply(target, receiver, args) { return Reflect.construct(target, args); } });
+      const callable = function (...args) { return Reflect.construct(ctor, args, new.target || callable); };
+      Object.defineProperty(callable, 'name', { value: ctor.name });
+      Object.defineProperty(callable, 'length', { value: 0 });
+      Object.defineProperty(callable, 'prototype', { value: ctor.prototype, writable: false });
+      callable.supportedLocalesOf = ctor.supportedLocalesOf;
       intlClasses[ctor.name] = callable;
       define(ctor.prototype, 'constructor', callable);
     }

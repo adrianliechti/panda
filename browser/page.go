@@ -63,7 +63,8 @@ type Page struct {
 	classOwner     map[*js.Class]*Context    // the realm of each host class
 
 	viewportW, viewportH int
-	deviceScale          float64 // screenshots' device scale factor (0: 1)
+	deviceScale          float64        // screenshots' device scale factor (0: 1)
+	timeZone             *time.Location // emulated time zone (nil: Options.TimeZone)
 	dialogMu             sync.Mutex
 	dialogAccepts        bool
 	dialogText           string
@@ -100,6 +101,8 @@ type navRequest struct {
 	browserUI     bool          // started by the user agent (no navigate event)
 	emptyFragment bool          // the URL ends with an empty fragment ("#")
 	initiator     *Context      // the document that started the navigation
+	initiatorURL  *url.URL      // its URL when the fetch starts (Sec-Fetch-Site)
+	nested        bool          // a child frame's navigation (Sec-Fetch-Dest: iframe)
 	source        *html.Node    // the link or form submitter that started it
 	formEntries   []formEntry   // a form submission's entries
 	navState      js.Value      // navigation API state for the new entry
@@ -639,6 +642,9 @@ func (p *Page) navigate(req *navRequest) {
 	if req.content != nil {
 		res = &fetchedDocument{url: u, body: []byte(*req.content), contentType: "text/html"}
 	} else {
+		if req.initiator != nil {
+			req.initiatorURL = req.initiator.url
+		}
 		res, err = p.fetchDocument(req, loaderID)
 	}
 	if err != nil {

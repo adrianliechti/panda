@@ -168,13 +168,13 @@ func (c *Context) startFetch(u *url.URL) *scriptFetch {
 	f := &scriptFetch{done: make(chan struct{}), url: u, reqURL: u.String()}
 	p := c.page
 	p.requestStarted()
-	referrer := c.url.String()
+	referrer, docURL := c.url.String(), c.url
 	ctx, untrack := c.stoppableLoad() // window.stop() aborts it (navigation.go)
 	go func() {
 		defer close(f.done)
 		defer p.post(func() { untrack(); p.requestFinished() })
 		res, err := p.doRequest(ctx, resourceRequest{url: u, typ: "Script", loaderID: c.loaderID, referrer: referrer,
-			headers: http.Header{"Accept": {"*/*"}}})
+			dest: "script", initiator: docURL, headers: http.Header{"Accept": {"*/*"}}})
 		if err != nil {
 			f.err = err
 			return

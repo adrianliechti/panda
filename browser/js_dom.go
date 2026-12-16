@@ -2129,7 +2129,7 @@ func (c *Context) installDocument(document *class) {
 	})
 	document.getter("fonts", func(this js.Value) (js.Value, error) {
 		if c.fonts.IsUndefined() {
-			v, _ := vm.RunScript("", `({ready: Promise.resolve(), status: "loaded", check(){return true}, load(){return Promise.resolve([])}, add(){}, delete(){}, has(){return false}, forEach(){}, addEventListener(){}, removeEventListener(){}, size: 0})`)
+			v, _ := vm.RunBuiltin("", `({ready: Promise.resolve(), status: "loaded", check(){return true}, load(){return Promise.resolve([])}, add(){}, delete(){}, has(){return false}, forEach(){}, addEventListener(){}, removeEventListener(){}, size: 0})`)
 			c.fonts = v
 		}
 		return c.fonts, nil
@@ -2347,7 +2347,7 @@ func (c *Context) installDocument(document *class) {
 		if fn, ok := assertFunction(call.Arg(0)); ok {
 			_, _ = fn(js.Undefined)
 		}
-		v, _ := vm.RunScript("", `({finished: Promise.resolve(), ready: Promise.resolve(), updateCallbackDone: Promise.resolve(), skipTransition(){}})`)
+		v, _ := vm.RunBuiltin("", `({finished: Promise.resolve(), ready: Promise.resolve(), updateCallbackDone: Promise.resolve(), skipTransition(){}})`)
 		return v, nil
 	})
 }
@@ -2470,7 +2470,7 @@ func (c *Context) installPutForwards() {
 	if a := c.classes["SVGAElement"]; a != nil {
 		a.getter("relList", func(this js.Value) (js.Value, error) { return c.tokenList(c.thisElement(this), "rel"), nil })
 	}
-	_, err := c.realm.RunScript("", `(() => {
+	_, err := c.realm.RunBuiltin("", `(() => {
   const list = [['Element', 'classList'], ['Element', 'part'], ['HTMLLinkElement', 'relList'],
     ['HTMLLinkElement', 'sizes'], ['HTMLLinkElement', 'blocking'], ['HTMLScriptElement', 'blocking'],
     ['HTMLStyleElement', 'blocking'], ['HTMLAnchorElement', 'relList'], ['HTMLAreaElement', 'relList'],

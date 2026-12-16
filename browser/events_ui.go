@@ -36,7 +36,7 @@ func (c *Context) touchState() *touchRealm {
 func (c *Context) iterableToArray(v js.Value) ([]js.Value, bool) {
 	ts := c.touchState()
 	if ts.iterate == nil {
-		f, err := c.realm.RunScript("", `(function (v) {
+		f, err := c.realm.RunBuiltin("", `(function (v) {
   if (v === null || (typeof v !== 'object' && typeof v !== 'function') || typeof v[Symbol.iterator] !== 'function') return null;
   return Array.from(v);
 })`)

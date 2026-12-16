@@ -164,22 +164,22 @@ func timeClip(t float64) float64 {
 	return toIntegerF(t)
 }
 
-// localTZA returns the local time zone offset in ms (§21.4.1.25).
-func localTZA(t float64, isUTC bool) float64 {
+// localTZA returns the offset in ms of the time zone loc (§21.4.1.25).
+func localTZA(loc *time.Location, t float64, isUTC bool) float64 {
 	if math.IsNaN(t) {
 		return 0
 	}
 	if isUTC {
-		_, off := time.UnixMilli(int64(t)).In(time.Local).Zone()
+		_, off := time.UnixMilli(int64(t)).In(loc).Zone()
 		return float64(off) * 1000
 	}
-	_, off := time.UnixMilli(int64(t)).In(time.Local).Zone()
-	_, off2 := time.UnixMilli(int64(t - float64(off)*1000)).In(time.Local).Zone()
+	_, off := time.UnixMilli(int64(t)).In(loc).Zone()
+	_, off2 := time.UnixMilli(int64(t - float64(off)*1000)).In(loc).Zone()
 	return float64(off2) * 1000
 }
 
-func localTime(t float64) float64 { return t + localTZA(t, true) }
-func utcTime(t float64) float64   { return t - localTZA(t, false) }
+func localTime(loc *time.Location, t float64) float64 { return t + localTZA(loc, t, true) }
+func utcTime(loc *time.Location, t float64) float64   { return t - localTZA(loc, t, false) }
 
 func (r *Runtime) thisTimeValue(v Value, method string) (*Object, float64) {
 	if v.k == KindObject && v.obj().class == classDate {
@@ -194,7 +194,7 @@ func (r *Runtime) initDate() {
 	proto := r.newObjectProto(r.objectProto, classObject)
 	r.dateProto = proto
 	ctor := r.newNativeCtor("Date", 7, func(r *Runtime, this Value, args []Value) Value {
-		return strVal(asciiString(dateToString(nowMs(), 0)))
+		return strVal(asciiString(dateToString(r.zone(), nowMs(), 0)))
 	}, func(r *Runtime, args []Value, nt *Object) Value {
 		var tv float64
 		switch len(args) {
@@ -207,14 +207,14 @@ func (r *Runtime) initDate() {
 			} else {
 				p := r.toPrimitive(v, hintDefault)
 				if p.k == KindString {
-					tv = parseDate(p.str().String())
+					tv = parseDate(r.zone(), p.str().String())
 				} else {
 					tv = r.toNumber(p)
 				}
 			}
 			tv = timeClip(tv)
 		default:
-			tv = timeClip(utcTime(r.dateFromArgs(args)))
+			tv = timeClip(utcTime(r.zone(), r.dateFromArgs(args)))
 		}
 		o := r.ordinaryCreateFromConstructor(nt, r.dateProto, classDate)
 		o.internal = Number(tv)
@@ -225,7 +225,7 @@ func (r *Runtime) initDate() {
 		return Number(nowMs())
 	})
 	r.defineFunc(ctor, "parse", 1, func(r *Runtime, this Value, args []Value) Value {
-		return Number(parseDate(r.toString(arg(args, 0)).String()))
+		return Number(parseDate(r.zone(), r.toString(arg(args, 0)).String()))
 	})
 	r.defineFunc(ctor, "UTC", 7, func(r *Runtime, this Value, args []Value) Value {
 		return Number(timeClip(r.dateFromArgs(args)))
@@ -238,7 +238,7 @@ func (r *Runtime) initDate() {
 				return nanValue
 			}
 			if local {
-				t = localTime(t)
+				t = localTime(r.zone(), t)
 			}
 			return Number(f(t))
 		})
@@ -262,7 +262,7 @@ func (r *Runtime) initDate() {
 	getter("getUTCMinutes", false, minFromTime)
 	getter("getUTCMonth", false, monthFromTime)
 	getter("getUTCSeconds", false, secFromTime)
-	getter("getTimezoneOffset", false, func(t float64) float64 { return (t - localTime(t)) / msPerMinute })
+	getter("getTimezoneOffset", false, func(t float64) float64 { return (t - localTime(r.zone(), t)) / msPerMinute })
 
 	// setters: first = index of first component (0 year .. 6 ms), n = max args
 	setter := func(name string, local bool, first, n int) {
@@ -281,7 +281,7 @@ func (r *Runtime) initDate() {
 				}
 				t = 0
 			} else if local {
-				t = localTime(t)
+				t = localTime(r.zone(), t)
 			}
 			c := [7]float64{yearFromTime(t), monthFromTime(t), dateFromTime(t), hourFromTime(t), minFromTime(t), secFromTime(t), msFromTime(t)}
 			for i, v := range vals {
@@ -289,7 +289,7 @@ func (r *Runtime) initDate() {
 			}
 			nt := makeDate(makeDay(c[0], c[1], c[2]), makeTime(c[3], c[4], c[5], c[6]))
 			if local {
-				nt = utcTime(nt)
+				nt = utcTime(r.zone(), nt)
 			}
 			nt = timeClip(nt)
 			setTimeValue(o, nt)
@@ -322,7 +322,7 @@ func (r *Runtime) initDate() {
 		if math.IsNaN(t) {
 			t = 0
 		} else {
-			t = localTime(t)
+			t = localTime(r.zone(), t)
 		}
 		if math.IsNaN(y) {
 			setTimeValue(o, math.NaN())
@@ -333,7 +333,7 @@ func (r *Runtime) initDate() {
 			yi += 1900
 		}
 		d := makeDay(yi, monthFromTime(t), dateFromTime(t))
-		nt := timeClip(utcTime(makeDate(d, timeWithinDay(t))))
+		nt := timeClip(utcTime(r.zone(), makeDate(d, timeWithinDay(t))))
 		setTimeValue(o, nt)
 		return Number(nt)
 	})
@@ -346,18 +346,18 @@ func (r *Runtime) initDate() {
 			return StringValue(f(t))
 		})
 	}
-	strFn("toString", func(t float64) string { return dateToString(t, 0) })
-	strFn("toDateString", func(t float64) string { return dateToString(t, 1) })
-	strFn("toTimeString", func(t float64) string { return dateToString(t, 2) })
-	strFn("toLocaleString", func(t float64) string { return dateToString(t, 3) })
-	strFn("toLocaleDateString", func(t float64) string { return dateToString(t, 4) })
-	strFn("toLocaleTimeString", func(t float64) string { return dateToString(t, 5) })
+	strFn("toString", func(t float64) string { return dateToString(r.zone(), t, 0) })
+	strFn("toDateString", func(t float64) string { return dateToString(r.zone(), t, 1) })
+	strFn("toTimeString", func(t float64) string { return dateToString(r.zone(), t, 2) })
+	strFn("toLocaleString", func(t float64) string { return dateToString(r.zone(), t, 3) })
+	strFn("toLocaleDateString", func(t float64) string { return dateToString(r.zone(), t, 4) })
+	strFn("toLocaleTimeString", func(t float64) string { return dateToString(r.zone(), t, 5) })
 	utc := r.defineFunc(proto, "toUTCString", 0, func(r *Runtime, this Value, args []Value) Value {
 		_, t := r.thisTimeValue(this, "toUTCString")
 		if math.IsNaN(t) {
 			return StringValue("Invalid Date")
 		}
-		return StringValue(dateToString(t, 6))
+		return StringValue(dateToString(r.zone(), t, 6))
 	})
 	r.setOwn(proto, r.atoms.internGo("toGMTString"), objVal(utc), propHidden)
 	r.defineFunc(proto, "toISOString", 0, func(r *Runtime, this Value, args []Value) Value {
@@ -436,12 +436,12 @@ func yearString(y float64) string {
 
 // dateToString formats a time value: 0 toString, 1 date, 2 time,
 // 3 locale, 4 locale date, 5 locale time, 6 UTC string.
-func dateToString(t float64, mode int) string {
+func dateToString(loc *time.Location, t float64, mode int) string {
 	if mode == 6 {
 		return weekDayNames[int(weekDay(t))] + ", " + pad(dateFromTime(t), 2) + " " + monthNames[int(monthFromTime(t))] + " " +
 			yearString(yearFromTime(t)) + " " + pad(hourFromTime(t), 2) + ":" + pad(minFromTime(t), 2) + ":" + pad(secFromTime(t), 2) + " GMT"
 	}
-	off := localTZA(t, true)
+	off := localTZA(loc, t, true)
 	lt := t + off
 	y := yearFromTime(lt)
 	ys := pad(y, 4)
@@ -456,6 +456,10 @@ func dateToString(t float64, mode int) string {
 		offMin = -offMin
 	}
 	tm := pad(hourFromTime(lt), 2) + ":" + pad(minFromTime(lt), 2) + ":" + pad(secFromTime(lt), 2) + " GMT" + sign + pad(math.Floor(offMin/60), 2) + pad(math.Mod(offMin, 60), 2)
+	if mode == 0 || mode == 2 {
+		// V8 names the zone: "GMT+0100 (Central European Standard Time)"
+		tm += " (" + zoneDisplayName(zoneNameOf(loc), off/msPerMinute, time.UnixMilli(int64(t)).In(loc).IsDST()) + ")"
+	}
 	switch mode {
 	case 1:
 		return date
@@ -501,14 +505,14 @@ func dateToISO(t float64) string {
 
 // parseDate implements Date.parse: the ISO format (§21.4.1.32) and a
 // lenient legacy format similar to other engines.
-func parseDate(s string) float64 {
-	if t, ok := parseISODate(s); ok {
+func parseDate(loc *time.Location, s string) float64 {
+	if t, ok := parseISODate(loc, s); ok {
 		return t
 	}
-	return parseLegacyDate(s)
+	return parseLegacyDate(loc, s)
 }
 
-func parseISODate(s string) (float64, bool) {
+func parseISODate(loc *time.Location, s string) (float64, bool) {
 	i := 0
 	num := func(n int) (int, bool) {
 		if i+n > len(s) {
@@ -656,7 +660,7 @@ func parseISODate(s string) (float64, bool) {
 	if hasTZ {
 		t -= float64(tz) * msPerMinute
 	} else if hasTime {
-		t = utcTime(t)
+		t = utcTime(loc, t)
 	}
 	return timeClip(t), true
 }
@@ -671,7 +675,7 @@ func isDateSpace(c rune) bool {
 
 // parseLegacyDate parses strings like "Sat Jan 1 2000 00:00:00 GMT+0100",
 // "Jan 1, 2000", "1/2/2000 10:00 PM", "2024 Apr 7 1:00 AM".
-func parseLegacyDate(str string) float64 {
+func parseLegacyDate(loc *time.Location, str string) float64 {
 	rs := []rune(str)
 	i := 0
 	var nums []int
@@ -925,7 +929,7 @@ func parseLegacyDate(str string) float64 {
 	if tzSet {
 		t -= float64(tz) * msPerMinute
 	} else {
-		t = utcTime(t)
+		t = utcTime(loc, t)
 	}
 	return timeClip(t)
 }

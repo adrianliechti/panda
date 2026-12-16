@@ -101,6 +101,20 @@ func (re *Realm) RunScript(name, src string) (v Value, err error) {
 	return v, err
 }
 
+// RunBuiltin is RunScript for the embedder's own platform code: the
+// functions it creates behave as built-ins (see CompileBuiltin).
+func (re *Realm) RunBuiltin(name, src string) (v Value, err error) {
+	r := re.rt
+	var fc *funcCode
+	r.inRealm(re.in(), func() { fc, err = r.compileScript(name, src, false) })
+	if err != nil {
+		return Undefined, err
+	}
+	fc.source.builtin = true
+	err = r.enter(re.in(), func() { v = r.runProgramCode(fc, r.globalThis()) })
+	return v, err
+}
+
 // inRealm runs fn with re as the current realm (no checkpoint, no error
 // handling: for code that cannot throw JavaScript exceptions).
 func (r *Runtime) inRealm(re *realm, fn func()) {
@@ -473,11 +487,24 @@ type Script struct {
 
 // Compile parses and compiles a classic script.
 func Compile(name, src string) (s *Script, err error) {
+	return compileShared(name, src, false)
+}
+
+// CompileBuiltin compiles a classic script that implements part of the
+// platform, such as a Web API written in JavaScript. Its functions behave
+// like the engine's own: Function.prototype.toString gives
+// "function name() { [native code] }" instead of their source, and their
+// frames are left out of stack traces, as embedder frames are.
+func CompileBuiltin(name, src string) (s *Script, err error) {
+	return compileShared(name, src, true)
+}
+
+func compileShared(name, src string, builtin bool) (s *Script, err error) {
 	prog, err := parser.Parse(src, parser.Options{File: name})
 	if err != nil {
 		return nil, err
 	}
-	c := newCompiler(nil, prog, &sourceInfo{file: name, src: src})
+	c := newCompiler(nil, prog, &sourceInfo{file: name, src: src, builtin: builtin})
 	fc, err := c.compileProgram(progScript, nil)
 	if err != nil {
 		if ce, ok := err.(*parser.SyntaxError); ok {
@@ -520,6 +547,7 @@ func (r *Runtime) scriptInst(s *Script) (*scriptInstance, error) {
 			if err != nil {
 				return nil, err
 			}
+			fc.source.builtin = s.fc.source.builtin
 			si.fc = fc
 			break
 		}

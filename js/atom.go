@@ -505,6 +505,20 @@ func (t *atomTable) symbol(a Atom) *Symbol {
 }
 
 // goString returns a printable Go string for an atom.
+// startsUpper reports whether the string atom a starts with an ASCII
+// capital letter, without converting it.
+func (t *atomTable) startsUpper(a Atom) bool {
+	if a&atomIndexBit != 0 {
+		return false
+	}
+	e := t.entry(a)
+	if e.sym != nil || e.str == nil || e.str.Len() == 0 {
+		return false
+	}
+	c := e.str.At(0)
+	return c >= 'A' && c <= 'Z'
+}
+
 func (t *atomTable) goString(a Atom) string {
 	if a&atomIndexBit != 0 {
 		return strconv.FormatUint(uint64(a&^atomIndexBit), 10)

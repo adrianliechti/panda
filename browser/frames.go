@@ -349,6 +349,12 @@ func (f *frame) navigate(req *navRequest, initiator *Context) {
 		frameLoadOwners.Store(loaderID, f.owner) // an iframe resource of its container (perf_nav.go)
 	}
 	f.fetching++
+	req.nested = true
+	if initiator != nil {
+		req.initiatorURL = initiator.url
+	} else if req.initiator != nil {
+		req.initiatorURL = req.initiator.url
+	}
 	go func() {
 		res, err := p.fetchDocument(req, loaderID)
 		p.post(func() {
@@ -818,7 +824,7 @@ const windowProxyFactory = `'use strict'; (function (get, set, has, del, keys, t
 func (c *Context) newWindowProxy(w *windowProxy) *js.Object {
 	r := c.fx()
 	if r.proxyFactory == nil {
-		v, err := c.realm.RunScript("panda:windowproxy", windowProxyFactory)
+		v, err := c.realm.RunBuiltin("panda:windowproxy", windowProxyFactory)
 		if err != nil {
 			panic(err)
 		}

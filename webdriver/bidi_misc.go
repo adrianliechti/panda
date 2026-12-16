@@ -746,7 +746,30 @@ func init() {
 		}
 		return nil, nil
 	}
-	for _, m := range []string{"emulation.setGeolocationOverride", "emulation.setLocaleOverride", "emulation.setTimezoneOverride",
+	bidiHandlers["emulation.setTimezoneOverride"] = func(ss *Session, r *bidiRequest) (any, error) {
+		var tz *string // required, null resets
+		if _, ok := r.params["timezone"]; !ok {
+			return nil, errorf(errInvalidArgument, "missing parameter %q", "timezone")
+		}
+		if err := r.decode("timezone", &tz, false); err != nil {
+			return nil, err
+		}
+		pages, err := ss.pagesFor(r)
+		if err != nil {
+			return nil, err
+		}
+		name := ""
+		if tz != nil {
+			name = *tz
+		}
+		for _, ps := range pages {
+			if err := ps.page.SetTimeZone(name); err != nil {
+				return nil, errorf(errInvalidArgument, "invalid argument: invalid timezone %q", name)
+			}
+		}
+		return nil, nil
+	}
+	for _, m := range []string{"emulation.setGeolocationOverride", "emulation.setLocaleOverride",
 		"emulation.setNetworkConditions", "emulation.setTouchOverride",
 		"emulation.setForcedColorsModeThemeOverride", "emulation.setScreenSettingsOverride", "permissions.setPermission"} {
 		bidiHandlers[m] = func(ss *Session, r *bidiRequest) (any, error) {

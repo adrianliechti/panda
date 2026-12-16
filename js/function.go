@@ -342,17 +342,29 @@ func (r *Runtime) boundFunctionCreate(target *Object, this Value, args []Value) 
 	return o
 }
 
+// functionToString implements Function.prototype.toString. Built-in
+// functions use V8's NativeFunction form, "function name() { [native code] }",
+// on one line: pages compare it against that string. Functions of the
+// embedder's JavaScript (CompileBuiltin) read the same, named as their
+// "name" property says ("get x" for a getter).
 func (r *Runtime) functionToString(f *Object) string {
 	switch fi := f.internal.(type) {
 	case *closure:
+		if fi.code.source != nil && fi.code.source.builtin {
+			return nativeFunctionString(r.functionNameOf(f))
+		}
 		if s := fi.code.sourceText(); s != "" {
 			return s
 		}
-		return "function " + fi.code.name + "() {\n    [native code]\n}"
+		return nativeFunctionString(fi.code.name)
 	case *nativeFunc:
-		return "function " + fi.name + "() {\n    [native code]\n}"
+		return nativeFunctionString(fi.name)
 	}
-	return "function () {\n    [native code]\n}"
+	return nativeFunctionString("")
+}
+
+func nativeFunctionString(name string) string {
+	return "function " + name + "() { [native code] }"
 }
 
 // createListFromArrayLike implements §7.3.19.

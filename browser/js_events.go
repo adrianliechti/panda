@@ -710,8 +710,12 @@ func (c *Context) deriveMouseCoords(es *eventState) {
 	}
 }
 
+// now is the current high resolution time (performance.now(), event and
+// frame timestamps), in ms since the time origin. As HR-Time's "coarsen
+// time" asks of documents that are not cross-origin isolated, it is
+// clamped to 100 µs, Chrome's resolution there.
 func (c *Context) now() float64 {
-	return float64(time.Since(c.timeOrigin).Microseconds()) / 1000
+	return float64(time.Since(c.timeOrigin).Microseconds()/100) / 10
 }
 
 // newEventObject creates a trusted event instance of the given class.

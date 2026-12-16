@@ -277,7 +277,7 @@ func (c *Context) upgradeElement(n *html.Node, def *customElementDef) error {
 // jsError turns a value into the error a JavaScript throw of it gives.
 func (c *Context) jsError(v js.Value) error {
 	if c.thrower == nil {
-		fn, _ := c.realm.RunScript("", "(function (e) { throw e; })")
+		fn, _ := c.realm.RunBuiltin("", "(function (e) { throw e; })")
 		c.thrower, _ = assertFunction(fn)
 	}
 	_, err := c.thrower(js.Undefined, v)
@@ -657,7 +657,7 @@ func (c *Context) toStringSeq(v js.Value) []string {
 		return nil
 	}
 	if c.ce.toStrings == nil {
-		fn, err := c.realm.RunScript("", "(function (v) { if (Object(v) !== v) throw new TypeError('The provided value cannot be converted to a sequence.'); return Array.from(v, String); })")
+		fn, err := c.realm.RunBuiltin("", "(function (v) { if (Object(v) !== v) throw new TypeError('The provided value cannot be converted to a sequence.'); return Array.from(v, String); })")
 		if err != nil {
 			return nil
 		}
