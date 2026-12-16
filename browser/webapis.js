@@ -53,7 +53,9 @@
   const foreignOf = (o, iface) => typeof N.foreignBrand === 'function' && N.foreignBrand(o) === iface;
 
   // ---------------------------------------------------------------- Web Animations
-  // A timing model without rendering: keyframes are stored but never applied.
+  // The timing model runs here; N.animSync hands each animation's
+  // keyframes and timing to the style engine (css_anim.go), which applies
+  // its values whenever styles are read.
   const docTimelines = new WeakMap();
   const timelineDoc = new WeakMap();
   const docActive = (doc) => !!doc && (doc === document || doc.defaultView != null);
@@ -73,8 +75,10 @@
     }
     get currentTime() {
       if (!docActive(timelineDoc.get(this))) return null;
-      return Math.round((nowMs() - this.#origin) * 1000) / 1000;
+      const now = typeof N.animNow === 'function' ? N.animNow() : nowMs();
+      return Math.round((now - this.#origin) * 1000) / 1000;
     }
+    __origin() { return this.#origin; }
   }
   tag(DocumentTimeline, 'DocumentTimeline');
   const timelineFor = (doc) => {
@@ -87,6 +91,8 @@
   const timingDefaults = { delay: 0, endDelay: 0, fill: 'auto', iterationStart: 0, iterations: 1, duration: 'auto', direction: 'normal', easing: 'linear' };
   const fillModes = ['none', 'forwards', 'backwards', 'both', 'auto'];
   const directions = ['normal', 'reverse', 'alternate', 'alternate-reverse'];
+  const validEasing = (e) => typeof N.easingAt !== 'function' || !Number.isNaN(N.easingAt(e, 0, false));
+  const easingErr = (e) => new TypeError(`'${e}' is not a valid value for easing`);
   function normalizeTiming(base, input) {
     const t = Object.assign({}, base);
     if (input === undefined || input === null) return t;
@@ -113,10 +119,27 @@
     if (!fillModes.includes(t.fill)) throw new TypeError(`invalid fill mode '${t.fill}'`);
     if (!directions.includes(t.direction)) throw new TypeError(`invalid direction '${t.direction}'`);
     t.easing = String(t.easing);
+    if (!validEasing(t.easing)) throw easingErr(t.easing);
     return t;
   }
 
   const effectAnimation = new WeakMap();
+  // A keyframe property name as CSS spells it.
+  const cssProp = (p) => (p === 'cssFloat' ? 'float' : p === 'cssOffset' ? 'offset' : p.startsWith('--') ? p : p.replace(/[A-Z]/g, (m) => '-' + m.toLowerCase()));
+  const frameSkip = new Set(['offset', 'computedOffset', 'easing', 'composite']);
+  // The keyframes as the style engine takes them: {offset, easing, decls}.
+  const framesForEngine = (kfs) => kfs.map((k) => {
+    let decls = '';
+    for (const p of Object.keys(k)) {
+      if (frameSkip.has(p)) continue;
+      const v = k[p];
+      if (v === undefined || v === null) continue;
+      const sv = String(v);
+      if (/[;{}]|!\s*important/i.test(sv)) continue;
+      decls += cssProp(p) + ': ' + sv + '; ';
+    }
+    return { offset: k.computedOffset, easing: k.easing, decls };
+  });
   class AnimationEffect {
     #timing = Object.assign({}, timingDefaults);
     constructor() { if (new.target === AnimationEffect) illegal(); }
@@ -158,7 +181,13 @@
           if (t.direction === 'reverse') forwards = false;
           else if (t.direction === 'alternate') forwards = iter % 2 === 0;
           else if (t.direction === 'alternate-reverse') forwards = iter % 2 !== 0;
-          out.progress = forwards ? simple : 1 - simple;
+          let progress = forwards ? simple : 1 - simple;
+          if (t.easing !== 'linear' && typeof N.easingAt === 'function') {
+            const beforeFlag = local < before || (a && a.playbackRate < 0 && local === before);
+            const eased = N.easingAt(t.easing, progress, !!beforeFlag);
+            if (!Number.isNaN(eased)) progress = eased;
+          }
+          out.progress = progress;
           out.currentIteration = iter;
         }
       }
@@ -188,16 +217,18 @@
       }
     }
     get target() { return this.#target; }
-    set target(v) { this.#target = v === null || v === undefined ? null : v; }
+    set target(v) { this.#target = v === null || v === undefined ? null : v; this.#changed(); }
     get pseudoElement() { return this.#pseudo; }
-    set pseudoElement(v) { this.#pseudo = v === null ? null : String(v); }
+    set pseudoElement(v) { this.#pseudo = v === null ? null : String(v); this.#changed(); }
+    #changed() { const a = effectAnimation.get(this); if (a) a.__sync(); }
+    __frames() { return this.#keyframes; }
     get composite() { return this.#composite; }
     set composite(v) { this.#composite = String(v); }
     get iterationComposite() { return this.#iterationComposite; }
     set iterationComposite(v) { this.#iterationComposite = String(v); }
     getKeyframes() { return this.#keyframes.map((k) => Object.assign({}, k)); }
     setKeyframes(kf) {
-      if (kf === null || kf === undefined) { this.#keyframes = []; return; }
+      if (kf === null || kf === undefined) { this.#keyframes = []; this.#changed(); return; }
       if (!isObj(kf)) throw new TypeError('keyframes must be an object or null');
       let frames;
       if (typeof kf[Symbol.iterator] === 'function') frames = Array.from(kf, (k) => Object.assign({}, k));
@@ -209,6 +240,8 @@
         for (let i = 0; i < n; i++) {
           const f = {};
           for (const p of props) { const v = Array.isArray(kf[p]) ? kf[p][i] : (i === 0 ? kf[p] : undefined); if (v !== undefined) f[p] = String(v); }
+          if (Array.isArray(kf.easing)) { if (kf.easing.length) f.easing = String(kf.easing[i % kf.easing.length]); } else if (kf.easing !== undefined) f.easing = String(kf.easing);
+          if (Array.isArray(kf.offset)) { if (kf.offset[i] !== undefined) f.offset = kf.offset[i]; } else if (kf.offset !== undefined && i === 0) f.offset = kf.offset;
           frames.push(f);
         }
       }
@@ -220,9 +253,11 @@
         } else f.offset = null;
         f.computedOffset = f.offset !== null ? f.offset : (n === 1 ? 1 : i / (n - 1));
         if (f.easing === undefined) f.easing = 'linear';
+        else { f.easing = String(f.easing); if (!validEasing(f.easing)) throw easingErr(f.easing); }
         if (f.composite === undefined) f.composite = 'auto';
       });
       this.#keyframes = frames;
+      this.#changed();
     }
   }
   tag(KeyframeEffect, 'KeyframeEffect');
@@ -293,6 +328,7 @@
       const prev = this.currentTime;
       this.#rate = r;
       if (prev !== null) this.currentTime = prev;
+      else this.__sync();
     }
     get startTime() { return this.#startTime; }
     set startTime(v) {
@@ -404,6 +440,7 @@
         }
       }
       this.#previousTime = this.currentTime;
+      this.__sync();
       const finishedNow = this.playState === 'finished';
       if (finishedNow && !this.#finished.settled) {
         const notify = () => {
@@ -498,6 +535,7 @@
       clearTimeout(this.#finishTimer);
       this.#holdTime = null; this.#startTime = null;
       allAnimations.delete(this);
+      this.__sync();
     }
     reverse() {
       const tt = this.#timelineTime();
@@ -506,14 +544,14 @@
       this.#pendingRate = -original;
       try { this.#play(true); } catch (e) { this.#pendingRate = null; this.#rate = original; throw e; }
       if (!this.pending) this.#applyPendingRate();
+      this.__sync();
     }
     updatePlaybackRate(rate) {
       rate = Number(rate);
       const state = this.playState;
       this.#pendingRate = rate;
       if (this.pending) return;
-      if (state === 'idle' || state === 'paused') this.#applyPendingRate();
-      else if (state === 'finished') {
+      if (state === 'idle' || state === 'paused') { this.#applyPendingRate(); this.__sync(); } else if (state === 'finished') {
         const tt = this.#timelineTime();
         const unconstrained = tt !== null && this.#startTime !== null ? (tt - this.#startTime) * this.#rate : null;
         this.#applyPendingRate();
@@ -523,8 +561,39 @@
       } else this.#play(false);
     }
     persist() { this.#replaceState = 'persisted'; }
-    commitStyles() {}
+    commitStyles() {
+      const e = this.#effect; const target = e && e.target;
+      if (!target) return;
+      if (!target.isConnected) throw domErr("Failed to execute 'commitStyles' on 'Animation': Target element is not rendered.", 'InvalidStateError');
+      if (typeof N.animValues !== 'function') return;
+      this.__sync(true);
+      const values = N.animValues(this);
+      this.__sync();
+      for (const [name, value] of values) target.style.setProperty(name, value);
+    }
     __timingChanged() { this.#updateFinished(false, false); }
+    // __sync hands the effect's current keyframes, timing and play state
+    // to the style engine, which samples it whenever styles are read.
+    __sync(keep) {
+      if (typeof N.animSync !== 'function') return;
+      const e = this.#effect;
+      const target = e instanceof KeyframeEffect ? e.target : null;
+      const state = target ? this.playState : 'idle';
+      if (!target || state === 'idle' || (!keep && state === 'finished' && e.getComputedTiming().progress === null)) {
+        N.animSync(this, null);
+        return;
+      }
+      const t = e.getTiming();
+      const timing = { delay: t.delay, endDelay: t.endDelay, duration: t.duration === 'auto' ? 0 : t.duration, iterations: t.iterations,
+        iterationStart: t.iterationStart, direction: t.direction, fill: t.fill, easing: t.easing };
+      let start = null; let hold = this.#holdTime;
+      const tl = this.#timeline;
+      if (hold === null && this.#startTime !== null) {
+        if (tl instanceof DocumentTimeline) start = this.#startTime + tl.__origin();
+        else hold = this.currentTime;
+      }
+      N.animSync(this, target, e.pseudoElement, framesForEngine(e.__frames()), timing, start, hold, this.#rate);
+    }
   }
   tag(Animation, 'Animation');
   handlers(Animation, ['finish', 'cancel', 'remove']);

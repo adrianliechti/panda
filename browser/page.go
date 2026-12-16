@@ -58,6 +58,7 @@ type Page struct {
 	timer          *time.Timer
 	rt             *js.Runtime               // JavaScript agent shared by the page's realms (jsruntime.go)
 	jsDepth        int                       // nesting of Context.guard across the page's realms
+	turn           uint64                    // tasks and script entries run: animations sample one time per turn (css_anim.go)
 	wrappers       map[*html.Node]*js.Object // node wrappers of every realm (jsruntime.go)
 	globals        map[*js.Object]*Context   // realms' global objects (jsruntime.go)
 	proxyFrames    map[*js.Object]*frame     // WindowProxy objects of every realm
@@ -805,5 +806,6 @@ func (p *Page) runTask(fn func()) {
 			p.emit(ExceptionEvent{Context: c, Message: fmt.Sprintf("internal error: %v", r), Stack: stack})
 		}
 	}()
+	p.turn++
 	fn()
 }

@@ -770,6 +770,7 @@ func (c *Context) guard(fn func() (js.Value, error)) (v js.Value, err error) {
 		return js.Undefined, errFrozen
 	}
 	if p.jsDepth == 0 {
+		p.turn++
 		c.rt.SetDeadline(time.Now().Add(p.b.opts.ScriptTimeout))
 		p.js.running.Store(c.rt)
 		if p.js.frozen.Load() { // frozen meanwhile: stop at once

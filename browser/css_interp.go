@@ -1,0 +1,1003 @@
+package browser
+
+// Interpolation of computed values (CSS Values 4 §3, CSS Transforms 1 §9,
+// CSS Color 4 §12 for legacy colors) and easing functions (CSS Easing 2),
+// for CSS animations, CSS transitions and Web Animations (css_anim.go).
+
+import (
+	"math"
+	"sort"
+	"strings"
+)
+
+// ---------------------------------------------------------------------------
+// Easing functions
+
+// cssEasing is an easing function; the zero value (and nil) is linear.
+type cssEasing struct {
+	kind           byte // 0 linear, 'c' cubic-bezier, 's' steps, 'p' linear() stops
+	x1, y1, x2, y2 float64
+	steps          int
+	pos            string // steps: jump-start, jump-end, jump-none or jump-both
+	pts            [][2]float64
+}
+
+var cssEasingKeywords = map[string]*cssEasing{
+	"linear":      nil,
+	"ease":        {kind: 'c', x1: 0.25, y1: 0.1, x2: 0.25, y2: 1},
+	"ease-in":     {kind: 'c', x1: 0.42, y1: 0, x2: 1, y2: 1},
+	"ease-out":    {kind: 'c', x1: 0, y1: 0, x2: 0.58, y2: 1},
+	"ease-in-out": {kind: 'c', x1: 0.42, y1: 0, x2: 0.58, y2: 1},
+	"step-start":  {kind: 's', steps: 1, pos: "jump-start"},
+	"step-end":    {kind: 's', steps: 1, pos: "jump-end"},
+}
+
+// cssParseEasing parses an <easing-function>; ok is false when s is not
+// one (callers then use linear, as for an invalid Web Animations easing
+// that was not rejected).
+func cssParseEasing(s string) (*cssEasing, bool) {
+	s = strings.TrimSpace(s)
+	if e, ok := cssEasingKeywords[strings.ToLower(s)]; ok {
+		return e, true
+	}
+	vals := cssTrimWS(cssParseComponents(s))
+	if len(vals) != 1 || !vals[0].fn {
+		return nil, false
+	}
+	args := cssSplitCommas(vals[0].children)
+	num := func(a []cssValue) (float64, bool) {
+		a = cssTrimWS(a)
+		if len(a) != 1 {
+			return 0, false
+		}
+		if a[0].isToken(tkNumber) {
+			return a[0].tok.num, true
+		}
+		if a[0].fn {
+			if cl, ok := cssParseCalc(&a[0]); ok && cl.opaque == "" && cl.isNum {
+				return cl.terms[""], true
+			}
+		}
+		return 0, false
+	}
+	switch strings.ToLower(vals[0].tok.value) {
+	case "cubic-bezier":
+		if len(args) != 4 {
+			return nil, false
+		}
+		var f [4]float64
+		for i, a := range args {
+			v, ok := num(a)
+			if !ok {
+				return nil, false
+			}
+			f[i] = v
+		}
+		if f[0] < 0 || f[0] > 1 || f[2] < 0 || f[2] > 1 {
+			return nil, false
+		}
+		return &cssEasing{kind: 'c', x1: f[0], y1: f[1], x2: f[2], y2: f[3]}, true
+	case "steps":
+		if len(args) < 1 || len(args) > 2 {
+			return nil, false
+		}
+		n, ok := num(args[0])
+		if !ok || n != math.Trunc(n) {
+			return nil, false
+		}
+		pos := "jump-end"
+		if len(args) == 2 {
+			a := cssTrimWS(args[1])
+			if len(a) != 1 || !a[0].isToken(tkIdent) {
+				return nil, false
+			}
+			switch p := strings.ToLower(a[0].tok.value); p {
+			case "start":
+				pos = "jump-start"
+			case "end":
+				pos = "jump-end"
+			case "jump-start", "jump-end", "jump-none", "jump-both":
+				pos = p
+			default:
+				return nil, false
+			}
+		}
+		if n < 1 || pos == "jump-none" && n < 2 {
+			return nil, false
+		}
+		return &cssEasing{kind: 's', steps: int(n), pos: pos}, true
+	case "linear":
+		return cssParseLinearEasing(args)
+	}
+	return nil, false
+}
+
+// cssParseLinearEasing parses the stops of linear() (CSS Easing 2 §2.1).
+func cssParseLinearEasing(args [][]cssValue) (*cssEasing, bool) {
+	type stop struct {
+		out float64
+		in  []float64
+	}
+	var stops []stop
+	for _, a := range args {
+		a = cssTrimWS(a)
+		var s stop
+		hasOut := false
+		for _, v := range a {
+			switch {
+			case v.isWS():
+			case v.isToken(tkNumber) && !hasOut:
+				s.out, hasOut = v.tok.num, true
+			case v.isToken(tkPercentage) && len(s.in) < 2:
+				s.in = append(s.in, v.tok.num/100)
+			default:
+				return nil, false
+			}
+		}
+		if !hasOut {
+			return nil, false
+		}
+		stops = append(stops, s)
+	}
+	if len(stops) < 2 {
+		return nil, false
+	}
+	var pts [][2]float64
+	inputs := []float64{}
+	outputs := []float64{}
+	for _, s := range stops {
+		if len(s.in) == 0 {
+			inputs = append(inputs, math.NaN())
+			outputs = append(outputs, s.out)
+			continue
+		}
+		for _, in := range s.in {
+			inputs = append(inputs, in)
+			outputs = append(outputs, s.out)
+		}
+	}
+	if math.IsNaN(inputs[0]) {
+		inputs[0] = 0
+	}
+	if last := len(inputs) - 1; math.IsNaN(inputs[last]) {
+		inputs[last] = math.Max(1, cssMaxSoFar(inputs, last))
+	}
+	// inputs never go back; missing ones are spread evenly
+	maxIn := math.Inf(-1)
+	for i := range inputs {
+		if !math.IsNaN(inputs[i]) {
+			inputs[i] = math.Max(inputs[i], maxIn)
+			maxIn = inputs[i]
+		}
+	}
+	for i := 0; i < len(inputs); {
+		if !math.IsNaN(inputs[i]) {
+			i++
+			continue
+		}
+		j := i
+		for math.IsNaN(inputs[j]) {
+			j++
+		}
+		a, b := inputs[i-1], inputs[j]
+		for k := i; k < j; k++ {
+			inputs[k] = a + (b-a)*float64(k-i+1)/float64(j-i+1)
+		}
+		i = j
+	}
+	for i := range inputs {
+		pts = append(pts, [2]float64{inputs[i], outputs[i]})
+	}
+	return &cssEasing{kind: 'p', pts: pts}, true
+}
+
+func cssMaxSoFar(v []float64, end int) float64 {
+	m := math.Inf(-1)
+	for _, x := range v[:end] {
+		if !math.IsNaN(x) {
+			m = math.Max(m, x)
+		}
+	}
+	return m
+}
+
+// at applies the easing function to an input progress. before is the
+// before flag of step easings (CSS Easing 1 §3.2).
+func (e *cssEasing) at(p float64, before bool) float64 {
+	if e == nil {
+		return p
+	}
+	switch e.kind {
+	case 'c':
+		return cssBezier(e.x1, e.y1, e.x2, e.y2, p)
+	case 's':
+		step := math.Floor(p * float64(e.steps))
+		if e.pos == "jump-start" || e.pos == "jump-both" {
+			step++
+		}
+		if before && math.Mod(p*float64(e.steps), 1) == 0 {
+			step--
+		}
+		if p >= 0 && step < 0 {
+			step = 0
+		}
+		jumps := float64(e.steps)
+		switch e.pos {
+		case "jump-none":
+			jumps--
+		case "jump-both":
+			jumps++
+		}
+		if p <= 1 && step > jumps {
+			step = jumps
+		}
+		return step / jumps
+	case 'p':
+		pts := e.pts
+		// the last stop at or before p (extrapolating from the first and
+		// last segments)
+		i := sort.Search(len(pts), func(i int) bool { return pts[i][0] > p }) - 1
+		switch {
+		case i < 0:
+			i = 0
+		case i >= len(pts)-1:
+			// at the last input, the last output (several stops may share it)
+			if p == pts[len(pts)-1][0] {
+				return pts[len(pts)-1][1]
+			}
+			i = len(pts) - 2
+		}
+		a, b := pts[i], pts[i+1]
+		if b[0] == a[0] {
+			return b[1]
+		}
+		return a[1] + (b[1]-a[1])*(p-a[0])/(b[0]-a[0])
+	}
+	return p
+}
+
+// cssBezier evaluates cubic-bezier(x1, y1, x2, y2) at x, extrapolating
+// outside [0, 1] along the end tangents.
+func cssBezier(x1, y1, x2, y2, x float64) float64 {
+	if x <= 0 {
+		switch {
+		case x1 > 0:
+			return y1 / x1 * x
+		case y1 == 0 && x2 > 0:
+			return y2 / x2 * x
+		}
+		return 0
+	}
+	if x >= 1 {
+		switch {
+		case x2 < 1:
+			return 1 + (y2-1)/(x2-1)*(x-1)
+		case y2 == 1 && x1 < 1:
+			return 1 + (y1-1)/(x1-1)*(x-1)
+		}
+		return 1
+	}
+	bx := func(t float64) float64 { return ((1-3*x2+3*x1)*t+(3*x2-6*x1))*t*t + 3*x1*t }
+	by := func(t float64) float64 { return ((1-3*y2+3*y1)*t+(3*y2-6*y1))*t*t + 3*y1*t }
+	dx := func(t float64) float64 { return 3*(1-3*x2+3*x1)*t*t + 2*(3*x2-6*x1)*t + 3*x1 }
+	t := x
+	for i := 0; i < 8; i++ {
+		e := bx(t) - x
+		if math.Abs(e) < 1e-7 {
+			return by(t)
+		}
+		d := dx(t)
+		if math.Abs(d) < 1e-6 {
+			break
+		}
+		t -= e / d
+	}
+	lo, hi := 0.0, 1.0
+	t = x
+	for i := 0; i < 50 && hi-lo > 1e-7; i++ {
+		if bx(t) < x {
+			lo = t
+		} else {
+			hi = t
+		}
+		t = (lo + hi) / 2
+	}
+	return by(t)
+}
+
+// ---------------------------------------------------------------------------
+// Interpolation of computed values
+
+// cssNotAnimatable are the longhands that do not animate (CSS Animations 1
+// §3, and the properties whose animation type is "not animatable").
+var cssNotAnimatable = map[string]bool{
+	"direction": true, "unicode-bidi": true, "writing-mode": true, "text-orientation": true, "will-change": true,
+	"animation-name": true, "animation-duration": true, "animation-timing-function": true, "animation-delay": true,
+	"animation-iteration-count": true, "animation-direction": true, "animation-fill-mode": true,
+	"animation-play-state": true, "animation-composition": true, "animation-timeline": true,
+	"animation-range-start": true, "animation-range-end": true, "transition-property": true,
+	"transition-duration": true, "transition-timing-function": true, "transition-delay": true,
+	"transition-behavior": true, "all": true,
+}
+
+// cssAnimatable reports whether a longhand animates at all (discretely or
+// by interpolation).
+func cssAnimatable(prop string) bool {
+	return !cssNotAnimatable[prop] && !strings.HasPrefix(prop, "--") && cssProps[prop] != nil
+}
+
+// cssIntegerProps interpolate as integers.
+var cssIntegerProps = map[string]bool{"z-index": true, "order": true, "column-count": true, "orphans": true, "widows": true}
+
+// cssInterpolate interpolates two computed values of prop at progress p.
+// ok is false when they do not interpolate: the caller then animates
+// them discretely (cssDiscrete).
+func (c *Context) cssInterpolate(es *cssElemStyle, prop, a, b string, p float64) (string, bool) {
+	if a == b {
+		return a, true
+	}
+	switch prop {
+	case "visibility":
+		// "visible" during the whole interval when one end is visible
+		if a != "visible" && b != "visible" {
+			return "", false
+		}
+		switch {
+		case p <= 0:
+			return a, true
+		case p >= 1:
+			return b, true
+		}
+		return "visible", true
+	case "transform":
+		return c.cssInterpTransform(es, a, b, p)
+	case "box-shadow", "text-shadow":
+		return c.cssInterpShadows(es, prop, a, b, p)
+	case "display", "content", "font-family", "position", "float", "clear", "overflow-x", "overflow-y",
+		"pointer-events", "white-space-collapse", "text-wrap-mode", "box-sizing", "cursor":
+		return "", false
+	}
+	if cssProps[prop] != nil && cssProps[prop].kind == pkColor {
+		if ca, ok := c.cssInterpColorOf(es, a); ok {
+			if cb, ok := c.cssInterpColorOf(es, b); ok {
+				return cssLerpColor(ca, cb, p).String(), true
+			}
+		}
+		return "", false
+	}
+	va := cssTrimWS(cssParseComponents(a))
+	vb := cssTrimWS(cssParseComponents(b))
+	out, ok := c.cssInterpValues(es, prop, va, vb, p)
+	if !ok {
+		return "", false
+	}
+	return cssSerializeValues(out), true
+}
+
+// cssDiscrete is the discrete animation of two values: the first before
+// the middle of the interval, the second from it.
+func cssDiscrete(a, b string, p float64) string {
+	if p < 0.5 {
+		return a
+	}
+	return b
+}
+
+// cssInterpColorOf parses a computed color (currentcolor gives the
+// element's color).
+func (c *Context) cssInterpColorOf(es *cssElemStyle, s string) (cssRGBA, bool) {
+	vals := cssTrimWS(cssParseComponents(s))
+	if len(vals) != 1 {
+		return cssRGBA{}, false
+	}
+	return c.cssInterpColor(es, &vals[0])
+}
+
+func (c *Context) cssInterpColor(es *cssElemStyle, v *cssValue) (cssRGBA, bool) {
+	col, kw, ok := cssParseColor(v)
+	if !ok {
+		return cssRGBA{}, false
+	}
+	switch kw {
+	case "currentcolor":
+		if es == nil || v.tok.value == "" {
+			return cssRGBA{a: 1}, true
+		}
+		return c.cssInterpColorOf(nil, c.cssGet(es, "color"))
+	case "opaque":
+		return cssRGBA{}, false // a color space this file does not convert
+	}
+	return col, true
+}
+
+// cssLerpColor interpolates two sRGB colors with premultiplied alpha (CSS
+// Color 4 §12.3).
+func cssLerpColor(a, b cssRGBA, p float64) cssRGBA {
+	// legacy colors keep alpha in a byte (Chrome)
+	a.a, b.a = math.Round(a.a*255)/255, math.Round(b.a*255)/255
+	alpha := a.a + (b.a-a.a)*p
+	if alpha <= 0 {
+		return cssRGBA{}
+	}
+	pre := func(x, y float64) float64 {
+		v := (x*a.a + (y*b.a-x*a.a)*p) / alpha
+		return math.Max(0, math.Min(255, v))
+	}
+	return cssRGBA{r: pre(a.r, b.r), g: pre(a.g, b.g), b: pre(a.b, b.b), a: math.Min(1, alpha)}
+}
+
+func cssLerp(a, b, p float64) float64 { return a + (b-a)*p }
+
+// cssInterpValues interpolates two component lists of the same shape:
+// numbers, lengths, percentages, angles, calc() and colors pairwise, the
+// rest equal.
+func (c *Context) cssInterpValues(es *cssElemStyle, prop string, va, vb []cssValue, p float64) ([]cssValue, bool) {
+	// drop whitespace for the comparison, keep it in the output
+	strip := func(vs []cssValue) []cssValue {
+		out := make([]cssValue, 0, len(vs))
+		for _, v := range vs {
+			if !v.isWS() {
+				out = append(out, v)
+			}
+		}
+		return out
+	}
+	sa, sb := strip(va), strip(vb)
+	if len(sa) != len(sb) {
+		return nil, false
+	}
+	out := make([]cssValue, 0, 2*len(sa))
+	for i := range sa {
+		if i > 0 && !sa[i].isToken(tkComma) && !sa[i-1].isToken(tkComma) {
+			out = append(out, cssValue{tok: cssTk{typ: tkWhitespace, value: " "}})
+		} else if i > 0 && sa[i-1].isToken(tkComma) {
+			out = append(out, cssValue{tok: cssTk{typ: tkWhitespace, value: " "}})
+		}
+		v, ok := c.cssInterpValue(es, prop, &sa[i], &sb[i], p)
+		if !ok {
+			return nil, false
+		}
+		out = append(out, v)
+	}
+	return out, true
+}
+
+func (c *Context) cssInterpValue(es *cssElemStyle, prop string, a, b *cssValue, p float64) (cssValue, bool) {
+	raw := func(s string) cssValue { return cssValue{tok: cssTk{typ: tkDelim, value: s}} }
+	// colors first: rgb() and rgba(), names and hashes mix
+	if cssIsColorToken(a) && cssIsColorToken(b) {
+		ca, ok1 := c.cssInterpColor(es, a)
+		cb, ok2 := c.cssInterpColor(es, b)
+		if ok1 && ok2 {
+			return raw(cssLerpColor(ca, cb, p).String()), true
+		}
+		return cssValue{}, false
+	}
+	switch {
+	case a.isToken(tkNumber) && b.isToken(tkNumber):
+		v := cssLerp(a.tok.num, b.tok.num, p)
+		if cssIntegerProps[prop] {
+			v = math.Round(v)
+		}
+		return raw(cssNumberString(v)), true
+	case a.isToken(tkIdent) && b.isToken(tkIdent):
+		if strings.EqualFold(a.tok.value, b.tok.value) {
+			return *a, true
+		}
+		return cssValue{}, false
+	case a.isToken(tkComma) && b.isToken(tkComma), a.isToken(tkDelim) && b.isToken(tkDelim) && a.tok.value == b.tok.value:
+		return *a, true
+	case a.isToken(tkString) && b.isToken(tkString) && a.tok.value == b.tok.value:
+		return *a, true
+	}
+	// angles
+	if da, ok := cssAngleOnly(a); ok {
+		if db, ok := cssAngleOnly(b); ok {
+			return raw(cssNumberString(cssLerp(da, db, p)) + "deg"), true
+		}
+	}
+	// lengths, percentages and calc() of them
+	if ta, ok := c.cssInterpTerms(es, a); ok {
+		if tb, ok := c.cssInterpTerms(es, b); ok {
+			terms := map[string]float64{}
+			for u, x := range ta {
+				terms[u] += x * (1 - p)
+			}
+			for u, x := range tb {
+				terms[u] += x * p
+			}
+			return raw(cssTermsString(terms)), true
+		}
+	}
+	if a.fn && b.fn && strings.EqualFold(a.tok.value, b.tok.value) {
+		ch, ok := c.cssInterpValues(es, prop, cssTrimWS(a.children), cssTrimWS(b.children), p)
+		if !ok {
+			return cssValue{}, false
+		}
+		return cssValue{tok: a.tok, fn: true, children: ch}, true
+	}
+	if cssSerializeValues([]cssValue{*a}) == cssSerializeValues([]cssValue{*b}) {
+		return *a, true
+	}
+	return cssValue{}, false
+}
+
+// cssIsColorToken reports whether v is a color: a hash, a named or system
+// color, or a color function.
+func cssIsColorToken(v *cssValue) bool {
+	switch {
+	case v.isToken(tkHash):
+		return true
+	case v.isToken(tkIdent):
+		k := strings.ToLower(v.tok.value)
+		if k == "transparent" || k == "currentcolor" {
+			return true
+		}
+		_, named := cssNamedColors[k]
+		_, sys := cssSystemColors[k]
+		return named || sys
+	case v.fn:
+		return cssColorFunctions[strings.ToLower(v.tok.value)]
+	}
+	return false
+}
+
+// cssAngleOnly reads an angle that is not also a length (0 is not one).
+func cssAngleOnly(v *cssValue) (float64, bool) {
+	if v.isToken(tkDimension) && cssAngleUnits[strings.ToLower(v.tok.value)] {
+		return cssAngleDeg(v)
+	}
+	if v.fn {
+		if cl, ok := cssParseCalc(v); ok && cl.opaque == "" && cl.kind() == "angle" {
+			return cssAngleDeg(v)
+		}
+	}
+	return 0, false
+}
+
+// cssInterpTerms reads a length-percentage as px and % terms.
+func (c *Context) cssInterpTerms(es *cssElemStyle, v *cssValue) (map[string]float64, bool) {
+	fs := 16.0
+	if es != nil {
+		fs = c.cssFontSize(es)
+	}
+	switch {
+	case v.isToken(tkNumber) && v.tok.num == 0:
+		return map[string]float64{"px": 0}, true
+	case v.isToken(tkPercentage):
+		return map[string]float64{"%": v.tok.num}, true
+	case v.isToken(tkDimension):
+		if !cssLengthUnits[strings.ToLower(v.tok.value)] {
+			return nil, false
+		}
+		if es == nil {
+			if strings.EqualFold(v.tok.value, "px") {
+				return map[string]float64{"px": v.tok.num}, true
+			}
+			return nil, false
+		}
+		px, ok := c.cssLengthPx(es, v, fs, -1)
+		if !ok {
+			return nil, false
+		}
+		return map[string]float64{"px": px}, true
+	case v.fn:
+		cl, ok := cssParseCalc(v)
+		if !ok || cl.opaque != "" || cl.isNum {
+			return nil, false
+		}
+		k := cl.kind()
+		if k != "length" && k != "percentage" && k != "length-percentage" {
+			return nil, false
+		}
+		out := map[string]float64{}
+		for u, x := range cl.terms {
+			if u == "%" {
+				out["%"] += x
+				continue
+			}
+			if es == nil {
+				if u != "px" {
+					return nil, false
+				}
+				out["px"] += x
+				continue
+			}
+			px, ok := c.cssLengthPx(es, &cssValue{tok: cssTk{typ: tkDimension, num: x, value: u}}, fs, -1)
+			if !ok {
+				return nil, false
+			}
+			out["px"] += px
+		}
+		return out, true
+	}
+	return nil, false
+}
+
+// cssTermsString serializes px and % terms: one of them alone, else
+// calc().
+func cssTermsString(t map[string]float64) string {
+	px, hasPx := t["px"]
+	pct, hasPct := t["%"]
+	switch {
+	case hasPct && (!hasPx || px == 0):
+		return cssNumberString(pct) + "%"
+	case !hasPct:
+		return cssPx(px)
+	}
+	return (&cssCalc{terms: map[string]float64{"px": px, "%": pct}}).String()
+}
+
+// ---------------------------------------------------------------------------
+// Transforms (CSS Transforms 1 §9, CSS Transforms 2 §16)
+
+type cssTransformFn struct {
+	name string
+	args []cssValue
+}
+
+// cssTransformList parses a transform list; nil for none.
+func cssTransformList(s string) ([]cssTransformFn, bool) {
+	if strings.TrimSpace(s) == "none" {
+		return nil, true
+	}
+	var out []cssTransformFn
+	for _, v := range cssTrimWS(cssParseComponents(s)) {
+		if v.isWS() {
+			continue
+		}
+		if !v.fn {
+			return nil, false
+		}
+		var args []cssValue
+		for _, a := range cssSplitCommas(v.children) {
+			a = cssTrimWS(a)
+			if len(a) != 1 {
+				return nil, false
+			}
+			args = append(args, a[0])
+		}
+		out = append(out, cssTransformFn{name: strings.ToLower(v.tok.value), args: args})
+	}
+	return out, true
+}
+
+// cssTransformPrimitive returns the 2D primitive of a transform function
+// and its arguments in that form (translateX(a) is translate(a, 0)...).
+func cssTransformPrimitive(f cssTransformFn) (cssTransformFn, bool) {
+	zero := cssValue{tok: cssTk{typ: tkNumber, num: 0, value: "0"}}
+	one := cssValue{tok: cssTk{typ: tkNumber, num: 1, value: "1"}}
+	zeroDeg := cssValue{tok: cssTk{typ: tkDimension, num: 0, value: "deg"}}
+	arg := func(i int, def cssValue) cssValue {
+		if i < len(f.args) {
+			return f.args[i]
+		}
+		return def
+	}
+	switch f.name {
+	case "translate":
+		return cssTransformFn{"translate", []cssValue{arg(0, zero), arg(1, zero)}}, true
+	case "translatex":
+		return cssTransformFn{"translate", []cssValue{arg(0, zero), zero}}, true
+	case "translatey":
+		return cssTransformFn{"translate", []cssValue{zero, arg(0, zero)}}, true
+	case "scale":
+		x := arg(0, one)
+		return cssTransformFn{"scale", []cssValue{x, arg(1, x)}}, true
+	case "scalex":
+		return cssTransformFn{"scale", []cssValue{arg(0, one), one}}, true
+	case "scaley":
+		return cssTransformFn{"scale", []cssValue{one, arg(0, one)}}, true
+	case "rotate", "rotatez":
+		return cssTransformFn{"rotate", []cssValue{arg(0, zeroDeg)}}, true
+	case "skew":
+		return cssTransformFn{"skew", []cssValue{arg(0, zeroDeg), arg(1, zeroDeg)}}, true
+	case "skewx":
+		return cssTransformFn{"skew", []cssValue{arg(0, zeroDeg), zeroDeg}}, true
+	case "skewy":
+		return cssTransformFn{"skew", []cssValue{zeroDeg, arg(0, zeroDeg)}}, true
+	}
+	return f, false
+}
+
+// cssTransformIdentity is the identity transform function of f's kind.
+func cssTransformIdentity(f cssTransformFn) cssTransformFn {
+	zero := cssValue{tok: cssTk{typ: tkNumber, num: 0, value: "0"}}
+	one := cssValue{tok: cssTk{typ: tkNumber, num: 1, value: "1"}}
+	zeroDeg := cssValue{tok: cssTk{typ: tkDimension, num: 0, value: "deg"}}
+	args := make([]cssValue, len(f.args))
+	for i := range args {
+		switch {
+		case strings.HasPrefix(f.name, "scale"):
+			args[i] = one
+		case strings.HasPrefix(f.name, "rotate") && (f.name != "rotate3d" || i == 3), strings.HasPrefix(f.name, "skew"):
+			args[i] = zeroDeg
+		case f.name == "matrix":
+			args[i] = [...]cssValue{one, zero, zero, one, zero, zero}[i%6]
+		case f.name == "matrix3d":
+			if i%5 == 0 {
+				args[i] = one
+			} else {
+				args[i] = zero
+			}
+		default:
+			args[i] = zero
+		}
+	}
+	return cssTransformFn{name: f.name, args: args}
+}
+
+func cssTransformString(fns []cssTransformFn) string {
+	if len(fns) == 0 {
+		return "none"
+	}
+	var b strings.Builder
+	for i, f := range fns {
+		if i > 0 {
+			b.WriteByte(' ')
+		}
+		b.WriteString(f.name)
+		b.WriteByte('(')
+		for j, a := range f.args {
+			if j > 0 {
+				b.WriteString(", ")
+			}
+			b.WriteString(cssSerializeValues([]cssValue{a}))
+		}
+		b.WriteByte(')')
+	}
+	return b.String()
+}
+
+func (c *Context) cssInterpTransform(es *cssElemStyle, a, b string, p float64) (string, bool) {
+	la, ok1 := cssTransformList(a)
+	lb, ok2 := cssTransformList(b)
+	if !ok1 || !ok2 {
+		return "", false
+	}
+	// none takes the identity functions of the other list
+	if la == nil {
+		for _, f := range lb {
+			la = append(la, cssTransformIdentity(f))
+		}
+	}
+	if lb == nil {
+		for _, f := range la {
+			lb = append(lb, cssTransformIdentity(f))
+		}
+	}
+	if len(la) == len(lb) {
+		out := make([]cssTransformFn, len(la))
+		ok := true
+		for i := range la {
+			fa, fb := la[i], lb[i]
+			if fa.name != fb.name {
+				pa, okA := cssTransformPrimitive(fa)
+				pb, okB := cssTransformPrimitive(fb)
+				if !okA || !okB || pa.name != pb.name {
+					ok = false
+					break
+				}
+				fa, fb = pa, pb
+			}
+			if len(fa.args) != len(fb.args) {
+				ok = false
+				break
+			}
+			args := make([]cssValue, len(fa.args))
+			for j := range fa.args {
+				v, vok := c.cssInterpValue(es, "transform", &fa.args[j], &fb.args[j], p)
+				if !vok {
+					ok = false
+					break
+				}
+				args[j] = v
+			}
+			if !ok {
+				break
+			}
+			out[i] = cssTransformFn{name: fa.name, args: args}
+		}
+		if ok {
+			return cssTransformString(out), true
+		}
+	}
+	// otherwise, decomposed 2D matrices
+	ma, ok1 := c.cssTransformCompose(es, cssTransformString(la), 0, 0)
+	mb, ok2 := c.cssTransformCompose(es, cssTransformString(lb), 0, 0)
+	if !ok1 || !ok2 || !cssIs2D(ma) || !cssIs2D(mb) {
+		return "", false
+	}
+	da, ok1 := cssDecompose2D(ma)
+	db, ok2 := cssDecompose2D(mb)
+	if !ok1 || !ok2 {
+		return "", false
+	}
+	return cssRecompose2D(cssInterpDecomposed(da, db, p)), true
+}
+
+func cssIs2D(m cssMat4) bool {
+	return m[2][0] == 0 && m[3][0] == 0 && m[2][1] == 0 && m[3][1] == 0 && m[0][2] == 0 && m[1][2] == 0 &&
+		m[2][2] == 1 && m[3][2] == 0 && m[2][3] == 0 && m[3][3] == 1
+}
+
+// cssDecomposed2D is a decomposed 2D matrix (CSS Transforms 1 §9.2.1 of
+// the 2016 draft, as browsers implement it).
+type cssDecomposed2D struct {
+	tx, ty, sx, sy, angle float64
+	m11, m12, m21, m22    float64
+}
+
+func cssDecompose2D(m cssMat4) (cssDecomposed2D, bool) {
+	a, b, c2, d := m[0][0], m[1][0], m[0][1], m[1][1]
+	var r cssDecomposed2D
+	r.tx, r.ty = m[0][3], m[1][3]
+	row0x, row0y, row1x, row1y := a, b, c2, d
+	r.sx = math.Hypot(row0x, row0y)
+	r.sy = math.Hypot(row1x, row1y)
+	if row0x*row1y-row0y*row1x < 0 {
+		if row0x < row1y {
+			r.sx = -r.sx
+		} else {
+			r.sy = -r.sy
+		}
+	}
+	if r.sx != 0 {
+		row0x /= r.sx
+		row0y /= r.sx
+	}
+	if r.sy != 0 {
+		row1x /= r.sy
+		row1y /= r.sy
+	}
+	r.angle = math.Atan2(row0y, row0x)
+	if r.angle != 0 {
+		sn, cs := -row0y, row0x
+		m11, m12, m21, m22 := row0x, row0y, row1x, row1y
+		row0x = cs*m11 + sn*m21
+		row0y = cs*m12 + sn*m22
+		row1x = -sn*m11 + cs*m21
+		row1y = -sn*m12 + cs*m22
+	}
+	r.m11, r.m12, r.m21, r.m22 = row0x, row0y, row1x, row1y
+	r.angle = r.angle * 180 / math.Pi
+	return r, true
+}
+
+func cssInterpDecomposed(a, b cssDecomposed2D, p float64) cssDecomposed2D {
+	// a flip in one direction becomes a rotation by 180 degrees
+	if a.sx < 0 && b.sy < 0 || a.sy < 0 && b.sx < 0 {
+		a.sx, a.sy = -a.sx, -a.sy
+		if a.angle < 0 {
+			a.angle += 180
+		} else {
+			a.angle -= 180
+		}
+	}
+	if a.angle == 0 {
+		a.angle = 360
+	}
+	if b.angle == 0 {
+		b.angle = 360
+	}
+	if math.Abs(a.angle-b.angle) > 180 {
+		if a.angle > b.angle {
+			a.angle -= 360
+		} else {
+			b.angle -= 360
+		}
+	}
+	l := func(x, y float64) float64 { return x + (y-x)*p }
+	return cssDecomposed2D{tx: l(a.tx, b.tx), ty: l(a.ty, b.ty), sx: l(a.sx, b.sx), sy: l(a.sy, b.sy),
+		angle: l(a.angle, b.angle), m11: l(a.m11, b.m11), m12: l(a.m12, b.m12), m21: l(a.m21, b.m21), m22: l(a.m22, b.m22)}
+}
+
+func cssRecompose2D(d cssDecomposed2D) string {
+	m11, m12, m21, m22 := d.m11, d.m12, d.m21, d.m22
+	// rotate
+	rad := d.angle * math.Pi / 180
+	cs, sn := math.Cos(rad), math.Sin(rad)
+	a := cs*m11 - sn*m12
+	b := sn*m11 + cs*m12
+	c := cs*m21 - sn*m22
+	dd := sn*m21 + cs*m22
+	// scale
+	a, b = a*d.sx, b*d.sx
+	c, dd = c*d.sy, dd*d.sy
+	n := func(x float64) string {
+		if math.Abs(x) < 1e-9 {
+			return "0"
+		}
+		return cssNum(x)
+	}
+	return "matrix(" + n(a) + ", " + n(b) + ", " + n(c) + ", " + n(dd) + ", " + n(d.tx) + ", " + n(d.ty) + ")"
+}
+
+// ---------------------------------------------------------------------------
+// Shadows
+
+type cssShadow struct {
+	col     cssRGBA
+	lengths [4]float64 // x, y, blur, spread
+	n       int        // lengths given
+	inset   bool
+}
+
+func (c *Context) cssParseShadows(es *cssElemStyle, s string) ([]cssShadow, bool) {
+	if strings.TrimSpace(s) == "none" {
+		return nil, true
+	}
+	var out []cssShadow
+	for _, part := range cssSplitCommas(cssParseComponents(s)) {
+		var sh cssShadow
+		hasColor := false
+		for i := range part {
+			v := &part[i]
+			switch {
+			case v.isWS():
+			case v.isIdent("inset"):
+				sh.inset = true
+			case cssIsColorToken(v):
+				col, ok := c.cssInterpColor(es, v)
+				if !ok {
+					return nil, false
+				}
+				sh.col, hasColor = col, true
+			default:
+				t, ok := c.cssInterpTerms(es, v)
+				if !ok || sh.n >= 4 || t["%"] != 0 {
+					return nil, false
+				}
+				sh.lengths[sh.n] = t["px"]
+				sh.n++
+			}
+		}
+		if sh.n < 2 {
+			return nil, false
+		}
+		if !hasColor {
+			col, _ := c.cssInterpColorOf(es, "currentcolor")
+			sh.col = col
+		}
+		out = append(out, sh)
+	}
+	return out, true
+}
+
+func (c *Context) cssInterpShadows(es *cssElemStyle, prop, a, b string, p float64) (string, bool) {
+	la, ok1 := c.cssParseShadows(es, a)
+	lb, ok2 := c.cssParseShadows(es, b)
+	if !ok1 || !ok2 {
+		return "", false
+	}
+	// the shorter list is padded with transparent zero shadows
+	for len(la) < len(lb) {
+		la = append(la, cssShadow{inset: lb[len(la)].inset})
+	}
+	for len(lb) < len(la) {
+		lb = append(lb, cssShadow{inset: la[len(lb)].inset})
+	}
+	if len(la) == 0 {
+		return "none", true
+	}
+	var parts []string
+	for i := range la {
+		x, y := la[i], lb[i]
+		if x.inset != y.inset {
+			return "", false
+		}
+		s := cssLerpColor(x.col, y.col, p).String()
+		n := 4
+		if prop == "text-shadow" {
+			n = 3
+		}
+		for k := 0; k < n; k++ {
+			s += " " + cssPx(cssLerp(x.lengths[k], y.lengths[k], p))
+		}
+		if x.inset {
+			s += " inset"
+		}
+		parts = append(parts, s)
+	}
+	return strings.Join(parts, ", "), true
+}

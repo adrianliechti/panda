@@ -77,6 +77,7 @@ type cssState struct {
 	inflight   int // style sheet downloads not applied yet (css_link.go)
 	anim       *cssAnimState
 	animRules  bool // a sheet or style attribute declares animations
+	transRules bool // a sheet or style attribute declares transitions (css_anim.go)
 	imports    []*cssImportFetch
 }
 
@@ -441,6 +442,12 @@ func (c *Context) cssValidateCache() *cssState {
 		st.cacheKey = key
 		st.accounted = c.mutationVersion
 		st.dropAll = false
+	}
+	if a := st.anim; a != nil {
+		if a.scheduled && !a.updating {
+			c.cssAnimRunUpdate(a) // animations the changes start
+		}
+		c.cssAnimTick(st)
 	}
 	return st
 }
@@ -881,12 +888,21 @@ type cssMatched struct {
 	spec   cssSpecificity
 	order  int
 	base   *url.URL
+	anim   uint8 // the animation or transition origin (css_anim.go), not a matched rule
 }
+
+// The origins of the effect values css_anim.go adds to an element's
+// matched declarations.
+const (
+	cssOriginAnimation  = 1 // above normal declarations, below !important ones
+	cssOriginTransition = 2 // above every declaration
+)
 
 type cssElemStyle struct {
 	n          *html.Node
 	pseudo     string
 	matched    []cssMatched
+	base       []cssMatched  // the matched declarations without the effects (css_anim.go), when it has some
 	vals       *cssVals      // computed values, maybe shared (cssShare)
 	parent     *cssElemStyle // the inherited style (cssParentStyle) when matched
 	inProgress map[string]bool
@@ -899,6 +915,15 @@ type cssVals struct{ m map[string]string }
 
 // cssInvalidCustom marks a custom property invalid at computed-value time.
 const cssInvalidCustom = "\x00"
+
+// baseMatched returns the declarations matched by es, without the
+// animation and transition origins.
+func (es *cssElemStyle) baseMatched() []cssMatched {
+	if es.base != nil {
+		return es.base
+	}
+	return es.matched
+}
 
 // values returns es's computed values.
 func (es *cssElemStyle) values() map[string]string {
@@ -921,11 +946,14 @@ func (c *Context) cssStyleOf(n *html.Node, pseudo string) *cssElemStyle {
 	st.putStyle(es)
 	old := st.takeStale(n, pseudo)
 	if old != nil && st.matchKept[n] {
-		es.matched = old.matched
+		es.matched = old.baseMatched()
 	} else {
 		es.matched = c.cssMatch(n, pseudo)
 	}
 	es.parent = c.cssParentStyle(es)
+	if st.anim != nil || st.transRules {
+		c.cssAnimApply(st, es, old)
+	}
 	if old != nil && st.reuseStyle(old, es) {
 		old.parent = es.parent
 		st.putStyle(old)
@@ -1127,6 +1155,7 @@ func cssMatchedKey(ms []cssMatched) string {
 		if m.inline {
 			flags |= 2
 		}
+		flags |= uint64(m.anim) << 2
 		for _, x := range [...]uint64{uint64(uintptr(unsafe.Pointer(m.block))), uint64(uintptr(unsafe.Pointer(m.base))),
 			flags | uint64(uint32(m.ctx))<<8, uint64(int64(m.layer)), uint64(m.spec)<<32 | uint64(uint32(m.order))} {
 			b = binary.LittleEndian.AppendUint64(b, x)
@@ -1390,14 +1419,20 @@ func (a cssKey) less(b cssKey) bool {
 func cssKeyOf(m *cssMatched, important bool) cssKey {
 	k := cssKey{spec: m.spec, order: m.order}
 	switch {
+	case m.anim == cssOriginAnimation:
+		k.tier = 2
+		return k
+	case m.anim == cssOriginTransition:
+		k.tier = 5
+		return k
 	case m.ua && !important:
 		k.tier = 0
 	case !m.ua && !important:
 		k.tier = 1
 	case !m.ua && important:
-		k.tier = 2
-	default:
 		k.tier = 3
+	default:
+		k.tier = 4
 	}
 	if important {
 		k.ctx = m.ctx
