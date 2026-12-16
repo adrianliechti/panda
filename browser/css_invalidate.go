@@ -287,16 +287,42 @@ func (inv *cssInvalidator) record(rec *mutationRecord) {
 		if inv.scanOnly || inv.all {
 			return
 		}
-		if inv.feat&cssFeatDir != 0 {
-			inv.all = true
-			return
+		// text is read by :dir() of a dir=auto element, :empty (whether
+		// there is any), and form controls
+		inv.inert = true
+		if a := cssDirAutoOf(t); a != nil && inv.feat&cssFeatDir != 0 {
+			inv.inert = false
+			inv.elementChanged(a)
 		}
-		if p.Type == html.ElementNode && (inv.feat&cssFeatEmpty != 0 || isTag(p, "textarea", "option")) {
+		old := ""
+		if rec.oldValue != nil {
+			old = *rec.oldValue
+		}
+		if p.Type == html.ElementNode && (inv.feat&cssFeatEmpty != 0 && (old == "") != (t.Data == "") || isTag(p, "textarea", "option")) {
+			inv.inert = false
 			inv.elementChanged(p)
 		}
 	default:
 		inv.all = true
 	}
+}
+
+// cssDirAutoOf returns the element whose directionality the data of a text
+// node may decide: its nearest ancestor with a dir attribute, when that is
+// auto (or a <bdi> without one).
+func cssDirAutoOf(t *html.Node) *html.Node {
+	for p := t.Parent; p != nil && p.Type == html.ElementNode; p = p.Parent {
+		if p.Namespace != "" {
+			continue
+		}
+		switch d := strings.ToLower(strings.TrimSpace(attr(p, "dir"))); {
+		case d == "auto" || d == "" && isTag(p, "bdi"):
+			return p
+		case d == "ltr" || d == "rtl":
+			return nil
+		}
+	}
+	return nil
 }
 
 // attrMatters reports whether an attribute change may change styles: a

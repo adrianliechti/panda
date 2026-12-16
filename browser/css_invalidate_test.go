@@ -90,3 +90,72 @@ input[type=text] { width: 90px }
 		}
 	}
 }
+
+// TestCSSInvalidationText checks that text changes drop the styles :dir()
+// and :empty read, and only those.
+func TestCSSInvalidationText(t *testing.T) {
+	_, p := newTestPage(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	src := `<!DOCTYPE html><style>
+span:dir(rtl) { color: rgb(255, 0, 0) }
+div:empty { color: rgb(0, 0, 255) }
+.x:has(:empty) { color: rgb(0, 128, 0) }
+.k ~ .k, .h:has(b:dir(rtl)) { color: rgb(1, 2, 3) }
+</style><body>
+<i id=pre></i><div dir=auto id=da><span id=ds>abc</span></div>
+<p class=k id=pt>text</p><p class=k id=pn>next</p>
+<div id=em></div>
+<div class=x id=hx><i id=hi></i></div>
+<bdi id=bd><span id=bs>abc</span></bdi>
+<div class=h id=hd><p dir=auto><b id=hb>abc</b></p></div>
+</body>`
+	if err := p.SetContent(ctx, src); err != nil {
+		t.Fatal(err)
+	}
+	kept := func(id, js string) bool {
+		var ok bool
+		p.Do(func(c *Context) {
+			c.Evaluate(`document.body.offsetWidth`)
+			n := findByID(c.doc, id)
+			before := c.css.styles[n]
+			c.Evaluate(js)
+			ok = before != nil && c.css.styles[n] == before && !c.css.dropAll
+		})
+		return ok
+	}
+	drops := []struct {
+		id, js string
+		kept   bool
+	}{
+		{"pn", `pt.firstChild.data = 'other'`, true},
+		{"pt", `pt.firstChild.data = 'more'`, true},
+		{"ds", `ds.firstChild.data = 'xyz'`, false},
+		{"pre", `ds.firstChild.data = 'xyzw'`, true},
+	}
+	for _, tc := range drops {
+		if got := kept(tc.id, tc.js); got != tc.kept {
+			t.Errorf("%s: style of %s kept = %v, want %v", tc.js, tc.id, got, tc.kept)
+		}
+	}
+	cases := []struct{ src, want string }{
+		{`getComputedStyle(ds).color`, "rgb(0, 0, 0)"},
+		{`ds.firstChild.data = 'שלום'; getComputedStyle(ds).color`, "rgb(255, 0, 0)"},
+		{`ds.firstChild.data = 'abc'; getComputedStyle(ds).color`, "rgb(0, 0, 0)"},
+		{`bs.firstChild.data = 'שלום'; getComputedStyle(bs).color`, "rgb(255, 0, 0)"},
+		{`hb.firstChild.data = 'שלום'; getComputedStyle(hd).color`, "rgb(1, 2, 3)"},
+		{`hb.firstChild.data = 'abc'; getComputedStyle(hd).color`, "rgb(0, 0, 0)"},
+		{`getComputedStyle(em).color`, "rgb(0, 0, 255)"},
+		{`em.append(''); getComputedStyle(em).color`, "rgb(0, 0, 255)"},
+		{`em.firstChild.data = 'x'; getComputedStyle(em).color`, "rgb(0, 0, 0)"},
+		{`em.firstChild.data = ''; getComputedStyle(em).color`, "rgb(0, 0, 255)"},
+		{`hi.append(''); getComputedStyle(hx).color`, "rgb(0, 128, 0)"},
+		{`hi.firstChild.data = 'x'; getComputedStyle(hx).color`, "rgb(0, 0, 0)"},
+		{`hi.firstChild.data = ''; getComputedStyle(hx).color`, "rgb(0, 128, 0)"},
+	}
+	for _, tc := range cases {
+		if got := eval(t, p, tc.src); got != tc.want {
+			t.Errorf("%s = %q, want %q", tc.src, got, tc.want)
+		}
+	}
+}
