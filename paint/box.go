@@ -154,7 +154,7 @@ func (p *painter) borderWidths(b *layout.Box, first, last bool) [4]float64 {
 // small radius) rather than by its CSS (layout.Style.NativeAppearance).
 func nativeControl(b *layout.Box) bool {
 	n := b.Node
-	return b.Style.NativeAppearance && n != nil && n.Type == html.ElementNode && n.Namespace == ""
+	return b.Style.NativeAppearance && n != nil && n.Type == html.ElementNode && n.Namespace == "" && n.Data != "iframe"
 }
 
 // selfPainted reports whether a native control draws its whole look in
@@ -380,24 +380,34 @@ func (p *painter) roundedMask(bounds image.Rectangle, r frect, rad radii) *image
 // borders paints the border of a box.
 func (p *painter) borders(dst *image.RGBA, b *layout.Box, o frect, rad radii, bw [4]float64, first, last, native bool) {
 	st := b.Style
-	var cols [4]color.NRGBA
+	// cols: each side's color; inner: the inner half's of a groove or
+	// ridge
+	var cols, inner [4]color.NRGBA
 	for i := range 4 {
 		cols[i] = p.col(st.BorderCol[i])
+		inner[i] = cols[i]
 		if native {
 			// the native gray, as opaque as the UA's border color (less
 			// for disabled controls)
 			cols[i] = p.col(color.NRGBA{0x76, 0x76, 0x76, st.BorderCol[i].A})
 			continue
 		}
+		base := st.BorderCol[i]
+		if st.NativeAppearance && b.Node != nil && b.Node.Data == "iframe" {
+			base = color.NRGBA{0xee, 0xee, 0xee, base.A} // Chrome's default frame border
+		}
+		dark, light := insetShades(base)
+		dark, light = p.col(dark), p.col(light)
+		topLeft := i == layout.Top || i == layout.Left
 		switch st.BorderSt[i] {
-		case layout.BorderInset, layout.BorderGroove:
-			if i == layout.Top || i == layout.Left {
-				cols[i] = darken(cols[i])
-			}
-		case layout.BorderOutset, layout.BorderRidge:
-			if i == layout.Bottom || i == layout.Right {
-				cols[i] = darken(cols[i])
-			}
+		case layout.BorderInset:
+			cols[i] = pick(topLeft, dark, light)
+		case layout.BorderOutset:
+			cols[i] = pick(topLeft, light, dark)
+		case layout.BorderGroove:
+			cols[i], inner[i] = pick(topLeft, dark, light), pick(topLeft, light, dark)
+		case layout.BorderRidge:
+			cols[i], inner[i] = pick(topLeft, light, dark), pick(topLeft, dark, light)
 		}
 	}
 	in := o.inset(bw[0], bw[1], bw[2], bw[3])
@@ -479,6 +489,16 @@ func (p *painter) borders(dst *image.RGBA, b *layout.Box, o frect, rad radii, bw
 		switch bs {
 		case layout.BorderDashed, layout.BorderDotted:
 			dashMask(m, o, bw[i], i, bs == layout.BorderDotted)
+		case layout.BorderGroove, layout.BorderRidge:
+			// the inner half in its own color
+			hb := [4]float64{bw[0] / 2, bw[1] / 2, bw[2] / 2, bw[3] / 2}
+			var half path
+			half.roundRect(o.inset(hb[0], hb[1], hb[2], hb[3]), rad.shrink(hb[0], hb[1], hb[2], hb[3]), false)
+			half.roundRect(in, inRad, true)
+			hm := p.maskPath(bounds, &half)
+			mulMask(hm, sm)
+			subMask(m, hm)
+			draw.DrawMask(dst, bounds, image.NewUniform(inner[i]), image.Point{}, hm, bounds.Min, draw.Over)
 		case layout.BorderDouble:
 			if bw[i] >= 3 {
 				third := bw[i] / 3
@@ -574,11 +594,63 @@ func subMask(a, b *image.Alpha) {
 }
 
 // darken returns the darker shade of a 3D border style.
-func darken(c color.NRGBA) color.NRGBA {
-	if c.R == 0 && c.G == 0 && c.B == 0 {
-		return color.NRGBA{0x4c, 0x4c, 0x4c, c.A}
+func pick(cond bool, a, b color.NRGBA) color.NRGBA {
+	if cond {
+		return a
 	}
-	return color.NRGBA{uint8(float64(c.R) * 0.65), uint8(float64(c.G) * 0.65), uint8(float64(c.B) * 0.65), c.A}
+	return b
+}
+
+// insetShades returns the colors of the dark and light sides of an
+// inset, outset, groove or ridge border of color c, as Chrome paints
+// them: Blink's Color::Dark of c, and its Color::Light unless c is
+// lighter than #ebebeb; for a color as dark as #202020 or darker, its
+// Light, and that one's Light.
+func insetShades(c color.NRGBA) (dark, light color.NRGBA) {
+	y := luminance(c)
+	if y <= luminance(color.NRGBA{0x20, 0x20, 0x20, 0xff}) {
+		d := blinkLight(c)
+		return d, blinkLight(d)
+	}
+	if y > luminance(color.NRGBA{0xeb, 0xeb, 0xeb, 0xff}) {
+		return blinkDark(c), c
+	}
+	return blinkDark(c), blinkLight(c)
+}
+
+// luminance returns the relative luminance of an sRGB color.
+func luminance(c color.NRGBA) float64 {
+	lin := func(x uint8) float64 {
+		v := float64(x) / 255
+		if v <= 0.04045 {
+			return v / 12.92
+		}
+		return math.Pow((v+0.055)/1.055, 2.4)
+	}
+	return 0.2126*lin(c.R) + 0.7152*lin(c.G) + 0.0722*lin(c.B)
+}
+
+// blinkScale scales channels like Blink's Color (by nextafterf(256, 0)).
+func blinkScale(c color.NRGBA, m float64) color.NRGBA {
+	const k = 255.99998
+	ch := func(x uint8) uint8 { return uint8(math.Min(255, float64(x)/255*m*k)) }
+	return color.NRGBA{ch(c.R), ch(c.G), ch(c.B), c.A}
+}
+
+func blinkDark(c color.NRGBA) color.NRGBA {
+	v := float64(max(c.R, c.G, c.B)) / 255
+	if v == 0 {
+		return c
+	}
+	return blinkScale(c, math.Max(0, (v-0.33)/v))
+}
+
+func blinkLight(c color.NRGBA) color.NRGBA {
+	v := float64(max(c.R, c.G, c.B)) / 255
+	if v == 0 {
+		return color.NRGBA{0x54, 0x54, 0x54, c.A}
+	}
+	return blinkScale(c, math.Min(1, v+0.33)/v)
 }
 
 // gradientImage renders a gradient into a w×h image.
