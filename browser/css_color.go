@@ -49,6 +49,12 @@ var cssNamedColors = map[string]uint32{
 	"yellowgreen": 0x9acd32,
 }
 
+// cssColorFunctions are the functional notations a <color> can take.
+var cssColorFunctions = map[string]bool{
+	"rgb": true, "rgba": true, "hsl": true, "hsla": true, "hwb": true, "lab": true, "lch": true, "oklab": true,
+	"oklch": true, "color": true, "color-mix": true, "light-dark": true, "contrast-color": true, "device-cmyk": true,
+}
+
 var cssSystemColors = map[string]uint32{
 	"canvas": 0xffffff, "canvastext": 0x000000, "linktext": 0x0000ee, "visitedtext": 0x551a8b,
 	"activetext": 0xff0000, "buttonface": 0xefefef, "buttontext": 0x000000, "buttonborder": 0x767676,
