@@ -1249,7 +1249,11 @@ func (c *Context) installFormElements() {
 	btn := c.classes["HTMLButtonElement"]
 	c.reflectEnum(btn, "type", "type", []string{"submit", "reset", "button"}, "submit", "submit")
 	c.reflectString(btn, "value", "value")
-	c.reflectString(btn, "popoverTargetAction", "popovertargetaction")
+	// PopoverInvokerElement
+	for _, cl := range []*class{btn, c.classes["HTMLInputElement"]} {
+		c.reflectElement(cl, "popoverTargetElement", "popovertarget") // popover.go
+		c.reflectEnum(cl, "popoverTargetAction", "popovertargetaction", []string{"toggle", "show", "hide"}, "toggle", "toggle")
+	}
 
 	// <form>
 	form := c.classes["HTMLFormElement"]

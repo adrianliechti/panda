@@ -229,11 +229,7 @@ func (c *Context) popoverTargetElement(node *html.Node) *html.Node {
 	if c.isDisabled(node) || c.formOwner(node) != nil && c.isSubmitButton(node) {
 		return nil
 	}
-	id, ok := getAttr(node, "popovertarget")
-	if !ok || id == "" {
-		return nil
-	}
-	pop := findFirst(rootOf(node), func(x *html.Node) bool { return attr(x, "id") == id })
+	pop := c.attrAssociatedElement(node, "popovertarget")
 	if popoverMode(pop) == "" {
 		return nil
 	}
@@ -309,4 +305,70 @@ func (c *Context) installPopoverAPI(he *class) {
 	c.selSetLength(he.proto, "showPopover", 0)
 	c.selSetLength(he.proto, "hidePopover", 0)
 	c.selSetLength(he.proto, "togglePopover", 0)
+}
+
+// Reflected IDL attributes of type Element (HTML §2.6.1, "reflecting
+// content attributes in IDL attributes"): the setter stores an explicitly
+// set element and sets the content attribute to the empty string; setting
+// or removing the content attribute forgets that element.
+
+type attrElemKey struct {
+	n    *html.Node
+	attr string
+}
+
+// attrAssociatedElement implements "get the attr-associated element".
+func (c *Context) attrAssociatedElement(n *html.Node, name string) *html.Node {
+	if el := c.attrElements[attrElemKey{n, name}]; el != nil {
+		// It must be in the same tree as n or in a tree n's tree is
+		// (shadow-including) inside of.
+		r := rootOf(el)
+		for t := rootOf(n); t != nil; t = rootOf(c.shadowHosts[t]) {
+			if t == r {
+				return el
+			}
+			if c.shadowHosts[t] == nil {
+				break
+			}
+		}
+		return nil
+	}
+	id, ok := getAttr(n, name)
+	if !ok || id == "" {
+		return nil
+	}
+	return findFirst(rootOf(n), func(x *html.Node) bool { return x.Type == html.ElementNode && attr(x, "id") == id })
+}
+
+// attrElementChanged forgets an explicitly set element when its content
+// attribute is set or removed (mutation.go).
+func (c *Context) attrElementChanged(n *html.Node, name string) {
+	if len(c.attrElements) != 0 {
+		delete(c.attrElements, attrElemKey{n, name})
+	}
+}
+
+func (c *Context) reflectElement(cl *class, prop, attrName string) {
+	cl.accessor(prop, func(this js.Value) (js.Value, error) {
+		if el := c.attrAssociatedElement(c.thisElement(this), attrName); el != nil {
+			return c.wrap(el), nil
+		}
+		return js.Null, nil
+	}, func(this js.Value, v js.Value) error {
+		n := c.thisElement(this)
+		if v.IsNull() || v.IsUndefined() {
+			c.removeAttribute(n, attrName)
+			return nil
+		}
+		el := c.nodeArg(v)
+		if el == nil || el.Type != html.ElementNode {
+			return js.TypeError("Failed to set the '" + prop + "' property: The provided value is not of type 'Element'.")
+		}
+		c.setAttribute(n, attrName, "")
+		if c.attrElements == nil {
+			c.attrElements = map[attrElemKey]*html.Node{}
+		}
+		c.attrElements[attrElemKey{n, attrName}] = el
+		return nil
+	})
 }
