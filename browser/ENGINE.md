@@ -133,8 +133,11 @@ throw through `*hostThrow`. Use them only inside bindings, or defer
 
 - **Classic page scripts** run with `Realm.RunScript`. They are compiled per
   runtime, so page code does not intern names in the process-global atom
-  table. The browser's own polyfills are compiled once with `js.Compile`
-  (`polyfillPrograms`) and run in every realm.
+  table. The browser's own polyfills are compiled once with
+  `js.CompileBuiltin` (`polyfillPrograms`) and run in every realm; internal
+  snippets run with `Realm.RunBuiltin`. Either way their functions print as
+  native code and their frames stay out of `Error.stack`, as Chrome's
+  platform code does.
 - **ES modules** are native.
   - `runModule` calls `Realm.LoadModule`.
   - The runtime's `ModuleFetcher` is `Page.fetchModule`. It resolves the
@@ -149,6 +152,32 @@ throw through `*hostThrow`. Use them only inside bindings, or defer
     unique.
 - Error messages keep Chromium's wording: the class layer, `v8Message`,
   and the engine's own messages.
+
+## What pages see
+
+Scripts that fingerprint the browser compare the surface pages see with
+the browser the User-Agent claims, Chrome by default. After the polyfills,
+`Context.install` evens out what is left:
+
+- `Realm.NameBuiltins` gives anonymous natives V8's names ("x",
+  "get x") and takes `prototype` and [[Construct]] from built-in methods.
+- `arrangeGlobal` (window_surface.go) gives the window the shape of a
+  [Global] interface: members are enumerable own properties in Chrome's
+  order, interface objects and ECMAScript globals are not enumerable, and
+  `SharedArrayBuffer` exists only in cross-origin isolated realms
+  (COOP/COEP).
+- The device profile (automation_profile.go) derives from the User-Agent
+  the navigator, screen, client hints, media features (hover, pointer,
+  resolution, color-gamut), plugins and `window.chrome`.
+- The time zone (timezone.go) is per page: `Options.TimeZone`,
+  `Page.SetTimeZone`, CDP `Emulation.setTimezoneOverride`, BiDi
+  `emulation.setTimezoneOverride`.
+- Requests carry what Chrome sends: client hints, fetch metadata
+  (fetch_metadata.go) and per-destination Accept headers.
+- `performance.now()` is coarsened to 100 µs.
+
+`fingerprint_test.go` and `fetch_metadata_test.go` check these against
+Chrome's values.
 
 ## tools/gojaport
 
