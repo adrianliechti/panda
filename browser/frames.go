@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/net/html"
@@ -187,11 +188,26 @@ func (c *Context) fallbackBaseURL() *url.URL {
 }
 
 func sameOrigin(a, b *Context) bool {
-	if a == b {
-		return true
+	return a == b || a.originKey() == b.originKey()
+}
+
+// opaqueOrigins numbers opaque origins.
+var opaqueOrigins atomic.Int64
+
+// originKey identifies c's origin for comparing it: its serialization, or
+// for an opaque origin ("null"), a key of its own, which about:blank and
+// srcdoc documents and workers share with their creator.
+func (c *Context) originKey() string {
+	if c.fr != nil && c.fr.originKey != "" {
+		return c.fr.originKey
 	}
-	oa, ob := a.origin(), b.origin()
-	return oa == ob && oa != "null"
+	o := c.origin()
+	if o != "null" {
+		return o
+	}
+	k := "null#" + strconv.FormatInt(opaqueOrigins.Add(1), 10)
+	c.fx().originKey = k
+	return k
 }
 
 func isAboutBlank(u *url.URL) bool {
@@ -218,6 +234,7 @@ func (f *frame) newDocument(u *url.URL, body []byte, mimeType string, creator *C
 	r.frame = f
 	if creator != nil && u.Scheme == "about" {
 		r.origin = creator.origin()
+		r.originKey = creator.originKey()
 		r.base = creator.baseURL().String()
 	}
 	old := f.ctx
@@ -1088,7 +1105,7 @@ func (c *Context) postMessage(call *js.Call) {
 	switch targetOrigin {
 	case "*":
 	case "/":
-		if !sameOrigin(src, c) && src.origin() != c.origin() {
+		if !sameOrigin(src, c) {
 			return
 		}
 	default:
@@ -1499,7 +1516,7 @@ func (c *Context) installFrameHelpers() {
 	_ = c.native.Set("bcPost", newFn(c.realm, "bcPost", func(call *js.Call) (js.Value, error) {
 		name, value, origin := call.Arg(0), call.Arg(1), call.Arg(2)
 		for _, d := range append([]*Context{c.page.ctx}, c.page.frameContexts()...) {
-			if d == nil || d == c || d.disposed || d.realm == nil || d.native == nil || d.origin() != c.origin() {
+			if d == nil || d == c || d.disposed || d.realm == nil || d.native == nil || !sameOrigin(d, c) {
 				continue
 			}
 			deliver, ok := assertFunction(jsGet(d.native, "bcDeliver"))

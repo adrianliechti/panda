@@ -732,7 +732,7 @@ func (c *Context) beginNavigation(req *navRequest, initiator *Context) bool {
 	if src == nil {
 		src = c.incumbent()
 	}
-	if req.browserUI || src.origin() != c.origin() || !isFetchScheme(u.Scheme) {
+	if req.browserUI || !sameOrigin(src, c) || !isFetchScheme(u.Scheme) {
 		if req.replace && !c.isTopTraversable() {
 			c.histFor().nextReplace = true
 		}
@@ -787,7 +787,7 @@ func (c *Context) queueJavascriptURL(req *navRequest) {
 	if src == nil {
 		src = c.incumbent()
 	}
-	if src.origin() != c.origin() {
+	if !sameOrigin(src, c) {
 		return
 	}
 	raw := strings.TrimPrefix(req.url.String(), req.url.Scheme+":")
