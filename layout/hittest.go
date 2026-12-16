@@ -32,6 +32,10 @@ type DisplayItem struct {
 	Clipped bool
 	Opacity float64 // for ItemPushOpacity
 	Xform   Xform   // the box's transform (Identity if none)
+	// RoundClip is the innermost ancestor (under the same transform)
+	// whose overflow clip has rounded corners: the item is also clipped
+	// to its padding box curve. nil: none.
+	RoundClip *Box
 }
 
 type paintList struct {
@@ -39,9 +43,10 @@ type paintList struct {
 }
 
 type clipInfo struct {
-	r  Rect
-	ok bool
-	xf Xform // the transform of the boxes below
+	r     Rect
+	ok    bool
+	xf    Xform // the transform of the boxes below
+	round *Box  // the innermost rounded overflow clip, under xf
 }
 
 type plBuilder struct {
@@ -79,8 +84,9 @@ func (pb *plBuilder) computeClips(b *Box, flow, abs clipInfo) {
 	case b.Style.Position == PositionFixed:
 		c = abs // a transformed ancestor is its containing block
 	}
-	if b.Style.Transform != nil {
+	if b.transformed() {
 		c.xf = b.ownXform().Then(c.xf)
+		c.round = nil // a rounded clip applies under its own transform only
 	}
 	// clip and clip-path clip the box itself and its descendants
 	if r, ok := b.ownClip(); ok {
@@ -105,6 +111,9 @@ func (pb *plBuilder) computeClips(b *Box, flow, abs clipInfo) {
 			r = cc.r.Intersect(r)
 		}
 		cc.r, cc.ok = r, true
+		if b.Style.HasRadius() && b.Style.OverflowX != OverflowVisible && b.Style.OverflowY != OverflowVisible {
+			cc.round = b
+		}
 	}
 	ca := abs
 	if b.Style.isPositioned() || b.Style.Transform != nil || b == pb.root {
@@ -119,13 +128,16 @@ func (pb *plBuilder) computeClips(b *Box, flow, abs clipInfo) {
 
 func (pb *plBuilder) emit(kind ItemKind, b *Box, frag int) {
 	c := pb.clips[b]
-	pb.items = append(pb.items, DisplayItem{Kind: kind, Box: b, Frag: frag, Clip: c.r, Clipped: c.ok, Xform: c.xf})
+	pb.items = append(pb.items, DisplayItem{Kind: kind, Box: b, Frag: frag, Clip: c.r, Clipped: c.ok, Xform: c.xf, RoundClip: c.round})
 }
 
 // isLayer reports whether a descendant box paints as its own (pseudo)
 // stacking context in the enclosing stacking context's positioned phases.
 func isLayer(b *Box) bool {
 	st := b.Style
+	if b.kind == kText {
+		return false // a text run shares its element's style
+	}
 	if st.isPositioned() {
 		return true
 	}

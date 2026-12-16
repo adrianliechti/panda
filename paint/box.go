@@ -94,7 +94,9 @@ func (p *painter) decorations(dst *image.RGBA, b *layout.Box, r layout.Rect, fir
 			hasBorder = true
 		}
 	}
-	if !hasBorder && (!bg || !hasBackground(st)) {
+	hasShadow := len(st.BoxShadow) > 0
+	hasOutline := st.Outline.Style > layout.BorderHidden && st.Outline.Width > 0
+	if !hasBorder && (!bg || !hasBackground(st)) && !hasShadow && !hasOutline {
 		return
 	}
 	native := nativeControl(b)
@@ -118,13 +120,22 @@ func (p *painter) decorations(dst *image.RGBA, b *layout.Box, r layout.Rect, fir
 			rad = radii{{rv, rv}, {rv, rv}, {rv, rv}, {rv, rv}}
 		}
 	}
+	if hasShadow {
+		p.boxShadows(dst, b, o, rad, bw, false)
+	}
 	if bg && native && b.Node.Data == "select" {
 		p.fillRounded(dst, o, rad, p.col(white)) // menu lists are white whatever their background-color
 	} else if bg && hasBackground(st) {
 		p.background(dst, b, o, rad, bw)
 	}
+	if hasShadow {
+		p.boxShadows(dst, b, o, rad, bw, true)
+	}
 	if hasBorder {
 		p.borders(dst, b, o, rad, bw, first, last, native)
+	}
+	if hasOutline {
+		p.outline(dst, b, o, rad)
 	}
 }
 
@@ -305,7 +316,7 @@ func (p *painter) backgroundLayers(dst *image.RGBA, b *layout.Box, _ layout.Rect
 				xdraw.CatmullRom.Scale(tile, tile.Bounds(), img, img.Bounds(), xdraw.Src, nil)
 			}
 		} else {
-			tile = gradientImage(l.Gradient, itw, ith)
+			tile = gradientImage(l.Gradient, itw, ith, p.s)
 		}
 		layer := image.NewRGBA(ar)
 		ix0, iy0 := int(math.Round(x0)), int(math.Round(y0))
@@ -653,34 +664,64 @@ func blinkLight(c color.NRGBA) color.NRGBA {
 	return blinkScale(c, math.Min(1, v+0.33)/v)
 }
 
-// gradientImage renders a gradient into a w×h image.
-func gradientImage(g *layout.Gradient, w, h int) *image.RGBA {
+// gradientImage renders a gradient into a w×h image; scale is the device
+// scale factor (px lengths are CSS px).
+func gradientImage(g *layout.Gradient, w, h int, scale float64) *image.RGBA {
 	img := image.NewRGBA(image.Rect(0, 0, w, h))
-	stops := resolveStops(g.Stops)
-	if len(stops) == 0 {
+	if len(g.Stops) == 0 {
 		return img
 	}
 	fw, fh := float64(w), float64(h)
-	var dx, dy, length float64
-	var rx, ry float64
-	if g.Radial {
-		rx, ry = fw/2*math.Sqrt2, fh/2*math.Sqrt2
-		if rx <= 0 || ry <= 0 {
-			return img
-		}
-	} else {
+	cx, cy := fw/2, fh/2
+	if g.HasCenter {
+		cx, cy = res(g.Center[0], fw/scale)*scale, res(g.Center[1], fh/scale)*scale
+	}
+	var dx, dy, length float64 // linear: direction and gradient line length
+	var rx, ry float64         // radial: the ending shape's radii
+	switch {
+	case g.Radial:
+		rx, ry = radialRadii(g, fw, fh, cx, cy, scale)
+		length = rx
+	case g.Conic:
+		length = 1
+	default:
 		a := g.Angle * math.Pi / 180
+		if g.ToX != 0 && g.ToY != 0 {
+			// toward a corner: perpendicular to the diagonal through the
+			// two neighboring corners
+			a = math.Atan2(float64(g.ToX)*fh, -float64(g.ToY)*fw)
+		}
 		dx, dy = math.Sin(a), -math.Cos(a)
 		length = math.Abs(fw*dx) + math.Abs(fh*dy)
 		if length <= 0 {
 			length = 1
 		}
 	}
+	in := g.Stops
+	if !g.Conic {
+		in = append([]layout.GradientStop(nil), g.Stops...)
+		for i := range in {
+			if in[i].IsPx {
+				if length > 0 {
+					in[i].Pos = in[i].Px * scale / length
+				} else {
+					in[i].Pos = 0
+				}
+			}
+		}
+	}
+	stops := resolveStops(in)
+	if g.Radial && (rx <= 0 || ry <= 0) {
+		// a degenerate ending shape: the last color everywhere
+		draw.Draw(img, img.Bounds(), image.NewUniform(premul(stops[len(stops)-1].Color)), image.Point{}, draw.Src)
+		return img
+	}
 	// a lookup table of 1024 colors along the gradient line
 	const n = 1024
+	lo, hi := math.Min(0, stops[0].Pos), math.Max(1, stops[len(stops)-1].Pos)
 	var lut [n + 1]color.RGBA
 	for i := 0; i <= n; i++ {
-		lut[i] = stopColor(stops, float64(i)/n)
+		lut[i] = stopColor(stops, lo+(hi-lo)*float64(i)/n)
 	}
 	repeatLen := 1.0
 	if g.Repeating && len(stops) > 1 {
@@ -689,15 +730,20 @@ func gradientImage(g *layout.Gradient, w, h int) *image.RGBA {
 			repeatLen = last - first
 		}
 	}
+	from := g.Angle * math.Pi / 180
 	for y := 0; y < h; y++ {
-		py := float64(y) + 0.5 - fh/2
+		py := float64(y) + 0.5 - cy
 		row := img.Pix[y*img.Stride:]
 		for x := 0; x < w; x++ {
-			px := float64(x) + 0.5 - fw/2
+			px := float64(x) + 0.5 - cx
 			var t float64
-			if g.Radial {
+			switch {
+			case g.Radial:
 				t = math.Hypot(px/rx, py/ry)
-			} else {
+			case g.Conic:
+				a := math.Atan2(px, -py) - from
+				t = math.Mod(a/(2*math.Pi)+2, 1)
+			default:
 				t = (px*dx+py*dy)/length + 0.5
 			}
 			if g.Repeating && len(stops) > 1 {
@@ -706,12 +752,65 @@ func gradientImage(g *layout.Gradient, w, h int) *image.RGBA {
 					t += repeatLen
 				}
 			}
-			i := int(math.Round(math.Max(0, math.Min(1, t)) * n))
+			i := int(math.Round(math.Max(0, math.Min(1, (t-lo)/(hi-lo))) * n))
 			c := lut[i]
 			row[4*x], row[4*x+1], row[4*x+2], row[4*x+3] = c.R, c.G, c.B, c.A
 		}
 	}
 	return img
+}
+
+// radialRadii returns the radii of a radial gradient's ending shape
+// (CSS Images 3 §3.2.2) for a box of fw×fh device px centered at (cx, cy).
+func radialRadii(g *layout.Gradient, fw, fh, cx, cy, scale float64) (rx, ry float64) {
+	if g.Size == layout.ExplicitSize {
+		rx = res(g.RX, fw/scale) * scale
+		ry = res(g.RY, fh/scale) * scale
+		if g.Circle {
+			ry = rx
+		}
+		return rx, ry
+	}
+	l, r, t, b := math.Abs(cx), math.Abs(fw-cx), math.Abs(cy), math.Abs(fh-cy)
+	sideX, sideY := math.Min(l, r), math.Min(t, b) // closest sides
+	farX, farY := math.Max(l, r), math.Max(t, b)
+	switch g.Size {
+	case layout.ClosestSide:
+		if g.Circle {
+			v := math.Min(sideX, sideY)
+			return v, v
+		}
+		return sideX, sideY
+	case layout.FarthestSide:
+		if g.Circle {
+			v := math.Max(farX, farY)
+			return v, v
+		}
+		return farX, farY
+	case layout.ClosestCorner:
+		if g.Circle {
+			v := math.Hypot(sideX, sideY)
+			return v, v
+		}
+		return cornerEllipse(sideX, sideY, sideX, sideY)
+	}
+	// farthest-corner
+	if g.Circle {
+		v := math.Hypot(farX, farY)
+		return v, v
+	}
+	return cornerEllipse(farX, farY, farX, farY)
+}
+
+// cornerEllipse returns the radii of the ellipse with the aspect ratio of
+// sx:sy that passes through the corner at (dx, dy) from its center.
+func cornerEllipse(sx, sy, dx, dy float64) (float64, float64) {
+	if sx <= 0 || sy <= 0 {
+		return 0, 0
+	}
+	q := sx / sy
+	ry := math.Sqrt(dx*dx/(q*q) + dy*dy)
+	return q * ry, ry
 }
 
 // resolveStops fills in unspecified stop positions (CSS Images §3.5.3).

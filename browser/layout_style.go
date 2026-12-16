@@ -490,6 +490,9 @@ func (s *lyStyler) compute(es *cssElemStyle, n *html.Node, pseudo string) *layou
 		st.TextOverflow = 1
 	}
 	st.Color = lyColor(get("color"))
+	st.TextShadow = s.shadows(es, get("text-shadow"), fs, st.Color)
+	st.BoxShadow = s.shadows(es, get("box-shadow"), fs, st.Color)
+	s.outline(st, es, get, fs)
 	if ts, err := strconv.ParseFloat(get("tab-size"), 64); err == nil {
 		st.TabSize = ts
 	}
@@ -1151,7 +1154,7 @@ func (s *lyStyler) backgrounds(es *cssElemStyle, images string, fs float64) []la
 				continue
 			}
 		case strings.Contains(im, "gradient("):
-			l.Gradient = s.gradient(im)
+			l.Gradient = s.gradient(es, im, fs)
 			if l.Gradient == nil {
 				continue
 			}
@@ -1226,8 +1229,8 @@ func (s *lyStyler) position(es *cssElemStyle, v string, fs float64) layout.Lengt
 	return l
 }
 
-// gradient parses a computed linear or radial gradient.
-func (s *lyStyler) gradient(v string) *layout.Gradient {
+// gradient parses a computed linear, radial or conic gradient.
+func (s *lyStyler) gradient(es *cssElemStyle, v string, fs float64) *layout.Gradient {
 	vals := cssTrimWS(cssParseComponents(v))
 	if len(vals) != 1 || !vals[0].fn {
 		return nil
@@ -1242,6 +1245,10 @@ func (s *lyStyler) gradient(v string) *layout.Gradient {
 		g.Radial = true
 	case "repeating-radial-gradient":
 		g.Radial, g.Repeating = true, true
+	case "conic-gradient":
+		g.Conic, g.Angle = true, 0
+	case "repeating-conic-gradient":
+		g.Conic, g.Repeating, g.Angle = true, true, 0
 	default:
 		return nil
 	}
@@ -1249,29 +1256,199 @@ func (s *lyStyler) gradient(v string) *layout.Gradient {
 	args := lySplitComma(inner)
 	for i, a := range args {
 		f := lyFields(a)
+		if len(f) == 0 {
+			continue
+		}
 		if i == 0 && !lyIsColor(f[0]) {
-			if !g.Radial {
-				g.Angle = lyGradientAngle(f)
+			switch {
+			case g.Radial:
+				s.radialShape(es, g, f, fs)
+			case g.Conic:
+				s.conicShape(es, g, f, fs)
+			default:
+				g.Angle, g.ToX, g.ToY = lyGradientAngle(lyDropInterpolation(f))
 			}
 			continue
 		}
-		col := lyColor(f[0])
 		if !lyIsColor(f[0]) {
 			continue
 		}
-		stop := layout.GradientStop{Color: col, Pos: -1}
-		if len(f) > 1 {
-			stop.Pos = lyStopPos(f[1])
+		col := lyColor(f[0])
+		positions := f[1:]
+		if len(positions) > 2 {
+			positions = positions[:2]
 		}
-		g.Stops = append(g.Stops, stop)
-		if len(f) > 2 {
-			g.Stops = append(g.Stops, layout.GradientStop{Color: col, Pos: lyStopPos(f[2])})
+		if len(positions) == 0 {
+			g.Stops = append(g.Stops, layout.GradientStop{Color: col, Pos: -1})
+		}
+		for _, pos := range positions {
+			stop := layout.GradientStop{Color: col}
+			stop.Pos, stop.Px, stop.IsPx = lyStopPos(pos, g.Conic)
+			g.Stops = append(g.Stops, stop)
 		}
 	}
 	if len(g.Stops) == 0 {
 		return nil
 	}
 	return g
+}
+
+// lyDropInterpolation removes a color interpolation method ("in oklab").
+func lyDropInterpolation(f []string) []string {
+	for i, t := range f {
+		if t == "in" {
+			out := append([]string(nil), f[:i]...)
+			j := i + 2
+			if j < len(f) && strings.HasSuffix(f[j], "hue") {
+				j++
+			}
+			return append(out, f[min(j, len(f)):]...)
+		}
+	}
+	return f
+}
+
+// radialShape parses a radial gradient's first argument: shape, size and
+// position.
+func (s *lyStyler) radialShape(es *cssElemStyle, g *layout.Gradient, f []string, fs float64) {
+	f = lyDropInterpolation(f)
+	var lens []layout.Length
+	explicitShape := false
+	for i := 0; i < len(f); i++ {
+		switch t := f[i]; t {
+		case "circle":
+			g.Circle, explicitShape = true, true
+		case "ellipse":
+			g.Circle, explicitShape = false, true
+		case "closest-side", "contain":
+			g.Size = layout.ClosestSide
+		case "farthest-side":
+			g.Size = layout.FarthestSide
+		case "closest-corner":
+			g.Size = layout.ClosestCorner
+		case "farthest-corner", "cover":
+			g.Size = layout.FarthestCorner
+		case "at":
+			g.Center[0], g.Center[1] = s.bgPosition(es, f[i+1:], fs)
+			g.HasCenter = true
+			i = len(f)
+		default:
+			lens = append(lens, s.length(es, t, fs))
+		}
+	}
+	switch len(lens) {
+	case 1:
+		g.Size, g.RX, g.RY = layout.ExplicitSize, lens[0], lens[0]
+		if !explicitShape {
+			g.Circle = true
+		}
+	case 2:
+		g.Size, g.RX, g.RY = layout.ExplicitSize, lens[0], lens[1]
+	}
+}
+
+// conicShape parses a conic gradient's first argument: from angle and
+// position.
+func (s *lyStyler) conicShape(es *cssElemStyle, g *layout.Gradient, f []string, fs float64) {
+	f = lyDropInterpolation(f)
+	for i := 0; i < len(f); i++ {
+		switch f[i] {
+		case "from":
+			if i+1 < len(f) {
+				vals := cssTrimWS(cssParseComponents(f[i+1]))
+				if len(vals) == 1 {
+					if deg, ok := cssAngleDeg(&vals[0]); ok {
+						g.Angle = deg
+					}
+				}
+				i++
+			}
+		case "at":
+			g.Center[0], g.Center[1] = s.bgPosition(es, f[i+1:], fs)
+			g.HasCenter = true
+			i = len(f)
+		}
+	}
+}
+
+// bgPosition parses a <position> (one to four values) into x and y.
+func (s *lyStyler) bgPosition(es *cssElemStyle, f []string, fs float64) (x, y layout.Length) {
+	kw := func(t string) (layout.Length, int, bool) {
+		switch t {
+		case "left", "top":
+			return layout.Pct(0), lyAxisOf(t), true
+		case "right", "bottom":
+			return layout.Pct(100), lyAxisOf(t), true
+		case "center":
+			return layout.Pct(50), 0, true
+		}
+		return layout.Length{}, 0, false
+	}
+	x, y = layout.Pct(50), layout.Pct(50)
+	switch len(f) {
+	case 1:
+		if l, axis, ok := kw(f[0]); ok {
+			if axis == 2 {
+				y = l
+			} else {
+				x = l
+			}
+			return
+		}
+		return s.length(es, f[0], fs), y
+	case 2:
+		lx, ax, okx := kw(f[0])
+		ly, ay, oky := kw(f[1])
+		if okx && oky && (ax == 2 || ay == 1) {
+			return ly, lx
+		}
+		if !okx {
+			lx = s.length(es, f[0], fs)
+		}
+		if !oky {
+			ly = s.length(es, f[1], fs)
+		}
+		if okx && ax == 2 && !oky {
+			return ly, lx
+		}
+		return lx, ly
+	case 3, 4:
+		// edge offsets: "right 10px bottom 20px"
+		var out [2]layout.Length
+		out[0], out[1] = layout.Pct(50), layout.Pct(50)
+		for i := 0; i < len(f); i++ {
+			l, axis, ok := kw(f[i])
+			if !ok {
+				continue
+			}
+			idx := 0
+			if axis == 2 {
+				idx = 1
+			}
+			if i+1 < len(f) {
+				if _, _, isKw := kw(f[i+1]); !isKw {
+					off := s.length(es, f[i+1], fs)
+					if l.Pct == 100 {
+						l = layout.Length{Px: -off.Px, Pct: 100 - off.Pct}
+					} else {
+						l = off
+					}
+					i++
+				}
+			}
+			out[idx] = l
+		}
+		return out[0], out[1]
+	}
+	return
+}
+
+// lyAxisOf returns 1 for a horizontal keyword, 2 for a vertical one.
+func lyAxisOf(t string) int {
+	if t == "top" || t == "bottom" {
+		return 2
+	}
+	return 1
 }
 
 func lyIsColor(v string) bool {
@@ -1286,18 +1463,38 @@ func lyIsColor(v string) bool {
 	return ok
 }
 
-func lyStopPos(v string) float64 {
+// lyStopPos parses a color stop position: a percentage (a fraction), a px
+// length or, for conic gradients, an angle (a fraction of a turn).
+func lyStopPos(v string, conic bool) (pos, px float64, isPx bool) {
 	if strings.HasSuffix(v, "%") {
 		if f, err := strconv.ParseFloat(strings.TrimSuffix(v, "%"), 64); err == nil {
-			return f / 100
+			return f / 100, 0, false
 		}
 	}
-	return -1
+	vals := cssTrimWS(cssParseComponents(v))
+	if len(vals) != 1 {
+		return -1, 0, false
+	}
+	if (vals[0].isToken(tkNumber) || vals[0].isToken(tkDimension)) && vals[0].tok.num == 0 {
+		return 0, 0, false
+	}
+	if conic {
+		if deg, ok := cssAngleDeg(&vals[0]); ok {
+			return deg / 360, 0, false
+		}
+		return -1, 0, false
+	}
+	if vals[0].isToken(tkDimension) && strings.EqualFold(vals[0].tok.value, "px") {
+		return 0, vals[0].tok.num, true
+	}
+	return -1, 0, false
 }
 
-func lyGradientAngle(f []string) float64 {
+// lyGradientAngle parses a linear gradient's direction: an angle, a side
+// or a corner (whose angle the painter computes from the box).
+func lyGradientAngle(f []string) (float64, int8, int8) {
 	if len(f) > 0 && f[0] == "to" {
-		var x, y float64
+		var x, y int8
 		for _, d := range f[1:] {
 			switch d {
 			case "top":
@@ -1310,15 +1507,22 @@ func lyGradientAngle(f []string) float64 {
 				x = 1
 			}
 		}
-		return math.Mod(math.Atan2(x, -y)*180/math.Pi+360, 360)
+		a := math.Mod(math.Atan2(float64(x), -float64(y))*180/math.Pi+360, 360)
+		if x != 0 && y != 0 {
+			return a, x, y
+		}
+		return a, 0, 0
+	}
+	if len(f) == 0 {
+		return 180, 0, 0
 	}
 	vals := cssTrimWS(cssParseComponents(f[0]))
 	if len(vals) == 1 {
 		if deg, ok := cssAngleDeg(&vals[0]); ok {
-			return deg
+			return deg, 0, 0
 		}
 	}
-	return 180
+	return 180, 0, 0
 }
 
 // transform maps the transform, translate, scale and rotate properties.
@@ -1351,6 +1555,7 @@ func (s *lyStyler) transform(es *cssElemStyle, get func(string) string, fs float
 	my, _ := s.c.cssTransformCompose(es, spec, 0, 100)
 	t.A, t.B, t.C, t.D, t.E, t.F = m0[0][0], m0[1][0], m0[0][1], m0[1][1], m0[0][3], m0[1][3]
 	t.PctX, t.PctY = mx[0][3]-m0[0][3], my[1][3]-m0[1][3]
+	t.PctXY, t.PctYX = mx[1][3]-m0[1][3], my[0][3]-m0[0][3]
 	if o := lyFields(get("transform-origin")); len(o) >= 2 {
 		x, y := o[0], o[1]
 		if x == "top" || x == "bottom" || y == "left" || y == "right" {
@@ -1362,6 +1567,87 @@ func (s *lyStyler) transform(es *cssElemStyle, get func(string) string, fs float
 		}
 	}
 	return t
+}
+
+// shadows maps a box-shadow or text-shadow list: per layer an optional
+// color (currentcolor by default), two to four lengths and, for
+// box-shadow, inset, in any order.
+func (s *lyStyler) shadows(es *cssElemStyle, v string, fs float64, cur color.NRGBA) []layout.Shadow {
+	if v == "" || v == "none" {
+		return nil
+	}
+	var out []layout.Shadow
+	for _, layer := range cssSplitCommas(cssParseComponents(v)) {
+		sh := layout.Shadow{Color: cur}
+		var lens []float64
+		for _, t := range cssTrimWS(layer) {
+			switch {
+			case t.isWS():
+			case t.isIdent("inset"):
+				sh.Inset = true
+			case t.isToken(tkDimension) || t.isToken(tkNumber) || t.fn && cssMathFunctions[strings.ToLower(t.tok.value)]:
+				l, ok := s.lengthVal(es, &t, fs)
+				if !ok || l.Kind != layout.LengthFixed {
+					return nil
+				}
+				lens = append(lens, l.Px)
+			default:
+				if t.isIdent("currentcolor") {
+					sh.Color = cur
+				} else if lyIsColor(cssSerializeValues([]cssValue{t})) {
+					sh.Color = lyColor(cssSerializeValues([]cssValue{t}))
+				} else {
+					return nil
+				}
+			}
+		}
+		if len(lens) < 2 || len(lens) > 4 {
+			return nil
+		}
+		sh.X, sh.Y = lens[0], lens[1]
+		if len(lens) > 2 {
+			sh.Blur = math.Max(0, lens[2])
+		}
+		if len(lens) > 3 {
+			sh.Spread = lens[3]
+		}
+		out = append(out, sh)
+	}
+	return out
+}
+
+// outline maps the outline properties (auto draws a solid ring).
+func (s *lyStyler) outline(st *layout.Style, es *cssElemStyle, get func(string) string, fs float64) {
+	style := get("outline-style")
+	bs, ok := lyBorderStyles[style]
+	if style == "auto" {
+		bs, ok = layout.BorderSolid, true
+	}
+	if !ok || bs <= layout.BorderHidden {
+		return
+	}
+	w := s.px(es, get("outline-width"), fs)
+	switch get("outline-width") {
+	case "thin":
+		w = 1
+	case "medium":
+		w = 3
+	case "thick":
+		w = 5
+	}
+	if w <= 0 {
+		return
+	}
+	c := get("outline-color")
+	col := lyColor(c)
+	switch c {
+	case "", "auto", "invert", "currentcolor", "-webkit-focus-ring-color":
+		col = st.Color
+		if c == "auto" || c == "-webkit-focus-ring-color" {
+			col = color.NRGBA{0x10, 0x10, 0x10, 0xff}
+		}
+	}
+	st.Outline = layout.Outline{Width: w, Offset: s.px(es, get("outline-offset"), fs), Style: bs, Color: col}
 }
 
 // clip maps the clip property (absolutely positioned boxes) and
