@@ -399,7 +399,7 @@ func (s *lyStyler) compute(es *cssElemStyle, n *html.Node, pseudo string) *layou
 		if f, err := strconv.ParseFloat(lh, 64); err == nil {
 			st.LineHeightNum = f
 		} else if l := s.length(es, lh, fs); l.Kind == layout.LengthFixed {
-			st.LineHeight = l.Px + l.Pct*fs/100
+			st.LineHeight = l.Or(fs, 0)
 		}
 	}
 	if v := get("letter-spacing"); v != "normal" {
@@ -877,12 +877,11 @@ func (s *lyStyler) lengthVal(es *cssElemStyle, v *cssValue, fs float64) (layout.
 			return layout.FitContent, true
 		}
 		cl, ok := cssParseCalc(v)
-		if !ok || cl.opaque != "" {
-			// min()/max()/clamp() of percentages: resolve them against 0
-			if px, ok := s.c.cssLengthPx(es, v, fs, 0); ok {
-				return layout.Px(px), true
-			}
+		if !ok || cl.opaque != "" && cl.node == nil {
 			return layout.Length{}, false
+		}
+		if cl.node != nil {
+			return s.calcLength(es, cl, fs)
 		}
 		var l layout.Length
 		for u, x := range cl.terms {
@@ -908,10 +907,51 @@ func (s *lyStyler) lengthVal(es *cssElemStyle, v *cssValue, fs float64) (layout.
 	return layout.Px(px), ok
 }
 
+// calcLength maps a math function of a percentage (min(10%, 20px)...): its
+// relative units resolve now, the percentages when layout knows their
+// basis.
+func (s *lyStyler) calcLength(es *cssElemStyle, cl *cssCalc, fs float64) (layout.Length, bool) {
+	switch cl.kind() {
+	case "length", "percentage", "length-percentage":
+	default:
+		return layout.Length{}, false
+	}
+	env := calcEnv{pct: -1, computed: true, unit: func(x float64, u string) (float64, bool) {
+		return s.c.cssLengthPx(es, &cssValue{tok: cssTk{typ: tkDimension, num: x, value: u}}, fs, -1)
+	}}
+	n := env.simplify(cl.node)
+	if t, ok := n.linear(); ok {
+		var l layout.Length
+		for u, x := range t {
+			switch u {
+			case "%":
+				l.Pct += x
+			case "px":
+				l.Px += x
+			default:
+				return layout.Length{}, false
+			}
+		}
+		return l, true
+	}
+	return layout.Length{Calc: &layout.Calc{Text: n.String(), Eval: func(base float64) float64 {
+		v, ok := n.eval(func(x float64, u string) (float64, bool) {
+			if u == "%" {
+				return x * base / 100, true
+			}
+			return 0, false
+		})
+		if !ok {
+			return 0
+		}
+		return cssClampCalcPx(v)
+	}}}, true
+}
+
 // px parses a computed length in px.
 func (s *lyStyler) px(es *cssElemStyle, v string, fs float64) float64 {
 	l := s.length(es, v, fs)
-	if l.Kind != layout.LengthFixed {
+	if l.Kind != layout.LengthFixed || l.Calc != nil {
 		return 0
 	}
 	return l.Px
@@ -1089,8 +1129,10 @@ func (s *lyStyler) breadth(es *cssElemStyle, t string, fs float64) layout.TrackB
 
 func (s *lyStyler) trackSize(es *cssElemStyle, t string, fs float64) layout.TrackSize {
 	if strings.HasPrefix(t, "minmax(") && strings.HasSuffix(t, ")") {
-		a, b, _ := strings.Cut(t[7:len(t)-1], ",")
-		return layout.TrackSize{Min: s.breadth(es, a, fs), Max: s.breadth(es, b, fs)}
+		// the arguments may be math functions: split at the top-level comma
+		if ab := lySplitComma(t[7 : len(t)-1]); len(ab) == 2 {
+			return layout.TrackSize{Min: s.breadth(es, ab[0], fs), Max: s.breadth(es, ab[1], fs)}
+		}
 	}
 	if strings.HasPrefix(t, "fit-content(") && strings.HasSuffix(t, ")") {
 		return layout.Track(layout.TrackBreadth{Kind: layout.TrackFitContent, Len: s.length(es, strings.TrimSpace(t[12:len(t)-1]), fs)})

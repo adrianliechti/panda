@@ -293,25 +293,23 @@ func (c *Context) sizesLength(v *cssValue) (float64, bool) {
 		}
 		return unit(v.tok.value, v.tok.num)
 	case v.fn:
+		// calc(), min(100vw, 600px)...: percentages are invalid here
 		cl, ok := cssParseCalc(v)
-		if !ok || cl.opaque != "" {
+		if !ok {
 			return 0, false
 		}
-		total := 0.0
-		for u, x := range cl.terms {
-			if u == "" || u == "%" {
-				if x != 0 || u == "%" {
-					return 0, false
-				}
-				continue
-			}
-			px, ok := unit(u, x)
-			if !ok {
-				return 0, false
-			}
-			total += px
+		switch cl.kind() {
+		case "length":
+		case "number": // calc(0)
+			return 0, cl.node == nil && cl.terms[""] == 0
+		default:
+			return 0, false
 		}
-		return math.Max(0, total), true
+		total, ok := cl.eval(func(x float64, u string) (float64, bool) { return unit(u, x) })
+		if !ok {
+			return 0, false
+		}
+		return math.Max(0, cssClampCalcPx(total)), true
 	}
 	return 0, false
 }
