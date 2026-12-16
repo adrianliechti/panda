@@ -234,6 +234,15 @@ func (o *Object) Construct(args ...Value) (res *Object, err error) {
 func (o *Object) IsCallable() bool { return o.flags&objCallable != 0 }
 
 // IsConstructor reports whether o has [[Construct]].
+// DateValue returns the time value of a Date (milliseconds since the
+// epoch, NaN for an invalid date); ok is false for other objects.
+func (o *Object) DateValue() (t float64, ok bool) {
+	if o.class != classDate {
+		return 0, false
+	}
+	return o.internal.(Value).n, true
+}
+
 func (o *Object) IsConstructor() bool { return o.flags&objConstructor != 0 }
 
 // IsArray reports whether o is an Array exotic object.

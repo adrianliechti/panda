@@ -2,7 +2,7 @@
 // page whose interactive elements carry short [id]s, and actions on those ids
 // that report what happened ("navigated to …", "page changed", "no change").
 //
-// It is used as a library and by cmd/mcp. The design follows the lessons of
+// It is used as a library and by panda/mcp ("panda mcp"). The design follows the lessons of
 // browser-use 1.0 (accessibility-tree state, one-line outcomes, precise
 // failure reasons, dialogs surfaced in the result).
 package agent

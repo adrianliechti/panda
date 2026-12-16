@@ -308,7 +308,8 @@ func (b *cssDeclBlock) index(prop string) int {
 
 // cssGet returns the computed value of a longhand.
 func (c *Context) cssGet(es *cssElemStyle, prop string) string {
-	if v, ok := es.computed[prop]; ok {
+	vals := es.values()
+	if v, ok := vals[prop]; ok {
 		return v
 	}
 	if es.inProgress == nil {
@@ -320,7 +321,7 @@ func (c *Context) cssGet(es *cssElemStyle, prop string) string {
 	es.inProgress[prop] = true
 	v := c.cssCompute(es, prop)
 	delete(es.inProgress, prop)
-	es.computed[prop] = v
+	vals[prop] = v
 	return v
 }
 
@@ -453,8 +454,11 @@ func cssLonghandFromShorthand(shorthand, value, prop string) (string, bool) {
 // cssCustom returns the computed value of a custom property.
 func (c *Context) cssCustom(es *cssElemStyle, name string) (string, bool) {
 	key := name
-	if v, ok := es.computed[key]; ok {
-		return v, v != "" || es.customSet[name]
+	if v, ok := es.values()[key]; ok {
+		if v == cssInvalidCustom {
+			return "", false
+		}
+		return v, true
 	}
 	if es.inProgress == nil {
 		es.inProgress = map[string]bool{}
@@ -505,14 +509,11 @@ func (c *Context) cssCustom(es *cssElemStyle, name string) (string, bool) {
 		}
 	}
 	if !valid {
-		v = ""
+		es.values()[key] = cssInvalidCustom
+		return "", false
 	}
-	if es.customSet == nil {
-		es.customSet = map[string]bool{}
-	}
-	es.customSet[name] = valid
-	es.computed[key] = v
-	return v, valid
+	es.values()[key] = v
+	return v, true
 }
 
 // cssSubstituteVars replaces var() functions in a value. It reports false
@@ -1360,7 +1361,7 @@ func (c *Context) cssDisplay(n *html.Node) string {
 // (layout walks look up thousands of elements).
 func (c *Context) cssDisplayIn(st *cssState, n *html.Node) string {
 	if es := st.styles[n]; es != nil {
-		if v, ok := es.computed["display"]; ok {
+		if v, ok := es.values()["display"]; ok {
 			return v
 		}
 	}

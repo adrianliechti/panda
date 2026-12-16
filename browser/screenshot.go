@@ -113,20 +113,8 @@ func (p *Page) DeviceScaleFactor() float64 {
 
 // screenshot paints the document on the event loop.
 func (c *Context) screenshot(o ScreenshotOptions, fetched map[string]image.Image) (*image.RGBA, error) {
+	c.mergeImages(fetched)
 	ly := c.lyState()
-	if ly.images == nil {
-		ly.images = map[string]image.Image{}
-	}
-	changed := false
-	for u, im := range fetched {
-		if _, ok := ly.images[u]; !ok {
-			ly.images[u] = im
-			changed = true
-		}
-	}
-	if changed {
-		c.layoutChanged() // natural sizes of images not loaded before
-	}
 	tree := c.layoutTree()
 	if tree == nil {
 		return nil, errors.New("screenshot: no document")
@@ -171,14 +159,117 @@ func (c *Context) screenshot(o ScreenshotOptions, fetched map[string]image.Image
 		}
 		opt.ScrollX, opt.ScrollY = 0, 0
 	}
-	opt.Image = func(n *html.Node) image.Image { return c.paintImage(n) }
+	opt.Image = c.paintImages(fetched, opt.Scale, 0)
 	opt.URLImage = func(u string) image.Image { return ly.images[u] }
 	opt.Checked = c.isChecked
 	return paint.Paint(tree, opt), nil
 }
 
-// paintImageURLs lists the images the rendered document shows.
+// maxPaintedFrameDepth bounds the nesting of frames a screenshot paints.
+const maxPaintedFrameDepth = 8
+
+// mergeImages adds the fetched images c's document shows to the ones it
+// has.
+func (c *Context) mergeImages(fetched map[string]image.Image) {
+	if len(fetched) == 0 {
+		return
+	}
+	ly := c.lyState()
+	if ly.images == nil {
+		ly.images = map[string]image.Image{}
+	}
+	changed := false
+	for _, u := range c.missingImageURLs() {
+		if im, ok := fetched[u]; ok {
+			ly.images[u] = im
+			changed = true
+		}
+	}
+	if changed {
+		c.layoutChanged() // natural sizes of images not loaded before
+	}
+}
+
+// paintImages returns the painter's Image callback for c's document at
+// a device scale: replaced elements' images, and the documents of
+// frames, painted in their content boxes.
+func (c *Context) paintImages(fetched map[string]image.Image, scale float64, depth int) func(*html.Node) image.Image {
+	return func(n *html.Node) image.Image {
+		if isFrameElement(n) {
+			return c.frameImage(n, fetched, scale, depth)
+		}
+		return c.paintImage(n)
+	}
+}
+
+// frameImage paints the document of the frame element n at its content
+// box's size, transparent where the document has no background (an
+// iframe shows its container's background through, as in Chrome).
+func (c *Context) frameImage(n *html.Node, fetched map[string]image.Image, scale float64, depth int) image.Image {
+	if depth >= maxPaintedFrameDepth {
+		return nil
+	}
+	f := c.frameOf(n)
+	if f == nil || f.ctx == nil || f.ctx.disposed {
+		return nil
+	}
+	b := c.layoutTree().Box(n)
+	if b == nil {
+		return nil
+	}
+	cb := b.ContentBox()
+	if cb.W <= 0 || cb.H <= 0 {
+		return nil
+	}
+	cc := f.ctx
+	cc.mergeImages(fetched)
+	tree := cc.layoutTree()
+	if tree == nil || tree.Root == nil {
+		return nil
+	}
+	ly := cc.lyState()
+	sx, sy := cc.windowScroll()
+	return paint.Paint(tree, paint.Options{
+		Clip:       layout.Rect{X: sx, Y: sy, W: cb.W, H: cb.H},
+		ScrollX:    sx,
+		ScrollY:    sy,
+		Scale:      scale,
+		Background: color.NRGBA{},
+		Image:      cc.paintImages(fetched, scale, depth+1),
+		URLImage:   func(u string) image.Image { return ly.images[u] },
+		Checked:    cc.isChecked,
+	})
+}
+
+// paintImageURLs lists the images the rendered document and the
+// documents of its frames show that are not loaded yet.
 func (c *Context) paintImageURLs() []string {
+	seen := map[string]bool{}
+	var out []string
+	var walk func(c *Context, depth int)
+	walk = func(c *Context, depth int) {
+		for _, u := range c.missingImageURLs() {
+			if !seen[u] {
+				seen[u] = true
+				out = append(out, u)
+			}
+		}
+		if depth+1 >= maxPaintedFrameDepth {
+			return
+		}
+		for _, f := range c.childFrames() {
+			if f.ctx != nil && !f.ctx.disposed && c.lyBox(f.element) != nil {
+				walk(f.ctx, depth+1)
+			}
+		}
+	}
+	walk(c, 0)
+	return out
+}
+
+// missingImageURLs lists the images the rendered document shows that
+// are not loaded yet.
+func (c *Context) missingImageURLs() []string {
 	tree := c.layoutTree()
 	if tree == nil || tree.Root == nil {
 		return nil

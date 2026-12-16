@@ -6,12 +6,14 @@ package browser
 // styles, layers, specificity and order.
 
 import (
+	"encoding/binary"
 	"net/url"
 	"reflect"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unsafe"
 
 	"golang.org/x/net/html"
 	"panda/js"
@@ -43,8 +45,10 @@ type cssState struct {
 	styles       map[*html.Node]*cssElemStyle // element styles
 	blooms       map[*html.Node]*cssBloom     // ancestor filters (css_match.go)
 	pseudoStyles map[cssStyleKey]*cssElemStyle
+	share        map[cssShareKey]*cssVals // shared computed values (cssShare)
 	inline       map[*html.Node]*cssInlineCache
 	hints        map[*html.Node]*cssInlineCache // presentational hints (css_hints.go)
+	hintBlocks   map[string]*cssDeclBlock       // hint blocks by text
 	quirkBlocks  map[string]*cssDeclBlock
 	// style invalidation (css_invalidate.go)
 	accounted  int  // the mutationVersion the cached styles reflect
@@ -186,7 +190,26 @@ bdo { unicode-bidi: bidi-override; }
 [dir] { unicode-bidi: isolate; }
 address, blockquote, center, div, figure, figcaption, footer, form, header, hr, legend, listing, main, p, plaintext, pre, search, xmp { unicode-bidi: isolate; }
 button { text-align: center; }
-input, textarea, select, button { font: -webkit-small-control; letter-spacing: normal; word-spacing: normal; text-transform: none; text-indent: 0; text-shadow: none; }
+input, textarea, select, button { margin: 0em; font: -webkit-small-control; color: black; letter-spacing: normal; word-spacing: normal; line-height: normal; text-transform: none; text-indent: 0; text-shadow: none; text-align: start; appearance: auto; }
+input { padding-block: 1px; padding-inline: 2px; background-color: white; border: 2px inset rgb(118, 118, 118); cursor: text; }
+input[type=search i] { box-sizing: border-box; }
+input[type=date i], input[type=time i], input[type=datetime-local i], input[type=month i], input[type=week i] { font-family: monospace; padding-block: 0; padding-inline: 1px 0; cursor: default; }
+input[type=hidden i], input[type=file i], input[type=image i] { appearance: none; padding: 0; background-color: transparent; border: none; cursor: default; }
+input[type=file i] { align-items: baseline; white-space: pre; }
+input[type=checkbox i], input[type=radio i] { background-color: transparent; cursor: default; padding: 0; border: none; box-sizing: border-box; }
+input[type=checkbox i] { margin: 3px 3px 3px 4px; }
+input[type=radio i] { margin: 3px 3px 0px 5px; border-radius: 50%; }
+input[type=range i] { margin: 2px; padding: 0; border: none; cursor: default; color: rgb(157, 150, 142); }
+input[type=color i] { background-color: rgb(239, 239, 239); cursor: default; border: 1px solid; padding: 1px 2px; box-sizing: border-box; width: 50px; height: 27px; }
+button, input[type=button i], input[type=submit i], input[type=reset i] { text-align: center; cursor: default; padding-block: 1px; padding-inline: 6px; border: 2px outset black; background-color: rgb(239, 239, 239); box-sizing: border-box; }
+input[type=button i], input[type=submit i], input[type=reset i] { white-space: pre; }
+textarea { background-color: white; border: 1px solid rgb(118, 118, 118); padding: 2px; resize: both; cursor: text; overflow-wrap: break-word; font-family: monospace; }
+select { box-sizing: border-box; align-items: center; border: 1px solid rgb(118, 118, 118); white-space: pre; background-color: rgb(239, 239, 239); cursor: default; }
+select[multiple], select[size]:not([size="0"]):not([size="1"]) { background-color: white; border-radius: 2px; white-space: nowrap; vertical-align: text-bottom; }
+input:disabled, textarea:disabled { color: rgb(84, 84, 84); background-color: rgba(239, 239, 239, 0.3); border-color: rgba(118, 118, 118, 0.3); }
+button:disabled, input[type=button i]:disabled, input[type=submit i]:disabled, input[type=reset i]:disabled, input[type=color i]:disabled { color: rgba(16, 16, 16, 0.3); background-color: rgba(239, 239, 239, 0.3); border-color: rgba(118, 118, 118, 0.3); }
+select:disabled { color: rgb(128, 128, 128); border-color: rgba(118, 118, 118, 0.3); }
+progress, meter { appearance: auto; box-sizing: border-box; vertical-align: -0.2em; }
 `
 
 var (
@@ -397,6 +420,7 @@ func (c *Context) cssValidateCache() *cssState {
 		}
 		st.styles = map[*html.Node]*cssElemStyle{}
 		st.pseudoStyles = map[cssStyleKey]*cssElemStyle{}
+		st.share = nil
 		st.blooms = nil
 		st.cacheKey = key
 		st.accounted = c.mutationVersion
@@ -519,6 +543,7 @@ func (c *Context) cssScopeFor(root *html.Node) *cssScope {
 		// other sheets: the computed styles change
 		st.styles = map[*html.Node]*cssElemStyle{}
 		st.pseudoStyles = map[cssStyleKey]*cssElemStyle{}
+		st.share = nil
 	}
 	sc = cssCompileScope(c, root, sheets, false)
 	sc.sheets = sheets
@@ -845,12 +870,24 @@ type cssElemStyle struct {
 	n          *html.Node
 	pseudo     string
 	matched    []cssMatched
-	computed   map[string]string
-	custom     map[string]string
-	customDone bool
-	parent     *cssElemStyle
+	vals       *cssVals // computed values, maybe shared (cssShare)
 	inProgress map[string]bool
-	customSet  map[string]bool
+}
+
+// cssVals holds the computed values of an element (and of its custom
+// properties, cssInvalidCustom for one invalid at computed-value time),
+// filled as they are asked for.
+type cssVals struct{ m map[string]string }
+
+// cssInvalidCustom marks a custom property invalid at computed-value time.
+const cssInvalidCustom = "\x00"
+
+// values returns es's computed values.
+func (es *cssElemStyle) values() map[string]string {
+	if es.vals == nil {
+		es.vals = &cssVals{m: map[string]string{}}
+	}
+	return es.vals.m
 }
 
 func (c *Context) cssStyleOf(n *html.Node, pseudo string) *cssElemStyle {
@@ -862,14 +899,83 @@ func (c *Context) cssStyleOf(n *html.Node, pseudo string) *cssElemStyle {
 	} else if es := st.pseudoStyles[cssStyleKey{n, pseudo}]; es != nil {
 		return es
 	}
-	es := &cssElemStyle{n: n, pseudo: pseudo, computed: map[string]string{}}
+	es := &cssElemStyle{n: n, pseudo: pseudo}
 	if pseudo == "" {
 		st.styles[n] = es
 	} else {
 		st.pseudoStyles[cssStyleKey{n, pseudo}] = es
 	}
 	es.matched = c.cssMatch(n, pseudo)
+	if pseudo == "" {
+		c.cssShare(st, es)
+	}
 	return es
+}
+
+// cssNoShare turns style sharing off (tests compare with it).
+var cssNoShare bool
+
+// cssShareKey identifies the inputs of an element's computed values: its
+// parent's values and its matched declarations.
+type cssShareKey struct {
+	parent  *cssVals
+	ns      string
+	matched string
+}
+
+// cssShare gives es the computed values of an element with the same
+// matched declarations whose parent has the same values: it would compute
+// the same ones (Blink's style sharing), so a table's rows compute their
+// styles once. Values depend on the element only through its matched
+// declarations and its ancestors' values (the root element, which never
+// shares, ends every chain of shared parents), and are never changed in
+// place: a mutation drops the styles it affects.
+func (c *Context) cssShare(st *cssState, es *cssElemStyle) {
+	n := es.n
+	if cssNoShare || es.vals != nil || n.Type != html.ElementNode || n == documentElement(c.ownerDocument(n)) {
+		return
+	}
+	for i := range es.matched {
+		if es.matched[i].inline {
+			return // the element's own style attribute
+		}
+	}
+	p := c.cssInheritParent(n)
+	if p == nil {
+		return
+	}
+	ps := c.cssStyleOf(p, "")
+	ps.values()
+	k := cssShareKey{parent: ps.vals, ns: n.Namespace, matched: cssMatchedKey(es.matched)}
+	if v := st.share[k]; v != nil {
+		es.vals = v
+		return
+	}
+	if st.share == nil || len(st.share) > 2*len(st.styles)+1024 {
+		st.share = map[cssShareKey]*cssVals{} // forget dropped styles'
+	}
+	es.values()
+	st.share[k] = es.vals
+}
+
+// cssMatchedKey encodes a list of matched declarations.
+func cssMatchedKey(ms []cssMatched) string {
+	b := make([]byte, 0, len(ms)*40)
+	for i := range ms {
+		m := &ms[i]
+		flags := uint64(0)
+		if m.ua {
+			flags |= 1
+		}
+		if m.inline {
+			flags |= 2
+		}
+		for _, x := range [...]uint64{uint64(uintptr(unsafe.Pointer(m.block))), uint64(uintptr(unsafe.Pointer(m.base))),
+			flags | uint64(uint32(m.ctx))<<8, uint64(int64(m.layer)), uint64(m.spec)<<32 | uint64(uint32(m.order))} {
+			b = binary.LittleEndian.AppendUint64(b, x)
+		}
+	}
+	return string(b)
 }
 
 func (c *Context) cssMatch(n *html.Node, pseudo string) []cssMatched {

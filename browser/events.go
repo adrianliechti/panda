@@ -103,6 +103,7 @@ type RequestFinishedEvent struct {
 type DialogEvent struct {
 	Type, Message, DefaultPrompt string
 	URL                          string
+	Context                      *Context // the document that opened it
 }
 
 // BindingCalledEvent: page script called a function added with AddBinding.
@@ -118,6 +119,47 @@ type PageClosedEvent struct{}
 // WindowOpenEvent: page script called window.open or followed target=_blank.
 type WindowOpenEvent struct{ URL string }
 
+// FrameEvent reports the life of one browsing context of the page: the
+// top-level one, a popup or an iframe. The page-level events above only
+// cover the top-level document; FrameEvent is for automation protocols that
+// track every browsing context (WebDriver BiDi). It is emitted on the event
+// loop.
+type FrameEvent struct {
+	Kind     FrameEventKind
+	Frame    Frame
+	URL      string
+	LoaderID string   // the navigation (document) the event belongs to
+	Context  *Context // the document (FrameCreated, FrameCommitted)
+	Err      error    // FrameFailed
+}
+
+// FrameEventKind is what happened to a browsing context.
+type FrameEventKind int
+
+const (
+	// FrameCreated: a popup or iframe was created, showing its initial
+	// about:blank document (Context).
+	FrameCreated FrameEventKind = iota + 1
+	// FrameNavigating: a navigation to URL started.
+	FrameNavigating
+	// FrameFailed: fetching the document failed (Err).
+	FrameFailed
+	// FrameAborted: a later navigation replaced this one before it committed.
+	FrameAborted
+	// FrameCommitted: a new document (Context) replaced the previous one.
+	FrameCommitted
+	// FrameFragment: a same-document navigation to a fragment.
+	FrameFragment
+	// FrameHistoryUpdated: history.pushState or replaceState, or a traversal
+	// within the document, changed the URL.
+	FrameHistoryUpdated
+	FrameDOMContentLoaded
+	FrameLoaded
+	// FrameDestroyed: a popup or iframe was discarded.
+	FrameDestroyed
+)
+
+func (FrameEvent) pageEvent()             {}
 func (NavigationStartedEvent) pageEvent() {}
 func (NavigationFailedEvent) pageEvent()  {}
 func (NavigatedEvent) pageEvent()         {}

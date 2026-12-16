@@ -28,6 +28,7 @@ type lyStyler struct {
 	old, styles map[*html.Node]lyEntry // the previous layout's entries, this one's
 	oldPseudo   map[cssStyleKey]lyEntry
 	pseudo      map[cssStyleKey]lyEntry
+	byVals      map[*cssVals]*layout.Style // layout styles by shared values
 }
 
 func (s *lyStyler) Style(n *html.Node) *layout.Style {
@@ -51,10 +52,38 @@ func (s *lyStyler) Style(n *html.Node) *layout.Style {
 	}
 	var ls *layout.Style
 	if s.c.renderedSelfIn(n, true, s.st) {
-		ls = s.compute(es, n, "")
+		if es.vals != nil && lyShareable(n) {
+			// elements sharing computed values share their layout style
+			var ok bool
+			if ls, ok = s.byVals[es.vals]; !ok {
+				ls = s.compute(es, n, "")
+				if s.byVals == nil {
+					s.byVals = map[*cssVals]*layout.Style{}
+				}
+				s.byVals[es.vals] = ls
+			}
+		} else {
+			ls = s.compute(es, n, "")
+		}
 	}
 	s.styles[n] = lyEntry{es, ls}
 	return ls
+}
+
+// lyShareable reports whether n's layout style depends only on its
+// computed values (and its parent's layout style, the same for elements
+// that share them), not on replaced() data, a native appearance or its
+// tag. Layout never changes a box's style: it makes anonymous boxes
+// their own.
+func lyShareable(n *html.Node) bool {
+	if n.Namespace != "" {
+		return false
+	}
+	switch n.Data {
+	case "img", "input", "textarea", "select", "button", "progress", "meter", "iframe":
+		return false
+	}
+	return true
 }
 
 // lyHasState reports whether n's layout style depends on state outside
@@ -607,10 +636,49 @@ func (s *lyStyler) compute(es *cssElemStyle, n *html.Node, pseudo string) *layou
 		}
 		if n.Namespace == "" {
 			s.replaced(st, n)
+			st.NativeAppearance = s.nativeAppearance(es, n, get)
 		}
 	}
 	return st
 }
+
+// nativeAppearance reports whether a form control keeps its native look
+// (or an iframe its UA border):
+// appearance is not none and the author has set none of the properties
+// that make Chrome paint it with CSS instead (background, border, border
+// radius).
+func (s *lyStyler) nativeAppearance(es *cssElemStyle, n *html.Node, get func(string) string) bool {
+	switch n.Data {
+	case "input", "button", "select", "textarea", "progress", "meter":
+	case "iframe":
+		get = func(string) string { return "" } // has no appearance
+	default:
+		return false
+	}
+	if get("appearance") == "none" {
+		return false
+	}
+	for _, p := range authorStyledControlProps {
+		if n.Data == "iframe" && strings.HasPrefix(p, "background") {
+			continue
+		}
+		if _, _, m, ok := s.c.cssDeclFor(es, p); ok && (m == nil || !m.ua) {
+			return false
+		}
+	}
+	return true
+}
+
+var authorStyledControlProps = func() []string {
+	ps := []string{"background-color", "background-image"}
+	for _, side := range []string{"top", "right", "bottom", "left"} {
+		ps = append(ps, "border-"+side+"-width", "border-"+side+"-style", "border-"+side+"-color")
+	}
+	for _, c := range []string{"top-left", "top-right", "bottom-right", "bottom-left"} {
+		ps = append(ps, "border-"+c+"-radius")
+	}
+	return ps
+}()
 
 // size returns width or height without layout (the computed value).
 func (s *lyStyler) size(es *cssElemStyle, prop string, fs float64) layout.Length {

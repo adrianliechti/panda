@@ -1,12 +1,14 @@
 package paint
 
 import (
+	"fmt"
 	"image"
 	"image/color"
 	"image/draw"
 	"math"
 	"strconv"
 	"strings"
+	"time"
 
 	xdraw "golang.org/x/image/draw"
 	"golang.org/x/net/html"
@@ -187,8 +189,11 @@ func (p *painter) input(dst *image.RGBA, b *layout.Box, r frect) {
 	case "color":
 		v, _ := attr(n, "value")
 		c := parseHex(v)
-		box := r.inset(2*p.s, 2*p.s, 2*p.s, 2*p.s)
-		fillRect(dst, box.snap(), p.col(c))
+		// Chrome's swatch: 4px and 2px in, with a 1px gray border
+		box := r.inset(4*p.s, 2*p.s, 4*p.s, 2*p.s).snap()
+		fillRect(dst, box, p.col(color.NRGBA{0x77, 0x77, 0x77, 0xff}))
+		bw := int(math.Max(1, math.Round(p.s)))
+		fillRect(dst, box.Inset(bw), p.col(c))
 		return
 	case "file":
 		f, obl, size := p.controlFont(st)
@@ -206,6 +211,10 @@ func (p *painter) input(dst *image.RGBA, b *layout.Box, r frect) {
 		if alt, ok := attr(n, "alt"); ok {
 			p.textBlock(dst, b, r, alt)
 		}
+		return
+	}
+	if format, _ := layout.DateFieldFormat(typ); format != "" {
+		p.dateField(dst, b, r, dateDisplay(typ, st.ControlText, format), typ == "time")
 		return
 	}
 	text := st.ControlText
@@ -382,21 +391,25 @@ func (p *painter) selectBox(dst *image.RGBA, b *layout.Box, r frect) {
 		return
 	}
 	y := p.centeredBaseline(f, size, r)
-	if text != "" {
-		p.drawString(clip, text, f, obl, size, st, r.x0, y, 0, p.col(st.Color))
+	// Chrome's menu list: the text 4px in, a chevron in the 16px after it
+	textR := frect{r.x0, r.y0, r.x1 - 16*p.s, r.y1}
+	if text != "" && !textR.empty() {
+		clip := dst.SubImage(textR.snap()).(*image.RGBA)
+		p.drawString(clip, text, f, obl, size, st, r.x0+4*p.s, y, 0, p.col(st.Color))
 	}
-	// the arrow
-	aw := 8 * p.s
-	ax := r.x1 - aw - 2*p.s
-	ay := (r.y0+r.y1)/2 - aw/4
+	// the chevron: 45° arms 3.6px wide, a 2px stroke, its apex 8px
+	// before the content box's end and 1.3px below the middle
+	w, k := 3.6*p.s, p.s // half width, half stroke
+	cx, cy := r.x1-8*p.s, (r.y0+r.y1)/2
+	ty := cy - 2.3*p.s
+	d := k / math.Sqrt2
 	var pa path
-	lw := 1.5 * p.s
-	pa.moveTo(ax, ay)
-	pa.lineTo(ax+aw/2, ay+aw/2)
-	pa.lineTo(ax+aw, ay)
-	pa.lineTo(ax+aw, ay+lw)
-	pa.lineTo(ax+aw/2, ay+aw/2+lw)
-	pa.lineTo(ax, ay+lw)
+	pa.moveTo(cx-w+d, ty-d)
+	pa.lineTo(cx, ty+w-k*math.Sqrt2)
+	pa.lineTo(cx+w-d, ty-d)
+	pa.lineTo(cx+w+d, ty+d)
+	pa.lineTo(cx, ty+w+k*math.Sqrt2)
+	pa.lineTo(cx-w-d, ty+d)
 	pa.close()
 	p.fillPath(dst, &pa, p.col(st.Color))
 }
@@ -530,4 +543,105 @@ func parseHex(s string) color.NRGBA {
 		return color.NRGBA{A: 0xff}
 	}
 	return color.NRGBA{uint8(v >> 16), uint8(v >> 8), uint8(v), 0xff}
+}
+
+// dateField draws a date or time input as Chrome does: its fields (the
+// value, or the placeholder format) and the picker's icon, a calendar or
+// for times a clock.
+func (p *painter) dateField(dst *image.RGBA, b *layout.Box, r frect, text string, clock bool) {
+	st := b.Style
+	f, obl, size := p.controlFont(st)
+	y := p.centeredBaseline(f, size, r)
+	clip := dst.SubImage(r.snap()).(*image.RGBA)
+	p.drawString(clip, text, f, obl, size, st, r.x0+p.s, y, 0, p.col(st.Color))
+	// the icon, about 11x12, 2px before the content box's end
+	cy := (r.y0 + r.y1) / 2
+	ic := frect{r.x1 - 13*p.s, cy - 6*p.s, r.x1 - 2*p.s, cy + 6*p.s}
+	lw := math.Max(1, math.Round(p.s))
+	c := p.col(st.Color)
+	if clock {
+		ic = frect{ic.x0, cy - 5.5*p.s, ic.x1, cy + 5.5*p.s}
+		p.strokeRounded(dst, ic, uniformRadii(ic.w()/2), c, lw)
+		cx := (ic.x0 + ic.x1) / 2
+		fillRect(dst, frect{cx - lw/2, cy - 3.5*p.s, cx + lw/2, cy + lw/2}.snap(), c)
+		fillRect(dst, frect{cx - lw/2, cy - lw/2, cx + 2.5*p.s, cy + lw/2}.snap(), c)
+		return
+	}
+	p.strokeRounded(dst, ic, uniformRadii(p.s), c, lw)
+	fillRect(dst, frect{ic.x0, ic.y0, ic.x1, ic.y0 + 3*p.s}.snap(), c)
+}
+
+// dateDisplay returns the text a date or time input shows for its value,
+// formatted for en-US like Chrome, or the placeholder format when the
+// value is empty or not valid for the type.
+func dateDisplay(typ, v, format string) string {
+	num := func(s string, lo, hi int) (int, bool) {
+		n, err := strconv.Atoi(s)
+		return n, err == nil && n >= lo && n <= hi
+	}
+	clock := func(s string) (string, bool) {
+		if len(s) < 5 || s[2] != ':' {
+			return "", false
+		}
+		h, ok1 := num(s[:2], 0, 23)
+		m, ok2 := num(s[3:5], 0, 59)
+		if !ok1 || !ok2 {
+			return "", false
+		}
+		ap := "AM"
+		if h >= 12 {
+			ap = "PM"
+		}
+		if h = h % 12; h == 0 {
+			h = 12
+		}
+		return fmt.Sprintf("%02d:%02d %s", h, m, ap), true
+	}
+	day := func(s string) (string, bool) {
+		if len(s) != 10 || s[4] != '-' || s[7] != '-' {
+			return "", false
+		}
+		y, ok1 := num(s[:4], 1, 9999)
+		mo, ok2 := num(s[5:7], 1, 12)
+		d, ok3 := num(s[8:], 1, 31)
+		if !ok1 || !ok2 || !ok3 {
+			return "", false
+		}
+		return fmt.Sprintf("%02d/%02d/%04d", mo, d, y), true
+	}
+	switch typ {
+	case "date":
+		if s, ok := day(v); ok {
+			return s
+		}
+	case "time":
+		if s, ok := clock(v); ok {
+			return s
+		}
+	case "datetime-local":
+		if i := strings.IndexAny(v, "T "); i > 0 {
+			d, ok1 := day(v[:i])
+			t, ok2 := clock(v[i+1:])
+			if ok1 && ok2 {
+				return d + ", " + t
+			}
+		}
+	case "month":
+		if len(v) == 7 && v[4] == '-' {
+			if mo, ok := num(v[5:], 1, 12); ok {
+				if y, ok := num(v[:4], 1, 9999); ok {
+					return fmt.Sprintf("%s %04d", time.Month(mo).String(), y)
+				}
+			}
+		}
+	case "week":
+		if len(v) == 8 && v[4] == '-' && (v[5] == 'W' || v[5] == 'w') {
+			if w, ok := num(v[6:], 1, 53); ok {
+				if y, ok := num(v[:4], 1, 9999); ok {
+					return fmt.Sprintf("Week %02d, %04d", w, y)
+				}
+			}
+		}
+	}
+	return format
 }

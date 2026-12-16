@@ -174,7 +174,8 @@ type Symbol struct {
 	atom    Atom
 	key     *String // registry key for Symbol.for symbols
 	private bool    // private name (#x)
-	// private methods / accessors attached to a private name
+	// private methods / accessors attached to a private name (only on the
+	// name's value, never on the atom table's Symbol: newPrivateSymbol)
 	privMethod *Object
 	privGet    *Object
 	privSet    *Object
