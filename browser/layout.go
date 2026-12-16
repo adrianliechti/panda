@@ -73,7 +73,7 @@ func (c *Context) layoutTree() *layout.Tree {
 		ly.styles, ly.pseudo = s.styles, s.pseudo
 		// the dropped styles this pass did not take back are of removed
 		// or unrendered elements
-		st.staleStyles, st.stalePseudo = nil, nil
+		st.clearStale()
 	}
 	c.layoutCache = &layoutState{mut: c.mutationVersion, key: st.cacheKey, epoch: ly.epoch, vw: vw, vh: vh, tree: tree}
 	return tree

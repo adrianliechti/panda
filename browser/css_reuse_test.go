@@ -99,6 +99,116 @@ li { display: inline-block }
 	}
 }
 
+// TestCSSStandIn checks that the children of an element whose new style
+// only changes properties they do not read keep their styles, and that
+// every other change restyles them.
+func TestCSSStandIn(t *testing.T) {
+	_, p := newTestPage(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	src := `<!DOCTYPE html><style>
+.bg { background: yellow; border: 2px solid; padding: 3px 4px; width: 300px; outline: 1px solid red }
+.red { color: rgb(255, 0, 0) }
+.wide { width: 333px }
+.flex { display: flex }
+.var { --w: 44px }
+.pad { padding-left: 5px }
+.under { text-decoration: underline }
+#c { width: 100px }
+#iw { width: inherit; display: block }
+#vw { width: var(--w, 10px); display: block }
+#ip { padding-left: inherit }
+#ip2 { padding-left: inherit }
+#vf { padding-left: var(--nope, inherit) }
+#vf2 { --y: var(--nope, inherit); padding-left: var(--y) }
+#s::before { content: "x" }
+</style><body>
+<div id=p><div id=c><span id=s>text</span><b id=g>g</b></div><span id=iw></span><span id=vw></span><span id=disp>d</span>
+<div id=ip><div id=ip2></div></div><div id=vf></div><div id=vf2></div></div>
+<div class=under><span id=fp><span id=fc>x</span></span></div>
+</body>`
+	if err := p.SetContent(ctx, src); err != nil {
+		t.Fatal(err)
+	}
+	// kept reports whether the styles of the elements stay the same
+	// objects across js, and the parent's does not
+	kept := func(js string, ids ...string) []bool {
+		var out []bool
+		p.Do(func(c *Context) {
+			c.Evaluate(`p.className = ''; document.body.offsetWidth`)
+			pn := findByID(c.doc, "p")
+			pb := c.cssStyleOf(pn, "")
+			var before []*cssElemStyle
+			for _, id := range ids {
+				before = append(before, c.cssStyleOf(findByID(c.doc, id), ""))
+			}
+			before = append(before, c.cssStyleOf(findByID(c.doc, "s"), "before"))
+			c.Evaluate(js + `; document.body.offsetWidth`)
+			if c.cssStyleOf(pn, "") == pb {
+				t.Errorf("%s: the parent's style was reused", js)
+			}
+			for i, id := range ids {
+				out = append(out, c.cssStyleOf(findByID(c.doc, id), "") == before[i])
+			}
+			out = append(out, c.cssStyleOf(findByID(c.doc, "s"), "before") == before[len(ids)])
+		})
+		return out
+	}
+	// a background, border, padding, width and outline: children keep
+	// their styles (also the grandchildren, and pseudo-elements)
+	if got := kept(`p.className = 'bg'`, "c", "s", "g"); got[0] != true || got[1] != true || got[2] != true || got[3] != true {
+		t.Errorf("bg: children kept = %v, want all true", got)
+	}
+	// an inherited property restyles them
+	if got := kept(`p.className = 'red'`, "c", "s"); got[0] || got[1] {
+		t.Errorf("color: children kept = %v, want false", got)
+	}
+	cases := []struct{ src, want string }{
+		{`p.className = 'red'; getComputedStyle(g).color`, "rgb(255, 0, 0)"},
+		{`p.className = 'bg'; getComputedStyle(g).color`, "rgb(0, 0, 0)"},
+		// explicitly inherited: inherit, var() falling back to inherit
+		{`p.className = 'wide'; iw.offsetWidth`, "333"},
+		{`p.className = 'bg'; iw.offsetWidth`, "300"},
+		{`p.className = 'var'; vw.offsetWidth`, "44"},
+		{`p.className = 'bg'; vw.offsetWidth`, "10"},
+		// through a chain of inherit
+		{`p.className = 'pad'; getComputedStyle(ip2).paddingLeft`, "5px"},
+		{`p.className = 'bg'; getComputedStyle(ip2).paddingLeft`, "4px"},
+		{`p.className = ''; getComputedStyle(ip2).paddingLeft`, "0px"},
+		{`p.className = 'pad'; getComputedStyle(vf).paddingLeft + ' ' + getComputedStyle(vf2).paddingLeft`, "5px 5px"},
+		{`p.className = 'bg'; getComputedStyle(vf).paddingLeft + ' ' + getComputedStyle(vf2).paddingLeft`, "4px 4px"},
+		// a flex container blockifies its children
+		{`p.className = 'flex'; getComputedStyle(disp).display`, "block"},
+		{`p.className = 'bg'; getComputedStyle(disp).display`, "inline"},
+		// and the children lay out against the new box
+		{`p.className = 'bg'; c.getBoundingClientRect().left - p.getBoundingClientRect().left`, "6"},
+	}
+	for _, tc := range cases {
+		if got := eval(t, p, tc.src); got != tc.want {
+			t.Errorf("%s = %q, want %q", tc.src, got, tc.want)
+		}
+	}
+	// text decorations propagate into the children's layout styles
+	underlined := func(id, js string) bool {
+		var u bool
+		p.Do(func(c *Context) {
+			c.Evaluate(js + `; document.body.offsetWidth`)
+			if e := c.ly.styles[findByID(c.doc, id)]; e.ls != nil {
+				u = e.ls.Decoration != 0
+			}
+		})
+		return u
+	}
+	if underlined("c", `p.className = ''`) || !underlined("c", `p.className = 'under'`) || underlined("c", `p.className = 'bg'`) {
+		t.Error("the text decoration of the parent does not follow its class")
+	}
+	// a floating or positioned element does not pass its parent's on
+	if !underlined("fc", ``) || underlined("fc", `fp.style.float = 'left'`) || !underlined("fc", `fp.style.float = ''`) ||
+		underlined("fc", `fp.style.position = 'absolute'`) {
+		t.Error("the text decoration of the grandparent does not follow the parent's float or position")
+	}
+}
+
 func findByID(n *html.Node, id string) *html.Node {
 	if n.Type == html.ElementNode && attr(n, "id") == id {
 		return n

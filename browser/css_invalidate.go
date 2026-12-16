@@ -7,8 +7,10 @@ package browser
 // slot assignment...), style sheet changes and state changes (focus,
 // hover, viewport) drop every style. Dropped styles are kept: cssStyleOf
 // takes one back when its element still matches the same declarations
-// and inherits from the same style (cssReuseStyle), with its computed
-// values and the layout style mapped from them.
+// and inherits from the same style (reuseStyle), with its computed
+// values and the layout style mapped from them; children of an element
+// whose new style only changes what they do not read keep theirs too
+// (cssStandIn).
 
 import (
 	"strings"
@@ -697,6 +699,7 @@ func (st *cssState) dropStyles(n *html.Node) {
 		return
 	}
 	if st.staleStyles == nil || len(st.staleStyles) >= cssMaxStale {
+		st.clearStale()
 		st.staleStyles = map[*html.Node]*cssElemStyle{}
 		st.stalePseudo = map[*html.Node]map[string]*cssElemStyle{}
 	}
@@ -708,6 +711,11 @@ func (st *cssState) dropStyles(n *html.Node) {
 		st.stalePseudo[n] = ps
 		delete(st.pseudoStyles, n)
 	}
+}
+
+// clearStale forgets the dropped styles.
+func (st *cssState) clearStale() {
+	st.staleStyles, st.stalePseudo, st.standIns = nil, nil, nil
 }
 
 // keepStyles drops every cached style, keeping them for reuse.
