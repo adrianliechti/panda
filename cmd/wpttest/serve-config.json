@@ -43,6 +43,9 @@
     ],
     "dns": [
       8053
+    ],
+    "websocket-h3-https": [
+      11002
     ]
   },
   "logging": {

@@ -261,7 +261,9 @@ func main() {
 }
 
 // loadManifest returns the testharness tests of a version 9 MANIFEST.json,
-// minus the jsshell and ShadowRealm scopes, which browsers do not run.
+// minus the jsshell and ShadowRealm scopes, which browsers do not run, and
+// the WebSocket-over-HTTP/3 variants, which need wpt serve's optional QUIC
+// server.
 func loadManifest(path string) ([]testCase, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
@@ -313,7 +315,7 @@ func loadManifest(path string) ([]testCase, error) {
 				if u != nil {
 					tc.url = "/" + strings.TrimPrefix(*u, "/")
 				}
-				if extras.JSShell || strings.Contains(tc.url, ".shadowrealm") {
+				if extras.JSShell || strings.Contains(tc.url, ".shadowrealm") || strings.Contains(tc.url, "wpt_flags=websocket-h3") {
 					continue
 				}
 				out = append(out, tc)
