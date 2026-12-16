@@ -256,7 +256,7 @@ func (r *Runtime) initFunction() {
 	})
 	r.defineFunc(fp, "toString", 0, func(r *Runtime, this Value, args []Value) Value {
 		if !this.isCallable() {
-			panic(r.newTypeError("Function.prototype.toString: not a function"))
+			panic(r.newTypeError("Function.prototype.toString requires that 'this' be a Function"))
 		}
 		return StringValue(r.functionToString(this.obj()))
 	})

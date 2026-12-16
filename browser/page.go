@@ -23,6 +23,7 @@ type Page struct {
 	BrowserContextID string
 
 	nextNavTiming *navTiming // for the next document's context (perf_nav.go)
+	nextIsolated  bool       // the next frame document is cross-origin isolated (window_surface.go)
 
 	b   *Browser
 	log interface {
@@ -669,7 +670,8 @@ func (p *Page) navigate(req *navRequest) {
 
 	p.nextNavTiming = res.timing
 	c := newContext(p, res.url, res.body, res.contentType, loaderID)
-	c.charset = res.encoding // encoding.go
+	c.charset = res.encoding                                             // encoding.go
+	c.isolated = res.coop && res.coep && potentiallyTrustworthy(res.url) // window_surface.go
 	p.ctx = c
 	p.attachTopContext(c)
 	p.loadType = p.commitHistory(req, c, res.url) // navigation.go

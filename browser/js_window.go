@@ -23,7 +23,18 @@ func (c *Context) installWindow() {
 	win := c.defineClass("Window", et, nil)
 	_ = w.SetPrototype(win.proto)
 	c.installWindowNamed()
-	c.defineHandlerProps(win.proto, windowHandlerNames()) // js_events.go
+	// [Global]: the window's members are its own properties, its
+	// prototype keeps only constants (window_surface.go). A worker realm
+	// reshapes its global from Window.prototype's (worker.js).
+	if c.worker != nil {
+		c.defineHandlerProps(win.proto, windowHandlerNames()) // js_events.go
+	} else {
+		c.defineHandlerProps(w, windowHandlerNames())
+	}
+	for _, o := range []*js.Object{win.proto, win.ctor} {
+		_ = defineData(o, "TEMPORARY", js.Int(0), false, false, true)
+		_ = defineData(o, "PERSISTENT", js.Int(1), false, false, true)
+	}
 
 	self := func(name string) {
 		_ = defineAccessorProp(w, name, newFn(vm, "", func(*js.Call) (js.Value, error) { return w.Value(), nil }), js.Undefined, true, true)
@@ -56,7 +67,7 @@ func (c *Context) installWindow() {
 	ro("isSecureContext", func() js.Value {
 		return js.Bool(c.url.Scheme == "https" || c.url.Hostname() == "localhost" || c.url.Hostname() == "127.0.0.1" || c.url.Scheme == "file")
 	})
-	ro("crossOriginIsolated", func() js.Value { return js.Bool(false) })
+	ro("crossOriginIsolated", func() js.Value { return js.Bool(c.isolated) })
 	// the viewport follows resizes (Page.SetViewport)
 	rw("innerWidth", func() js.Value { w, _ := c.viewport(); return js.Number(w) })
 	rw("innerHeight", func() js.Value { _, h := c.viewport(); return js.Number(h) })

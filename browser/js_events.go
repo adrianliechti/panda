@@ -1341,7 +1341,9 @@ mouseup paste pause play playing progress ratechange reset resize scroll scrolle
 seeking select slotchange stalled submit suspend timeupdate toggle volumechange waiting wheel animationstart
 animationiteration animationend animationcancel transitionrun transitionstart transitionend transitioncancel
 pointerover pointerenter pointerdown pointermove pointerup pointercancel pointerout pointerleave gotpointercapture
-lostpointercapture selectstart selectionchange focusin focusout`)
+lostpointercapture selectstart selectionchange beforexrselect contentvisibilityautostatechange mousewheel
+pointerrawupdate scrollsnapchange scrollsnapchanging search webkitanimationend webkitanimationiteration
+webkitanimationstart webkittransitionend`)
 
 // windowEventHandlers are the WindowEventHandlers of Window, <body> and
 // <frameset>.
@@ -1350,7 +1352,7 @@ messageerror offline online pagehide pageshow popstate rejectionhandled storage 
 
 // windowHandlerNames lists the onX attributes of Window: GlobalEventHandlers
 // except the DocumentAndElementEventHandlers (copy, cut, paste), the
-// WindowEventHandlers, and Chrome's window-only pagereveal and pageswap.
+// WindowEventHandlers, and Chrome's window-only ones.
 func windowHandlerNames() []string {
 	var out []string
 	for _, n := range globalEventHandlers {
@@ -1358,8 +1360,12 @@ func windowHandlerNames() []string {
 			out = append(out, n)
 		}
 	}
-	return append(append(out, windowEventHandlers...), "pagereveal", "pageswap")
+	return append(append(out, windowEventHandlers...), chromeWindowHandlers...)
 }
+
+// chromeWindowHandlers are the window-only onX attributes Chrome adds.
+var chromeWindowHandlers = strings.Fields(`pagereveal pageswap appinstalled beforeinstallprompt devicemotion
+deviceorientation deviceorientationabsolute gamepadconnected gamepaddisconnected`)
 
 // body/frameset event handler attributes that map to the window.
 var bodyForwarded = map[string]bool{"blur": true, "error": true, "focus": true, "load": true, "resize": true, "scroll": true}

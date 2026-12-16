@@ -36,6 +36,7 @@ type Context struct {
 	loaderID string
 	mimeType string
 	disposed bool
+	isolated bool // cross-origin isolated: SharedArrayBuffer (window_surface.go)
 
 	// inFrameViewport: laying out for a child frame's viewport (frames.go)
 	inFrameViewport bool
@@ -403,6 +404,7 @@ func (c *Context) install() {
 	c.tagClasses()
 	c.runPolyfill()
 	c.realm.NameBuiltins() // anonymous natives read as V8's: "get x", "x"
+	c.arrangeGlobal()      // window_surface.go
 
 	inits, bindings, _ := c.page.config()
 	for _, b := range bindings {

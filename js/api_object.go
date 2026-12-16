@@ -1,6 +1,9 @@
 package js
 
 import (
+	"math"
+	"sort"
+
 	"panda/js/parser"
 )
 
@@ -492,4 +495,86 @@ func (o *Object) Elements() ([]Value, error) {
 		}
 	}
 	return out, nil
+}
+
+// SetEnumerable sets the enumerable attribute of each own string-keyed
+// property of o to what want returns for it, given its key, its current
+// attribute and, for a data property already built, its value (Undefined
+// otherwise). Changes are made in place. It serves host setup: WebIDL makes
+// the members of a [Global] interface enumerable own properties of the
+// global object, and its interface objects not.
+func (o *Object) SetEnumerable(want func(key string, v Value, enumerable bool) bool) {
+	r := o.shape.rt
+	changed := false
+	for i := 0; i < len(o.shape.entries); i++ {
+		e := o.shape.entries[i]
+		if e.key.isIndex() || r.atoms.isSymbol(e.key) {
+			continue
+		}
+		v := Undefined
+		if e.flags&propAccessor == 0 && o.slots[i].k != kindLazy {
+			v = o.slots[i]
+		}
+		cur := e.flags&propEnumerable != 0
+		if want(r.atoms.goString(e.key), v, cur) == cur {
+			continue
+		}
+		if !changed {
+			r.makeDict(o)
+			changed = true
+		}
+		o.shape.entries[i].flags ^= propEnumerable
+	}
+	if changed {
+		r.protoChanged(o)
+	}
+}
+
+// SortOwn reorders o's own string-keyed properties by rank (stable; lower
+// first), which [[OwnPropertyKeys]] and so Object.keys follow. Index keys
+// stay first and symbols last, as the ordinary order has them. It serves
+// host setup, giving a global object its members in the order a browser
+// defines them.
+func (o *Object) SortOwn(rank func(key string) int) {
+	r := o.shape.rt
+	n := len(o.shape.entries)
+	ranks := make([]int, n)
+	perm := make([]int, n)
+	for i, e := range o.shape.entries {
+		perm[i] = i
+		switch {
+		case e.key.isIndex():
+			ranks[i] = math.MinInt
+		case r.atoms.isSymbol(e.key):
+			ranks[i] = math.MaxInt
+		default:
+			ranks[i] = rank(r.atoms.goString(e.key))
+		}
+	}
+	sort.SliceStable(perm, func(a, b int) bool { return ranks[perm[a]] < ranks[perm[b]] })
+	moved := false
+	for i, j := range perm {
+		if i != j {
+			moved = true
+			break
+		}
+	}
+	if !moved {
+		return
+	}
+	r.makeDict(o)
+	s := o.shape
+	entries := make([]shapeEntry, n, cap(s.entries))
+	slots := make([]Value, len(o.slots))
+	copy(slots, o.slots)
+	for i, j := range perm {
+		entries[i] = s.entries[j]
+		slots[i] = o.slots[j]
+	}
+	s.entries = entries
+	o.slots = slots
+	if s.index != nil {
+		s.buildIndex()
+	}
+	r.protoChanged(o)
 }

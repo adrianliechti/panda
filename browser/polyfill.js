@@ -1324,7 +1324,6 @@
 
   // ---------------------------------------------------------------- misc globals
   defineGlobal('visualViewport', { width: innerWidth, height: innerHeight, scale: 1, offsetLeft: 0, offsetTop: 0, pageLeft: 0, pageTop: 0, addEventListener() {}, removeEventListener() {} });
-  defineGlobal('external', { AddSearchProvider() {}, IsSearchProviderInstalled() {} });
   defineGlobal('caches', undefined);
   delete G.caches;
   defineGlobal('trustedTypes', { createPolicy: (n, r) => ({ name: n, createHTML: (s) => (r && r.createHTML ? r.createHTML(s) : s), createScript: (s) => (r && r.createScript ? r.createScript(s) : s), createScriptURL: (s) => (r && r.createScriptURL ? r.createScriptURL(s) : s) }), isHTML: () => false, isScript: () => false, isScriptURL: () => false, emptyHTML: '', emptyScript: '', defaultPolicy: null });

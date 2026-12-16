@@ -230,6 +230,7 @@ func (f *frame) newDocument(u *url.URL, body []byte, mimeType string, creator *C
 		loaderID = newLoaderID()
 	}
 	nc := newContext(f.page, u, body, mimeType, loaderID)
+	nc.isolated, f.page.nextIsolated = f.page.nextIsolated, false
 	r := nc.fx()
 	r.frame = f
 	if creator != nil && u.Scheme == "about" {
@@ -380,6 +381,8 @@ func (f *frame) commit(res *fetchedDocument, initiator *Context) {
 	f.inheritEncoding(res) // encoding.go
 	// perf_nav.go: the fetch timing goes to the new document's context.
 	f.page.nextNavTiming = res.timing
+	// An isolated document's frames stay isolated when they embed likewise.
+	f.page.nextIsolated = res.coep && f.parent != nil && f.parent.ctx != nil && f.parent.ctx.isolated
 	nc := f.newDocument(res.url, res.body, res.contentType, initiator, res.loaderID)
 	f.page.nextNavTiming = nil
 	nc.charset = res.encoding

@@ -476,6 +476,7 @@ func (ws *workerState) start(src string, u *url.URL) {
 	}
 	c := newContext(ws.page, u, []byte("<!DOCTYPE html><html><head></head><body></body></html>"), "text/html", ws.loaderID)
 	c.worker = ws
+	c.isolated = ws.owner.isolated // a worker shares its owner's agent cluster
 	ws.ctx = c
 	if u.Scheme == "blob" { // a blob URL worker has its creator's origin
 		c.fx().origin = ws.owner.origin()

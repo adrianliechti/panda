@@ -77,6 +77,17 @@ func TestFingerprintDesktop(t *testing.T) {
 		{`(() => { try { new fetch(); return 'constructed' } catch (e) { return e.constructor.name } })()`, "TypeError"},
 		{`new Intl.NumberFormat('en-US').format(1234.5)`, "1,234.5"},
 		{`Intl.NumberFormat() instanceof Intl.NumberFormat`, "true"},
+		{`(() => { try { Function.prototype.toString.call({}) } catch (e) { return e.message } })()`, "Function.prototype.toString requires that 'this' be a Function"},
+		// The window's members are enumerable own properties in Chrome's
+		// order; interfaces and ECMAScript globals are not enumerable.
+		{`Object.keys(window).slice(0, 6).join()`, "window,self,document,name,location,customElements"},
+		{`['fetch', 'atob', 'crypto', 'performance', 'onclick', 'speechSynthesis', 'locationbar'].every(k => Object.keys(window).includes(k))`, "true"},
+		{`['Event', 'parseInt', 'console', 'WebKitMutationObserver', 'webkitURL', 'Math'].some(k => Object.keys(window).includes(k))`, "false"},
+		{`Object.getOwnPropertyNames(Window.prototype).sort().join()`, "PERSISTENT,TEMPORARY,constructor"},
+		{`String(Object.getOwnPropertyDescriptor(window, 'onclick').get)`, "function get onclick() { [native code] }"},
+		{`[String(external), String(locationbar), locationbar.visible, String(speechSynthesis), speechSynthesis.getVoices().length, String(styleMedia)].join()`, "[object External],[object BarProp],true,[object SpeechSynthesis],0,[object StyleMedia]"},
+		{`typeof navigator.getBattery + ',' + typeof navigator.webkitTemporaryStorage.queryUsageAndQuota + ',' + typeof showOpenFilePicker`, "function,function,function"},
+		{`typeof SharedArrayBuffer + ',' + crossOriginIsolated`, "undefined,false"},
 		// High-resolution time is coarsened to 100 µs, as in Chrome.
 		{`[performance.now(), performance.timeOrigin].every(t => Math.abs(t * 10 - Math.round(t * 10)) < 1e-3)`, "true"},
 	})
@@ -116,5 +127,32 @@ func TestTimeZone(t *testing.T) {
 	})
 	if err := p.SetTimeZone("Nowhere/Land"); err == nil {
 		t.Error("SetTimeZone accepted an unknown zone")
+	}
+}
+
+// TestCrossOriginIsolation checks that SharedArrayBuffer exists only in a
+// document served with COOP same-origin and COEP require-corp.
+func TestCrossOriginIsolation(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/isolated" {
+			w.Header().Set("Cross-Origin-Opener-Policy", "same-origin")
+			w.Header().Set("Cross-Origin-Embedder-Policy", "require-corp")
+		}
+		w.Header().Set("Content-Type", "text/html")
+		w.Write([]byte(`<!doctype html><title>coi</title>`))
+	}))
+	defer srv.Close()
+	b := New(Options{})
+	defer b.Close()
+	p := b.NewPage()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for path, want := range map[string]string{"/isolated": "function,true", "/plain": "undefined,false"} {
+		if err := p.Navigate(ctx, srv.URL+path); err != nil {
+			t.Fatal(err)
+		}
+		if g := eval(t, p, `typeof SharedArrayBuffer + ',' + crossOriginIsolated`); g != want {
+			t.Errorf("%s: SharedArrayBuffer, crossOriginIsolated = %q, want %q", path, g, want)
+		}
 	}
 }

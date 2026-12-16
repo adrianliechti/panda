@@ -199,6 +199,164 @@
   }
   if ('getBattery' in NP) delete NP.getBattery;
 
+  // ---------------------------------------------------------------- Chrome's window extras
+  // Members of Chrome's Window and Navigator that pages, and scripts that
+  // fingerprint the browser, look for. Attributes are enumerable getters
+  // as in WebIDL; window members become enumerable own properties of the
+  // global (window_surface.go).
+  if (typeof G.document === 'object') {
+    const attrs = (proto, getters) => {
+      for (const k of Object.keys(getters)) {
+        Object.defineProperty(proto, k, { get: getters[k], configurable: true, enumerable: true });
+      }
+    };
+    const ops = (proto, fns) => {
+      for (const k of Object.keys(fns)) {
+        Object.defineProperty(proto, k, { value: fns[k], writable: true, configurable: true, enumerable: true });
+      }
+    };
+    const iface = (C, name, expose = true) => { tag(C, name); if (expose) defineGlobal(name, C); return C; };
+    // [Replaceable] readonly attributes of the window.
+    const replaceable = (name, get) => Object.defineProperty(G, name, {
+      get, configurable: true, enumerable: true,
+      set(v) { Object.defineProperty(G, name, { value: v, writable: true, configurable: true, enumerable: true }); },
+    });
+    const later = (fn) => setTimeout_(fn, 0);
+    const handlers = (proto, names) => { if (N.defineHandlerProps) N.defineHandlerProps(proto, names); };
+
+    class BarProp { constructor() { illegal(); } }
+    attrs(BarProp.prototype, { visible() { return true; } });
+    iface(BarProp, 'BarProp');
+    for (const name of ['locationbar', 'menubar', 'personalbar', 'scrollbars', 'statusbar', 'toolbar']) {
+      const bar = Object.create(BarProp.prototype);
+      replaceable(name, () => bar);
+    }
+
+    class External { constructor() { illegal(); } }
+    ops(External.prototype, { AddSearchProvider() {}, IsSearchProviderInstalled() {} });
+    iface(External, 'External');
+    const external = Object.create(External.prototype);
+    replaceable('external', () => external);
+
+    class StyleMedia { constructor() { illegal(); } }
+    attrs(StyleMedia.prototype, { type() { return 'screen'; } });
+    ops(StyleMedia.prototype, { matchMedium(q = '') { return G.matchMedia(String(q)).matches; } });
+    iface(StyleMedia, 'StyleMedia', false);
+    const styleMedia = Object.create(StyleMedia.prototype);
+    Object.defineProperty(G, 'styleMedia', { get: () => styleMedia, configurable: true, enumerable: true });
+
+    Object.defineProperty(G, 'originAgentCluster', { get: () => false, configurable: true, enumerable: true });
+    Object.defineProperty(G, 'credentialless', { get: () => false, configurable: true, enumerable: true });
+    ops(G, {
+      webkitRequestAnimationFrame: function webkitRequestAnimationFrame(cb) { return G.requestAnimationFrame(cb); },
+      webkitCancelAnimationFrame: function webkitCancelAnimationFrame(id) { return G.cancelAnimationFrame(id); },
+      // find(string, caseSensitive, backwards, wrapAround, wholeWord, searchInFrames, showDialog)
+      find: function find(str = '', caseSensitive = false) {
+        str = String(str);
+        const body = G.document.body;
+        if (!str || !body) return false;
+        const text = body.innerText || '';
+        return caseSensitive ? text.includes(str) : text.toLowerCase().includes(str.toLowerCase());
+      },
+    });
+    for (const k of ['webkitRequestAnimationFrame', 'webkitCancelAnimationFrame', 'find']) Object.defineProperty(G[k], 'length', { value: k === 'find' ? 0 : 1 });
+
+    // Speech synthesis, without voices: utterances fail as on a system
+    // with no speech engine.
+    class SpeechSynthesisVoice { constructor() { illegal(); } }
+    iface(SpeechSynthesisVoice, 'SpeechSynthesisVoice');
+    const UT = new WeakMap();
+    class SpeechSynthesisUtterance extends EventTarget {
+      constructor(text = '') {
+        super();
+        UT.set(this, { text: String(text), lang: '', voice: null, volume: 1, rate: 1, pitch: 1 });
+      }
+    }
+    for (const k of ['text', 'lang', 'voice', 'volume', 'rate', 'pitch']) {
+      Object.defineProperty(SpeechSynthesisUtterance.prototype, k, {
+        get() { const u = UT.get(this); if (!u) throw new TypeError('Illegal invocation'); return u[k]; },
+        set(v) { const u = UT.get(this); if (!u) throw new TypeError('Illegal invocation'); u[k] = (k === 'text' || k === 'lang') ? String(v) : (k === 'voice' ? v : +v); },
+        configurable: true, enumerable: true,
+      });
+    }
+    handlers(SpeechSynthesisUtterance.prototype, ['start', 'end', 'error', 'pause', 'resume', 'mark', 'boundary']);
+    iface(SpeechSynthesisUtterance, 'SpeechSynthesisUtterance');
+    class SpeechSynthesisEvent extends Event {
+      constructor(type, init) {
+        if (arguments.length < 2) throw new TypeError("Failed to construct 'SpeechSynthesisEvent': 2 arguments required, but only " + arguments.length + ' present.');
+        super(type, init);
+        const d = { utterance: init.utterance, charIndex: init.charIndex >>> 0, charLength: init.charLength >>> 0, elapsedTime: +init.elapsedTime || 0, name: String(init.name || '') };
+        UT.set(this, d);
+      }
+    }
+    attrs(SpeechSynthesisEvent.prototype, Object.fromEntries(['utterance', 'charIndex', 'charLength', 'elapsedTime', 'name'].map((k) => [k, function () { return UT.get(this)[k]; }])));
+    iface(SpeechSynthesisEvent, 'SpeechSynthesisEvent');
+    class SpeechSynthesisErrorEvent extends SpeechSynthesisEvent {
+      constructor(type, init) { super(type, init); UT.get(this).error = String(init.error); }
+    }
+    attrs(SpeechSynthesisErrorEvent.prototype, { error() { return UT.get(this).error; } });
+    iface(SpeechSynthesisErrorEvent, 'SpeechSynthesisErrorEvent');
+    class SpeechSynthesis extends EventTarget { constructor() { illegal(); super(); } }
+    attrs(SpeechSynthesis.prototype, { pending() { return false; }, speaking() { return false; }, paused() { return false; } });
+    ops(SpeechSynthesis.prototype, {
+      speak(u) {
+        if (!(u instanceof SpeechSynthesisUtterance)) throw new TypeError("Failed to execute 'speak' on 'SpeechSynthesis': parameter 1 is not of type 'SpeechSynthesisUtterance'.");
+        later(() => u.dispatchEvent(new SpeechSynthesisErrorEvent('error', { utterance: u, error: 'synthesis-unavailable' })));
+      },
+      cancel() {}, pause() {}, resume() {},
+      getVoices() { return []; },
+    });
+    handlers(SpeechSynthesis.prototype, ['voiceschanged']);
+    iface(SpeechSynthesis, 'SpeechSynthesis');
+    const synth = Reflect.construct(EventTarget, [], SpeechSynthesis);
+    Object.defineProperty(G, 'speechSynthesis', { get: () => synth, configurable: true, enumerable: true });
+
+    if (chrome) {
+      // Battery Status (secure contexts): a desktop on mains power.
+      if (G.isSecureContext) {
+        class BatteryManager extends EventTarget { constructor() { illegal(); super(); } }
+        attrs(BatteryManager.prototype, {
+          charging() { return true; }, chargingTime() { return 0; },
+          dischargingTime() { return Infinity; }, level() { return 1; },
+        });
+        handlers(BatteryManager.prototype, ['chargingchange', 'chargingtimechange', 'dischargingtimechange', 'levelchange']);
+        iface(BatteryManager, 'BatteryManager');
+        let battery = null;
+        ops(NP, { getBattery() { return battery || (battery = Promise.resolve(Reflect.construct(EventTarget, [], BatteryManager))); } });
+      }
+      // Desktop window APIs that need the user: pickers end as if
+      // dismissed, permissions as if refused.
+      if (G.isSecureContext && !/Android|Mobile/.test(ua)) {
+        const reject = (name, type, msg) => function () {
+          return Promise.reject(new DOMException("Failed to execute '" + name + "' on 'Window': " + msg, type));
+        };
+        ops(G, {
+          showOpenFilePicker: reject('showOpenFilePicker', 'AbortError', 'The user aborted a request.'),
+          showSaveFilePicker: reject('showSaveFilePicker', 'AbortError', 'The user aborted a request.'),
+          showDirectoryPicker: reject('showDirectoryPicker', 'AbortError', 'The user aborted a request.'),
+          queryLocalFonts: reject('queryLocalFonts', 'NotAllowedError', 'Permission not granted.'),
+          getScreenDetails: reject('getScreenDetails', 'NotAllowedError', 'Permission denied.'),
+        });
+        for (const k of ['showOpenFilePicker', 'showSaveFilePicker', 'showDirectoryPicker', 'queryLocalFonts', 'getScreenDetails']) {
+          Object.defineProperty(G[k], 'name', { value: k });
+          Object.defineProperty(G[k], 'length', { value: 0 });
+        }
+      }
+      // The deprecated quota API (navigator.webkitTemporaryStorage).
+      class DeprecatedStorageQuota { constructor() { illegal(); } }
+      const QUOTA = 1024 * 1024 * 1024;
+      ops(DeprecatedStorageQuota.prototype, {
+        queryUsageAndQuota(ok, err = undefined) { if (typeof ok === 'function') later(() => ok(0, QUOTA)); },
+        requestQuota(size, ok = undefined, err = undefined) { if (typeof ok === 'function') later(() => ok(Math.min(+size || 0, QUOTA))); },
+      });
+      iface(DeprecatedStorageQuota, 'DeprecatedStorageQuota', false);
+      for (const name of ['webkitTemporaryStorage', 'webkitPersistentStorage']) {
+        const q = Object.create(DeprecatedStorageQuota.prototype);
+        Object.defineProperty(NP, name, { get() { return q; }, configurable: true, enumerable: true });
+      }
+    }
+  }
+
   // ---------------------------------------------------------------- sendBeacon
   {
     const LIMIT = 64 * 1024; // keepalive body quota per document
