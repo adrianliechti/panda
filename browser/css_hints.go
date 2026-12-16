@@ -30,7 +30,16 @@ func (c *Context) cssHintBlock(n *html.Node) *cssDeclBlock {
 	if hc := st.hints[n]; hc != nil && hc.text == text {
 		return hc.block
 	}
-	b := cssParseInlineStyle(text, false)
+	// one block per text, so that elements with the same hints can share
+	// their computed values (cssShare)
+	b := st.hintBlocks[text]
+	if b == nil {
+		if st.hintBlocks == nil || len(st.hintBlocks) > 4096 {
+			st.hintBlocks = map[string]*cssDeclBlock{}
+		}
+		b = cssParseInlineStyle(text, false)
+		st.hintBlocks[text] = b
+	}
 	st.hints[n] = &cssInlineCache{text: text, block: b}
 	return b
 }
