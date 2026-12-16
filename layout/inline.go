@@ -61,13 +61,11 @@ func (lc *lctx) prepareInline(b *Box, cw float64) *ifcData {
 			switch {
 			case ch.kind == kText:
 				ch.Frags = ch.Frags[:0]
-				text, segs := processText(ch.textString(), ch.Style, &prevSpace)
-				if len(segs) == 0 {
+				td := lc.prepared(ch, &prevSpace)
+				if len(td.segs) == 0 {
 					continue
 				}
-				m := lc.metrics(ch.Style)
-				measureSegs(text, segs, m, ch.Style)
-				d.items = append(d.items, item{kind: iText, box: ch, text: text, segs: segs, m: m, parent: parent})
+				d.items = append(d.items, item{kind: iText, box: ch, text: td.out, segs: td.segs, m: td.m, parent: parent})
 			case ch.kind == kBreak:
 				ch.Frags = ch.Frags[:0]
 				d.items = append(d.items, item{kind: iBreak, box: ch, m: lc.metrics(ch.Style), parent: parent})
@@ -99,6 +97,11 @@ func (lc *lctx) prepareInline(b *Box, cw float64) *ifcData {
 		}
 	}
 	walk(b, -1)
+	n := 0
+	for i := range d.items {
+		n += max(len(d.items[i].segs), 1)
+	}
+	d.atoms = make([]atom, 0, n)
 	for i := range d.items {
 		it := &d.items[i]
 		switch it.kind {
