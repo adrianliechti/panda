@@ -279,3 +279,42 @@ func TestMacKey(t *testing.T) {
 		}
 	}
 }
+
+func TestWinKey(t *testing.T) {
+	if k := winNamedKeys[0x0d]; k.Key != "Enter" || k.Code != "Enter" || k.Text != "\r" {
+		t.Errorf("VK_RETURN = %+v", k)
+	}
+	if k := winNamedKeys[0x25]; k.Key != "ArrowLeft" || k.KeyCode != 0x25 {
+		t.Errorf("VK_LEFT = %+v", k)
+	}
+	if len(winNamedKeys) != len(macNamedKeys)-1 { // no NumpadEnter
+		t.Errorf("%d named keys, want %d", len(winNamedKeys), len(macNamedKeys)-1)
+	}
+	for _, tc := range []struct {
+		got, want browser.KeyInit
+	}{
+		{winCharKey('A', "a", 0), browser.KeyInit{Key: "a", Text: "a", Code: "KeyA", KeyCode: 'A'}},
+		{winCharKey('A', "A", 8), browser.KeyInit{Key: "A", Text: "A", Code: "KeyA", KeyCode: 'A', Modifiers: 8}},
+		{winCharKey('1', "!", 8), browser.KeyInit{Key: "!", Text: "!", Code: "Digit1", KeyCode: '1', Modifiers: 8}},
+		{winCharKey(0xbe, ".", 0), browser.KeyInit{Key: ".", Text: ".", Code: "Period", KeyCode: 0xbe}},
+		{winCharKey('Q', "@", 3), browser.KeyInit{Key: "@", Text: "@", Code: "KeyQ", KeyCode: 'Q'}}, // AltGr+Q
+	} {
+		if tc.got != tc.want {
+			t.Errorf("got %+v, want %+v", tc.got, tc.want)
+		}
+	}
+	for _, tc := range []struct {
+		vk, mods int
+		want     browser.KeyInit
+		ok       bool
+	}{
+		{'C', 2, browser.KeyInit{Key: "c", Code: "KeyC", KeyCode: 'C', Modifiers: 2}, true},
+		{'C', 10, browser.KeyInit{Key: "C", Code: "KeyC", KeyCode: 'C', Modifiers: 10}, true},
+		{'5', 2, browser.KeyInit{Key: "5", Code: "Digit5", KeyCode: '5', Modifiers: 2}, true},
+		{0x70, 2, browser.KeyInit{}, false}, // F1
+	} {
+		if got, ok := winShortcutKey(tc.vk, tc.mods); got != tc.want || ok != tc.ok {
+			t.Errorf("winShortcutKey(%#x, %d) = %+v, %v; want %+v, %v", tc.vk, tc.mods, got, ok, tc.want, tc.ok)
+		}
+	}
+}

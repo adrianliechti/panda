@@ -91,3 +91,59 @@ func macKey(keyCode int, chars string, flags uint64) (browser.KeyInit, bool) {
 	}
 	return k, true
 }
+
+// winNamedKeys are macNamedKeys by Windows virtual-key code: a DOM keyCode
+// is the key's Windows virtual-key code.
+var winNamedKeys = func() map[int]browser.KeyInit {
+	m := map[int]browser.KeyInit{}
+	for _, k := range macNamedKeys {
+		if k.Location == 0 {
+			m[k.KeyCode] = k
+		}
+	}
+	return m
+}()
+
+// winOEMCodes are the physical keys (KeyboardEvent.code) of the US layout's
+// punctuation, by Windows virtual-key code.
+var winOEMCodes = map[int]string{
+	0xba: "Semicolon", 0xbb: "Equal", 0xbc: "Comma", 0xbd: "Minus", 0xbe: "Period",
+	0xbf: "Slash", 0xc0: "Backquote", 0xdb: "BracketLeft", 0xdc: "Backslash",
+	0xdd: "BracketRight", 0xde: "Quote",
+}
+
+// winCode returns KeyboardEvent.code for a Windows virtual-key code.
+func winCode(vk int) string {
+	switch {
+	case vk >= 'A' && vk <= 'Z':
+		return "Key" + string(rune(vk))
+	case vk >= '0' && vk <= '9':
+		return "Digit" + string(rune(vk))
+	}
+	return winOEMCodes[vk]
+}
+
+// winCharKey describes a key that typed text (WM_CHAR) on Windows: vk is
+// the virtual-key code of the key pressed.
+func winCharKey(vk int, text string, mods int) browser.KeyInit {
+	if mods&3 == 3 {
+		// Ctrl+Alt is AltGr, which types characters.
+		mods &^= 3
+	}
+	return browser.KeyInit{Key: text, Text: text, Code: winCode(vk), KeyCode: vk, Modifiers: mods}
+}
+
+// winShortcutKey describes a letter or digit pressed with Ctrl, which
+// types no text on Windows.
+func winShortcutKey(vk, mods int) (browser.KeyInit, bool) {
+	var key string
+	switch {
+	case vk >= 'A' && vk <= 'Z' && mods&8 == 0:
+		key = string(rune(vk + 'a' - 'A'))
+	case vk >= 'A' && vk <= 'Z', vk >= '0' && vk <= '9':
+		key = string(rune(vk))
+	default:
+		return browser.KeyInit{}, false
+	}
+	return browser.KeyInit{Key: key, Code: winCode(vk), KeyCode: vk, Modifiers: mods}, true
+}

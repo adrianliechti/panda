@@ -1,4 +1,4 @@
-//go:build !darwin
+//go:build !darwin && !windows
 
 package main
 
@@ -8,6 +8,6 @@ import (
 )
 
 func main() {
-	fmt.Fprintln(os.Stderr, "This example opens a Cocoa window: it runs on macOS only.")
+	fmt.Fprintln(os.Stderr, "This example opens a native window: it runs on macOS and Windows.")
 	os.Exit(1)
 }

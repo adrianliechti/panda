@@ -1,8 +1,5 @@
-// Command desktop is a minimal web browser for macOS: a Cocoa window with
-// an address bar, whose pages are loaded, run and painted by panda.
-//
-//	go run .                  # start page
-//	go run . go.dev           # open a page
+// The macOS window: Cocoa, in app_darwin.m, built with cgo.
+
 package main
 
 /*
