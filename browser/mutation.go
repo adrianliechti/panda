@@ -52,8 +52,12 @@ type MutationInfo struct {
 func (c *Context) queueMutation(rec mutationRecord) {
 	c.mutationVersion++
 	c.treeVersion++ // DOM changes only (mutationVersion also counts form state)
+	lc := c.layoutCache
 	c.layoutCache = nil
-	c.cssMutation(&rec)  // style invalidation (css_invalidate.go)
+	if c.cssMutation(&rec) && lc != nil && lc.mut == c.mutationVersion-1 && c.lyInert(&rec) { // style invalidation (css_invalidate.go)
+		lc.mut = c.mutationVersion // a change the layout cannot see
+		c.layoutCache = lc
+	}
 	c.htmlMutation(&rec) // element insertion/removal/attribute steps (html_steps.go)
 	if len(c.ce.face) > 0 {
 		c.faceRefresh()

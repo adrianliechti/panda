@@ -136,11 +136,13 @@ func (c *Context) cssFeaturesInUse(st *cssState) cssFeatures {
 }
 
 // cssMutation updates the style cache after a DOM mutation record
-// (queueMutation, after the change).
-func (c *Context) cssMutation(rec *mutationRecord) {
+// (queueMutation, after the change). inert reports that the change is out
+// of the rendered tree, or that it changes no style: no selector's result
+// changes (an attribute or a text change only).
+func (c *Context) cssMutation(rec *mutationRecord) (inert bool) {
 	st := c.css
 	if st == nil {
-		return
+		return false
 	}
 	if rec.target != nil && !c.isConnected(rec.target) {
 		// a disconnected tree: no style is cached in it, and its <style>
@@ -149,14 +151,14 @@ func (c *Context) cssMutation(rec *mutationRecord) {
 		if st.accounted == c.mutationVersion-1 {
 			st.accounted = c.mutationVersion
 		}
-		return
+		return true
 	}
 	if st.accounted != c.mutationVersion-1 {
 		// an earlier change drops every style already
 		if c.cssMutationTouchesSheets(rec) {
 			st.sheetEpoch++
 		}
-		return
+		return false
 	}
 	st.accounted = c.mutationVersion
 	if len(st.styles) == 0 && len(st.pseudoStyles) == 0 {
@@ -164,7 +166,7 @@ func (c *Context) cssMutation(rec *mutationRecord) {
 		if c.cssMutationTouchesSheets(rec) {
 			st.sheetEpoch++
 		}
-		return
+		return false
 	}
 	// (past a budget of dropped styles, dropping them all is cheaper)
 	inv := cssInvalidator{c: c, st: st, all: st.dropAll, budget: 2*len(st.styles) + 1024}
@@ -176,6 +178,7 @@ func (c *Context) cssMutation(rec *mutationRecord) {
 		st.sheetEpoch++
 		st.dropAll = true
 	}
+	return inv.inert && !inv.all && !inv.sheets
 }
 
 // cssMutationTouchesSheets reports whether a mutation may change the style

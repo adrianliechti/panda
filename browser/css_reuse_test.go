@@ -220,3 +220,76 @@ func findByID(n *html.Node, id string) *html.Node {
 	}
 	return nil
 }
+
+// TestLayoutKeptOnInertChange checks that changes no style and no layout
+// reads keep the computed layout, and that the others recompute it.
+func TestLayoutKeptOnInertChange(t *testing.T) {
+	_, p := newTestPage(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	src := `<!DOCTYPE html><style>
+.on { width: 50px }
+[data-wide] { width: 70px }
+.tip::before { content: attr(data-tip) }
+div { display: block; width: 20px; height: 10px }
+</style><body>
+<div id=a></div>
+<span class=tip id=tip data-tip=x></span>
+<img id=img width=10 height=10>
+<ol id=ol><li>a</li></ol>
+</body>`
+	if err := p.SetContent(ctx, src); err != nil {
+		t.Fatal(err)
+	}
+	kept := func(js string) bool {
+		var ok bool
+		p.Do(func(c *Context) {
+			c.Evaluate(`document.body.offsetWidth`)
+			before := c.layoutTree()
+			c.Evaluate(js)
+			ok = c.layoutTree() == before
+		})
+		return ok
+	}
+	cases := []struct {
+		js   string
+		kept bool
+	}{
+		{`a.className = 'unused'`, true},
+		{`const e = a; e.id = 'a2'; e.id = 'a'`, true},
+		{`a.dataset.state = 'open'`, true},
+		{`a.setAttribute('aria-expanded', 'true')`, true},
+		{`a.title = 'hi'; a.tabIndex = 0; a.setAttribute('role', 'button')`, true},
+		{`document.createElement('div').className = 'on'`, true},
+		{`const d = document.createElement('div'); d.append('text'); d.id = 'x'`, true},
+		// a selector reads it
+		{`a.className = 'on'`, false},
+		{`a.dataset.wide = ''`, false},
+		// content: attr()
+		{`tip.dataset.tip = 'longer text'`, false},
+		// the layout reads it
+		{`img.setAttribute('width', 30)`, false},
+		{`ol.setAttribute('start', 5)`, false},
+		{`a.hidden = true`, false},
+		{`a.hidden = false; a.style.height = '5px'`, false},
+		// text and children
+		{`a.textContent = 'x'`, false},
+		{`a.firstChild.data = 'xx'`, false},
+	}
+	for _, tc := range cases {
+		if got := kept(tc.js); got != tc.kept {
+			t.Errorf("%s: layout kept = %v, want %v", tc.js, got, tc.kept)
+		}
+	}
+	for _, tc := range []struct{ js, want string }{
+		{`delete a.dataset.wide; a.className = 'unused'; a.offsetWidth`, "20"},
+		{`a.className = 'on'; a.offsetWidth`, "50"},
+		{`a.className = ''; a.dataset.x = '1'; a.offsetWidth`, "20"},
+		{`const w = tip.offsetWidth; tip.dataset.tip = 'a much longer text'; tip.offsetWidth > w`, "true"},
+		{`img.setAttribute('width', 40); img.offsetWidth`, "40"},
+	} {
+		if got := eval(t, p, tc.js); got != tc.want {
+			t.Errorf("%s = %q, want %q", tc.js, got, tc.want)
+		}
+	}
+}
