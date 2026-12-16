@@ -230,6 +230,32 @@ func TestModuleRelinkAfterFailedLink(t *testing.T) {
 	}
 }
 
+// Resolving an export through a cycle reaches modules that are not linked
+// yet: here F, linked first by E, re-exports E's namespace export of D,
+// whose own star export must be known (it used to crash, depending on
+// the order the requested modules were linked in).
+func TestModuleCycleReexport(t *testing.T) {
+	for i := 0; i < 10; i++ {
+		r := New()
+		src := map[string]string{
+			"E": `import "F"; export * as X from "D";`,
+			"F": `export { X } from "E";`,
+			"D": `export * from "G";`,
+			"G": `export const g = 1;`,
+		}
+		r.SetModuleLoader(func(spec, ref string) (string, string, error) {
+			return spec, src[spec], nil
+		})
+		ns, err := r.Realm().RunModule("main", `import { X } from "E"; export const k = X.g;`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if k, _ := ns.Get("k"); k.String() != "1" {
+			t.Fatalf("k = %v", k)
+		}
+	}
+}
+
 func TestModuleRequests(t *testing.T) {
 	reqs, err := ModuleRequests(`import a from "a"; import {b} from "b"; export * from "c"; export {d} from "d"; import "a"; export const x = 1;`)
 	if err != nil {
