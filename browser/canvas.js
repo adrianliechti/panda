@@ -1,11 +1,8 @@
 (function (N) {
   'use strict';
-  // Canvas without a rasterizer: CanvasRenderingContext2D and
-  // OffscreenCanvasRenderingContext2D keep their state (styles, line dash,
-  // transform, save/restore stack, font) and validate arguments per the HTML
-  // Standard, but every draw call is a no-op. A canvas is therefore always
-  // blank: getImageData returns transparent black and serialization yields a
-  // fixed 1x1 transparent PNG. WebGL is disabled (getContext returns null)
+  // The screenshot painter supports drawImage and clearRect on HTML canvases.
+  // Paths, text, pixel readback and serialization are still approximations.
+  // WebGL is disabled (getContext returns null)
   // while its interfaces stay exposed, as in browsers with WebGL turned off.
   const G = globalThis;
   if (typeof G.EventTarget !== 'function') return;
@@ -239,6 +236,21 @@
     m[0] * e + m[2] * f + m[4], m[1] * e + m[3] * f + m[5],
   ];
 
+  function blit(ctx, src, sx, sy, sw, sh, dx, dy, dw, dh) {
+    const canvas = ctx.canvas, st = ctx.state;
+    if (OFFSCREEN.has(canvas) || !finiteAll(sx, sy, sw, sh, dx, dy, dw, dh) || !sw || !sh || !dw || !dh) return;
+    if (src && st.globalCompositeOperation !== 'source-over') return;
+    if (sw < 0) { sx += sw; sw = -sw; }
+    if (sh < 0) { sy += sh; sh = -sh; }
+    if (dw < 0) { dx += dw; dw = -dw; }
+    if (dh < 0) { dy += dh; dh = -dh; }
+    const x = dw / sw, y = dh / sh;
+    const m = multiply(st.matrix, [x, 0, 0, y, dx - x * sx, dy - y * sy]);
+    if (finiteAll(...m) && m[0] * m[3] !== m[1] * m[2]) {
+      N.canvasBlit(canvas, canvas.width, canvas.height, src, sx, sy, sx + sw, sy + sh, ...m, st.globalAlpha, st.imageSmoothingEnabled);
+    }
+  }
+
   function contextMembers(iface) {
     const props = {
       canvas: { get() { return ctxOf(this).canvas; } },
@@ -307,7 +319,10 @@
     const methods = Object.assign(pathMethods(iface), {
       save() { const c = ctxOf(this); c.stack.push(copyState(c.state)); },
       restore() { const c = ctxOf(this); if (c.stack.length) c.state = c.stack.pop(); },
-      reset() { const c = ctxOf(this); c.state = defaultState(); c.stack = []; },
+      reset() {
+        const c = ctxOf(this); c.state = defaultState(); c.stack = [];
+        blit(c, null, 0, 0, 1, 1, 0, 0, c.canvas.width, c.canvas.height);
+      },
       isContextLost() { return false; },
       getContextAttributes() { return { alpha: true, colorSpace: 'srgb', desynchronized: false, willReadFrequently: false }; },
       scale(x, y) {
@@ -391,7 +406,7 @@
         }
         return new CanvasPattern(KEY);
       },
-      clearRect(x, y, w, h) { need(arguments, 4, 'clearRect', iface); ctxOf(this); },
+      clearRect(x, y, w, h) { need(arguments, 4, 'clearRect', iface); blit(ctxOf(this), null, 0, 0, 1, 1, +x, +y, +w, +h); },
       fillRect(x, y, w, h) { need(arguments, 4, 'fillRect', iface); ctxOf(this); },
       strokeRect(x, y, w, h) { need(arguments, 4, 'strokeRect', iface); ctxOf(this); },
       beginPath() { ctxOf(this); },
@@ -440,13 +455,19 @@
         return m;
       },
       drawImage(image, ...rest) {
-        ctxOf(this);
+        const ctx = ctxOf(this);
         const n = arguments.length;
         if (n !== 3 && n !== 5 && n !== 9) throw new TypeError(`Failed to execute 'drawImage' on '${iface}': Valid arities are: [3, 5, 9], but ${n} arguments provided.`);
         if (!isImageSource(image)) throw new TypeError(`Failed to execute 'drawImage' on '${iface}': The provided value is not of type '(CSSImageValue or HTMLCanvasElement or HTMLImageElement or HTMLVideoElement or ImageBitmap or OffscreenCanvas or SVGImageElement or VideoFrame)'.`);
         if (((G.HTMLCanvasElement && image instanceof G.HTMLCanvasElement) || OFFSCREEN.has(image)) && (image.width === 0 || image.height === 0)) {
           throw domErr(`Failed to execute 'drawImage' on '${iface}': The image argument is a canvas element with a width or height of 0.`, 'InvalidStateError');
         }
+        if (!(G.HTMLImageElement && image instanceof G.HTMLImageElement) && !(G.HTMLCanvasElement && image instanceof G.HTMLCanvasElement)) return;
+        const w = image.naturalWidth ?? image.width, h = image.naturalHeight ?? image.height;
+        const args = rest.map(Number);
+        if (n === 3) blit(ctx, image, 0, 0, w, h, args[0], args[1], w, h);
+        else if (n === 5) blit(ctx, image, 0, 0, w, h, ...args);
+        else blit(ctx, image, ...args);
       },
       createImageData(a, b, settings = undefined) {
         ctxOf(this);

@@ -54,6 +54,10 @@ func (c *Context) htmlMutation(rec *mutationRecord) {
 			return
 		}
 		switch t.Data {
+		case "canvas":
+			if c.ly != nil && (rec.attrName == "width" || rec.attrName == "height") {
+				delete(c.ly.canvases, t)
+			}
 		case "option":
 			if rec.attrName == "selected" {
 				c.optionSelectedAttrChanged(t)

@@ -89,11 +89,10 @@
   });
 
   // ---------------------------------------------------------------- microtasks, cloning
+  const enqueueMicrotask = G.queueMicrotask;
   const queueMicrotask = function queueMicrotask(cb) {
     if (typeof cb !== 'function') throw new TypeError("Failed to execute 'queueMicrotask' on 'Window': The callback provided as parameter 1 is not a function.");
-    Promise.resolve().then(() => {
-      try { cb(); } catch (e) { setTimeout(() => { throw e; }); }
-    });
+    enqueueMicrotask(cb);
   };
   defineGlobal('queueMicrotask', queueMicrotask);
 
@@ -278,7 +277,7 @@
   defineGlobal('structuredClone', structuredClone);
 
   N.setHelpers({
-    queueMicrotask: (fn) => Promise.resolve().then(fn),
+    queueMicrotask: enqueueMicrotask,
     domException: (msg, name) => new DOMException(msg, name),
     structuredClone,
   });
@@ -1278,6 +1277,12 @@
     class DisplayNames { constructor(l, o = {}) { this.o = o; } of(c) { return c; } }
     class Locale { constructor(tag) { this.baseName = String(tag); const [l, r] = String(tag).split('-'); this.language = l; this.region = r; } toString() { return this.baseName; } maximize() { return this; } minimize() { return this; } }
     const intlClasses = { NumberFormat, DateTimeFormat, Collator, PluralRules, RelativeTimeFormat, ListFormat, Segmenter, DisplayNames, Locale };
+    // ECMA-402 also exposes these three constructors as ordinary functions.
+    for (const ctor of [NumberFormat, DateTimeFormat, Collator]) {
+      const callable = new Proxy(ctor, { apply(target, receiver, args) { return Reflect.construct(target, args); } });
+      intlClasses[ctor.name] = callable;
+      define(ctor.prototype, 'constructor', callable);
+    }
     for (const k of Object.keys(intlClasses)) {
       Object.defineProperty(intlClasses[k].prototype, Symbol.toStringTag, { value: 'Intl.' + k, configurable: true });
     }
