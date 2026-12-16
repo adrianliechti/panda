@@ -754,16 +754,28 @@ func (rs *resolver) walkFunc(f *parser.Func, outer *scope) *funcState {
 			v.kind = vkParam
 		})
 	}
-	// arguments object
+	// arguments object: not needed when the body declares a function, or
+	// (with no parameter expressions) a let or const named arguments
+	// (FunctionDeclarationInstantiation, step 18; a class cannot be named
+	// arguments)
 	if !isArrow && f.Kind != parser.FuncClassFieldInit && f.Kind != parser.FuncStaticBlock {
 		if _, isParam := sc.vars["arguments"]; !isParam {
-			hasFuncDecl := false
+			shadowed := false
 			for _, st := range f.Body {
-				if fd, ok := st.(*parser.FuncDecl); ok && fd.F.Name.Name == "arguments" {
-					hasFuncDecl = true
+				switch n := st.(type) {
+				case *parser.FuncDecl:
+					shadowed = shadowed || n.F.Name.Name == "arguments"
+				case *parser.VarDecl:
+					if f.SimpleParams && n.Kind != parser.DeclVar {
+						for _, d := range n.List {
+							parser.WalkPatternNames(d.Target, func(id *parser.Identifier) {
+								shadowed = shadowed || id.Name == "arguments"
+							})
+						}
+					}
 				}
 			}
-			if !hasFuncDecl {
+			if !shadowed {
 				sc.declare("arguments", vkArguments)
 			}
 		}
