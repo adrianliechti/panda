@@ -1,0 +1,10 @@
+{
+  "name": "panda-chromecompare",
+  "private": true,
+  "type": "module",
+  "description": "Puppeteer and WebdriverIO suites run against panda and Chromium",
+  "dependencies": {
+    "puppeteer-core": "25.19.0",
+    "webdriverio": "10.2.0"
+  }
+}

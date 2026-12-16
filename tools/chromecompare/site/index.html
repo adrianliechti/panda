@@ -1,0 +1,25 @@
+<!doctype html>
+<html><head><title>Test Page</title>
+<style>#hidden{display:none} button{width:100px;height:30px}</style></head>
+<body>
+<h1 id="h">Hello <b>World</b></h1>
+<p class="para">First   paragraph</p>
+<p class="para">Second paragraph</p>
+<a id="link" href="second.html">Go to second</a>
+<input id="name" type="text" value="">
+<input id="cb" type="checkbox">
+<select id="sel"><option value="a">A</option><option value="b">B</option></select>
+<button id="btn" onclick="document.getElementById('out').textContent='clicked '+(++window.n)">Click me</button>
+<div id="out"></div>
+<div id="hidden">secret</div>
+<textarea id="ta"></textarea>
+<button id="al" onclick="alert('hi there')">alert</button>
+<button id="cf" onclick="document.getElementById('out').textContent=String(confirm('sure?'))">confirm</button>
+<button id="pr" onclick="document.getElementById('out').textContent=String(prompt('name?','def'))">prompt</button>
+<iframe id="fr" src="frame.html"></iframe>
+<div id="host"></div>
+<script>window.n=0;
+document.getElementById('host').attachShadow({mode:'open'}).innerHTML='<span id="inner">shadow text</span>';
+document.getElementById('name').addEventListener('keydown', e => { window.lastKey = e.key; });
+</script>
+</body></html>
