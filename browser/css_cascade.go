@@ -40,12 +40,16 @@ type cssState struct {
 	// cascade cache
 	cacheKey     cssCacheKey
 	scopes       map[*html.Node]*cssScope
-	styles       map[*html.Node]*cssElemStyle // element styles
-	blooms       map[*html.Node]*cssBloom     // ancestor filters (css_match.go)
-	pseudoStyles map[cssStyleKey]*cssElemStyle
-	inline       map[*html.Node]*cssInlineCache
-	hints        map[*html.Node]*cssInlineCache // presentational hints (css_hints.go)
-	quirkBlocks  map[string]*cssDeclBlock
+	styles       map[*html.Node]*cssElemStyle            // element styles
+	blooms       map[*html.Node]*cssBloom                // ancestor filters (css_match.go)
+	pseudoStyles map[*html.Node]map[string]*cssElemStyle // by element, then pseudo-element
+	// styles dropped by DOM mutations and element state changes, which
+	// cssStyleOf reuses while their inputs hold (cssReuseStyle)
+	staleStyles map[*html.Node]*cssElemStyle
+	stalePseudo map[*html.Node]map[string]*cssElemStyle
+	inline      map[*html.Node]*cssInlineCache
+	hints       map[*html.Node]*cssInlineCache // presentational hints (css_hints.go)
+	quirkBlocks map[string]*cssDeclBlock
 	// style invalidation (css_invalidate.go)
 	accounted  int  // the mutationVersion the cached styles reflect
 	dropAll    bool // a mutation dropped every style
@@ -394,9 +398,14 @@ func (c *Context) cssValidateCache() *cssState {
 			if st.formState && key.form == 0 {
 				key.form = c.cssFormFingerprint()
 			}
+			// other rules or another viewport: no computed value is reusable
+			st.staleStyles, st.stalePseudo = nil, nil
+		} else {
+			// a mutation or a state change: only which rules match changes
+			st.keepStyles()
 		}
 		st.styles = map[*html.Node]*cssElemStyle{}
-		st.pseudoStyles = map[cssStyleKey]*cssElemStyle{}
+		st.pseudoStyles = map[*html.Node]map[string]*cssElemStyle{}
 		st.blooms = nil
 		st.cacheKey = key
 		st.accounted = c.mutationVersion
@@ -518,7 +527,8 @@ func (c *Context) cssScopeFor(root *html.Node) *cssScope {
 	if sc != nil {
 		// other sheets: the computed styles change
 		st.styles = map[*html.Node]*cssElemStyle{}
-		st.pseudoStyles = map[cssStyleKey]*cssElemStyle{}
+		st.pseudoStyles = map[*html.Node]map[string]*cssElemStyle{}
+		st.staleStyles, st.stalePseudo = nil, nil
 	}
 	sc = cssCompileScope(c, root, sheets, false)
 	sc.sheets = sheets
@@ -848,7 +858,7 @@ type cssElemStyle struct {
 	computed   map[string]string
 	custom     map[string]string
 	customDone bool
-	parent     *cssElemStyle
+	parent     *cssElemStyle // the inherited style (cssParentStyle) when matched
 	inProgress map[string]bool
 	customSet  map[string]bool
 }
@@ -859,17 +869,61 @@ func (c *Context) cssStyleOf(n *html.Node, pseudo string) *cssElemStyle {
 		if es := st.styles[n]; es != nil {
 			return es
 		}
-	} else if es := st.pseudoStyles[cssStyleKey{n, pseudo}]; es != nil {
+	} else if es := st.pseudoStyles[n][pseudo]; es != nil {
 		return es
 	}
 	es := &cssElemStyle{n: n, pseudo: pseudo, computed: map[string]string{}}
-	if pseudo == "" {
-		st.styles[n] = es
-	} else {
-		st.pseudoStyles[cssStyleKey{n, pseudo}] = es
-	}
+	st.putStyle(es)
 	es.matched = c.cssMatch(n, pseudo)
+	es.parent = c.cssParentStyle(es)
+	if old := st.takeStale(n, pseudo); old != nil && cssReuseStyle(old, es) {
+		st.putStyle(old)
+		return old
+	}
 	return es
+}
+
+func (st *cssState) putStyle(es *cssElemStyle) {
+	if es.pseudo == "" {
+		st.styles[es.n] = es
+		return
+	}
+	m := st.pseudoStyles[es.n]
+	if m == nil {
+		m = map[string]*cssElemStyle{}
+		st.pseudoStyles[es.n] = m
+	}
+	m[es.pseudo] = es
+}
+
+// takeStale removes and returns the dropped style of n, if any.
+func (st *cssState) takeStale(n *html.Node, pseudo string) *cssElemStyle {
+	if pseudo == "" {
+		es := st.staleStyles[n]
+		delete(st.staleStyles, n)
+		return es
+	}
+	es := st.stalePseudo[n][pseudo]
+	delete(st.stalePseudo[n], pseudo)
+	return es
+}
+
+// cssReuseStyle reports whether a dropped style can stand for a new one.
+// Computed values only depend on the declarations that match (rules,
+// presentational hints and the style attribute, each a block replaced
+// when it changes) and on the inherited style; style sheet and viewport
+// changes discard the dropped styles. Keeping the old style keeps its
+// computed values, and the layout styles mapped from it (layout_style.go).
+func cssReuseStyle(old, es *cssElemStyle) bool {
+	if old.parent != es.parent || len(old.matched) != len(es.matched) {
+		return false
+	}
+	for i := range old.matched {
+		if old.matched[i] != es.matched[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func (c *Context) cssMatch(n *html.Node, pseudo string) []cssMatched {

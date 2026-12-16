@@ -5,7 +5,10 @@ package browser
 // selectors of the compiled style sheets can depend on (siblings, :empty,
 // :has()...). Changes that are not DOM mutation records (form state,
 // slot assignment...), style sheet changes and state changes (focus,
-// hover, viewport) drop every style.
+// hover, viewport) drop every style. Dropped styles are kept: cssStyleOf
+// takes one back when its element still matches the same declarations
+// and inherits from the same style (cssReuseStyle), with its computed
+// values and the layout style mapped from them.
 
 import (
 	"strings"
@@ -664,7 +667,7 @@ func (inv *cssInvalidator) drop(root *html.Node, sheets bool) {
 				if isTag(n, "slot") {
 					inv.all = true // slotted elements inherit from it
 				}
-				delete(st.styles, n)
+				st.dropStyles(n)
 				delete(st.blooms, n)
 				inv.visits++
 				if inv.visits > inv.budget {
@@ -680,8 +683,40 @@ func (inv *cssInvalidator) drop(root *html.Node, sheets bool) {
 		}
 	}
 	walk(root)
-	if !inv.scanOnly && len(st.pseudoStyles) > 0 {
-		st.pseudoStyles = map[cssStyleKey]*cssElemStyle{}
+}
+
+// cssMaxStale bounds the dropped styles kept for reuse (removed elements
+// add to them; layoutTree clears them after each layout pass).
+const cssMaxStale = 1 << 17
+
+// dropStyles moves the styles of n (and of its pseudo-elements, which
+// inherit from it) to the dropped styles cssStyleOf may reuse.
+func (st *cssState) dropStyles(n *html.Node) {
+	es, ps := st.styles[n], st.pseudoStyles[n]
+	if es == nil && ps == nil {
+		return
+	}
+	if st.staleStyles == nil || len(st.staleStyles) >= cssMaxStale {
+		st.staleStyles = map[*html.Node]*cssElemStyle{}
+		st.stalePseudo = map[*html.Node]map[string]*cssElemStyle{}
+	}
+	if es != nil {
+		st.staleStyles[n] = es
+		delete(st.styles, n)
+	}
+	if ps != nil {
+		st.stalePseudo[n] = ps
+		delete(st.pseudoStyles, n)
+	}
+}
+
+// keepStyles drops every cached style, keeping them for reuse.
+func (st *cssState) keepStyles() {
+	for n := range st.styles {
+		st.dropStyles(n)
+	}
+	for n := range st.pseudoStyles {
+		st.dropStyles(n)
 	}
 }
 
