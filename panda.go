@@ -3,13 +3,16 @@
 //
 //	panda/browser   the browser: pages, DOM, JavaScript, networking
 //	panda/cdp       Chrome DevTools Protocol server (Puppeteer, Playwright, chromedp)
+//	panda/webdriver WebDriver server, classic and BiDi (Selenium, WebdriverIO)
 //	panda/agent     AI-facing API: page state with [id]s, actions with outcomes
 //	panda/mcp       Model Context Protocol tools on top of agent
 //	panda/markdown  page content as Markdown
 //	panda/ax        accessibility tree
 //
-// and the commands cmd/panda (fetch a page as Markdown, text, HTML or agent
-// state from the shell), cmd/cdp and cmd/mcp.
+// and the command cmd/panda: "panda md URL" and friends fetch a page as
+// Markdown, text, HTML or agent state from the shell; "panda cdp",
+// "panda driver" and "panda mcp" serve the browser over CDP, WebDriver and
+// MCP.
 package panda
 
 // User agents. The browser's whole device profile (navigator, screen,

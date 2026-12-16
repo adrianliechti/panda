@@ -57,9 +57,11 @@ func (c *Context) installWindow() {
 		return js.Bool(c.url.Scheme == "https" || c.url.Hostname() == "localhost" || c.url.Hostname() == "127.0.0.1" || c.url.Scheme == "file")
 	})
 	ro("crossOriginIsolated", func() js.Value { return js.Bool(false) })
-	vw, vh := c.viewport()
+	// the viewport follows resizes (Page.SetViewport)
+	rw("innerWidth", func() js.Value { w, _ := c.viewport(); return js.Number(w) })
+	rw("innerHeight", func() js.Value { _, h := c.viewport(); return js.Number(h) })
 	prof := c.page.profile() // outer size, position and pixel ratio agree with screen
-	for name, v := range map[string]float64{"innerWidth": vw, "innerHeight": vh,
+	for name, v := range map[string]float64{
 		"outerWidth": float64(prof.OuterWidth), "outerHeight": float64(prof.OuterHeight),
 		"screenX": 0, "screenY": float64(prof.AvailTop), "screenLeft": 0, "screenTop": float64(prof.AvailTop)} {
 		v := v

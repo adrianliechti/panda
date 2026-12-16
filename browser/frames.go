@@ -38,6 +38,7 @@ type frame struct {
 	delaying  *Context // document whose load event this frame delays
 	creating  bool     // building the initial about:blank document
 	group     int      // browsing context group of a top-level frame (noopener popups get their own)
+	fetching  int      // navigations whose document is being fetched or about to commit (Frame.Loading)
 }
 
 // pageFrames is the page-wide frame state (owned by the event loop).
@@ -289,7 +290,9 @@ func (f *frame) navigate(req *navRequest, initiator *Context) {
 		if req.content != nil {
 			body = *req.content
 		}
+		f.fetching++
 		p.post(func() {
+			f.fetching--
 			if f.discarded || seq != f.navSeq {
 				return
 			}
@@ -305,9 +308,11 @@ func (f *frame) navigate(req *navRequest, initiator *Context) {
 	if f.owner != nil {
 		frameLoadOwners.Store(loaderID, f.owner) // an iframe resource of its container (perf_nav.go)
 	}
+	f.fetching++
 	go func() {
 		res, err := p.fetchDocument(req, loaderID)
 		p.post(func() {
+			f.fetching--
 			frameLoadOwners.Delete(loaderID)
 			p.requestFinished()
 			if f.discarded || seq != f.navSeq {

@@ -1,0 +1,88 @@
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"net"
+	"os"
+	"os/signal"
+	"strconv"
+	"syscall"
+	"time"
+
+	"panda/browser"
+	"panda/webdriver"
+)
+
+// runDriver serves panda over WebDriver: the classic HTTP protocol
+// (Selenium, WebdriverIO, Nightwatch: like chromedriver or geckodriver) and
+// WebDriver BiDi on the same port.
+func runDriver(args []string) {
+	fs := flag.NewFlagSet("panda driver", flag.ExitOnError)
+	fs.Usage = func() {
+		fmt.Fprintln(os.Stderr, `usage: panda driver [flags]
+
+Serves WebDriver: the classic HTTP protocol and WebDriver BiDi on one port.
+Every session gets its own browser.
+
+  Selenium (Python):  webdriver.Remote("http://127.0.0.1:4444", options=ChromeOptions())
+  WebdriverIO:        remote({hostname: "127.0.0.1", port: 4444, capabilities: {browserName: "chrome"}})
+
+flags:`)
+		fs.PrintDefaults()
+	}
+	addr := fs.String("addr", "127.0.0.1:4444", "listen address (host:port)")
+	port := fs.Int("port", 0, "listen on this port of the -addr host (chromedriver's flag)")
+	urlBase := fs.String("url-base", "", "path prefix of every endpoint, e.g. /wd/hub")
+	maxSessions := fs.Int("max-sessions", 0, "maximum number of concurrent sessions (0: no limit)")
+	ua := fs.String("user-agent", "", "default user agent (default: panda.UserAgent, Chrome on macOS)")
+	viewport := fs.String("viewport", "1920x1080", "default viewport (window) size WxH")
+	navTimeout := fs.Duration("nav-timeout", 60*time.Second, "network timeout of a request")
+	scriptTimeout := fs.Duration("script-timeout", 30*time.Second, "max run time of one synchronous script task")
+	logLevel := fs.String("log", "warn", "log level: debug, info, warn, error")
+	var origins, hosts listFlag
+	fs.Var(&origins, "allow-origin", "accept requests with this Origin header (repeatable, * for any)")
+	fs.Var(&hosts, "allow-host", "accept this Host header in addition to IPs and localhost (repeatable)")
+	_ = fs.Parse(args)
+
+	logger := newLogger(*logLevel)
+	w, h, err := parseSize(*viewport)
+	if err != nil {
+		fatalf("bad -viewport: %v", err)
+	}
+	if *port > 0 {
+		host, _, err := net.SplitHostPort(*addr)
+		if err != nil {
+			fatalf("bad -addr: %v", err)
+		}
+		*addr = net.JoinHostPort(host, strconv.Itoa(*port))
+	}
+	srv := webdriver.NewServer(webdriver.Options{
+		Browser: browser.Options{
+			UserAgent:         *ua,
+			NavigationTimeout: *navTimeout,
+			ScriptTimeout:     *scriptTimeout,
+			ViewportWidth:     w,
+			ViewportHeight:    h,
+			Logger:            logger,
+		},
+		URLBase:      *urlBase,
+		MaxSessions:  *maxSessions,
+		AllowOrigins: origins,
+		AllowHosts:   hosts,
+		Logger:       logger,
+	})
+	ln, err := net.Listen("tcp", *addr)
+	if err != nil {
+		fatalf("%v", err)
+	}
+	warnPublic(logger, *addr)
+	fmt.Fprintf(os.Stderr, "panda WebDriver server on http://%s%s\n", ln.Addr(), *urlBase)
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := srv.Serve(ctx, ln); err != nil {
+		fatalf("%v", err)
+	}
+}
