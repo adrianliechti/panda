@@ -302,8 +302,8 @@ func lineHasContent(d *ifcData, atoms []atom) bool {
 	for _, a := range atoms {
 		switch a.kind {
 		case iText:
-			if a.twe > a.ts || a.w > 0 {
-				return true
+			if a.twe > a.ts || a.w > 0 || a.forced {
+				return true // a line ending in a preserved newline has a height
 			}
 		case iAtomic, iBreak:
 			return true
@@ -713,15 +713,17 @@ func (lc *lctx) placeInline(b *Box, ox, oy float64, fixed bool) {
 		ln.X, ln.Y = ox+ln.rx, oy+ln.ry
 		ln.Baseline = oy + ln.rb
 	}
-	var walk func(p *Box)
-	walk = func(p *Box) {
+	// relative offsets of inline boxes move their descendants too
+	var walk func(p *Box, adx, ady float64)
+	walk = func(p *Box, adx, ady float64) {
 		for _, ch := range p.Children {
 			if !ch.IsInline() {
 				continue
 			}
-			dx, dy := 0.0, 0.0
+			dx, dy := adx, ady
 			if ch.Style.Position == PositionRelative {
-				dx, dy = lc.relOffset(ch)
+				rx, ry := lc.relOffset(ch)
+				dx, dy = dx+rx, dy+ry
 			}
 			for i := range ch.Frags {
 				fr := &ch.Frags[i]
@@ -729,8 +731,8 @@ func (lc *lctx) placeInline(b *Box, ox, oy float64, fixed bool) {
 				fr.Baseline = oy + fr.rb + dy
 			}
 			ch.ax, ch.ay = ox, oy
-			walk(ch)
+			walk(ch, dx, dy)
 		}
 	}
-	walk(b)
+	walk(b, 0, 0)
 }

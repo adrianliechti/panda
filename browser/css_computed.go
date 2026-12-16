@@ -805,8 +805,6 @@ func (c *Context) cssCompute(es *cssElemStyle, prop string) string {
 		return c.cssComputeContent(es, spec)
 	case "transform":
 		return c.cssComputeTransform(es, spec)
-	case "z-index":
-		return spec
 	}
 	switch info.kind {
 	case pkColor:
@@ -842,7 +840,7 @@ func (c *Context) cssCompute(es *cssElemStyle, prop string) string {
 			if cl, ok := cssParseCalc(&vals[0]); ok && cl.opaque == "" && cl.isNum {
 				n := cl.terms[""]
 				if info.kind == pkInteger {
-					n = math.Round(n)
+					n = math.Floor(n + 0.5) // the nearest integer, ties toward +infinity
 				}
 				return cssNum(n)
 			}

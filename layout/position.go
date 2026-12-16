@@ -76,17 +76,34 @@ func (lc *lctx) placeAbs(b *Box) {
 		avail -= right
 	}
 	c.availW = math.Max(0, avail) + b.mH()
-	if !wSpec && okL && okR && b.kind != kReplaced && st.Width.Kind == LengthAuto {
+	if !wSpec && okL && okR && b.kind != kReplaced && b.kind != kTable && st.Width.Kind == LengthAuto {
 		c.w = b.clampW(math.Max(0, cbW-left-right-b.mH()), cbW)
 	}
 	_, hSpec := b.specH(cbH)
-	if !hSpec && okT && okB && b.kind != kReplaced && st.Height.IsAuto() {
+	if !hSpec && okT && okB && b.kind != kReplaced && b.kind != kTable && st.Height.IsAuto() {
 		c.h = b.clampH(math.Max(0, cbH-top-bottom-b.mV()), cbH)
 	}
 	lc.layout(b, c, nil, 0, 0)
 	// container origin (scrolled) in document coordinates
 	cx, cy := cont.ax-cont.scrollX, cont.ay-cont.scrollY
-	sx, sy := cx+b.static.x, cy+b.static.y
+	// scrolling a container between the box and its containing block
+	// doesn't move its static position
+	stx, sty := cx, cy
+	var cbBox *Box
+	if b.Style.Position != PositionFixed {
+		for p := b.Parent; p != nil; p = p.Parent {
+			if p.Style.isPositioned() || p.Style.Transform != nil {
+				cbBox = p
+				break
+			}
+		}
+	}
+	for p := cont; p != nil && p != cbBox; p = p.Parent {
+		if !p.IsInline() && p.Style.isScrollContainer() {
+			stx, sty = stx+p.scrollX, sty+p.scrollY
+		}
+	}
+	sx, sy := stx+b.static.x, sty+b.static.y
 	if !b.static.set {
 		sx, sy = cx+cont.Border[Left]+cont.Padding[Left], cy+cont.Border[Top]+cont.Padding[Top]
 	}
@@ -101,6 +118,10 @@ func (lc *lctx) placeAbs(b *Box) {
 			b.Margin[Left], b.Margin[Right] = free/2, free/2
 		}
 		x = cr.X + left + b.Margin[Left]
+	case okL && okR && st.Margin[Left].IsAuto():
+		// one auto margin takes the room left (CSS 2.1 §10.3.7)
+		b.Margin[Left] = cbW - left - right - b.W - b.Margin[Right]
+		x = cr.X + left + b.Margin[Left]
 	case okL:
 		x = cr.X + left + b.Margin[Left]
 	case okR:
@@ -114,6 +135,9 @@ func (lc *lctx) placeAbs(b *Box) {
 		if free > 0 {
 			b.Margin[Top], b.Margin[Bottom] = free/2, free/2
 		}
+		y = cr.Y + top + b.Margin[Top]
+	case okT && okB && st.Margin[Top].IsAuto():
+		b.Margin[Top] = cbH - top - bottom - b.H - b.Margin[Bottom]
 		y = cr.Y + top + b.Margin[Top]
 	case okT:
 		y = cr.Y + top + b.Margin[Top]
@@ -152,9 +176,15 @@ func (lc *lctx) overflow(b *Box) (float64, float64) {
 		}
 		cx, cy := lc.overflow(ch)
 		if ch.IsInline() || ch.inFlow() {
-			cy += b.Padding[Bottom]
+			// in-flow content ends after the child's margin and b's padding;
+			// the overflow of its positioned descendants doesn't
+			own := ch.BorderBox().Bottom()
 			if !ch.IsInline() {
-				cy += math.Max(0, ch.Margin[Bottom])
+				own += math.Max(0, ch.Margin[Bottom])
+			}
+			ey = math.Max(ey, own+b.Padding[Bottom])
+			if cy > ch.BorderBox().Bottom() && ch.IsInline() {
+				cy += b.Padding[Bottom]
 			}
 		}
 		ex, ey = math.Max(ex, cx), math.Max(ey, cy)

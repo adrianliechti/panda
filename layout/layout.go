@@ -364,7 +364,8 @@ func webkitShift(b *Box, free float64) bool {
 
 // definiteH returns b's border-box height if known before laying out its
 // content (fixed, a percentage of a definite height, or forced).
-func (lc *lctx) definiteH(b *Box, c cons) (float64, bool) {
+func (lc *lctx) definiteH(b *Box, c cons) (h float64, ok bool) {
+	defer func() { b.hDef = ok }()
 	if c.h >= 0 {
 		return c.h, true
 	}
@@ -383,6 +384,16 @@ func (lc *lctx) definiteH(b *Box, c cons) (float64, bool) {
 		return b.clampH(h+b.bpV(), c.cbH), true
 	}
 	return 0, false
+}
+
+// heightFromRatio reports whether definiteH took b's height from its
+// aspect-ratio.
+func (lc *lctx) heightFromRatio(b *Box, c cons) bool {
+	if c.h >= 0 || c.ignoreH || b.Style.AspectRatio <= 0 || b.W <= 0 {
+		return false
+	}
+	_, ok := b.specH(c.cbH)
+	return !ok
 }
 
 // absPass computes document positions: (ox, oy) is the document position
@@ -429,6 +440,11 @@ func (lc *lctx) absPass(b *Box, ox, oy float64, fixed bool) {
 // and out-of-flow boxes are relative to the same container.
 func (lc *lctx) absPassInline(b *Box, cx, cy float64, fixed bool) {
 	b.fixed = fixed
+	if b.Style.Position == PositionRelative {
+		// a relatively positioned inline moves its atomic inlines and floats
+		dx, dy := lc.relOffset(b)
+		cx, cy = cx+dx, cy+dy
+	}
 	for _, ch := range b.Children {
 		if ch.IsInline() {
 			lc.absPassInline(ch, cx, cy, fixed)
@@ -467,7 +483,7 @@ func (lc *lctx) cbSize(b *Box) (float64, float64) {
 	for p := b.Parent; p != nil; p = p.Parent {
 		if !p.IsInline() {
 			h := -1.0
-			if p.Style.Height.Fixed() && !p.Style.Height.HasPct() {
+			if p.Style.Height.Fixed() && !p.Style.Height.HasPct() || p.hDef {
 				h = p.H - p.bpV()
 			}
 			return p.W - p.bpH(), h

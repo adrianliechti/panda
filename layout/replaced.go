@@ -335,8 +335,11 @@ func (lc *lctx) layoutReplaced(b *Box, c cons) {
 	}
 	bw := b.clampW(math.Max(0, cw)+b.bpH(), c.cbW)
 	bh := b.clampH(math.Max(0, ch)+b.bpV(), c.cbH)
-	if !wok && !hok && ratio > 0 && bw != cw+b.bpH() && st.MaxHeight.Kind == LengthNone && st.MinHeight.Kind != LengthFixed {
+	// an auto size follows the other one's used (clamped) size
+	if !hok && ratio > 0 && bw != cw+b.bpH() && st.MaxHeight.Kind == LengthNone && st.MinHeight.Kind != LengthFixed {
 		bh = b.clampH((bw-b.bpH())/ratio+b.bpV(), c.cbH)
+	} else if !wok && hok && ratio > 0 && bh != ch+b.bpV() && st.MaxWidth.Kind == LengthNone && st.MinWidth.Kind != LengthFixed {
+		bw = b.clampW((bh-b.bpV())*ratio+b.bpH(), c.cbW)
 	}
 	b.W, b.H = bw, bh
 	if !b.inlineLevel && c.w < 0 && c.cbW >= 0 && !c.shrink {

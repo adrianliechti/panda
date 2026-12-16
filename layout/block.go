@@ -58,6 +58,10 @@ func (lc *lctx) layoutFlow(b *Box, c cons, f *floats, fx, fy float64) {
 	}
 	if hasDefH {
 		b.H = defH
+		if lc.heightFromRatio(b, c) && b.Style.MinHeight.IsAuto() && !b.Style.clips() {
+			// min-height: auto: the content's height is a minimum
+			b.H = math.Max(defH, b.clampH(contentH+b.bpV(), c.cbH))
+		}
 	} else {
 		b.H = b.clampH(contentH+b.bpV(), c.cbH)
 	}

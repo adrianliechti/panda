@@ -106,6 +106,7 @@ type Box struct {
 
 	baseline    float64 // distance from the border-box top to the box's baseline
 	hasBaseline bool
+	hDef        bool // its height was definite when it was laid out
 	fixed       bool // position: fixed, or inside one
 	text        *textData
 

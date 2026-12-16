@@ -71,6 +71,7 @@ animation-timeline - a auto
 animation-timing-function - a ease
 app-region - k none none,drag,no-drag
 appearance - k none none,auto,menulist-button,textfield,button,checkbox,radio,listbox,menulist,meter,progress-bar,push-button,searchfield,slider-horizontal,square-button,textarea,base-select
+aspect-ratio - a auto
 backdrop-filter - a none
 backface-visibility - k visible visible,hidden
 background-attachment - a scroll

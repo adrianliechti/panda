@@ -234,8 +234,24 @@ func (c *Context) cssHintText(n *html.Node) string {
 				decl("border-style", "solid")
 			}
 		}
-	case "video", "canvas":
+	case "video":
 		sizes(true)
+	case "canvas":
+		// the attributes are the natural size, and the ratio
+		w, h := 300, 150
+		if v, ok := get("width"); ok {
+			if x, ok := cssHTMLNonNegInt(v); ok {
+				w = x
+			}
+		}
+		if v, ok := get("height"); ok {
+			if x, ok := cssHTMLNonNegInt(v); ok {
+				h = x
+			}
+		}
+		if w > 0 && h > 0 && (hasAttr(n, "width") || hasAttr(n, "height")) {
+			decl("aspect-ratio", "auto "+strconv.Itoa(w)+" / "+strconv.Itoa(h))
+		}
 	case "iframe", "embed", "object":
 		sizes(false)
 		replacedAlign()
@@ -295,6 +311,17 @@ func (c *Context) cssHintText(n *html.Node) string {
 		if v, ok := get("size"); ok {
 			if sz := cssLegacyFontSize(v); sz != "" {
 				decl("font-size", sz)
+			}
+		}
+	case "br":
+		if v, ok := get("clear"); ok {
+			switch strings.ToLower(strings.TrimSpace(v)) {
+			case "all", "both":
+				decl("clear", "both")
+			case "left":
+				decl("clear", "left")
+			case "right":
+				decl("clear", "right")
 			}
 		}
 	case "basefont":

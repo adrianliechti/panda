@@ -181,6 +181,15 @@ func (c *Context) scrollIntoView(n *html.Node, block, inline string) {
 			return pos + size/2 - viewSize/2
 		case "end":
 			return pos + size - viewSize
+		case "if-needed":
+			// scrollIntoViewIfNeeded(true): shown, nothing; partly shown,
+			// the nearest edge; hidden, centered
+			if pos+size <= viewStart || pos >= viewStart+viewSize {
+				return pos + size/2 - viewSize/2
+			}
+			how = "nearest"
+		}
+		switch how {
 		case "nearest":
 			if pos >= viewStart && pos+size <= viewStart+viewSize {
 				return viewStart
@@ -223,13 +232,7 @@ func (c *Context) ScrollIntoView(n *html.Node) {
 	if n == nil || n.Type != html.ElementNode {
 		return
 	}
-	c.scrollIntoView(n, "center", "nearest")
-	if r := c.box(n); r.w > 0 || r.h > 0 {
-		vw, vh := c.viewport()
-		if r.x >= 0 && r.y >= 0 && r.x+r.w <= vw && r.y+r.h <= vh {
-			return
-		}
-	}
+	c.scrollIntoView(n, "if-needed", "if-needed")
 }
 
 // installElementGeometry defines the CSSOM View members of Element.
@@ -354,14 +357,8 @@ func (c *Context) installElementGeometry(elem *class) {
 	})
 	elem.method("scrollIntoViewIfNeeded", func(call *js.Call) (js.Value, error) {
 		n := c.thisElement(call.This())
-		center := call.Len() == 0 || call.Arg(0).Truthy()
-		r := c.box(n)
-		vw, vh := c.viewport()
-		if r.x >= 0 && r.y >= 0 && r.x+r.w <= vw && r.y+r.h <= vh {
-			return js.Undefined, nil
-		}
-		if center {
-			c.scrollIntoView(n, "center", "center")
+		if call.Len() == 0 || call.Arg(0).IsUndefined() || call.Arg(0).Truthy() {
+			c.scrollIntoView(n, "if-needed", "if-needed")
 		} else {
 			c.scrollIntoView(n, "nearest", "nearest")
 		}

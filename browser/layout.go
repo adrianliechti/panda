@@ -135,7 +135,11 @@ func (c *Context) box(n *html.Node) rect {
 		}
 		return rect{}
 	}
-	return c.toViewport(b, t.BoundingRect(n))
+	r := c.toViewport(b, t.BoundingRect(n))
+	if n.Data == "br" && n.Namespace == "" {
+		r.w = 0 // a line break's box is an empty text box, even as a flex or grid item
+	}
+	return r
 }
 
 // clientRects returns the border boxes of n's boxes (getClientRects): one
@@ -210,7 +214,11 @@ func (c *Context) hitTest(x, y float64) *html.Node {
 
 func (c *Context) hitTestAll(x, y float64, first bool) []*html.Node {
 	vw, vh := c.viewport()
-	if x < 0 || y < 0 || x >= vw || y >= vh || math.IsNaN(x) || math.IsNaN(y) {
+	if math.IsNaN(x) || math.IsNaN(y) {
+		return nil
+	}
+	// Chrome rounds the point to the nearest pixel before the bound check
+	if rx, ry := math.Round(x), math.Round(y); rx < 0 || ry < 0 || rx >= vw || ry >= vh {
 		return nil
 	}
 	t := c.layoutTree()
@@ -260,7 +268,7 @@ func (c *Context) hitElement(b *layout.Box) *html.Node {
 // the topmost modal dialog.
 func (c *Context) isInert(n *html.Node) bool {
 	for p := n; p != nil; p = c.cssInheritParent(p) {
-		if p.Type == html.ElementNode && hasAttr(p, "inert") {
+		if p.Type == html.ElementNode && p.Namespace == "" && hasAttr(p, "inert") {
 			return true
 		}
 	}

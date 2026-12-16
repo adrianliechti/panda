@@ -47,6 +47,7 @@ type clipInfo struct {
 type plBuilder struct {
 	items []DisplayItem
 	clips map[*Box]clipInfo
+	root  *Box
 }
 
 // DisplayList returns the document's display items in paint order.
@@ -55,21 +56,28 @@ func (t *Tree) DisplayList() []DisplayItem {
 		return nil
 	}
 	if t.paint == nil {
-		pb := &plBuilder{clips: map[*Box]clipInfo{}}
-		pb.computeClips(t.Root, clipInfo{xf: Identity})
+		pb := &plBuilder{clips: map[*Box]clipInfo{}, root: t.Root}
+		pb.computeClips(t.Root, clipInfo{xf: Identity}, clipInfo{xf: Identity})
 		pb.stackingContext(t.Root)
 		t.paint = &paintList{items: pb.items}
 	}
 	return t.paint.items
 }
 
-// computeClips records the clip of each box: the intersection of its
-// ancestors' clipping padding boxes.
-func (pb *plBuilder) computeClips(b *Box, c clipInfo) {
-	if b.Style.Position == PositionFixed && !c.xf.IsIdentity() {
-		// a transformed ancestor is the containing block: keep its clip
-	} else if b.Style.Position == PositionFixed {
-		c = clipInfo{xf: c.xf} // the viewport is a fixed box's clip
+// computeClips records the clip of each box: the intersection of the
+// clipping padding boxes of the ancestors in its containing block chain
+// (an absolutely positioned box escapes the clips of ancestors below its
+// containing block, a fixed one all of them), and its own clip or
+// clip-path. abs is the clip for absolutely positioned descendants.
+func (pb *plBuilder) computeClips(b *Box, flow, abs clipInfo) {
+	c := flow
+	switch {
+	case b.Style.Position == PositionAbsolute:
+		c = abs
+	case b.Style.Position == PositionFixed && abs.xf.IsIdentity():
+		c = clipInfo{xf: Identity} // the viewport is a fixed box's clip
+	case b.Style.Position == PositionFixed:
+		c = abs // a transformed ancestor is its containing block
 	}
 	if b.Style.Transform != nil {
 		c.xf = b.ownXform().Then(c.xf)
@@ -98,8 +106,14 @@ func (pb *plBuilder) computeClips(b *Box, c clipInfo) {
 		}
 		cc.r, cc.ok = r, true
 	}
+	ca := abs
+	if b.Style.isPositioned() || b.Style.Transform != nil || b == pb.root {
+		ca = cc // b is its absolutely positioned descendants' containing block
+	} else {
+		ca.xf = cc.xf
+	}
 	for _, ch := range b.Children {
-		pb.computeClips(ch, cc)
+		pb.computeClips(ch, cc, ca)
 	}
 }
 

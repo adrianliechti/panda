@@ -59,6 +59,17 @@ func (lc *lctx) computeIntrinsicW(b *Box, ignoreWidth bool) (float64, float64) {
 		w := clamp(toBorder(v))
 		return w, w
 	}
+	if h, ok := st.Height.Resolve(-1); ok && st.AspectRatio > 0 && !ignoreWidth && b.kind != kInline && b.kind != kText && b.kind != kReplaced {
+		// a definite height and a ratio give the width
+		var w float64
+		if st.BoxSizing == BorderBox {
+			w = h * st.AspectRatio
+		} else {
+			w = h*st.AspectRatio + bp
+		}
+		w = clamp(w)
+		return w, w
+	}
 	var mn, mx float64
 	switch b.kind {
 	case kReplaced:
