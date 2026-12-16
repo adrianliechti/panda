@@ -34,6 +34,10 @@ type SVG struct {
 	// Color returns the color property of an element (currentColor);
 	// nil: black.
 	Color func(n *html.Node) color.NRGBA
+	// ParseColor parses a CSS color value, current being currentColor;
+	// nil (or a value it rejects) leaves the hex, rgb() and named colors
+	// to the renderer's own parser.
+	ParseColor func(v string, current color.NRGBA) (color.NRGBA, bool)
 
 	once  sync.Once
 	img   *image.RGBA
@@ -419,7 +423,7 @@ func (r *svgRenderer) style(n *html.Node, st svgState) svgState {
 	if r.s.Color != nil {
 		st.color = r.s.Color(n)
 	} else if v := r.prop(n, "color"); v != "" {
-		if c, ok := parseSVGColor(v, st.color); ok {
+		if c, ok := r.parseColor(v, st.color); ok {
 			st.color = c
 		}
 	}
@@ -436,13 +440,13 @@ func (r *svgRenderer) style(n *html.Node, st svgState) svgState {
 			}
 			// a fallback color after the url
 			if i := strings.IndexByte(v, ')'); i > 0 {
-				if c, ok := parseSVGColor(strings.TrimSpace(v[i+1:]), st.color); ok {
+				if c, ok := r.parseColor(strings.TrimSpace(v[i+1:]), st.color); ok {
 					return c, true
 				}
 			}
 			return cur, has
 		}
-		if c, ok := parseSVGColor(v, st.color); ok {
+		if c, ok := r.parseColor(v, st.color); ok {
 			return c, true
 		}
 		return cur, has
@@ -500,7 +504,7 @@ func (r *svgRenderer) gradientColor(v string) (color.NRGBA, bool) {
 				if sc == "" {
 					sc = "black"
 				}
-				col, ok := parseSVGColor(sc, color.NRGBA{A: 255})
+				col, ok := r.parseColor(sc, color.NRGBA{A: 255})
 				if !ok {
 					return color.NRGBA{}, false
 				}
@@ -1113,6 +1117,16 @@ func svgViewBox(s string) ([4]float64, bool) {
 		return [4]float64{}, false
 	}
 	return [4]float64{n[0], n[1], n[2], n[3]}, true
+}
+
+// parseColor parses a color with the SVG's ParseColor, else parseSVGColor.
+func (r *svgRenderer) parseColor(v string, current color.NRGBA) (color.NRGBA, bool) {
+	if r.s.ParseColor != nil {
+		if c, ok := r.s.ParseColor(v, current); ok {
+			return c, true
+		}
+	}
+	return parseSVGColor(v, current)
 }
 
 // parseSVGColor parses a color: #rgb, #rrggbb(aa), rgb()/rgba(), named,
