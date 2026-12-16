@@ -12,6 +12,7 @@ import (
 // the permissions policy of the frames containing this document.
 func (c *Context) installWebAPIHelpers(n *js.Object) {
 	vm := c.realm
+	c.installAnimNatives(n) // css_anim.go
 	// dispatchTrusted(target, event) dispatches event as a user-agent
 	// (isTrusted) event and returns dispatchEvent's result.
 	_ = n.Set("dispatchTrusted", newFn(vm, "dispatchTrusted", func(call *js.Call) (js.Value, error) {

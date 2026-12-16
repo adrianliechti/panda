@@ -1419,6 +1419,9 @@ func (c *Context) cssRevertLayer(es *cssElemStyle, prop string, cur *cssMatched)
 	found := false
 	for i := range es.matched {
 		m := &es.matched[i]
+		if m.anim != 0 {
+			continue
+		}
 		if cur != nil && !cur.ua {
 			if !m.ua && (m.ctx != cur.ctx || m.layer >= cur.layer) {
 				continue
