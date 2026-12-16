@@ -45,7 +45,7 @@ func (p *painter) boxRadii(st *layout.Style, w, h float64, first, last bool) rad
 	any := false
 	for i, c := range st.Radius {
 		rx, ry := res(c.X, w), res(c.Y, h)
-		if c.Y.Px == 0 && c.Y.Pct == 0 {
+		if c.Y.Px == 0 && c.Y.Pct == 0 && c.Y.Calc == nil {
 			ry = res(c.X, h) // a single value
 		}
 		if rx <= 0 || ry <= 0 {
@@ -288,8 +288,8 @@ func (p *painter) backgroundLayers(dst *image.RGBA, b *layout.Box, _ layout.Rect
 		if tw < 0.5 || th < 0.5 {
 			continue
 		}
-		x0 := pos.x0 + l.X.Px*p.s + l.X.Pct/100*(pos.w()-tw)
-		y0 := pos.y0 + l.Y.Px*p.s + l.Y.Pct/100*(pos.h()-th)
+		x0 := pos.x0 + offset(l.X, (pos.w()-tw)/p.s)*p.s
+		y0 := pos.y0 + offset(l.Y, (pos.h()-th)/p.s)*p.s
 		// the area painted
 		area := frect{x0, y0, x0 + tw, y0 + th}
 		if l.RepeatX {
@@ -882,4 +882,13 @@ func res(l layout.Length, base float64) float64 {
 		return 0
 	}
 	return v
+}
+
+// offset resolves a background or object position offset against base CSS
+// px, the room left in the area; base is negative when the image is larger.
+func offset(l layout.Length, base float64) float64 {
+	if l.Calc != nil {
+		return l.Calc.Eval(base)
+	}
+	return l.Px + l.Pct*base/100
 }
