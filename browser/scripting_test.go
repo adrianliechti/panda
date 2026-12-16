@@ -8,6 +8,46 @@ import (
 	"time"
 )
 
+func TestMicrotasksWithReplacedPromise(t *testing.T) {
+	_, p := newTestPage(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := p.SetContent(ctx, `<script>
+		const events = [];
+		const target = document.createElement("div");
+		new MutationObserver(() => events.push("observer")).observe(target, {attributes: true});
+		// Userland promises may themselves depend on mutation delivery.
+		window.Promise = {resolve() { throw new Error("used the page's Promise"); }};
+		target.classList.toggle("active");
+		queueMicrotask(() => events.push("microtask"));
+		events.push("script");
+	</script>`); err != nil {
+		t.Fatal(err)
+	}
+	if got := eval(t, p, `events.join(",")`); got != "script,observer,microtask" {
+		t.Fatalf("microtask order = %q, want script,observer,microtask", got)
+	}
+}
+
+func TestCallableIntlConstructors(t *testing.T) {
+	_, p := newTestPage(t)
+	if err := p.SetContent(context.Background(), "<!doctype html>"); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"DateTimeFormat", "NumberFormat", "Collator"} {
+		if got := eval(t, p, `(() => {
+			const C = Intl.`+name+`;
+			const formatter = C();
+			class Derived extends C {}
+			return formatter.constructor === C && formatter instanceof C &&
+				new Derived() instanceof Derived &&
+				JSON.stringify(formatter.resolvedOptions()) === JSON.stringify(new C().resolvedOptions());
+		})()`); got != "true" {
+			t.Errorf("Intl.%s() compatibility: %s", name, got)
+		}
+	}
+}
+
 func TestScriptsDisabledAndFreeze(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")

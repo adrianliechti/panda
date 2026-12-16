@@ -29,11 +29,12 @@ type layoutState struct {
 
 // lyState is a document's layout inputs and caches beyond the DOM and CSS.
 type lyState struct {
-	epoch  int                       // bumped when an input changes (scroll offsets, image sizes)
-	scroll map[*html.Node][2]float64 // element scroll offsets
-	images map[string]image.Image    // decoded images (screenshots)
-	styles map[*html.Node]lyEntry
-	pseudo map[cssStyleKey]lyEntry
+	epoch    int                        // bumped when an input changes (scroll offsets, image sizes)
+	scroll   map[*html.Node][2]float64  // element scroll offsets
+	images   map[string]image.Image     // decoded images (screenshots)
+	canvases map[*html.Node]*image.RGBA // canvas bitmaps for painting
+	styles   map[*html.Node]lyEntry
+	pseudo   map[cssStyleKey]lyEntry
 }
 
 func (c *Context) lyState() *lyState {

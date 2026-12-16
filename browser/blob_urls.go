@@ -13,27 +13,32 @@ import (
 // of blob: URLs (frames, scripts...) can be served from Go.
 
 type blobEntry struct {
-	data []byte
-	typ  string
+	data      []byte
+	typ       string
+	originKey string
+}
+
+func (c *Context) localBlob(id string) (blobEntry, bool) {
+	key, _, _ := strings.Cut(id, "#")
+	v, ok := c.page.b.blobs.Load(key)
+	if !ok {
+		return blobEntry{}, false
+	}
+	entry := v.(blobEntry)
+	return entry, entry.originKey == c.originKey()
 }
 
 func (c *Context) installBlobURLNatives(n *js.Object) {
 	_ = n.Set("blobURLRegister", newFn(c.realm, "blobURLRegister", func(call *js.Call) (js.Value, error) {
 		data := append([]byte(nil), bytesOf(call.Arg(1))...)
-		c.page.b.blobs.Store(call.String(0), blobEntry{data: data, typ: call.String(2)})
+		c.page.b.blobs.Store(call.String(0), blobEntry{data: data, typ: call.String(2), originKey: c.originKey()})
 		return js.Undefined, nil
 	}))
 	_ = n.Set("blobURLLookup", newFn(c.realm, "blobURLLookup", func(call *js.Call) (js.Value, error) {
-		id := call.String(0)
-		u, err := url.Parse(id)
-		if err != nil || urlOrigin(u) != c.origin() {
-			return js.Null, nil // only same-origin documents can fetch a blob URL
-		}
-		v, ok := c.page.b.blobs.Load(id)
+		e, ok := c.localBlob(call.String(0))
 		if !ok {
 			return js.Null, nil
 		}
-		e := v.(blobEntry)
 		o := c.realm.NewObject()
 		_ = o.Set("bytes", toValue(c.realm, c.realm.NewArrayBuffer(append([]byte(nil), e.data...))))
 		_ = o.Set("type", js.Str(e.typ))

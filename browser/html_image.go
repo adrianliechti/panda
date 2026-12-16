@@ -4,10 +4,9 @@ package browser
 // source selection from src, srcset, sizes and <picture> sources; the
 // current request's URL (currentSrc), completeness and natural size;
 // load/error events and decode(). Images are fetched only with the
-// LoadImages option (data: URLs always are, as they need no network);
+// LoadImages option (data: and local blob: URLs need no network);
 // otherwise a request completes with load as soon as its task runs, with no
-// natural size. Fetched images are never decoded: the natural size comes
-// from the format's header.
+// natural size. The natural size comes from the encoded image's header.
 
 import (
 	"bytes"
@@ -34,6 +33,8 @@ type imgState struct {
 	waiting    bool   // the node document is not fully active
 	doc        *html.Node
 	natW, natH int
+	encoded    []byte // current image data, also available after its blob URL is revoked
+	mime       string
 	decodes    []imgDecode // pending decode() promises
 }
 
@@ -455,6 +456,14 @@ func (c *Context) updateImage(n *html.Node, force bool) {
 	}
 	c.imgSupersede(st)
 	st.url, st.pending, st.broken = us, true, false
+	if u.scheme == "blob" {
+		entry, ok := c.localBlob(us)
+		if ok {
+			st.encoded, st.mime = entry.data, entry.typ
+		}
+		c.imgQueue(n, st.gen, ok)
+		return
+	}
 	if pu, err := url.Parse(us); err == nil && (pu.Scheme == "data" || c.page != nil && c.page.b != nil && c.page.b.opts.LoadImages) {
 		c.imgFetch(n, st.gen, pu)
 		return
@@ -479,12 +488,17 @@ func (c *Context) imgFetch(n *html.Node, gen int, u *url.URL) {
 	}
 	go func() {
 		ok, w, h := false, 0, 0
+		var data []byte
+		var mime string
 		defer p.post(p.requestFinished)
 		defer p.post(func() {
 			if delayed {
 				defer c.undelayLoad()
 			}
 			if !c.disposed {
+				if st := c.hstate().img[n]; ok && st != nil && st.gen == gen {
+					st.encoded, st.mime = data, mime
+				}
 				c.imgSettle(n, gen, ok, w, h)
 			}
 		})
@@ -502,7 +516,8 @@ func (c *Context) imgFetch(n *html.Node, gen int, u *url.URL) {
 		if err != nil || res.status == 0 || res.status >= 400 {
 			return
 		}
-		w, h, ok = imageSize(res.body, res.headers.Get("Content-Type"))
+		data, mime = res.body, res.headers.Get("Content-Type")
+		w, h, ok = imageSize(data, mime)
 	}()
 }
 
@@ -511,6 +526,7 @@ func (c *Context) imgFetch(n *html.Node, gen int, u *url.URL) {
 func (c *Context) imgSupersede(st *imgState) {
 	st.gen++
 	st.pending = false
+	st.encoded, st.mime = nil, ""
 	c.imgSettleDecodes(st, false)
 }
 
@@ -535,7 +551,11 @@ func (c *Context) imgQueue(n *html.Node, gen int, ok bool) {
 			defer c.undelayLoad()
 		}
 		if !c.disposed {
-			c.imgSettle(n, gen, ok, 0, 0)
+			w, h := 0, 0
+			if st := c.hstate().img[n]; ok && st != nil && st.gen == gen && st.encoded != nil {
+				w, h, ok = imageSize(st.encoded, st.mime)
+			}
+			c.imgSettle(n, gen, ok, w, h)
 		}
 		return js.Undefined, nil
 	}), 0, false, nil)

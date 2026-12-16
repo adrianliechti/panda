@@ -355,6 +355,12 @@ func (c *Context) replacedURL(n *html.Node) string {
 
 // paintImage returns the content of a replaced element.
 func (c *Context) paintImage(n *html.Node) image.Image {
+	if isHTMLTag(n, "canvas") {
+		if bitmap := c.lyState().canvases[n]; bitmap != nil {
+			return bitmap
+		}
+		return nil
+	}
 	if n.Namespace == "svg" && n.Data == "svg" {
 		return c.inlineSVG(n)
 	}
@@ -437,6 +443,8 @@ func (p *Page) fetchImages(ctx context.Context, urls []string, base *url.URL, ti
 	return out
 }
 
+const maxRasterPixels = 50_000_000
+
 // decodeImage decodes a raster image or renders an SVG document.
 func decodeImage(b []byte, contentType string) image.Image {
 	if strings.Contains(contentType, "svg") || looksLikeSVG(b) {
@@ -445,7 +453,7 @@ func decodeImage(b []byte, contentType string) image.Image {
 	if len(b) > 64<<20 {
 		return nil
 	}
-	if cfg, err := paint.DecodeConfig(b); err != nil || cfg.Width*cfg.Height > 50_000_000 {
+	if cfg, err := paint.DecodeConfig(b); err != nil || cfg.Height <= 0 || cfg.Width <= 0 || cfg.Width > maxRasterPixels/cfg.Height {
 		return nil
 	}
 	im, err := paint.Decode(b)
