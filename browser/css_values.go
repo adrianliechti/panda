@@ -28,12 +28,14 @@ var cssMathFunctions = map[string]bool{
 	"hypot": true, "log": true, "exp": true, "abs": true, "sign": true, "-webkit-calc": true, "calc-size": true,
 }
 
-// cssCalc is a simplified calculation: a sum of unit terms ("" for numbers,
-// "%" for percentages), or an opaque expression when it can't be summed.
+// cssCalc is a parsed math function: a sum of unit terms ("" for numbers,
+// "%" for percentages) when it simplifies to one, else a calculation tree
+// (node, serialized in opaque), or an opaque expression (var() inside).
 type cssCalc struct {
 	terms  map[string]float64
 	opaque string
 	isNum  bool
+	node   *calcNode
 }
 
 // cssDimKind classifies a value for validation: "length", "percentage",
@@ -59,215 +61,69 @@ func cssUnitKind(unit string) string {
 	return ""
 }
 
-// cssParseCalc evaluates a math function into a sum of terms.
+// cssParseCalc parses and simplifies a math function (css_math.go).
 func cssParseCalc(v *cssValue) (*cssCalc, bool) {
 	name := strings.ToLower(v.tok.value)
-	args := cssTrimWS(v.children)
-	switch name {
-	case "calc", "-webkit-calc":
-		return cssCalcSum(args)
-	case "min", "max", "clamp":
-		var items []*cssCalc
-		for _, a := range cssSplitCommas(args) {
-			c, ok := cssCalcSum(cssTrimWS(a))
-			if !ok {
-				return nil, false
-			}
-			items = append(items, c)
-		}
-		if name == "clamp" && len(items) != 3 || len(items) == 0 {
-			return nil, false
-		}
-		// only resolvable here when all terms share one unit
-		unit := ""
-		for i, it := range items {
-			if it.opaque != "" || len(it.terms) > 1 {
-				return &cssCalc{opaque: cssSerializeCalcFn(v)}, true
-			}
-			for u := range it.terms {
-				if i == 0 {
-					unit = u
-				} else if u != unit {
-					return &cssCalc{opaque: cssSerializeCalcFn(v)}, true
-				}
-			}
-		}
-		vals := make([]float64, len(items))
-		for i, it := range items {
-			vals[i] = it.terms[unit]
-		}
-		var r float64
-		switch name {
-		case "min":
-			r = vals[0]
-			for _, x := range vals[1:] {
-				r = math.Min(r, x)
-			}
-		case "max":
-			r = vals[0]
-			for _, x := range vals[1:] {
-				r = math.Max(r, x)
-			}
-		case "clamp":
-			r = math.Max(vals[0], math.Min(vals[1], vals[2]))
-		}
-		return &cssCalc{terms: map[string]float64{unit: r}, isNum: unit == ""}, true
+	if !cssMathFunctions[name] {
+		return nil, false
 	}
-	if cssMathFunctions[name] {
+	n, st := calcParseFn(name, v.children, 0)
+	switch st {
+	case calcInvalid:
+		return nil, false
+	case calcOpaque:
 		return &cssCalc{opaque: cssSerializeCalcFn(v)}, true
 	}
-	return nil, false
+	return cssCalcOf(calcParseEnv.simplify(n)), true
+}
+
+// cssCalcOf wraps a simplified calculation.
+func cssCalcOf(n *calcNode) *cssCalc {
+	if t, ok := n.linear(); ok {
+		_, isNum := t[""]
+		return &cssCalc{terms: t, isNum: isNum}
+	}
+	return &cssCalc{node: n, opaque: n.String()}
 }
 
 func cssSerializeCalcFn(v *cssValue) string {
 	return strings.ToLower(v.tok.value) + "(" + cssSerializeValues(cssTrimWS(v.children)) + ")"
 }
 
-// cssCalcSum parses `a + b - c * d / e` with standard precedence.
-func cssCalcSum(vals []cssValue) (*cssCalc, bool) {
-	// split at top-level + and - (which must be surrounded by whitespace)
-	var terms [][]cssValue
-	var signs []float64
-	cur := []cssValue{}
-	sign := 1.0
-	for i := 0; i < len(vals); i++ {
-		v := vals[i]
-		if (v.isDelim("+") || v.isDelim("-")) && i > 0 && vals[i-1].isWS() && i+1 < len(vals) && vals[i+1].isWS() {
-			terms = append(terms, cssTrimWS(cur))
-			signs = append(signs, sign)
-			cur = []cssValue{}
-			if v.isDelim("-") {
-				sign = -1
-			} else {
-				sign = 1
-			}
+// eval evaluates the calculation; unit resolves the relative units and
+// percentages (in px for lengths).
+func (c *cssCalc) eval(unit func(v float64, u string) (float64, bool)) (float64, bool) {
+	if c.node != nil {
+		return c.node.eval(unit)
+	}
+	if c.opaque != "" {
+		return 0, false
+	}
+	total := 0.0
+	for u, x := range c.terms {
+		if u == "" {
+			total += x
 			continue
 		}
-		cur = append(cur, v)
-	}
-	terms = append(terms, cssTrimWS(cur))
-	signs = append(signs, sign)
-	res := &cssCalc{terms: map[string]float64{}}
-	for i, t := range terms {
-		p, ok := cssCalcProduct(t)
+		if cu, _ := calcUnitOf(u); cu.canon != "" {
+			total += x * cu.f
+			continue
+		}
+		v, ok := unit(x, u)
 		if !ok {
-			return nil, false
+			return 0, false
 		}
-		if p.opaque != "" {
-			return &cssCalc{opaque: "calc(" + cssSerializeValues(vals) + ")"}, true
-		}
-		for u, x := range p.terms {
-			res.terms[u] += signs[i] * x
-		}
+		total += v
 	}
-	// numbers can't mix with dimensions
-	if _, hasNum := res.terms[""]; hasNum && len(res.terms) > 1 {
-		return nil, false
-	}
-	_, res.isNum = res.terms[""]
-	return res, true
-}
-
-func cssCalcProduct(vals []cssValue) (*cssCalc, bool) {
-	if len(vals) == 0 {
-		return nil, false
-	}
-	var acc *cssCalc
-	op := "*"
-	expectOperand := true
-	for i := 0; i < len(vals); i++ {
-		v := vals[i]
-		if v.isWS() {
-			continue
-		}
-		if !expectOperand {
-			if v.isDelim("*") || v.isDelim("/") {
-				op = v.tok.value
-				expectOperand = true
-				continue
-			}
-			return nil, false
-		}
-		var operand *cssCalc
-		switch {
-		case v.isToken(tkNumber):
-			operand = &cssCalc{terms: map[string]float64{"": v.tok.num}, isNum: true}
-		case v.isToken(tkPercentage):
-			operand = &cssCalc{terms: map[string]float64{"%": v.tok.num}}
-		case v.isToken(tkDimension):
-			u := strings.ToLower(v.tok.value)
-			if cssUnitKind(u) == "" {
-				return nil, false
-			}
-			operand = &cssCalc{terms: map[string]float64{u: v.tok.num}}
-		case v.block == '(':
-			c, ok := cssCalcSum(cssTrimWS(v.children))
-			if !ok {
-				return nil, false
-			}
-			operand = c
-		case v.fn:
-			c, ok := cssParseCalc(&v)
-			if !ok {
-				if strings.EqualFold(v.tok.value, "var") || strings.EqualFold(v.tok.value, "env") {
-					return &cssCalc{opaque: "x"}, true
-				}
-				return nil, false
-			}
-			operand = c
-		case v.isToken(tkIdent):
-			switch strings.ToLower(v.tok.value) {
-			case "pi":
-				operand = &cssCalc{terms: map[string]float64{"": math.Pi}, isNum: true}
-			case "e":
-				operand = &cssCalc{terms: map[string]float64{"": math.E}, isNum: true}
-			default:
-				return nil, false
-			}
-		default:
-			return nil, false
-		}
-		expectOperand = false
-		if operand.opaque != "" {
-			return &cssCalc{opaque: "x"}, true
-		}
-		if acc == nil {
-			acc = operand
-			continue
-		}
-		switch {
-		case op == "*" && acc.isNum:
-			n := acc.terms[""]
-			acc = &cssCalc{terms: map[string]float64{}, isNum: operand.isNum}
-			for u, x := range operand.terms {
-				acc.terms[u] = x * n
-			}
-		case op == "*" && operand.isNum:
-			n := operand.terms[""]
-			for u := range acc.terms {
-				acc.terms[u] *= n
-			}
-		case op == "/" && operand.isNum:
-			n := operand.terms[""]
-			if n == 0 {
-				return nil, false
-			}
-			for u := range acc.terms {
-				acc.terms[u] /= n
-			}
-		default:
-			return nil, false
-		}
-	}
-	if expectOperand || acc == nil {
-		return nil, false
-	}
-	return acc, true
+	return total, true
 }
 
 // kind of a calculation: "number", "length", "percentage", "length-percentage",
 // "angle", "time"...
 func (c *cssCalc) kind() string {
+	if c.node != nil {
+		return c.node.typ.kind()
+	}
 	if c.opaque != "" {
 		return "any"
 	}
@@ -309,19 +165,16 @@ func (c *cssCalc) String() string {
 		units = append(units, u)
 	}
 	cssSortCalcUnits(units)
-	var parts []string
-	for _, u := range units {
-		parts = append(parts, cssNumberString(c.terms[u])+u)
-	}
-	if len(parts) == 1 {
-		return "calc(" + parts[0] + ")"
-	}
-	s := "calc(" + parts[0]
-	for _, p := range parts[1:] {
-		if strings.HasPrefix(p, "-") {
-			s += " - " + p[1:]
-		} else {
-			s += " + " + p
+	s := "calc("
+	for i, u := range units {
+		x := c.terms[u]
+		switch {
+		case i == 0:
+			s += calcValueString(x, u)
+		case x < 0 || math.IsInf(x, -1):
+			s += " - " + calcValueString(-x, u)
+		default:
+			s += " + " + calcValueString(x, u)
 		}
 	}
 	return s + ")"
@@ -402,7 +255,7 @@ func cssLengthValue(v *cssValue, allowPct, nonNeg, quirk bool) (string, bool) {
 		default:
 			return "", false
 		}
-		if c.opaque != "" {
+		if c.opaque != "" && c.node == nil {
 			return cssSerializeValues([]cssValue{*v}), true
 		}
 		return c.String(), true
@@ -460,17 +313,20 @@ func cssNumberValue(v *cssValue, nonNeg, integer bool) (string, bool) {
 		if !ok {
 			return "", false
 		}
-		if c.opaque != "" {
+		if c.opaque != "" && c.node == nil {
 			return cssSerializeValues([]cssValue{*v}), true
 		}
 		if c.kind() != "number" {
 			return "", false
 		}
+		if c.node != nil {
+			return c.String(), true
+		}
 		n := c.terms[""]
 		if integer {
 			n = math.Round(n)
 		}
-		return "calc(" + cssNumberString(n) + ")", true
+		return "calc(" + cssCalcNumber(n) + ")", true
 	}
 	return "", false
 }
@@ -635,6 +491,16 @@ func cssNormalizeValue(name string, vals []cssValue) (string, bool) {
 			part = cssTrimWS(part)
 			if len(part) != 1 || !(part[0].isToken(tkDimension) && cssTimeUnits[strings.ToLower(part[0].tok.value)] || part[0].fn) {
 				return "", false
+			}
+			if part[0].fn && cssMathFunctions[strings.ToLower(part[0].tok.value)] {
+				c, ok := cssParseCalc(&part[0])
+				if !ok || c.kind() != "time" && c.kind() != "any" {
+					return "", false
+				}
+				if c.kind() == "time" {
+					out = append(out, c.String())
+					continue
+				}
 			}
 			out = append(out, cssSerializeValues(part))
 		}
@@ -997,7 +863,31 @@ func cssNormalizeAny(name string, vals []cssValue) (string, bool) {
 		}
 		return cssWholeShorthandText(name, vals), true
 	}
-	return cssSerializeValues(vals), true
+	return cssSerializeValues(cssNormalizeMath(vals)), true
+}
+
+// cssNormalizeMath serializes the top-level math functions of a value in
+// their simplified form (calc(1turn) is calc(360deg)).
+func cssNormalizeMath(vals []cssValue) []cssValue {
+	var out []cssValue
+	for i := range vals {
+		v := &vals[i]
+		if !v.fn || !cssMathFunctions[strings.ToLower(v.tok.value)] {
+			continue
+		}
+		c, ok := cssParseCalc(v)
+		if !ok || c.opaque != "" && c.node == nil || c.kind() == "invalid" {
+			continue
+		}
+		if out == nil {
+			out = append([]cssValue(nil), vals...)
+		}
+		out[i] = cssValue{tok: cssTk{typ: tkDelim, value: c.String()}}
+	}
+	if out == nil {
+		return vals
+	}
+	return out
 }
 
 // cssWholeShorthandText serializes a shorthand kept whole: url()s keep their

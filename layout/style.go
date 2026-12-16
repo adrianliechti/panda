@@ -2,6 +2,7 @@ package layout
 
 import (
 	"image/color"
+	"math"
 
 	"golang.org/x/net/html"
 
@@ -90,10 +91,22 @@ const (
 )
 
 // Length is a computed length: a px value plus a percentage (calc() of the
-// two included), or a keyword.
+// two included), a calculation of a percentage (Calc), or a keyword.
 type Length struct {
 	Px, Pct float64
 	Kind    LengthKind
+	// Calc, when set, is a math function Px + Pct can't express (min(),
+	// max(), clamp() ... of a percentage): Resolve evaluates it, and Px and
+	// Pct are 0.
+	Calc *Calc
+}
+
+// Calc is a length calculated from its percentage basis.
+type Calc struct {
+	// Eval returns the length in px for a basis (>= 0).
+	Eval func(base float64) float64
+	// Text is the computed value it was made from.
+	Text string
 }
 
 // Px returns a length of v px.
@@ -117,13 +130,23 @@ func (l Length) IsAuto() bool { return l.Kind == LengthAuto }
 func (l Length) Fixed() bool { return l.Kind == LengthFixed }
 
 // HasPct reports whether l depends on a percentage base.
-func (l Length) HasPct() bool { return l.Kind == LengthFixed && l.Pct != 0 }
+func (l Length) HasPct() bool { return l.Kind == LengthFixed && (l.Pct != 0 || l.Calc != nil) }
 
 // Resolve returns l against a percentage base; ok is false for keywords and
 // for percentages of an unknown (negative) base.
 func (l Length) Resolve(base float64) (float64, bool) {
 	if l.Kind != LengthFixed {
 		return 0, false
+	}
+	if l.Calc != nil {
+		if base < 0 {
+			return 0, false
+		}
+		v := l.Calc.Eval(base)
+		if math.IsNaN(v) {
+			v = 0
+		}
+		return v, true
 	}
 	if l.Pct == 0 {
 		return l.Px, true

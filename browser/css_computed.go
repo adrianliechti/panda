@@ -10,6 +10,8 @@ import (
 	"strings"
 
 	"golang.org/x/net/html"
+
+	"panda/layout"
 )
 
 // cssPx formats a pixel length like Chrome (6 significant digits).
@@ -120,6 +122,11 @@ func (c *Context) cssComputedValue(n *html.Node, pseudo, name string) string {
 		return c.cssTransformMatrix(es, v)
 	case "width", "height":
 		return c.cssResolvedSize(es, name, v)
+	case "margin-top", "margin-right", "margin-bottom", "margin-left",
+		"padding-top", "padding-right", "padding-bottom", "padding-left":
+		if strings.ContainsAny(v, "%(") {
+			return c.cssResolvedEdge(es, name, v)
+		}
 	case "min-width", "min-height":
 		// auto resolves to 0px except for flex and grid items (as Chrome)
 		if v == "auto" && !c.cssIsFlexOrGridItem(es) {
@@ -717,26 +724,38 @@ func (c *Context) cssLengthPx(es *cssElemStyle, v *cssValue, fontSize float64, p
 		return unit(v.tok.num, "%")
 	case v.fn:
 		cl, ok := cssParseCalc(v)
-		if !ok || cl.opaque != "" {
+		if !ok {
 			return 0, false
 		}
-		total := 0.0
-		for u, x := range cl.terms {
-			if u == "" {
-				if x != 0 {
-					return 0, false
-				}
-				continue
-			}
-			px, ok := unit(x, u)
-			if !ok {
-				return 0, false
-			}
-			total += px
+		switch cl.kind() {
+		case "length", "percentage", "length-percentage":
+		case "number": // calc(0)
+			return 0, cl.node == nil && cl.terms[""] == 0
+		default:
+			return 0, false
 		}
-		return total, true
+		px, ok := cl.eval(unit)
+		if !ok {
+			return 0, false
+		}
+		return cssClampCalcPx(px), true
 	}
 	return 0, false
+}
+
+// cssClampCalcPx clamps the result of a calculation to the range of
+// lengths: NaN is 0 and infinities are the largest length (as Chrome's).
+func cssClampCalcPx(px float64) float64 {
+	const max = float64(math.MaxInt32) / 64
+	switch {
+	case math.IsNaN(px):
+		return 0
+	case px > max:
+		return max
+	case px < -max:
+		return -max
+	}
+	return px
 }
 
 // cssCompute computes a longhand's value.
@@ -834,7 +853,7 @@ func (c *Context) cssCompute(es *cssElemStyle, prop string) string {
 		}
 		return v
 	case pkLength, pkLengths:
-		return c.cssComputeLengths(es, spec, false)
+		return c.cssComputeLengths(es, spec, info.nonNeg)
 	case pkNumber, pkInteger:
 		vals := cssTrimWS(cssParseComponents(spec))
 		if len(vals) == 1 && vals[0].fn {
@@ -849,12 +868,69 @@ func (c *Context) cssCompute(es *cssElemStyle, prop string) string {
 		return spec
 	case pkImage:
 		return c.cssComputeImages(spec, base)
+	case pkTime:
+		return cssComputeTimes(spec)
 	}
 	return c.cssComputeAny(es, prop, spec, base)
 }
 
-// cssComputeLengths converts every length in a value to px.
-func (c *Context) cssComputeLengths(es *cssElemStyle, spec string, _ bool) string {
+// cssComputeMathValue computes a math function of numbers, angles, times
+// or resolutions to its canonical unit (calc(1turn) is 360deg).
+func cssComputeMathValue(v *cssValue) (string, bool) {
+	if !v.fn {
+		return "", false
+	}
+	cl, ok := cssParseCalc(v)
+	if !ok {
+		return "", false
+	}
+	unit := ""
+	switch cl.kind() {
+	case "number":
+	case "angle":
+		unit = "deg"
+	case "time":
+		unit = "s"
+	case "resolution":
+		unit = "dppx"
+	default:
+		return "", false
+	}
+	x, ok := cl.eval(func(float64, string) (float64, bool) { return 0, false })
+	if !ok || math.IsNaN(x) || math.IsInf(x, 0) {
+		return "", false
+	}
+	return cssNum(x) + unit, true
+}
+
+// cssComputeTimes computes the math functions of a <time> list to seconds.
+func cssComputeTimes(spec string) string {
+	if !strings.Contains(spec, "(") {
+		return spec
+	}
+	vals := cssParseComponents(spec)
+	changed := false
+	for i := range vals {
+		v := &vals[i]
+		if !v.fn || !cssMathFunctions[strings.ToLower(v.tok.value)] {
+			continue
+		}
+		if cl, ok := cssParseCalc(v); ok && cl.kind() == "time" {
+			if s, ok := cl.eval(nil); ok {
+				*v = cssValue{tok: cssTk{typ: tkDelim, value: cssNum(math.Max(0, s)) + "s"}}
+				changed = true
+			}
+		}
+	}
+	if !changed {
+		return spec
+	}
+	return cssSerializeValues(vals)
+}
+
+// cssComputeLengths converts every length in a value to px. With nonNeg,
+// math functions clamp to 0 (as calc() clamps to the property's range).
+func (c *Context) cssComputeLengths(es *cssElemStyle, spec string, nonNeg bool) string {
 	vals := cssParseComponents(spec)
 	fs := c.cssFontSize(es)
 	changed := false
@@ -864,9 +940,15 @@ func (c *Context) cssComputeLengths(es *cssElemStyle, spec string, _ bool) strin
 			v := &vals[i]
 			if v.isToken(tkDimension) && cssLengthUnits[strings.ToLower(v.tok.value)] || v.fn && cssMathFunctions[strings.ToLower(v.tok.value)] {
 				if px, ok := c.cssLengthPx(es, v, fs, -1); ok {
+					if nonNeg && px < 0 && v.fn {
+						px = 0
+					}
 					*v = cssValue{tok: cssTk{typ: tkDelim, value: cssPx(px)}}
 					changed = true
 				} else if r, ok := c.cssComputeCalcPct(es, v, fs); ok {
+					*v = cssValue{tok: cssTk{typ: tkDelim, value: r}}
+					changed = true
+				} else if r, ok := cssComputeMathValue(v); ok {
 					*v = cssValue{tok: cssTk{typ: tkDelim, value: r}}
 					changed = true
 				}
@@ -889,8 +971,25 @@ func (c *Context) cssComputeCalcPct(es *cssElemStyle, v *cssValue, fs float64) (
 		return "", false
 	}
 	cl, ok := cssParseCalc(v)
-	if !ok || cl.opaque != "" {
+	if !ok || cl.opaque != "" && cl.node == nil {
 		return "", false
+	}
+	if cl.node != nil {
+		switch cl.kind() {
+		case "length", "percentage", "length-percentage":
+		default:
+			return "", false
+		}
+		// relative units resolve now; percentages stay for layout
+		env := calcEnv{pct: -1, computed: true, unit: func(x float64, u string) (float64, bool) {
+			return c.cssLengthPx(es, &cssValue{tok: cssTk{typ: tkDimension, num: x, value: u}}, fs, -1)
+		}}
+		n := env.simplify(cl.node)
+		t, ok := n.linear()
+		if !ok {
+			return n.String(), true
+		}
+		cl = &cssCalc{terms: t}
 	}
 	pct, hasPct := cl.terms["%"]
 	if !hasPct {
@@ -935,6 +1034,8 @@ func (c *Context) cssComputeAny(es *cssElemStyle, prop, spec string, base *url.U
 				}
 			} else if v.fn && strings.EqualFold(v.tok.value, "rect") {
 				scan(v.children)
+			} else if v.fn && cssMathFunctions[strings.ToLower(v.tok.value)] {
+				hasLen = true
 			}
 		}
 	}
@@ -1261,15 +1362,15 @@ func (c *Context) cssComputeSize(es *cssElemStyle, prop, spec string) string {
 		if spec == "auto" {
 			return "auto"
 		}
-		return c.cssComputeLengths(es, spec, false)
+		return c.cssComputeLengths(es, spec, true)
 	}
 	vals := cssTrimWS(cssParseComponents(spec))
 	if len(vals) == 1 {
 		if px, ok := c.cssLengthPx(es, &vals[0], c.cssFontSize(es), -1); ok {
-			return cssPx(px)
+			return cssPx(math.Max(0, px)) // calc() clamps to the range
 		}
 	}
-	return c.cssComputeLengths(es, spec, false)
+	return c.cssComputeLengths(es, spec, true)
 }
 
 // cssResolvedSize is the resolved value of width or height
@@ -1295,6 +1396,35 @@ func (c *Context) cssResolvedSize(es *cssElemStyle, prop, computed string) strin
 		return cssPx(r.W)
 	}
 	return cssPx(r.H)
+}
+
+// cssResolvedEdge is the resolved value of a margin or padding that
+// depends on a percentage (getComputedStyle): the used value of a rendered
+// box, as in Chrome.
+func (c *Context) cssResolvedEdge(es *cssElemStyle, prop, computed string) string {
+	if es.pseudo != "" || !c.isRendered(es.n) {
+		return computed
+	}
+	if d := c.cssGet(es, "display"); d == "none" || d == "contents" {
+		return computed
+	}
+	b := c.lyBox(es.n)
+	if b == nil {
+		return computed
+	}
+	side := layout.Top
+	switch {
+	case strings.HasSuffix(prop, "right"):
+		side = layout.Right
+	case strings.HasSuffix(prop, "bottom"):
+		side = layout.Bottom
+	case strings.HasSuffix(prop, "left"):
+		side = layout.Left
+	}
+	if strings.HasPrefix(prop, "margin") {
+		return cssPx(b.Margin[side])
+	}
+	return cssPx(b.Padding[side])
 }
 
 // ---------------------------------------------------------------------------
