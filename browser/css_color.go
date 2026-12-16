@@ -64,11 +64,6 @@ var cssSystemColors = map[string]uint32{
 	"windowtext": 0x000000, "-webkit-link": 0x0000ee, "-webkit-activelink": 0xff0000,
 }
 
-var cssColorFunctions = map[string]bool{
-	"rgb": true, "rgba": true, "hsl": true, "hsla": true, "hwb": true, "lab": true, "lch": true, "oklab": true,
-	"oklch": true, "color": true, "color-mix": true, "light-dark": true, "contrast-color": true, "device-cmyk": true,
-}
-
 func cssHexColor(s string) (cssRGBA, bool) {
 	hex := func(b byte) (float64, bool) {
 		switch {
@@ -129,6 +124,16 @@ func cssParseColor(v *cssValue) (c cssRGBA, keyword string, ok bool) {
 		}
 		return cssRGBA{}, "", false
 	case v.fn:
+		if cssModernColorFunction(v) {
+			// currentcolor inside reads as black here; computed values
+			// resolve it (cssColorComputed)
+			var p cssColorParser
+			mc, ok := p.modern(v)
+			if !ok {
+				return cssRGBA{}, "", false
+			}
+			return mc.rgba(), "", true
+		}
 		name := strings.ToLower(v.tok.value)
 		switch name {
 		case "rgb", "rgba":
@@ -147,9 +152,6 @@ func cssParseColor(v *cssValue) (c cssRGBA, keyword string, ok bool) {
 				return cssRGBA{}, "", false
 			}
 			return cssParseColor(&p[0])
-		}
-		if cssColorFunctions[name] {
-			return cssRGBA{}, "opaque", true
 		}
 	}
 	return cssRGBA{}, "", false
@@ -391,16 +393,16 @@ func cssAlphaString(a float64) string {
 
 // cssColorSpecified validates a color and returns its specified value.
 func cssColorSpecified(v *cssValue) (string, bool) {
-	c, kw, ok := cssParseColor(v)
+	if cssModernColorFunction(v) {
+		return cssModernColorSpecified(v)
+	}
+	c, _, ok := cssParseColor(v)
 	if !ok {
 		return "", false
 	}
 	if v.isToken(tkIdent) {
 		k := strings.ToLower(v.tok.value)
 		return k, true
-	}
-	if kw == "opaque" {
-		return cssSerializeValues([]cssValue{*v}), true
 	}
 	if v.fn && strings.EqualFold(v.tok.value, "light-dark") {
 		return cssSerializeValues([]cssValue{*v}), true
@@ -415,15 +417,29 @@ func cssColorComputed(s, cur string) string {
 	if len(vals) != 1 {
 		return s
 	}
+	if cssModernColorFunction(&vals[0]) {
+		if out, ok := cssModernColorComputed(&vals[0], cur); ok {
+			return out
+		}
+		return s
+	}
+	if v := &vals[0]; v.fn && strings.EqualFold(v.tok.value, "light-dark") {
+		// the light color (color-scheme is always light)
+		if parts := cssSplitCommas(v.children); len(parts) == 2 {
+			if first := cssTrimWS(parts[0]); len(first) == 1 {
+				if _, _, ok := cssParseColor(v); ok {
+					return cssColorComputed(cssSerializeValues(first), cur)
+				}
+			}
+		}
+		return s
+	}
 	c, kw, ok := cssParseColor(&vals[0])
 	if !ok {
 		return s
 	}
-	switch kw {
-	case "currentcolor":
+	if kw == "currentcolor" {
 		return cur
-	case "opaque":
-		return s
 	}
 	if vals[0].isIdent("transparent") {
 		return "rgba(0, 0, 0, 0)"
