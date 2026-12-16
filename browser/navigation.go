@@ -718,6 +718,7 @@ func (c *Context) navigateFragment(req *navRequest) {
 	if c == c.page.ctx {
 		c.page.emit(NavigatedEvent{URL: c.href(), LoaderID: c.loaderID, Context: c, SameDocument: true})
 	}
+	c.emitFrame(FrameFragment)
 	c.updateTarget()
 	c.navEntriesChanged(typ, cur, disposed)
 	newFrag, newHas := fragmentOf(c.url, empty)
@@ -770,6 +771,7 @@ func (c *Context) urlAndHistoryUpdate(u *url.URL, emptyFrag bool, state *js.Valu
 	if c == c.page.ctx {
 		c.page.emit(NavigatedEvent{URL: c.href(), LoaderID: c.loaderID, Context: c, SameDocument: true})
 	}
+	c.emitFrame(FrameHistoryUpdated)
 	c.navEntriesChanged(typ, cur, disposed)
 }
 
@@ -836,6 +838,7 @@ func (c *Context) applyTraversal(h *sessionHistory, i int) {
 	if c == c.page.ctx {
 		c.page.emit(NavigatedEvent{URL: c.href(), LoaderID: c.loaderID, Context: c, SameDocument: true})
 	}
+	c.emitFrame(FrameHistoryUpdated)
 	c.updateTarget()
 	c.navEntriesChanged("traverse", from, nil)
 	newFrag, newHas := fragmentOf(c.url, c.emptyFragment)

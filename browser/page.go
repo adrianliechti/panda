@@ -169,6 +169,9 @@ func (p *Page) Close() {
 	})
 }
 
+// Done returns a channel that is closed when the page is closed.
+func (p *Page) Done() <-chan struct{} { return p.closed }
+
 // Closed reports whether the page has been closed.
 func (p *Page) Closed() bool {
 	select {
@@ -626,6 +629,10 @@ func (p *Page) navigate(req *navRequest) {
 
 	loaderID := strings.ToUpper(newID()[:32])
 	p.emit(NavigationStartedEvent{URL: u.String(), LoaderID: loaderID})
+	top := Frame{p.pf().top}
+	if !top.IsZero() {
+		p.emit(FrameEvent{Kind: FrameNavigating, Frame: top, URL: u.String(), LoaderID: loaderID})
+	}
 
 	var res *fetchedDocument
 	var err error
@@ -637,6 +644,9 @@ func (p *Page) navigate(req *navRequest) {
 	if err != nil {
 		p.log.Warn("navigation failed", "url", u.String(), "err", err)
 		p.emit(NavigationFailedEvent{URL: u.String(), LoaderID: loaderID, Err: err})
+		if !top.IsZero() {
+			p.emit(FrameEvent{Kind: FrameFailed, Frame: top, URL: u.String(), LoaderID: loaderID, Err: err})
+		}
 		commit("", err)
 		return
 	}
@@ -664,6 +674,7 @@ func (p *Page) navigate(req *navRequest) {
 		c.historyState = c.restoreClassicState(p.hist.current())
 	}
 	p.emit(ContextCreatedEvent{Context: c})
+	p.emit(FrameEvent{Kind: FrameCommitted, Frame: Frame{p.pf().top}, URL: res.url.String(), LoaderID: loaderID, Context: c})
 	commit(loaderID, nil)
 
 	c.load()

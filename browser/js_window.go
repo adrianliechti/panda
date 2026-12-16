@@ -239,7 +239,7 @@ func (c *Context) installWindow() {
 			if typ == "prompt" && call.Len() > 1 {
 				defPrompt = toStr(call.Args()[1])
 			}
-			c.page.emit(DialogEvent{Type: typ, Message: msg, DefaultPrompt: defPrompt, URL: c.url.String()})
+			c.page.emit(DialogEvent{Type: typ, Message: msg, DefaultPrompt: defPrompt, URL: c.url.String(), Context: c})
 			return def(call)
 		}
 	}

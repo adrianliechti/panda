@@ -335,16 +335,7 @@ func (ss *Session) windowHandleOf(f browser.Frame) string {
 	return ""
 }
 
-func (ss *Session) frameID(f browser.Frame) string {
-	ss.mu.Lock()
-	defer ss.mu.Unlock()
-	if id, ok := ss.frameIDs[f]; ok {
-		return id
-	}
-	id := newID()
-	ss.frameIDs[f] = id
-	return id
-}
+func (ss *Session) frameID(f browser.Frame) string { return ss.idOf(f) }
 
 func (ss *Session) frameByID(id string) browser.Frame {
 	ss.mu.Lock()

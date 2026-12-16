@@ -68,8 +68,7 @@ func closeWindow(s *Server, ss *Session, _ *request) (any, error) {
 		return nil, ss.loadErr(derr)
 	}
 	if isTop {
-		w.ps.shutdown()
-		w.ps.page.Close()
+		ss.shutdownPage(w.ps)
 	}
 	ss.mu.Lock()
 	w.closed = true
@@ -91,10 +90,12 @@ func newWindow(_ *Server, ss *Session, r *request) (any, error) {
 	if typ != "window" {
 		typ = "tab"
 	}
-	p := ss.b.NewPage()
-	ss.addPage(p)
+	ps, err := ss.openPage("default")
+	if err != nil {
+		return nil, err
+	}
 	ss.syncWindows()
-	return map[string]any{"handle": p.ID, "type": typ}, nil
+	return map[string]any{"handle": ps.page.ID, "type": typ}, nil
 }
 
 func switchToFrame(_ *Server, ss *Session, r *request) (any, error) {

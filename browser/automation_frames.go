@@ -136,6 +136,15 @@ func (f Frame) Element() *html.Node {
 // IsPopup reports whether f is an auxiliary browsing context.
 func (f Frame) IsPopup() bool { return f.f != nil && f.f.popup }
 
+// Opener returns the browsing context that opened a popup (zero if none,
+// or for noopener popups).
+func (f Frame) Opener() Frame {
+	if f.f == nil || f.f.opener == nil {
+		return Frame{}
+	}
+	return Frame{f.f.opener}
+}
+
 // Name returns the browsing context name (window.name at creation, or the
 // frame element's name attribute).
 func (f Frame) Name() string {

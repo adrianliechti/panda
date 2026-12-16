@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"sync"
 	"syscall"
 	"time"
 
@@ -28,6 +29,12 @@ Every session gets its own browser.
 
   Selenium (Python):  webdriver.Remote("http://127.0.0.1:4444", options=ChromeOptions())
   WebdriverIO:        remote({hostname: "127.0.0.1", port: 4444, capabilities: {browserName: "chrome"}})
+  Puppeteer:          puppeteer.connect({browserWSEndpoint: "ws://127.0.0.1:4444/session",
+                                         protocol: "webDriverBiDi"})
+
+A classic session asking for webSocketUrl: true gets a BiDi WebSocket
+(ws://host:port/session/<id>) next to its HTTP endpoints; BiDi-only clients
+open ws://host:port/session and send session.new.
 
 flags:`)
 		fs.PrintDefaults()
@@ -41,6 +48,7 @@ flags:`)
 	navTimeout := fs.Duration("nav-timeout", 60*time.Second, "network timeout of a request")
 	scriptTimeout := fs.Duration("script-timeout", 30*time.Second, "max run time of one synchronous script task")
 	logLevel := fs.String("log", "warn", "log level: debug, info, warn, error")
+	trace := fs.Bool("trace", false, "print every WebDriver BiDi message to stderr")
 	var origins, hosts listFlag
 	fs.Var(&origins, "allow-origin", "accept requests with this Origin header (repeatable, * for any)")
 	fs.Var(&hosts, "allow-host", "accept this Host header in addition to IPs and localhost (repeatable)")
@@ -58,6 +66,18 @@ flags:`)
 		}
 		*addr = net.JoinHostPort(host, strconv.Itoa(*port))
 	}
+	var traceFn func(string, []byte)
+	if *trace {
+		var mu sync.Mutex
+		traceFn = func(dir string, msg []byte) {
+			mu.Lock()
+			defer mu.Unlock()
+			if len(msg) > 2000 {
+				msg = append(msg[:2000:2000], "…"...)
+			}
+			fmt.Fprintf(os.Stderr, "%s %s %s\n", time.Now().Format("15:04:05.000"), dir, msg)
+		}
+	}
 	srv := webdriver.NewServer(webdriver.Options{
 		Browser: browser.Options{
 			UserAgent:         *ua,
@@ -72,6 +92,7 @@ flags:`)
 		AllowOrigins: origins,
 		AllowHosts:   hosts,
 		Logger:       logger,
+		Trace:        traceFn,
 	})
 	ln, err := net.Listen("tcp", *addr)
 	if err != nil {

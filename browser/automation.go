@@ -51,3 +51,6 @@ func (c *Context) InnerText(n *html.Node) string { return c.innerText(n) }
 
 // ShadowHost returns the host of a shadow root (nil if root is not one).
 func (c *Context) ShadowHost(root *html.Node) *html.Node { return c.shadowHosts[root] }
+
+// Origin returns the serialized origin of the document ("null" if opaque).
+func (c *Context) Origin() string { return c.origin() }

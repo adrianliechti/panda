@@ -24,6 +24,7 @@ type fetchedDocument struct {
 	body        []byte
 	contentType string
 	timing      *navTiming // fetch timing for the navigation entry (perf.go)
+	loaderID    string     // the navigation, for documents of child frames and popups
 	// Character encoding (encoding.go): the canonical name, whether the
 	// document declared none, and then its non-ASCII original bytes.
 	encoding   string

@@ -1,7 +1,15 @@
-// Package webdriver exposes panda over the W3C WebDriver protocol (the
-// HTTP "classic" protocol of https://www.w3.org/TR/webdriver2/), so that
-// Selenium, WebdriverIO, Nightwatch and other WebDriver clients can drive it
-// like they drive chromedriver or geckodriver.
+// Package webdriver exposes panda over the W3C WebDriver protocols, so that
+// Selenium, WebdriverIO, Nightwatch, Puppeteer and other WebDriver clients
+// can drive it like they drive chromedriver or geckodriver:
+//
+//   - WebDriver classic, the HTTP protocol of
+//     https://www.w3.org/TR/webdriver2/;
+//   - WebDriver BiDi (https://w3c.github.io/webdriver-bidi/) on the same
+//     port: a classic session that asks for webSocketUrl: true gets a
+//     WebSocket at /session/<id>, and BiDi-only clients connect to /session
+//     and send session.new. Browsing context ids are the window handles and
+//     node sharedIds are the element ids, so both protocols can drive the
+//     same session.
 //
 // Every session gets its own browser.Browser (cookies, storage and cache are
 // not shared between sessions). Window handles are the top-level browsing
@@ -50,6 +58,9 @@ type Options struct {
 	// addresses and localhost (protects against DNS rebinding).
 	AllowHosts []string
 	Logger     *slog.Logger
+	// Trace, if set, is called with every WebDriver BiDi message: dir is
+	// "<-" for commands received, "->" for responses and events sent.
+	Trace func(dir string, msg []byte)
 }
 
 // Server is a WebDriver remote end.
@@ -158,6 +169,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		path = strings.TrimPrefix(path, s.opts.URLBase)
 	}
 	parts := splitPath(path)
+	if s.serveBiDi(w, r, parts) {
+		return
+	}
 	rt, params, methodOK := match(r.Method, parts)
 	if rt == nil {
 		if methodOK {

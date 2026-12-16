@@ -191,6 +191,10 @@ func parseAction(srcType string, it map[string]json.RawMessage) (action, error) 
 				a.origin = s
 			} else if json.Unmarshal(raw, &ref) == nil {
 				id, _ := ref[elementKey].(string)
+				if ref["type"] == "element" { // BiDi: {type: "element", element: {sharedId}}
+					el, _ := ref["element"].(map[string]any)
+					id, _ = el["sharedId"].(string)
+				}
 				if id == "" {
 					return bad("origin must be \"viewport\", \"pointer\" or an element reference")
 				}
@@ -210,13 +214,24 @@ func performActions(_ *Server, ss *Session, r *request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	in := ss.input
+	if err := ss.runActions(ss.input, seqs, ss.inContext); err != nil {
+		if err == errPromptOpened {
+			return nil, nil
+		}
+		return nil, err
+	}
+	ss.settleAfterInput()
+	return nil, nil
+}
+
+// runActions performs action sequences tick by tick, each tick in exec.
+func (ss *Session) runActions(in *inputState, seqs []actionSeq, exec func(func(c *browser.Context) error) error) error {
 	in.mu.Lock()
 	for _, seq := range seqs {
 		if s, ok := in.sources[seq.id]; ok {
 			if s.typ != seq.typ || (seq.typ == "pointer" && s.pointerType != seq.pointerType) {
 				in.mu.Unlock()
-				return nil, errorf(errInvalidArgument, "invalid argument: input source %s changed its type", seq.id)
+				return errorf(errInvalidArgument, "invalid argument: input source %s changed its type", seq.id)
 			}
 			continue
 		}
@@ -240,7 +255,7 @@ func performActions(_ *Server, ss *Session, r *request) (any, error) {
 				}
 			}
 		}
-		err := ss.inContext(func(c *browser.Context) error {
+		err := exec(func(c *browser.Context) error {
 			in.mu.Lock()
 			defer in.mu.Unlock()
 			for _, seq := range seqs {
@@ -254,17 +269,13 @@ func performActions(_ *Server, ss *Session, r *request) (any, error) {
 			return nil
 		})
 		if err != nil {
-			if err == errPromptOpened {
-				return nil, nil
-			}
-			return nil, err
+			return err
 		}
 		if d := ms(wait) - time.Since(start); d > 0 {
 			time.Sleep(d)
 		}
 	}
-	ss.settleAfterInput()
-	return nil, nil
+	return nil
 }
 
 // buttonsMask is MouseEvent.buttons for the pressed buttons.
@@ -411,8 +422,16 @@ const wheelJS = `function (x, y, dx, dy, mods) {
 }`
 
 func releaseActions(_ *Server, ss *Session, _ *request) (any, error) {
-	in := ss.input
-	err := ss.inContext(func(c *browser.Context) error {
+	err := ss.release(ss.input, ss.inContext)
+	if err == errPromptOpened {
+		return nil, nil
+	}
+	return nil, err
+}
+
+// release releases the pressed keys and buttons of an input state.
+func (ss *Session) release(in *inputState, exec func(func(c *browser.Context) error) error) error {
+	return exec(func(c *browser.Context) error {
 		in.mu.Lock()
 		defer in.mu.Unlock()
 		for i := len(in.order) - 1; i >= 0; i-- {
@@ -435,10 +454,6 @@ func releaseActions(_ *Server, ss *Session, _ *request) (any, error) {
 		in.order = nil
 		return nil
 	})
-	if err == errPromptOpened {
-		return nil, nil
-	}
-	return nil, err
 }
 
 // singleGrapheme reports whether s is one grapheme cluster (approximately:

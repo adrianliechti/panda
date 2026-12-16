@@ -38,8 +38,13 @@ type Session struct {
 	frame    browser.Frame // current browsing context; zero: cur's top-level one
 	elems    map[string]*elemRef
 	elemIDs  map[elemKey]string
-	frameIDs map[browser.Frame]string
+	frameIDs map[browser.Frame]string // browsing context ids (window handles of top-level ones)
 	input    *inputState
+	scripts  bool            // JavaScript enabled
+	bopts    browser.Options // the browser's options (for new user contexts)
+
+	bidi     *bidiState // nil unless the session speaks WebDriver BiDi
+	bidiOnly bool       // created with session.new: it ends with its connection
 }
 
 type timeouts struct {
@@ -83,6 +88,28 @@ func (ss *Session) close() {
 		ps.shutdown()
 	}
 	ss.b.Close()
+	if b := ss.bidi; b != nil {
+		ss.mu.Lock()
+		var users []*userCtx
+		for _, u := range b.users {
+			users = append(users, u)
+		}
+		ss.mu.Unlock()
+		for _, u := range users {
+			if u.b != ss.b {
+				u.b.Close()
+			}
+		}
+		b.mu.Lock()
+		var conns []*bidiConn
+		for c := range b.conns {
+			conns = append(conns, c)
+		}
+		b.mu.Unlock()
+		for _, c := range conns {
+			c.closeAfterFlush()
+		}
+	}
 }
 
 func (ss *Session) timeoutsNow() timeouts {
@@ -106,6 +133,7 @@ func (ss *Session) pageLoadStrategy() string {
 type pageState struct {
 	ss    *Session
 	page  *browser.Page
+	user  string // user context
 	unsub func()
 
 	mu     sync.Mutex
@@ -118,6 +146,7 @@ type prompt struct {
 	typ, message, def string
 	text              *string
 	answer            chan promptAnswer
+	ctx               string // BiDi browsing context
 }
 
 type promptAnswer struct {
@@ -127,8 +156,49 @@ type promptAnswer struct {
 
 var errPromptOpened = errors.New("a user prompt is open")
 
-func (ss *Session) addPage(p *browser.Page) *pageState {
-	ps := &pageState{ss: ss, page: p, opened: make(chan struct{})}
+// openPage opens a new page (tab) in a user context ("" for the default)
+// and announces it to BiDi clients.
+func (ss *Session) openPage(user string) (*pageState, error) {
+	b := ss.b
+	if user == "" {
+		user = "default"
+	}
+	if user != "default" {
+		u := ss.userContext(user)
+		if u == nil {
+			return nil, errorf(errNoSuchUserContext, "no such user context: %s", user)
+		}
+		b = u.b
+	}
+	p := b.NewPage()
+	if !ss.scripts {
+		p.SetScriptsEnabled(false)
+	}
+	ps := ss.addPage(p, user)
+	if ss.bidi == nil {
+		return ps, nil
+	}
+	var f browser.Frame
+	var c *browser.Context
+	origin := "null"
+	if err := ps.do(func(cc *browser.Context) { f, c, origin = p.TopFrame(), cc, cc.Origin() }); err != nil || c == nil {
+		return ps, nil
+	}
+	ss.mu.Lock()
+	bc := ss.registerLocked(ps, f, p.ID)
+	bc.url = c.URL().String()
+	info := ss.contextInfoLocked(bc, 0, false)
+	info["children"] = nil
+	r, _ := ss.realmForLocked(c, "", bc)
+	ss.mu.Unlock()
+	ss.emit("browsingContext.contextCreated", bc.id, info)
+	ss.emit("script.realmCreated", bc.id, realmInfo(r, origin))
+	_ = ps.do(func(*browser.Context) { ss.runPreloads(bc, c) })
+	return ps, nil
+}
+
+func (ss *Session) addPage(p *browser.Page, user string) *pageState {
+	ps := &pageState{ss: ss, page: p, user: user, opened: make(chan struct{})}
 	ps.unsub = p.Subscribe(ps.onEvent)
 	ss.mu.Lock()
 	ss.pages = append(ss.pages, ps)
@@ -139,11 +209,16 @@ func (ss *Session) addPage(p *browser.Page) *pageState {
 // onEvent runs on the page loop. For a dialog it blocks the loop until the
 // prompt is answered.
 func (ps *pageState) onEvent(ev browser.Event) {
+	ss := ps.ss
+	if ss.bidi != nil {
+		ss.bidiEvent(ps, ev)
+	}
 	e, ok := ev.(browser.DialogEvent)
 	if !ok {
 		return
 	}
-	if e.Type == "beforeunload" {
+	beh := ss.promptBehavior(e.Type)
+	if e.Type == "beforeunload" && (ss.bidi == nil || ss.promptBehaviorSet("beforeUnload") == "") {
 		ps.page.SetDialogBehavior(true, "") // WebDriver accepts beforeunload prompts
 		return
 	}
@@ -158,6 +233,26 @@ func (ps *pageState) onEvent(ev browser.Event) {
 	close(ps.opened)
 	ps.opened = make(chan struct{})
 	ps.mu.Unlock()
+	if ss.bidi != nil {
+		pr.ctx = ss.promptContext(ps, e.Context)
+		handler := "ignore"
+		switch beh {
+		case "accept", "accept and notify":
+			handler = "accept"
+		case "dismiss", "dismiss and notify":
+			handler = "dismiss"
+		}
+		params := map[string]any{"context": pr.ctx, "handler": handler, "message": e.Message, "type": e.Type, "userContext": ps.user}
+		if e.Type == "prompt" {
+			params["defaultValue"] = e.DefaultPrompt
+		}
+		ss.emit("browsingContext.userPromptOpened", pr.ctx, params)
+		// BiDi sessions handle prompts as they open; classic ones at the
+		// next command.
+		if ss.bidiOnly && handler != "ignore" {
+			_ = ps.answer(handler == "accept")
+		}
+	}
 	ans := <-pr.answer
 	ps.page.SetDialogBehavior(ans.accept, ans.text)
 }
@@ -188,6 +283,15 @@ func (ps *pageState) answer(accept bool) error {
 	a := promptAnswer{accept: accept}
 	if pr.text != nil {
 		a.text = *pr.text
+	} else if accept && pr.typ == "prompt" {
+		a.text = pr.def
+	}
+	if ss := ps.ss; ss.bidi != nil {
+		params := map[string]any{"context": pr.ctx, "accepted": accept, "type": pr.typ, "userContext": ps.user}
+		if pr.typ == "prompt" && accept {
+			params["userText"] = a.text
+		}
+		ss.emit("browsingContext.userPromptClosed", pr.ctx, params)
 	}
 	pr.answer <- a
 	return nil
@@ -262,9 +366,20 @@ func (ss *Session) handlePrompts() error {
 		Data: map[string]any{"text": pr.message}}
 }
 
+// promptBehaviorSet returns the behavior configured for a prompt type key
+// ("" if none).
+func (ss *Session) promptBehaviorSet(key string) string {
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	return ss.prompts[key]
+}
+
 func (ss *Session) promptBehavior(typ string) string {
 	ss.mu.Lock()
 	defer ss.mu.Unlock()
+	if typ == "beforeunload" {
+		typ = "beforeUnload"
+	}
 	if b, ok := ss.prompts[typ]; ok {
 		return b
 	}
@@ -337,10 +452,11 @@ func (ss *Session) syncWindows() {
 			if f.IsZero() || have[f] {
 				continue
 			}
-			h := newID()
+			def := ""
 			if i == 0 {
-				h = t.ps.page.ID
+				def = t.ps.page.ID
 			}
+			h := ss.idOfLocked(f, def)
 			keep = append(keep, &window{handle: h, ps: t.ps, frame: f})
 			have[f] = true
 		}
@@ -456,14 +572,14 @@ func newSession(s *Server, _ *Session, r *request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	ss, err := s.startSession(caps)
+	ss, err := s.startSession(caps, r.http.Host, false)
 	if err != nil {
 		return nil, err
 	}
 	return map[string]any{"sessionId": ss.id, "capabilities": ss.caps}, nil
 }
 
-func (s *Server) startSession(req map[string]any) (*Session, error) {
+func (s *Server) startSession(req map[string]any, host string, bidiOnly bool) (*Session, error) {
 	bo := s.opts.Browser
 	ss := &Session{
 		srv:      s,
@@ -485,7 +601,11 @@ func (s *Server) startSession(req map[string]any) (*Session, error) {
 		ss.prompts = v
 	}
 	insecure, _ := req["acceptInsecureCerts"].(bool)
-	scripts := true
+	ss.scripts = true
+	if ws, _ := req["webSocketUrl"].(bool); ws || bidiOnly {
+		ss.bidi = newBidiState()
+		ss.bidiOnly = bidiOnly
+	}
 
 	// panda:options and the useful goog:chromeOptions arguments
 	if po, ok := req["panda:options"].(map[string]any); ok {
@@ -514,7 +634,7 @@ func (s *Server) startSession(req map[string]any) (*Session, error) {
 			bo.SkipStylesheets = v
 		}
 		if v, ok := po["javascript"].(bool); ok {
-			scripts = v
+			ss.scripts = v
 		}
 	}
 	if co, ok := req["goog:chromeOptions"].(map[string]any); ok {
@@ -541,25 +661,19 @@ func (s *Server) startSession(req map[string]any) (*Session, error) {
 
 	proxy, _ := req["proxy"].(map[string]any)
 	if (insecure || proxy != nil) && bo.Transport == nil && bo.HTTPClient == nil {
-		tr := http.DefaultTransport.(*http.Transport).Clone()
-		if insecure {
-			tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
-		}
-		if proxy != nil {
-			pf, err := proxyFunc(proxy)
-			if err != nil {
-				return nil, err
-			}
-			tr.Proxy = pf
+		tr, err := transportFor(insecure, proxy)
+		if err != nil {
+			return nil, err
 		}
 		bo.Transport = tr
 	}
 	ss.b = browser.New(bo)
-	p := ss.b.NewPage()
-	if !scripts {
-		p.SetScriptsEnabled(false)
+	ss.bopts = bo
+	if ss.bidi != nil {
+		ss.bidi.users["default"] = &userCtx{id: "default", b: ss.b}
 	}
-	ps := ss.addPage(p)
+	ps, _ := ss.openPage("default")
+	p := ps.page
 	w := &window{handle: p.ID, ps: ps}
 	_ = ps.do(func(*browser.Context) { w.frame = p.TopFrame() })
 	ss.windows = []*window{w}
@@ -603,6 +717,9 @@ func (s *Server) startSession(req map[string]any) (*Session, error) {
 	if proxy != nil {
 		caps["proxy"] = proxy
 	}
+	if ss.bidi != nil {
+		caps["webSocketUrl"] = "ws://" + host + s.opts.URLBase + "/session/" + ss.id
+	}
 	ss.caps = caps
 
 	s.mu.Lock()
@@ -613,10 +730,16 @@ func (s *Server) startSession(req map[string]any) (*Session, error) {
 }
 
 func deleteSession(s *Server, ss *Session, _ *request) (any, error) {
+	s.endSession(ss)
+	return nil, nil
+}
+
+// endSession ends a session: its browsers close and its BiDi connections
+// are dropped.
+func (s *Server) endSession(ss *Session) {
 	s.removeSession(ss)
 	ss.close()
 	s.log.Info("webdriver: session deleted", "id", ss.id)
-	return nil, nil
 }
 
 func getTimeouts(_ *Server, ss *Session, _ *request) (any, error) {
@@ -849,6 +972,23 @@ func matchCaps(caps map[string]any) string {
 		return fmt.Sprintf("browserName %q (panda answers to panda, chrome and chromium)", n)
 	}
 	return ""
+}
+
+// transportFor builds an HTTP transport that skips certificate checks
+// (insecure) or uses a proxy (a proxy capability).
+func transportFor(insecure bool, proxy map[string]any) (*http.Transport, error) {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	if insecure {
+		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+	}
+	if proxy != nil {
+		pf, err := proxyFunc(proxy)
+		if err != nil {
+			return nil, err
+		}
+		tr.Proxy = pf
+	}
+	return tr, nil
 }
 
 // proxyFunc builds the transport proxy function of a proxy capability.
