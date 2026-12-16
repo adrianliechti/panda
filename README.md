@@ -6,8 +6,9 @@ panda loads web pages, runs their JavaScript and gives you the result as
 Markdown, plain text, HTML, a compact agent view with numbered interactive
 elements, or a screenshot. It runs as a command-line tool, as a
 [Model Context Protocol](https://modelcontextprotocol.io) server, as a
-Chrome DevTools Protocol server for Puppeteer, Playwright and chromedp, or
-as a Go library.
+Chrome DevTools Protocol server for Puppeteer, Playwright and chromedp, as a
+WebDriver server (classic and BiDi) for Selenium, WebdriverIO and Puppeteer,
+or as a Go library.
 
 - **Its own JavaScript engine.** [`panda/js`](js/README.md) compiles source
   to bytecode and interprets it. It supports ES2023+ and modules, and passes
@@ -31,13 +32,14 @@ panda needs Go 1.27.5 or newer.
 go build -o bin/ ./cmd/...
 ```
 
-This builds `bin/panda` (CLI), `bin/mcp` (MCP server), `bin/cdp` (CDP
-server) and `bin/pjs` (a JavaScript shell).
+This builds `bin/panda` (the command line and the `mcp`, `cdp` and `driver`
+servers), `bin/pjs` (a JavaScript shell) and `bin/lptest` (a test runner).
 
 ## Command line
 
 ```sh
 panda <command> [flags] <url|file|-> [args]
+panda <server> [flags]
 ```
 
 | Command | Output |
@@ -65,26 +67,32 @@ Reading commands take their snapshot shortly after `DOMContentLoaded` and
 then stop the page's scripts. For pages that render late, use `-until load`,
 `-until idle`, `-wait 2s` or `-wait-for SELECTOR`. `-no-js` skips
 JavaScript entirely, which is fastest for server-rendered pages. Run
-`panda help` for all flags.
+`panda help` for all flags, and `panda <server> -h` for a server's.
+
+| Server | Protocol |
+|---|---|
+| `mcp` | Model Context Protocol tools for AI agents |
+| `cdp` | Chrome DevTools Protocol, on 127.0.0.1:9222 |
+| `driver` | WebDriver classic and BiDi, on 127.0.0.1:4444 |
 
 ## MCP server
 
-`mcp` gives an AI agent a browser through MCP tools. By default it speaks
-MCP over stdin and stdout:
+`panda mcp` gives an AI agent a browser through MCP tools. By default it
+speaks MCP over stdin and stdout:
 
 ```json
 {
   "mcpServers": {
-    "panda": { "command": "/path/to/bin/mcp" }
+    "panda": { "command": "/path/to/bin/panda", "args": ["mcp"] }
   }
 }
 ```
 
-With `--port` it serves streamable HTTP instead, and each client session
+With `-port` it serves streamable HTTP instead, and each client session
 gets its own tabs:
 
 ```sh
-mcp --port 8931
+panda mcp -port 8931
 ```
 
 ```json
@@ -106,11 +114,11 @@ To restrict navigation, use `-allow-domain` and `-block-domain`.
 
 ## CDP server
 
-`cdp` serves the Chrome DevTools Protocol, so existing automation scripts can
-drive panda:
+`panda cdp` serves the Chrome DevTools Protocol, so existing automation
+scripts can drive panda:
 
 ```sh
-cdp -addr 127.0.0.1:9222
+panda cdp -addr 127.0.0.1:9222
 ```
 
 ```js
@@ -120,6 +128,39 @@ const browser = await puppeteer.connect({ browserURL: "http://127.0.0.1:9222" })
 // Playwright
 const browser = await chromium.connectOverCDP("http://127.0.0.1:9222");
 ```
+
+## WebDriver server
+
+`panda driver` is a [W3C WebDriver](https://www.w3.org/TR/webdriver2/)
+server, like chromedriver, and every session gets its own browser.
+[WebDriver BiDi](https://www.w3.org/TR/webdriver-bidi/) runs on the same
+port with no extra flag: a classic session that asks for
+`webSocketUrl: true` gets a WebSocket, and BiDi-only clients connect to
+`/session`. Window handles are the BiDi context ids and element ids are the
+BiDi `sharedId`s, so one session can mix both protocols.
+
+```sh
+panda driver -addr 127.0.0.1:4444
+```
+
+```python
+# Selenium
+driver = webdriver.Remote("http://127.0.0.1:4444", options=webdriver.ChromeOptions())
+```
+
+```js
+// WebdriverIO
+const browser = await remote({ hostname: "127.0.0.1", port: 4444, capabilities: { browserName: "chrome" } });
+
+// Puppeteer over WebDriver BiDi
+const browser = await puppeteer.connect({ browserWSEndpoint: "ws://127.0.0.1:4444/session", protocol: "webDriverBiDi" });
+```
+
+BiDi covers sessions, user contexts, browsing contexts (navigation,
+history, the context tree, `locateNodes`, screenshots, viewports, prompts),
+scripts (evaluation, preload scripts, channels, realms), logs, network
+events and data collectors, cookies, and input. Network interception and
+printing are not supported.
 
 ## Go library
 
@@ -161,9 +202,10 @@ directive that points to a checkout.
 | [`agent`](agent) | the agent API: page state with `[id]`s, actions with outcomes, tabs |
 | [`mcp`](mcp) | MCP tools on top of `agent` |
 | [`cdp`](cdp) | Chrome DevTools Protocol server |
+| [`webdriver`](webdriver) | WebDriver server, classic and BiDi |
 | [`markdown`](markdown) | page content as Markdown |
 | [`ax`](ax) | accessibility tree |
-| [`cmd`](cmd) | the `panda`, `mcp`, `cdp` and `pjs` commands, and the `lptest` runner |
+| [`cmd`](cmd) | the `panda` and `pjs` commands, and the `lptest` runner |
 
 ## Tests
 
@@ -177,6 +219,12 @@ Two conformance runners need external checkouts:
 go run ./js/test262 -dir /path/to/test262      # ECMAScript conformance
 go run ./cmd/lptest -dir /path/to/lightpanda   # Lightpanda's web API tests
 ```
+
+[`tools/chromecompare`](tools/chromecompare) runs the same Selenium,
+WebdriverIO and Puppeteer suites against `panda driver` and against
+Chromium, and reports the results, timings, memory and screenshot
+differences side by side. It needs Node.js, Python with Selenium, a
+Chromium and its chromedriver ([README](tools/chromecompare/README.md)).
 
 ## Limitations
 
