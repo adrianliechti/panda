@@ -9,6 +9,7 @@ import (
 	"encoding/binary"
 	"net/url"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -42,14 +43,24 @@ type cssState struct {
 	// cascade cache
 	cacheKey     cssCacheKey
 	scopes       map[*html.Node]*cssScope
-	styles       map[*html.Node]*cssElemStyle // element styles
-	blooms       map[*html.Node]*cssBloom     // ancestor filters (css_match.go)
-	pseudoStyles map[cssStyleKey]*cssElemStyle
-	share        map[cssShareKey]*cssVals // shared computed values (cssShare)
-	inline       map[*html.Node]*cssInlineCache
-	hints        map[*html.Node]*cssInlineCache // presentational hints (css_hints.go)
-	hintBlocks   map[string]*cssDeclBlock       // hint blocks by text
-	quirkBlocks  map[string]*cssDeclBlock
+	styles       map[*html.Node]*cssElemStyle            // element styles
+	blooms       map[*html.Node]*cssBloom                // ancestor filters (css_match.go)
+	pseudoStyles map[*html.Node]map[string]*cssElemStyle // by element, then pseudo-element
+	// styles dropped by DOM mutations and element state changes, which
+	// cssStyleOf reuses while their inputs hold (reuseStyle)
+	staleStyles map[*html.Node]*cssElemStyle
+	stalePseudo map[*html.Node]map[string]*cssElemStyle
+	// new styles that give children the same values as the dropped style
+	// they replace (cssStandIn), so the children keep their styles
+	standIns map[*cssElemStyle]cssStandIn
+	// elements whose dropped styles still have their matched rules: only
+	// what they inherit may have changed (cssInvalidator.dropInherited)
+	matchKept   map[*html.Node]bool
+	share       map[cssShareKey]*cssVals // shared computed values (cssShare)
+	inline      map[*html.Node]*cssInlineCache
+	hints       map[*html.Node]*cssInlineCache // presentational hints (css_hints.go)
+	hintBlocks  map[string]*cssDeclBlock       // hint blocks by text
+	quirkBlocks map[string]*cssDeclBlock
 	// style invalidation (css_invalidate.go)
 	accounted  int  // the mutationVersion the cached styles reflect
 	dropAll    bool // a mutation dropped every style
@@ -417,9 +428,14 @@ func (c *Context) cssValidateCache() *cssState {
 			if st.formState && key.form == 0 {
 				key.form = c.cssFormFingerprint()
 			}
+			// other rules or another viewport: no computed value is reusable
+			st.clearStale()
+		} else {
+			// a mutation or a state change: only which rules match changes
+			st.keepStyles()
 		}
 		st.styles = map[*html.Node]*cssElemStyle{}
-		st.pseudoStyles = map[cssStyleKey]*cssElemStyle{}
+		st.pseudoStyles = map[*html.Node]map[string]*cssElemStyle{}
 		st.share = nil
 		st.blooms = nil
 		st.cacheKey = key
@@ -542,7 +558,8 @@ func (c *Context) cssScopeFor(root *html.Node) *cssScope {
 	if sc != nil {
 		// other sheets: the computed styles change
 		st.styles = map[*html.Node]*cssElemStyle{}
-		st.pseudoStyles = map[cssStyleKey]*cssElemStyle{}
+		st.pseudoStyles = map[*html.Node]map[string]*cssElemStyle{}
+		st.clearStale()
 		st.share = nil
 	}
 	sc = cssCompileScope(c, root, sheets, false)
@@ -870,7 +887,8 @@ type cssElemStyle struct {
 	n          *html.Node
 	pseudo     string
 	matched    []cssMatched
-	vals       *cssVals // computed values, maybe shared (cssShare)
+	vals       *cssVals      // computed values, maybe shared (cssShare)
+	parent     *cssElemStyle // the inherited style (cssParentStyle) when matched
 	inProgress map[string]bool
 }
 
@@ -896,20 +914,159 @@ func (c *Context) cssStyleOf(n *html.Node, pseudo string) *cssElemStyle {
 		if es := st.styles[n]; es != nil {
 			return es
 		}
-	} else if es := st.pseudoStyles[cssStyleKey{n, pseudo}]; es != nil {
+	} else if es := st.pseudoStyles[n][pseudo]; es != nil {
 		return es
 	}
 	es := &cssElemStyle{n: n, pseudo: pseudo}
-	if pseudo == "" {
-		st.styles[n] = es
+	st.putStyle(es)
+	old := st.takeStale(n, pseudo)
+	if old != nil && st.matchKept[n] {
+		es.matched = old.matched
 	} else {
-		st.pseudoStyles[cssStyleKey{n, pseudo}] = es
+		es.matched = c.cssMatch(n, pseudo)
 	}
-	es.matched = c.cssMatch(n, pseudo)
+	es.parent = c.cssParentStyle(es)
+	if old != nil && st.reuseStyle(old, es) {
+		old.parent = es.parent
+		st.putStyle(old)
+		return old
+	}
 	if pseudo == "" {
 		c.cssShare(st, es)
 	}
+	if old != nil {
+		st.standIn(old, es)
+	}
 	return es
+}
+
+func (st *cssState) putStyle(es *cssElemStyle) {
+	if es.pseudo == "" {
+		st.styles[es.n] = es
+		return
+	}
+	m := st.pseudoStyles[es.n]
+	if m == nil {
+		m = map[string]*cssElemStyle{}
+		st.pseudoStyles[es.n] = m
+	}
+	m[es.pseudo] = es
+}
+
+// takeStale removes and returns the dropped style of n, if any.
+func (st *cssState) takeStale(n *html.Node, pseudo string) *cssElemStyle {
+	if pseudo == "" {
+		es := st.staleStyles[n]
+		delete(st.staleStyles, n)
+		return es
+	}
+	es := st.stalePseudo[n][pseudo]
+	delete(st.stalePseudo[n], pseudo)
+	return es
+}
+
+// reuseStyle reports whether a dropped style can stand for a new one.
+// Computed values only depend on the declarations that match (rules,
+// presentational hints and the style attribute, each a block replaced
+// when it changes) and on the inherited style; style sheet and viewport
+// changes discard the dropped styles. Keeping the old style keeps its
+// computed values, and the layout styles mapped from it (layout_style.go).
+func (st *cssState) reuseStyle(old, es *cssElemStyle) bool {
+	return st.sameInherited(old, es) && cssSameMatched(old.matched, es.matched)
+}
+
+func cssSameMatched(a, b []cssMatched) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// sameInherited reports whether es inherits the values old inherited:
+// from the same parent style, or from a stand-in for it whose changed
+// properties es does not inherit explicitly.
+func (st *cssState) sameInherited(old, es *cssElemStyle) bool {
+	if old.parent == es.parent {
+		return true
+	}
+	si, ok := st.standIns[es.parent]
+	return ok && si.old == old.parent && !cssInheritsAny(es.matched, si.changed)
+}
+
+// cssStandIn is a style replacing a dropped style old of the same element
+// whose declarations differ only in changed, properties children do not
+// read unless they inherit them explicitly (cssChildBlind). The children
+// of the element then keep their styles: a class that only gives the
+// element a background or a border does not restyle its subtree.
+type cssStandIn struct {
+	old     *cssElemStyle
+	changed map[string]bool
+}
+
+// standIn records es as a stand-in for the dropped style old when it is
+// one.
+func (st *cssState) standIn(old, es *cssElemStyle) {
+	delete(st.standIns, old) // (no chains: old is gone)
+	if !st.sameInherited(old, es) {
+		return
+	}
+	changed := map[string]bool{}
+	for _, d := range [2][2][]cssMatched{{old.matched, es.matched}, {es.matched, old.matched}} {
+		for _, m := range d[0] {
+			if slices.Contains(d[1], m) {
+				continue // the same block in the same place of the cascade
+			}
+			for _, e := range m.block.longhands() {
+				if !cssChildBlind(e.name) {
+					return
+				}
+				changed[e.name] = true
+			}
+		}
+	}
+	if st.standIns == nil || len(st.standIns) >= cssMaxStale {
+		st.standIns = map[*cssElemStyle]cssStandIn{}
+	}
+	st.standIns[es] = cssStandIn{old, changed}
+}
+
+// cssChildBlind reports whether the computed values and layout styles of
+// an element's children do not depend on the element's value of prop,
+// unless they inherit it explicitly: a known non-inherited property that
+// does not change their display (blockification, flex and grid items) or
+// the text decorations they draw.
+func cssChildBlind(prop string) bool {
+	info := cssProps[prop]
+	if info == nil || info.inherited {
+		return false // also custom properties, and all
+	}
+	switch prop {
+	case "display", "float", "position", "zoom", "content-visibility":
+		return false
+	}
+	return !strings.HasPrefix(prop, "text-decoration") && !strings.HasPrefix(prop, "container")
+}
+
+// cssInheritsAny reports whether the declarations may give one of props
+// the parent's value: inherit, all, or a var() that may give inherit.
+func cssInheritsAny(matched []cssMatched, props map[string]bool) bool {
+	if len(props) == 0 {
+		return false
+	}
+	for _, m := range matched {
+		for _, e := range m.block.longhands() {
+			if (props[e.name] || e.name == "all") &&
+				(e.shorthand != "" || cssHasVarText(e.value) || strings.Contains(strings.ToLower(e.value), "inherit")) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // cssNoShare turns style sharing off (tests compare with it).
@@ -1302,6 +1459,15 @@ func (b *cssDeclBlock) lookup(prop string) (cssExpanded, bool) {
 		return cssExpanded{}, false
 	}
 	return b.expandedList[i], true
+}
+
+// longhands returns the declarations of a block with shorthands kept
+// whole expanded (cached per block version).
+func (b *cssDeclBlock) longhands() []cssExpanded {
+	if b.expanded == nil {
+		b.expand()
+	}
+	return b.expandedList
 }
 
 func (b *cssDeclBlock) expand() {

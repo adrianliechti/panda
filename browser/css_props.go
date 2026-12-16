@@ -144,6 +144,7 @@ color i c rgb(0,_0,_0)
 color-interpolation i k srgb auto,srgb,linearrgb
 color-interpolation-filters i k linearrgb auto,srgb,linearrgb
 color-rendering i k auto auto,optimizespeed,optimizequality
+color-scheme i a normal
 column-count - a auto
 column-gap - L normal normal
 column-rule-color - c rgb(0,_0,_0) currentcolor

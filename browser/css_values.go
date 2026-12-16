@@ -909,6 +909,44 @@ func cssNormalizeAny(name string, vals []cssValue) (string, bool) {
 			return cssLengthValue(&vals[0], false, true, false)
 		}
 		return "", false
+	case "color-scheme":
+		// normal | [ light | dark | <custom-ident> ]+ && only?
+		parts := cssSplitSpaces(vals)
+		var schemes []string
+		only := false
+		for i, p := range parts {
+			if len(p) != 1 || !p[0].isToken(tkIdent) {
+				return "", false
+			}
+			switch kw := strings.ToLower(p[0].tok.value); kw {
+			case "normal":
+				if len(parts) != 1 {
+					return "", false
+				}
+				return "normal", true
+			case "only":
+				if only || i != 0 && i != len(parts)-1 {
+					return "", false
+				}
+				only = true
+			case "light", "dark":
+				schemes = append(schemes, kw)
+			case "default":
+				return "", false
+			default:
+				if cssIsWideKeyword(kw) {
+					return "", false
+				}
+				schemes = append(schemes, p[0].tok.value)
+			}
+		}
+		if len(schemes) == 0 {
+			return "", false
+		}
+		if only {
+			schemes = append(schemes, "only") // Chrome serializes it last
+		}
+		return strings.Join(schemes, " "), true
 	case "text-decoration-line":
 		for _, p := range vals {
 			if p.isWS() {

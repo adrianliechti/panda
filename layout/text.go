@@ -15,6 +15,42 @@ import (
 
 type textData struct {
 	generated string // the text of generated content
+
+	// the text processed and measured (prepared), for the layouts of its
+	// container after the first in a pass (intrinsic sizes, then the
+	// final layout); it depends on the source text, the style and whether
+	// white space precedes it
+	src             string
+	st              *Style
+	prevIn, prevOut bool
+	out             string
+	segs            []seg
+	m               *fmetrics
+}
+
+// prepared returns the processed and measured text of a text box, the one
+// of its last layout while its source, style and the white space before
+// it hold; prevSpace is whether white space precedes it and becomes
+// whether white space ends it.
+func (lc *lctx) prepared(b *Box, prevSpace *bool) *textData {
+	src := b.textString()
+	td := b.text
+	if td == nil {
+		td = &textData{}
+		b.text = td
+	}
+	if td.m != nil && td.st == b.Style && td.prevIn == *prevSpace && td.src == src {
+		*prevSpace = td.prevOut
+		return td
+	}
+	td.src, td.st, td.prevIn = src, b.Style, *prevSpace
+	td.out, td.segs = processText(src, b.Style, prevSpace)
+	td.prevOut = *prevSpace
+	td.m = lc.metrics(b.Style)
+	if len(td.segs) > 0 {
+		measureSegs(td.out, td.segs, td.m, b.Style)
+	}
+	return td
 }
 
 // fmetrics are the font metrics of a style.

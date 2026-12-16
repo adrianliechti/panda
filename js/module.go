@@ -157,18 +157,52 @@ func (r *Runtime) loadModule(specifier, referrer string) *moduleRecord {
 	return m
 }
 
-// link loads dependencies and binds imports (§16.2.1.5.3 Link).
+// linkModule loads the module graph of m and links it (§16.2.1.5.3 Link).
 func (r *Runtime) linkModule(m *moduleRecord) {
 	if m.synthetic != nil || m.status != modUnlinked {
 		return
 	}
-	m.status = modLinking
-	for _, req := range m.info.requests {
-		dep := r.loadModule(req, m.name)
-		m.requested[req] = dep
+	// Every module of the graph knows its requested modules before any is
+	// linked (LoadRequestedModules): resolving an export through a cycle
+	// reaches modules that are not linked yet.
+	r.loadRequested(m, map[*moduleRecord]bool{})
+	r.link(m)
+}
+
+// loadRequested sets the requested modules of the modules of m's graph.
+func (r *Runtime) loadRequested(m *moduleRecord, seen map[*moduleRecord]bool) {
+	if m.synthetic != nil || m.status >= modLinked || seen[m] {
+		return
 	}
-	for _, dep := range m.requested {
-		r.linkModule(dep)
+	seen[m] = true
+	for _, req := range m.info.requests {
+		dep := m.requested[req]
+		if dep == nil {
+			dep = r.loadModule(req, m.name)
+			m.requested[req] = dep
+		}
+		r.loadRequested(dep, seen)
+	}
+}
+
+// link binds the imports of m and of the modules it requests, in the
+// order of its requests.
+func (r *Runtime) link(m *moduleRecord) {
+	if m.synthetic != nil || m.status != modUnlinked {
+		return
+	}
+	m.status = modLinking
+	// A failed link leaves the module unlinked (§16.2.1.5.3 Link step 4),
+	// so the next import links it again instead of reading the requested
+	// modules it never got to.
+	linked := false
+	defer func() {
+		if !linked {
+			m.status = modUnlinked
+		}
+	}()
+	for _, req := range m.info.requests {
+		r.link(m.requested[req])
 	}
 	// resolve imports
 	for _, im := range m.info.imports {
@@ -190,6 +224,7 @@ func (r *Runtime) linkModule(m *moduleRecord) {
 		}
 	}
 	m.status = modLinked
+	linked = true
 	r.initModuleEnvironment(m)
 }
 

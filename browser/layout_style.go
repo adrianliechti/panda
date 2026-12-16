@@ -39,7 +39,8 @@ func (s *lyStyler) Style(n *html.Node) *layout.Style {
 		return e.ls
 	}
 	es := s.c.cssStyleOf(n, "")
-	if e, ok := s.old[n]; ok && e.es == es {
+	if e, ok := s.old[n]; ok && e.es == es && !isTag(n.Parent, "details") {
+		// (whether a child of <details> is rendered depends on its parent)
 		if e.ls != nil && lyHasState(n) {
 			// a control's value or an image's size changes without its
 			// style changing
@@ -109,6 +110,14 @@ func (s *lyStyler) PseudoStyle(n *html.Node, pseudo string) *layout.Style {
 	}
 	es := s.c.cssStyleOf(n, pseudo)
 	if e, ok := s.oldPseudo[k]; ok && e.es == es {
+		if e.ls != nil {
+			// the text can depend on attributes and on the list position
+			if txt, _ := s.content(n, s.c.cssGet(es, "content")); txt != e.ls.Content {
+				cp := *e.ls
+				cp.Content = txt
+				e.ls = &cp
+			}
+		}
 		s.pseudo[k] = e
 		return e.ls
 	}

@@ -48,6 +48,34 @@ func (c *Context) layoutChanged() {
 	c.lyState().epoch++
 }
 
+// lyInert reports whether a mutation that changes no style (cssMutation)
+// leaves the layout as it was: one out of the rendered tree, or a change
+// of an attribute the layout does not read itself (replaced elements,
+// lists, tables and presentational hints read others).
+func (c *Context) lyInert(rec *mutationRecord) bool {
+	t := rec.target
+	if !c.isConnected(t) {
+		return true
+	}
+	if rec.typ != "attributes" || t.Type != html.ElementNode || t.Namespace != "" {
+		return false
+	}
+	switch name := rec.attrName; {
+	case name == "class", name == "id", name == "role", name == "title", name == "tabindex",
+		strings.HasPrefix(name, "data-"), strings.HasPrefix(name, "aria-"):
+	default:
+		return false
+	}
+	// content: attr() of the element's pseudo-elements
+	for _, p := range [...]string{"before", "after", "marker"} {
+		if e, ok := c.lyState().pseudo[cssStyleKey{t, p}]; ok && e.ls != nil &&
+			strings.Contains(strings.ToLower(c.cssGet(e.es, "content")), "attr(") {
+			return false
+		}
+	}
+	return true
+}
+
 // layoutTree returns the document's layout, computing it when stale.
 func (c *Context) layoutTree() *layout.Tree {
 	if c.doc == nil {
@@ -71,6 +99,9 @@ func (c *Context) layoutTree() *layout.Tree {
 			tree = layout.Layout(root, s, layout.Options{ViewportWidth: vw, ViewportHeight: vh})
 		}()
 		ly.styles, ly.pseudo = s.styles, s.pseudo
+		// the dropped styles this pass did not take back are of removed
+		// or unrendered elements
+		st.clearStale()
 	}
 	c.layoutCache = &layoutState{mut: c.mutationVersion, key: st.cacheKey, epoch: ly.epoch, vw: vw, vh: vh, tree: tree}
 	return tree
