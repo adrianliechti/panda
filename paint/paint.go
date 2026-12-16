@@ -10,7 +10,9 @@ import (
 	"image/draw"
 	"math"
 
+	xdraw "golang.org/x/image/draw"
 	"golang.org/x/image/font/sfnt"
+	"golang.org/x/image/math/f64"
 	"golang.org/x/image/vector"
 	"golang.org/x/net/html"
 
@@ -90,10 +92,43 @@ func Paint(t *layout.Tree, opt Options) *image.RGBA {
 	draw.Draw(p.dst, p.dst.Bounds(), image.NewUniform(bg), image.Point{}, draw.Src)
 	p.canvas()
 	items := t.DisplayList()
-	for i := range items {
-		p.item(&items[i])
+	for i := 0; i < len(items); {
+		it := &items[i]
+		if isOpacity(it) || simpleXform(it.Xform) {
+			p.item(it)
+			i++
+			continue
+		}
+		// a run of items under the same rotation, skew or non-uniform
+		// scale paints into one layer, drawn transformed
+		j := i + 1
+		for ; j < len(items); j++ {
+			o := &items[j]
+			if isOpacity(o) {
+				continue
+			}
+			if o.Xform != it.Xform || o.Clipped != it.Clipped || o.Clip != it.Clip || o.Box.Fixed() != it.Box.Fixed() {
+				break
+			}
+		}
+		p.layer(items[i:j])
+		i = j
 	}
 	return p.dst
+}
+
+func isOpacity(it *layout.DisplayItem) bool {
+	return it.Kind == layout.ItemPushOpacity || it.Kind == layout.ItemPopOpacity
+}
+
+// simpleXform reports whether the painter maps a transform itself: the
+// identity, or a uniform scale and a translation.
+func simpleXform(x layout.Xform) bool {
+	if x.IsIdentity() {
+		return true
+	}
+	_, ok := x.Uniform()
+	return ok
 }
 
 // canvas paints the root's background (or the body's, propagated to it)
@@ -168,8 +203,9 @@ func (p *painter) item(it *layout.DisplayItem) {
 	}
 	dst := p.dst.SubImage(clip).(*image.RGBA)
 	if xf := it.Xform; !xf.IsIdentity() {
-		if xf.K <= 0 || math.IsNaN(xf.K) {
-			return
+		k, ok := xf.Uniform()
+		if !ok {
+			return // degenerate (painted by layer otherwise)
 		}
 		// paint in the transformed coordinates: x' = K*x + E maps to
 		// device pixels as (x - ox')*s'
@@ -178,28 +214,91 @@ func (p *painter) item(it *layout.DisplayItem) {
 		if b.Fixed() {
 			sx, sy = p.opt.ScrollX, p.opt.ScrollY
 		}
-		p.s = s0 * xf.K
-		p.ox = (ox0 - xf.E - (1-xf.K)*sx) / xf.K
-		p.oy = (oy0 - xf.F - (1-xf.K)*sy) / xf.K
+		p.s = s0 * k
+		p.ox = (ox0 - xf.E - (1-k)*sx) / k
+		p.oy = (oy0 - xf.F - (1-k)*sy) / k
 		defer func() { p.s, p.ox, p.oy = s0, ox0, oy0 }()
 	}
+	p.paintClipped(dst, it)
+}
+
+// paintClipped paints an item, clipped to the curve of its rounded
+// overflow clip if it has one.
+func (p *painter) paintClipped(dst *image.RGBA, it *layout.DisplayItem) {
+	b := it.Box
+	if rb := it.RoundClip; rb != nil {
+		bb := rb.BorderBox()
+		o := p.frect(rb, bb)
+		sr := o.snap()
+		o = frect{float64(sr.Min.X), float64(sr.Min.Y), float64(sr.Max.X), float64(sr.Max.Y)}
+		bw := p.borderWidths(rb, true, true)
+		rad := p.boxRadii(rb.Style, bb.W, bb.H, true, true).shrink(bw[0], bw[1], bw[2], bw[3])
+		area := o.inset(bw[0], bw[1], bw[2], bw[3])
+		p.roundClipped(dst, p.boxRect(b, p.extent(it)), area, rad, func(dst *image.RGBA) { p.paintItem(dst, it) })
+		return
+	}
+	p.paintItem(dst, it)
+}
+
+// roundClipped paints into dst clipped to a rounded rectangle (device
+// pixels); ext bounds what paint draws. Where ext misses the corners, it
+// paints directly.
+func (p *painter) roundClipped(dst *image.RGBA, ext image.Rectangle, area frect, rad radii, paint func(dst *image.RGBA)) {
+	r := ext.Inset(-1).Intersect(area.snap()).Intersect(dst.Bounds())
+	if r.Empty() {
+		return
+	}
+	if rad.zero() || !touchesCorners(r, area, rad) {
+		paint(dst)
+		return
+	}
+	tmp := image.NewRGBA(r)
+	paint(tmp)
+	m := p.roundedMask(r, area, rad)
+	draw.DrawMask(dst, r, tmp, r.Min, m, r.Min, draw.Over)
+}
+
+// touchesCorners reports whether r reaches into a rounded corner of area.
+func touchesCorners(r image.Rectangle, area frect, rad radii) bool {
+	corners := [4]frect{
+		{area.x0, area.y0, area.x0 + rad[0][0], area.y0 + rad[0][1]},
+		{area.x1 - rad[1][0], area.y0, area.x1, area.y0 + rad[1][1]},
+		{area.x1 - rad[2][0], area.y1 - rad[2][1], area.x1, area.y1},
+		{area.x0, area.y1 - rad[3][1], area.x0 + rad[3][0], area.y1},
+	}
+	for _, c := range corners {
+		if c.empty() {
+			continue
+		}
+		cr := image.Rect(int(math.Floor(c.x0)), int(math.Floor(c.y0)), int(math.Ceil(c.x1)), int(math.Ceil(c.y1)))
+		if cr.Overlaps(r) {
+			return true
+		}
+	}
+	return false
+}
+
+// paintItem paints an item's content into dst, in the painter's current
+// coordinates.
+func (p *painter) paintItem(dst *image.RGBA, it *layout.DisplayItem) {
+	b := it.Box
 	switch it.Kind {
 	case layout.ItemBox:
 		bb := b.BorderBox()
-		if !p.visible(b, bb, dst) {
+		if !p.visible(b, p.extent(it), dst) {
 			return
 		}
 		canvas := b == p.tree.Root || b == p.canvasSource()
 		p.decorations(dst, b, bb, true, true, !canvas)
 	case layout.ItemInline:
 		f := b.Frags[it.Frag]
-		if !p.visible(b, f.Rect, dst) {
+		if !p.visible(b, p.extent(it), dst) {
 			return
 		}
 		p.decorations(dst, b, f.Rect, f.First, f.Last, true)
 	case layout.ItemText:
 		f := &b.Frags[it.Frag]
-		if !p.visible(b, layout.Rect{X: f.X - f.H, Y: f.Y - f.H, W: f.W + 2*f.H, H: 3 * f.H}, dst) {
+		if !p.visible(b, p.extent(it), dst) {
 			return
 		}
 		p.text(dst, b, f)
@@ -207,10 +306,174 @@ func (p *painter) item(it *layout.DisplayItem) {
 		if !p.visible(b, b.BorderBox(), dst) {
 			return
 		}
+		if b.Style.HasRadius() && !nativeControl(b) {
+			// replaced content is clipped to the content box's curve
+			bb := b.BorderBox()
+			o := p.frect(b, bb)
+			sr := o.snap()
+			o = frect{float64(sr.Min.X), float64(sr.Min.Y), float64(sr.Max.X), float64(sr.Max.Y)}
+			bw := p.borderWidths(b, true, true)
+			t, r, bt, l := bw[0]+b.Padding[0]*p.s, bw[1]+b.Padding[1]*p.s, bw[2]+b.Padding[2]*p.s, bw[3]+b.Padding[3]*p.s
+			rad := p.boxRadii(b.Style, bb.W, bb.H, true, true).shrink(t, r, bt, l)
+			area := o.inset(t, r, bt, l)
+			p.roundClipped(dst, p.boxRect(b, bb), area, rad, func(dst *image.RGBA) { p.replaced(dst, b) })
+			return
+		}
 		p.replaced(dst, b)
 	case layout.ItemMarker:
 		p.marker(dst, b)
 	}
+}
+
+// extent returns the area an item may paint, in its box's layout
+// coordinates: its rectangle grown by shadows and outlines.
+func (p *painter) extent(it *layout.DisplayItem) layout.Rect {
+	b := it.Box
+	switch it.Kind {
+	case layout.ItemText:
+		if it.Frag >= len(b.Frags) {
+			return layout.Rect{}
+		}
+		f := &b.Frags[it.Frag]
+		r := layout.Rect{X: f.X - f.H, Y: f.Y - f.H, W: f.W + 2*f.H, H: 3 * f.H}
+		if e := f.Ellipsis; e != nil {
+			r = r.Union(layout.Rect{X: e.X, Y: f.Y, W: e.Style.FontSize * 2, H: f.H})
+		}
+		return growShadows(r, b.Style.TextShadow)
+	case layout.ItemMarker:
+		r := b.BorderBox()
+		if m := b.Marker; m != nil {
+			r = r.Union(layout.Rect{X: m.X - 2*m.Size, Y: m.Y - 2*m.Size, W: 8 * m.Size, H: 3 * m.Size})
+			if m.BulletR.W > 0 {
+				r = r.Union(m.BulletR)
+			}
+		}
+		return r
+	case layout.ItemReplaced:
+		return b.BorderBox()
+	}
+	r := b.BorderBox()
+	if it.Kind == layout.ItemInline {
+		if it.Frag >= len(b.Frags) {
+			return layout.Rect{}
+		}
+		r = b.Frags[it.Frag].Rect
+	}
+	r = growShadows(r, b.Style.BoxShadow)
+	if o := b.Style.Outline; o.Style > layout.BorderHidden && o.Width > 0 {
+		r = r.Union(layout.Rect{X: r.X - o.Width - o.Offset, Y: r.Y - o.Width - o.Offset, W: r.W + 2*(o.Width+o.Offset), H: r.H + 2*(o.Width+o.Offset)})
+	}
+	return r
+}
+
+// growShadows grows r by the area outer shadows cover.
+func growShadows(r layout.Rect, sh []layout.Shadow) layout.Rect {
+	out := r
+	for _, s := range sh {
+		if s.Inset {
+			continue
+		}
+		g := s.Spread + 1.5*s.Blur + 1
+		out = out.Union(layout.Rect{X: r.X + s.X - g, Y: r.Y + s.Y - g, W: r.W + 2*g, H: r.H + 2*g})
+	}
+	return out
+}
+
+// layer paints a run of items sharing a transform that the painter cannot
+// map by itself (rotation, skew, non-uniform scale): into an offscreen
+// layer in their layout coordinates, then drawn through the transform.
+func (p *painter) layer(run []layout.DisplayItem) {
+	var first *layout.DisplayItem
+	for i := range run {
+		if !isOpacity(&run[i]) {
+			first = &run[i]
+			break
+		}
+	}
+	keepAlpha := func() {
+		for i := range run {
+			if isOpacity(&run[i]) {
+				p.item(&run[i])
+			}
+		}
+	}
+	if first == nil {
+		keepAlpha()
+		return
+	}
+	xf := first.Xform
+	inv, ok := xf.Invert()
+	clip := p.dst.Bounds()
+	if first.Clipped {
+		clip = clip.Intersect(p.boxRect(first.Box, first.Clip))
+	}
+	if !ok || clip.Empty() {
+		keepAlpha() // a degenerate transform paints nothing
+		return
+	}
+	var sx, sy float64
+	if first.Box.Fixed() {
+		sx, sy = p.opt.ScrollX, p.opt.ScrollY
+	}
+	// the local area the items cover, cut to what can reach the clip
+	var lb layout.Rect
+	have := false
+	for i := range run {
+		it := &run[i]
+		if isOpacity(it) {
+			continue
+		}
+		r := p.extent(it)
+		if r.W <= 0 && r.H <= 0 {
+			continue
+		}
+		if !have {
+			lb, have = r, true
+		} else {
+			lb = lb.Union(r)
+		}
+	}
+	cd := layout.Rect{X: p.ox + float64(clip.Min.X)/p.s - sx, Y: p.oy + float64(clip.Min.Y)/p.s - sy, W: float64(clip.Dx()) / p.s, H: float64(clip.Dy()) / p.s}
+	lb = lb.Intersect(inv.Rect(cd))
+	if !have || lb.W <= 0 || lb.H <= 0 {
+		keepAlpha()
+		return
+	}
+	// paint at the scale the transform shows the layer, so that enlarged
+	// text stays sharp
+	k := math.Sqrt(math.Abs(xf.Det()))
+	ls := p.s * math.Max(1, math.Min(k, 4))
+	const maxLayer = 4096 * 4096
+	if a := lb.W * ls * lb.H * ls; a > maxLayer {
+		ls *= math.Sqrt(maxLayer / a)
+	}
+	lx0, ly0 := lb.X-1/ls, lb.Y-1/ls
+	lw, lh := int(math.Ceil(lb.W*ls))+2, int(math.Ceil(lb.H*ls))+2
+	if lw <= 0 || lh <= 0 {
+		keepAlpha()
+		return
+	}
+	img := image.NewRGBA(image.Rect(0, 0, lw, lh))
+	dst0, s0, ox0, oy0 := p.dst, p.s, p.ox, p.oy
+	p.dst, p.s, p.ox, p.oy = img, ls, lx0+sx, ly0+sy
+	for i := range run {
+		it := &run[i]
+		if isOpacity(it) {
+			p.item(it)
+			continue
+		}
+		if p.alpha <= 0.002 || it.Box.Style.Visibility != layout.Visible {
+			continue
+		}
+		p.paintClipped(img, it)
+	}
+	p.dst, p.s, p.ox, p.oy = dst0, s0, ox0, oy0
+	// layer pixel (u, v) is the local point (lx0 + u/ls, ly0 + v/ls)
+	m := f64.Aff3{
+		p.s * xf.A / ls, p.s * xf.C / ls, p.s * (xf.A*lx0 + xf.C*ly0 + xf.E + sx - p.ox),
+		p.s * xf.B / ls, p.s * xf.D / ls, p.s * (xf.B*lx0 + xf.D*ly0 + xf.F + sy - p.oy),
+	}
+	xdraw.BiLinear.Transform(p.dst.SubImage(clip).(*image.RGBA), m, img, img.Bounds(), xdraw.Over, nil)
 }
 
 // visible reports whether a box rectangle intersects the area painted.
