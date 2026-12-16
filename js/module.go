@@ -100,7 +100,7 @@ func (r *Runtime) parseModule(name, src string) (*moduleRecord, error) {
 	if err != nil {
 		return nil, r.syntaxErrorFrom(err)
 	}
-	c := newCompiler(r, prog, &sourceInfo{file: name, src: src})
+	c := newCompiler(r, prog, &sourceInfo{file: name, src: src, sourceURL: prog.SourceURL})
 	fc, err := c.compileProgram(progModule, nil)
 	if err != nil {
 		return nil, r.syntaxErrorFrom(err)
@@ -459,7 +459,7 @@ func (r *Runtime) dynamicImport(fr *frame, specifier, options Value) Value {
 	cap := r.newNativeCapability()
 	referrer := ""
 	if fr.code.source != nil {
-		referrer = fr.code.source.file
+		referrer = fr.code.source.importReferrer()
 	}
 	exc := r.tryCall(func() {
 		spec := moduleRequestKey(r.toString(specifier).String(), r.importType(options))

@@ -1316,8 +1316,8 @@ func (c *Context) dispatchErrorEventAt(msg string, errVal js.Value, file string,
 	}
 	c.inErrorDispatch = true
 	defer func() { c.inErrorDispatch = false }()
-	if file == "" {
-		file = c.url.String()
+	if file == "" && line == 0 {
+		file = c.url.String() // nowhere better (an unnamed script's errors say "")
 	}
 	ev := c.newEventObject("ErrorEvent", "error", false, true)
 	c.setEventField(ev, "message", "Uncaught "+msg)
@@ -1338,15 +1338,29 @@ func (c *Context) dispatchErrorEventAt(msg string, errVal js.Value, file string,
 var errorPosRe = regexp.MustCompile(`(?m)(?:at |^)(?:[^\s(]* \()?((?:https?|file|data|blob|about):[^\s()]*?|[^\s():]+):(\d+):(\d+)`)
 
 // errorPosition extracts the first file:line:col of an exception's stack
-// or a compile error's message.
+// or a compile error's message. The top frame of eval code reads
+// "eval (eval at f (url:1:2), <anonymous>:1:6)": its position is the last
+// one. An unnamed script (<anonymous>) has the file name "".
 func errorPosition(s string) (string, int, int) {
+	if i := strings.Index(s, "    at "); i >= 0 {
+		frame, _, _ := strings.Cut(s[i+7:], "\n")
+		if strings.Contains(frame, "(eval at ") && strings.HasSuffix(frame, ")") {
+			if j := strings.LastIndex(frame, ", "); j >= 0 {
+				s = "at " + frame[j+2:len(frame)-1]
+			}
+		}
+	}
 	m := errorPosRe.FindStringSubmatch(s)
 	if m == nil {
 		return "", 0, 0
 	}
 	line, _ := strconv.Atoi(m[2])
 	col, _ := strconv.Atoi(m[3])
-	return m[1], line, col
+	file := m[1]
+	if file == "<anonymous>" {
+		file = ""
+	}
+	return file, line, col
 }
 
 var gojaPropRe = regexp.MustCompile(`^Cannot read property '(.*)' of (undefined|null)(?: or null)?$`)
@@ -1597,7 +1611,13 @@ func (c *Context) eventHandler(t *js.Object, typ string) js.Value {
 	if t == c.window && typ == "error" {
 		params = "event, source, lineno, colno, error"
 	}
-	fn, err := c.realm.RunScript("", "(function on"+typ+"("+params+") {\n"+code+"\n})")
+	// Chrome names handlers of the markup after the document and places
+	// their code where the start tag ends; others are unnamed.
+	name, line, col := "", 0, 0
+	if p, ok := c.handlerPos[n]; ok {
+		name, line, col = c.url.String(), p[0], p[1]
+	}
+	fn, err := c.realm.CompileHandler(name, "on"+typ, params, code, line, col)
 	if err != nil {
 		c.reportException(err)
 		hc[key] = js.Undefined

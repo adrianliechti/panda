@@ -124,7 +124,7 @@ func (r *Runtime) awaitValue(gs *genState, v Value) {
 		r.runCoroutine(gs)
 		return
 	}
-	r.performPromiseThenNative(p, func(val Value) Value {
+	r.performAwait(p, gs, func(val Value) Value {
 		r.resumeFrame(fr, resumeNext, val)
 		r.runCoroutine(gs)
 		return Undefined
@@ -133,6 +133,26 @@ func (r *Runtime) awaitValue(gs *genState, v Value) {
 		r.runCoroutine(gs)
 		return Undefined
 	})
+}
+
+// resultPromise is the promise an async function settles, or that of the
+// request an async generator is serving; nil if none.
+func (gs *genState) resultPromise() *Object {
+	var p Value
+	switch gs.kind {
+	case coAsyncFunc:
+		if gs.cap != nil {
+			p = gs.cap.promise
+		}
+	case coAsyncGen:
+		if len(gs.queue) > 0 {
+			p = gs.queue[0].cap.promise
+		}
+	}
+	if p.k != KindObject {
+		return nil
+	}
+	return p.obj()
 }
 
 func (r *Runtime) coroutineDone(gs *genState, v Value, isThrow bool) {

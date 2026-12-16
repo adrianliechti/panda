@@ -58,12 +58,25 @@ type Parser struct {
 	tok       Token
 	ahead     []Token
 	prevEnd   int
-	ctx       *fnCtx
-	opts      Options
-	parens    map[Expr]bool
-	depth     int
-	module    bool
-	tla       bool
+	prev      Token // the token before tok
+	fni       fniState
+	fniPIFE   bool // the function about to be parsed is compiled eagerly
+	// likelyCalled is the position of a function V8 guesses is called right
+	// away, and so compiles eagerly: one right after a grouping '(' or '!'.
+	likelyCalled int
+	// fniSpecAt is the position of a function that the language names
+	// fniSpecName (var X = function () {}).
+	fniSpecAt   int
+	fniSpecName string
+	fniClass    string // the class whose constructor is about to be parsed
+	// fniClassName is the name of the class being parsed
+	fniClassName string
+	ctx          *fnCtx
+	opts         Options
+	parens       map[Expr]bool
+	depth        int
+	module       bool
+	tla          bool
 
 	labelSetStart      int
 	noInArrow          bool
@@ -75,7 +88,7 @@ const maxDepth = 2000
 
 // Parse parses a script or module.
 func Parse(src string, opts Options) (prog *Program, err error) {
-	p := &Parser{lex: NewLexer(src, opts.File), opts: opts, parens: map[Expr]bool{}, module: opts.Module, labelSetStart: -1}
+	p := &Parser{lex: NewLexer(src, opts.File), opts: opts, parens: map[Expr]bool{}, module: opts.Module, labelSetStart: -1, likelyCalled: -1, fniSpecAt: -1}
 	if opts.Module {
 		p.lex.allowHTMLComments = false
 	}
@@ -104,6 +117,7 @@ func Parse(src string, opts Options) (prog *Program, err error) {
 	prog.Body = p.parseDirectivesAndBody(EOF, nil)
 	prog.Strict = p.ctx.strict
 	prog.HasTopLevelAwait = p.tla
+	prog.SourceURL = p.lex.sourceURL
 	return prog, nil
 }
 
@@ -168,6 +182,7 @@ func (p *Parser) tokText(t Token) string {
 
 func (p *Parser) next() {
 	p.prevEnd = p.tok.End
+	p.prev = p.tok
 	if len(p.ahead) > 0 {
 		p.tok = p.ahead[0]
 		p.ahead = p.ahead[1:]
@@ -800,7 +815,16 @@ func (p *Parser) parseVarDecl(kind DeclKind, noIn bool) *VarDecl {
 		}
 		decl := &Declarator{pos: pos{dp}, Target: target}
 		if p.eat(Assign) {
+			top := p.fniEnter()
+			if id, ok := target.(*Identifier); ok {
+				p.fniPush(id.Name, fniVar)
+				p.fniSpecAt, p.fniSpecName = p.tok.Pos, id.Name
+			}
 			decl.Init = p.parseAssign(noIn)
+			if _, ok := target.(*Identifier); ok {
+				p.fniInferUnlessCall(decl.Init)
+			}
+			p.fniExit(top)
 		} else if !noIn || !(p.tok.Type == In || p.isIdentName("of")) {
 			if kind == DeclConst || kind == DeclUsing || kind == DeclAwaitUsing {
 				p.errorAt(p.tok.Pos, "missing initializer in const declaration")
@@ -1124,6 +1148,7 @@ func (p *Parser) parseFunctionDecl(isAsync bool, start int) Stmt {
 }
 
 func (p *Parser) parseFunctionExpr(isAsync bool, start int) Expr {
+	pife := p.likelyCalled == start // (function () {...}) is compiled eagerly
 	p.expect(Function)
 	isGen := p.eat(Star)
 	var name *Identifier
@@ -1136,13 +1161,28 @@ func (p *Parser) parseFunctionExpr(isAsync bool, start int) Expr {
 		name = p.parseBindingIdent(false)
 		p.ctx = save
 	}
+	p.fniPIFE = pife
 	f := p.parseFunctionRest(start, name, FuncNormal, isAsync, isGen)
+	if name == nil {
+		p.fniAddFunc(&f.InferredName)
+	}
 	return &FuncLit{pos{start}, f}
 }
 
 // parseFunctionRest parses "(params) { body }".
 func (p *Parser) parseFunctionRest(start int, name *Identifier, kind FuncKind, isAsync, isGen bool) *Func {
 	f := &Func{pos: pos{start}, Name: name, Kind: kind, IsAsync: isAsync, IsGenerator: isGen, Start: start}
+	own := p.fniClass
+	if name != nil {
+		own = name.Name
+	} else if p.fniSpecAt == start {
+		own = p.fniSpecName
+	}
+	pife := p.fniPIFE
+	p.fniPIFE, p.fniClass = false, ""
+	if !pife {
+		defer p.fniBody(own, false)()
+	}
 	ctx := &fnCtx{
 		parent:      p.ctx,
 		strict:      p.ctx.strict,
@@ -1322,6 +1362,19 @@ func (p *Parser) parseArrowBody(start int, params []Expr, isAsync bool) Expr {
 	saved := p.ctx
 	p.ctx = ctx
 	defer func() { p.ctx = saved }()
+	restore := func() {}
+	if !p.fniPIFE {
+		own := ""
+		if p.fniSpecAt == start {
+			own = p.fniSpecName
+		}
+		restore = p.fniBody(own, p.tok.Type != LBrace)
+	}
+	p.fniPIFE = false
+	defer func() {
+		restore()
+		p.fniAddFunc(&f.InferredName)
+	}()
 	for _, prm := range params {
 		WalkPatternNames(prm, func(id *Identifier) {
 			if id.Name == "await" && isAsync {
@@ -1369,8 +1422,12 @@ func (p *Parser) parseClass(isDecl bool) *ClassDef {
 	savedStrict := p.ctx.strict
 	p.ctx.strict = true
 	defer func() { p.ctx.strict = savedStrict }()
+	savedClass := p.fniClassName
+	p.fniClassName = ""
+	defer func() { p.fniClassName = savedClass }()
 	if p.tok.Type != LBrace && p.tok.Type != Extends {
 		c.Name = p.parseBindingIdent(true)
+		p.fniClassName = c.Name.Name
 	} else if isDecl && !p.allowAnonClassDecl {
 		p.errorAt(p.tok.Pos, "class name expected")
 	}
@@ -1514,6 +1571,11 @@ func (p *Parser) parseClassMember(derived bool) *ClassMember {
 			p.errorAt(start, "invalid static method name 'prototype'")
 		}
 		m.Kind = kind
+		if isCtor && p.fniClassName != "" {
+			p.fniClass = p.fniClassName
+		} else if !m.Computed && !m.Private {
+			p.fniSpecAt, p.fniSpecName = start, m.Key
+		}
 		m.Func = p.parseFunctionRest(start, nil, fkind, isAsync, isGen)
 		return m
 	}
@@ -1539,7 +1601,17 @@ func (p *Parser) parseClassMember(derived bool) *ClassMember {
 		}
 		saved := p.ctx
 		p.ctx = ctx
+		top := p.fniEnter()
+		if !m.Computed {
+			key := m.Key
+			if m.Private {
+				key = "#" + key
+			}
+			p.fniPush(key, fniLiteral)
+		}
 		m.Value = p.parseAssign(false)
+		p.fniInfer()
+		p.fniExit(top)
 		p.ctx = saved
 	}
 	p.semicolon()
@@ -1637,6 +1709,7 @@ func isAssignOp(t Tok) bool {
 func (p *Parser) parseAssign(noIn bool) Expr {
 	p.enter()
 	defer p.leave()
+	defer p.fniExit(p.fniEnter())
 	start := p.tok.Pos
 	// yield
 	if p.tok.Type == Yield && p.ctx.isGenerator {
@@ -1652,6 +1725,7 @@ func (p *Parser) parseAssign(noIn bool) Expr {
 			id := p.parseBindingIdent(false)
 			saved := p.noInArrow
 			p.noInArrow = noIn
+			p.fniPIFE = p.likelyCalled == start
 			r := p.parseArrowBody(start, []Expr{id}, false)
 			p.noInArrow = saved
 			return r
@@ -1668,6 +1742,7 @@ func (p *Parser) parseAssign(noIn bool) Expr {
 				p.ctx = saved
 				savedNoIn := p.noInArrow
 				p.noInArrow = noIn
+				p.fniPIFE = p.likelyCalled == start
 				r := p.parseArrowBody(start, []Expr{id}, true)
 				p.noInArrow = savedNoIn
 				return r
@@ -1692,8 +1767,16 @@ func (p *Parser) parseAssign(noIn bool) Expr {
 			target = p.checkSimpleTarget(left, opPos, op == LAndAssign || op == LOrAssign || op == NullishAssign)
 		}
 		p.next()
+		if id, ok := target.(*Identifier); ok && (op == Assign || op == LAndAssign || op == LOrAssign || op == NullishAssign) {
+			p.fniSpecAt, p.fniSpecName = p.tok.Pos, id.Name
+		}
 		value := p.parseAssign(noIn)
-		return &AssignExpr{pos{start}, op, target, value}
+		if op == Assign {
+			p.fniInferUnlessCall(value)
+		} else {
+			p.fniRemoveLast()
+		}
+		return &AssignExpr{pos: pos{start}, Op: op, Target: target, Value: value, At: opPos}
 	}
 	return left
 }
@@ -1859,6 +1942,9 @@ func (p *Parser) parseUnary() Expr {
 	switch t.Type {
 	case Not, BitNot, Plus, Minus, Typeof, Void, Delete:
 		p.next()
+		if t.Type == Not && p.tok.Type == Function {
+			p.likelyCalled = p.tok.Pos // !function () {}()
+		}
 		x := p.parseUnary()
 		if t.Type == Delete {
 			if id, ok := x.(*Identifier); ok && p.ctx.strict {
@@ -1942,7 +2028,7 @@ func (p *Parser) parseSuper() Expr {
 			p.errorAt(t.Pos, "super() is only valid in derived class constructors")
 		}
 		args := p.parseArguments()
-		return &CallExpr{pos: pos{t.Pos}, Callee: &SuperExpr{pos{t.Pos}}, Args: args}
+		return &CallExpr{pos: pos{t.Pos}, Callee: &SuperExpr{pos{t.Pos}}, Args: args, At: t.Pos}
 	case Dot, LBracket:
 		if !p.ctx.allowSuperProp {
 			p.errorAt(t.Pos, "'super' keyword unexpected here")
@@ -1952,13 +2038,15 @@ func (p *Parser) parseSuper() Expr {
 			if p.tok.Type == PrivateName {
 				p.errorAt(p.tok.Pos, "unexpected private name")
 			}
+			at := p.tok.Pos
 			name, _ := p.parseIdentName()
-			return &MemberExpr{pos: pos{t.Pos}, Obj: &SuperExpr{pos{t.Pos}}, Name: name}
+			return &MemberExpr{pos: pos{t.Pos}, Obj: &SuperExpr{pos{t.Pos}}, Name: name, At: at}
 		}
+		at := p.tok.Pos
 		p.next()
 		prop := p.parseExpression(false)
 		p.expect(RBracket)
-		return &MemberExpr{pos: pos{t.Pos}, Obj: &SuperExpr{pos{t.Pos}}, Prop: prop, Computed: true}
+		return &MemberExpr{pos: pos{t.Pos}, Obj: &SuperExpr{pos{t.Pos}}, Prop: prop, Computed: true, At: at}
 	}
 	p.errorAt(t.Pos, "'super' keyword unexpected here")
 	return nil
@@ -2072,48 +2160,58 @@ func (p *Parser) parseCallTail(start int, x Expr, allowCall bool) Expr {
 		switch p.tok.Type {
 		case Dot:
 			p.next()
+			at := p.tok.Pos
 			if p.tok.Type == PrivateName {
-				x = &MemberExpr{pos: pos{start}, Obj: x, Name: p.tok.Value, Private: true}
+				x = &MemberExpr{pos: pos{start}, Obj: x, Name: p.tok.Value, Private: true, At: at}
 				p.next()
 				continue
 			}
 			name, _ := p.parseIdentName()
-			x = &MemberExpr{pos: pos{start}, Obj: x, Name: name}
+			p.fniPush(name, fniLiteral)
+			x = &MemberExpr{pos: pos{start}, Obj: x, Name: name, At: at}
 		case QDot:
 			if !allowCall {
 				p.errorAt(p.tok.Pos, "invalid optional chain from new expression")
 			}
 			inChain = true
 			p.next()
+			at := p.tok.Pos
 			switch p.tok.Type {
 			case LParen:
 				args := p.parseArguments()
-				x = &CallExpr{pos{start}, x, args, true}
+				x = &CallExpr{pos: pos{start}, Callee: x, Args: args, Optional: true, At: at}
 			case LBracket:
 				p.next()
 				prop := p.parseExpression(false)
 				p.expect(RBracket)
-				x = &MemberExpr{pos: pos{start}, Obj: x, Prop: prop, Computed: true, Optional: true}
+				x = &MemberExpr{pos: pos{start}, Obj: x, Prop: prop, Computed: true, Optional: true, At: at}
 			case PrivateName:
-				x = &MemberExpr{pos: pos{start}, Obj: x, Name: p.tok.Value, Private: true, Optional: true}
+				x = &MemberExpr{pos: pos{start}, Obj: x, Name: p.tok.Value, Private: true, Optional: true, At: at}
 				p.next()
 			case Template:
 				p.errorAt(p.tok.Pos, "invalid tagged template on optional chain")
 			default:
 				name, _ := p.parseIdentName()
-				x = &MemberExpr{pos: pos{start}, Obj: x, Name: name, Optional: true}
+				x = &MemberExpr{pos: pos{start}, Obj: x, Name: name, Optional: true, At: at}
 			}
 		case LBracket:
+			at := p.tok.Pos
 			p.next()
 			prop := p.parseExpression(false)
 			p.expect(RBracket)
-			x = &MemberExpr{pos: pos{start}, Obj: x, Prop: prop, Computed: true}
+			p.fniKey(prop)
+			x = &MemberExpr{pos: pos{start}, Obj: x, Prop: prop, Computed: true, At: at}
 		case LParen:
 			if !allowCall {
 				goto done
 			}
+			at := p.tok.Pos
+			if p.prev.Type == Ident || p.prev.Type == Super || p.prev.Type == Await || p.prev.Type == Yield {
+				at = p.prev.Pos
+			}
 			args := p.parseArguments()
-			x = &CallExpr{pos: pos{start}, Callee: x, Args: args}
+			p.fniRemoveLast()
+			x = &CallExpr{pos: pos{start}, Callee: x, Args: args, At: at}
 		case Template:
 			if inChain {
 				p.errorAt(p.tok.Pos, "invalid tagged template on optional chain")
@@ -2207,6 +2305,9 @@ func (p *Parser) parsePrimary() Expr {
 		return p.parseFunctionExpr(false, t.Pos)
 	case Class:
 		c := p.parseClass(false)
+		if c.Name == nil {
+			p.fniAddFunc(&c.InferredName)
+		}
 		return &ClassLit{pos{t.Pos}, c}
 	case Ident:
 		if t.Value == "async" && !t.Escaped {
@@ -2237,6 +2338,7 @@ func (p *Parser) parsePrimary() Expr {
 			p.errorAt(t.Pos, "'arguments' is not allowed in class field initializer or static initialization block")
 		}
 		p.next()
+		p.fniPush(name, fniVar)
 		return &Identifier{pos{t.Pos}, name}
 	}
 	if t.Type == Ident && p.ctx.strict && strictReserved[t.Value] {
@@ -2261,7 +2363,9 @@ func (p *Parser) inClassFieldNoFunc() bool {
 // parseParenOrArrow parses a parenthesized expression or arrow parameters.
 func (p *Parser) parseParenOrArrow() Expr {
 	start := p.tok.Pos
+	eager := p.likelyCalled == start
 	p.next()
+	p.likelyCalled = p.tok.Pos
 	var items []Expr
 	trailingComma := false
 	var restPos = -1
@@ -2295,6 +2399,7 @@ func (p *Parser) parseParenOrArrow() Expr {
 			}
 			params[i] = p.toAssignElement(it, true)
 		}
+		p.fniPIFE = eager
 		return p.parseArrowBody(start, params, false)
 	}
 	if len(items) == 0 || trailingComma || restPos >= 0 {
@@ -2312,6 +2417,7 @@ func (p *Parser) parseParenOrArrow() Expr {
 
 func (p *Parser) parseAsyncCallOrArrow() Expr {
 	start := p.tok.Pos
+	eager := p.likelyCalled == start
 	asyncTok := p.tok
 	p.next() // async
 	p.expect(LParen)
@@ -2350,10 +2456,11 @@ func (p *Parser) parseAsyncCallOrArrow() Expr {
 				}
 			})
 		}
+		p.fniPIFE = eager
 		return p.parseArrowBody(start, params, true)
 	}
 	_ = hasRest
-	return &CallExpr{pos: pos{start}, Callee: &Identifier{pos{asyncTok.Pos}, "async"}, Args: items}
+	return &CallExpr{pos: pos{start}, Callee: &Identifier{pos{asyncTok.Pos}, "async"}, Args: items, At: asyncTok.Pos}
 }
 
 func (p *Parser) parseArrayLiteral() Expr {
@@ -2451,6 +2558,9 @@ func (p *Parser) parseObjectProperty(o *ObjectLit) *Property {
 			kind = PropMethod
 		}
 		prop.Kind = kind
+		if !prop.Computed {
+			p.fniSpecAt, p.fniSpecName = start, prop.Key
+		}
 		f := p.parseFunctionRest(start, nil, fkind, isAsync, isGen)
 		prop.Value = &FuncLit{pos{start}, f}
 		return prop
@@ -2459,7 +2569,14 @@ func (p *Parser) parseObjectProperty(o *ObjectLit) *Property {
 		p.unexpected()
 	}
 	if p.eat(Colon) {
+		top := p.fniEnter()
+		if !prop.Computed {
+			p.fniPush(prop.Key, fniLiteral)
+			p.fniSpecAt, p.fniSpecName = p.tok.Pos, prop.Key
+		}
 		prop.Value = p.parseAssign(false)
+		p.fniInfer()
+		p.fniExit(top)
 		if !prop.Computed && prop.Key == "__proto__" {
 			prop.Kind = PropProto
 		}

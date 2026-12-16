@@ -33,6 +33,25 @@ type nativeFunc struct {
 	host  Func   // [[Call]]
 	hctor Func   // [[Construct]]
 	hcls  *Class // class constructed by hctor
+	// frame says whether V8 shows the builtin's frame in stack traces
+	frame nativeFrame
+	comb  *combElem // a Promise.all element function
+}
+
+// nativeFrame says when a builtin's frame appears in stack traces.
+type nativeFrame uint8
+
+const (
+	frameShown       nativeFrame = iota
+	frameHidden                  // a trampoline: call, apply, Reflect.apply
+	frameUnderNative             // hidden when a builtin calls it (RegExp's @@replace from String's replace)
+)
+
+// hideFrame sets when the frame of builtin f shows in stack traces.
+func hideFrame(f *Object, how nativeFrame) {
+	if nf, ok := f.internal.(*nativeFunc); ok {
+		nf.frame = how
+	}
 }
 
 // boundFunc is the internal data of a bound function exotic object (§10.4.1).
@@ -223,7 +242,7 @@ func (r *Runtime) initFunction() {
 	fp := r.functionProto
 	r.addProp(fp, atomLength, Number(0), propConfigurable)
 	r.addProp(fp, atomName, StringValue(""), propConfigurable)
-	r.defineFunc(fp, "call", 1, func(r *Runtime, this Value, args []Value) Value {
+	hideFrame(r.defineFunc(fp, "call", 1, func(r *Runtime, this Value, args []Value) Value {
 		if !this.isCallable() {
 			panic(r.newTypeError("not a function"))
 		}
@@ -232,8 +251,8 @@ func (r *Runtime) initFunction() {
 			rest = args[1:]
 		}
 		return r.callObj(this.obj(), arg(args, 0), rest)
-	})
-	r.defineFunc(fp, "apply", 2, func(r *Runtime, this Value, args []Value) Value {
+	}), frameHidden)
+	hideFrame(r.defineFunc(fp, "apply", 2, func(r *Runtime, this Value, args []Value) Value {
 		if !this.isCallable() {
 			panic(r.newTypeError("not a function"))
 		}
@@ -242,7 +261,7 @@ func (r *Runtime) initFunction() {
 			return r.callObj(this.obj(), arg(args, 0), nil)
 		}
 		return r.callObj(this.obj(), arg(args, 0), r.createListFromArrayLike(a))
-	})
+	}), frameHidden)
 	r.defineFunc(fp, "bind", 1, func(r *Runtime, this Value, args []Value) Value {
 		if !this.isCallable() {
 			panic(r.newTypeError("bind: not a function"))
@@ -407,15 +426,15 @@ func (r *Runtime) createDynamicFunction(args []Value, kind string, newTarget *Ob
 		body = r.toString(args[len(args)-1]).WTF8()
 	}
 	p := strings.Join(params, ",")
-	_, src, err := parser.ParseFunctionParts(p, body, kind, "<input>")
+	_, src, err := parser.ParseFunctionParts(p, body, kind, "")
 	if err != nil {
 		panic(r.syntaxErrorFrom(err))
 	}
-	prog, err := parser.Parse(src, parser.Options{File: "<input>"})
+	prog, err := parser.Parse(src, parser.Options{})
 	if err != nil {
 		panic(r.syntaxErrorFrom(err))
 	}
-	fc, err := r.compile(prog, &sourceInfo{file: "<input>", src: src}, progEval, nil)
+	fc, err := r.compile(prog, r.evalSource(src, prog, r.scriptFrame(), true), progEval, nil)
 	if err != nil {
 		panic(r.syntaxErrorFrom(err))
 	}
@@ -443,14 +462,11 @@ func (r *Runtime) syntaxErrorFrom(err error) *Exception {
 	if se, ok := err.(*parser.SyntaxError); ok {
 		o := r.newError(errSyntax, se.Msg)
 		if se.File != "" {
+			// Where the error is, for the embedder (Exception.Error); the
+			// stack, as in V8, holds just the frames that compiled it.
 			r.setOwn(o, atomFileName, StringValue(se.File), propHidden)
 			r.setOwn(o, atomLineNumber, Int(int64(se.Line)), propHidden)
 			r.setOwn(o, atomColumnNumber, Int(int64(se.Column)), propHidden)
-			st := "    at " + se.File + ":" + itoa(se.Line) + ":" + itoa(se.Column) + "\n"
-			if i := o.shape.find(atomStack); i >= 0 && o.slots[i].k == KindString {
-				st += o.slots[i].str().String()
-			}
-			r.setOwn(o, atomStack, StringValue(st), propHidden)
 		}
 		return r.exception(objVal(o))
 	}

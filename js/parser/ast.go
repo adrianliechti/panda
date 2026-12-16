@@ -107,6 +107,7 @@ type (
 		Op     Tok // Assign or a compound assignment token
 		Target Expr
 		Value  Expr
+		At     int // the operator, where V8 places the store
 	}
 	CondExpr struct {
 		pos
@@ -117,6 +118,10 @@ type (
 		Callee   Expr // may be *SuperExpr
 		Args     []Expr
 		Optional bool // callee?.(args)
+		// At is where V8 places the call in stack traces: the callee's
+		// last token when it is an identifier (f() and o.m()), else the
+		// opening parenthesis.
+		At int
 	}
 	NewExpr struct {
 		pos
@@ -132,6 +137,9 @@ type (
 		Computed bool
 		Private  bool
 		Optional bool // obj?.name
+		// At is the position of the name, or of '[' when Computed (where
+		// V8 reports the access).
+		At int
 	}
 	// OptionalChain delimits an optional chain: a short-circuit anywhere in
 	// X yields undefined for the whole chain.
@@ -299,6 +307,9 @@ type Func struct {
 	Start, End int
 	// Fields holds instance field definitions for class constructors.
 	Class *ClassDef
+	// InferredName names an anonymous function in stack traces as V8
+	// would ("o.f" for o.f = function () {}); see infer.go.
+	InferredName string
 }
 
 // ClassMemberKind classifies class elements.
@@ -337,6 +348,8 @@ type ClassDef struct {
 	Start, End int
 	// Constructor is the explicit constructor (nil for the default one).
 	Constructor *Func
+	// InferredName names an anonymous class's constructor (infer.go).
+	InferredName string
 }
 
 // ---- statements ----
@@ -549,7 +562,9 @@ type Program struct {
 	HasTopLevelAwait bool
 	Source           string
 	File             string
-	lexer            *Lexer
+	// SourceURL is the name a //# sourceURL= comment gives the script.
+	SourceURL string
+	lexer     *Lexer
 }
 
 // Position converts a byte offset into a 1-based line and column.

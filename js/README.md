@@ -75,9 +75,21 @@ page, an HTML event loop, ES modules). It is documented in [doc.go](doc.go)
   HTML comment syntax, `escape`/`unescape`, string HTML methods.
 - Errors follow V8:
   - `stack` is formatted as `"TypeError: msg\n    at fn (url:line:col)"`.
-    Method frames read `Type.method`, constructor frames `new C`, top-level
-    code and anonymous functions show just the location, builtins show
-    `(<anonymous>)`, and embedder (Web API) frames are omitted.
+    Method frames read `Type.method` (`[as key]` when called under another
+    key), constructor frames `new C`, top-level code shows just the
+    location, builtins show `(<anonymous>)`, and embedder (Web API) frames
+    are omitted, as are `call`, `apply` and `Reflect.apply`/`construct`.
+  - Positions are V8's: a call sits at the callee's last name (or its `(`),
+    a property access at its name, a setter call at its `=`.
+  - Anonymous functions are named as V8 infers them (`a.b = function ()
+    {}` prints `a.b`; `parser/infer.go`), following V8's lazy compilation:
+    only functions it compiles eagerly, such as `(function () {})()`, see
+    the names around them.
+  - Eval and `new Function` frames read `eval (eval at caller
+    (file:line:col), <anonymous>:line:col)`; `//# sourceURL=` names a
+    script, and unnamed scripts print `<anonymous>`.
+  - Async frames follow the awaiting functions (`at async f`,
+    `at async Promise.all (index n)`).
   - Messages use Chrome's wording: "Cannot read properties of undefined
     (reading 'x')", "o.f is not a function" (the callee as V8's
     CallPrinter renders it), "x is not iterable".

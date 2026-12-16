@@ -652,7 +652,7 @@ func (fs *funcState) emitCall(n *parser.CallExpr, sc *scope) {
 	}
 	if hasSpread(n.Args) {
 		fs.emitArgsArray(n.Args, sc)
-		fs.setPos(n.Callee)
+		fs.setPos(n)
 		if isEval {
 			fs.emit(OpApply, 3, evalIdx)
 		} else {
@@ -663,7 +663,7 @@ func (fs *funcState) emitCall(n *parser.CallExpr, sc *scope) {
 	for _, a := range n.Args {
 		fs.emitExpr(a, sc)
 	}
-	fs.setPos(n.Callee)
+	fs.setPos(n)
 	if isEval {
 		fs.emit(OpEval, int32(len(n.Args)), evalIdx)
 	} else {
@@ -817,7 +817,7 @@ func (fs *funcState) emitAssign(n *parser.AssignExpr, sc *scope, needValue bool)
 	fs.setPos(n)
 	switch n.Op {
 	case parser.Assign:
-		fs.emitSimpleAssign(n.Target, n.Value, sc, needValue)
+		fs.emitSimpleAssign(n.Target, n.Value, n.At, sc, needValue)
 		return
 	case parser.LAndAssign, parser.LOrAssign, parser.NullishAssign:
 		fs.emitLogicalAssign(n, sc, needValue)
@@ -972,7 +972,7 @@ func (fs *funcState) emitRefPut(t *parser.MemberExpr, needValue bool) {
 	}
 }
 
-func (fs *funcState) emitSimpleAssign(target, value parser.Expr, sc *scope, needValue bool) {
+func (fs *funcState) emitSimpleAssign(target, value parser.Expr, at int, sc *scope, needValue bool) {
 	switch t := target.(type) {
 	case *parser.Identifier:
 		fs.emitExprNamed(value, sc, t.Name)
@@ -983,7 +983,7 @@ func (fs *funcState) emitSimpleAssign(target, value parser.Expr, sc *scope, need
 	case *parser.MemberExpr:
 		fs.emitMemberRef(t, sc, true)
 		fs.emitExpr(value, sc)
-		fs.setPos(t)
+		fs.curPos = at // V8 places stores at the =
 		fs.emitRefPut(t, needValue)
 	case *parser.ObjectPattern, *parser.ArrayPattern:
 		fs.emitExpr(value, sc)
@@ -1376,6 +1376,7 @@ func (fs *funcState) emitClass(cd *parser.ClassDef, sc *scope, nameHint string) 
 	}
 	fc := fs.compileFunction(ctor, className)
 	fc.name = className
+	fc.inferred = cd.InferredName
 	if cd.Constructor == nil {
 		fc.srcText = fs.c.src.src[cd.Start:cd.End]
 	}

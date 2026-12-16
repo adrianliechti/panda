@@ -132,6 +132,7 @@ type docState struct {
 	linkHints               map[*html.Node]bool
 	hintedURLs              map[string]bool
 	scriptPos               map[*html.Node][2]int
+	handlerPos              map[*html.Node][2]int       // where handler attributes' code starts
 	moduleSrc               map[string]*scriptFetch     // module URL -> prefetched source
 	docDomain               string                      // document.domain after a valid assignment
 	emptyFragment           bool                        // the URL ends with an empty fragment ("#")
@@ -314,7 +315,7 @@ func newContext(p *Page, u *url.URL, body []byte, mimeType, loaderID string) *Co
 	if mimeType != "" && mimeType != "text/html" {
 		c.setDocContentType(doc, mimeType) // document.contentType
 	}
-	c.scriptPos = scriptPositions(body, doc)
+	c.scriptPos, c.handlerPos = scriptPositions(body, doc)
 	c.extractTemplates(doc)
 	c.attachDeclarativeShadows(doc, nil)
 	c.Handles = newHandleTable()
@@ -839,6 +840,16 @@ func (c *Context) Call(fn callable, this js.Value, args ...js.Value) (js.Value, 
 
 func (c *Context) runScriptSource(src, name string) (js.Value, error) {
 	v, err := c.guard(func() (js.Value, error) { return c.realm.RunScript(name, src) })
+	if err != nil {
+		c.reportException(err)
+	}
+	return v, err
+}
+
+// runScriptAt runs a script that starts at line and col (1-based) of the
+// resource name names (0 when unknown), reporting exceptions to the page.
+func (c *Context) runScriptAt(src, name string, line, col int) (js.Value, error) {
+	v, err := c.guard(func() (js.Value, error) { return c.realm.RunScriptAt(name, src, line, col) })
 	if err != nil {
 		c.reportException(err)
 	}

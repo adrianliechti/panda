@@ -44,6 +44,17 @@ type promiseReaction struct {
 	// realm the reaction job runs in: GetFunctionRealm of the handler, or
 	// the current realm when the reaction was created (native reactions)
 	realm *realm
+	// awaiter is the coroutine an await reaction resumes (for the async
+	// frames of stack traces)
+	awaiter *genState
+}
+
+// combElem marks the element functions of Promise.all and allSettled,
+// which stack traces show as "async Promise.all (index 0)".
+type combElem struct {
+	name  string
+	index int
+	cap   *promiseCapability
 }
 
 func (r *Runtime) newPromiseObject(proto *Object) *Object {
@@ -199,6 +210,9 @@ func (r *Runtime) promiseReactionJob(re *promiseReaction, argument Value) {
 	if re.native == nil && re.handler.k == KindObject && callbacksDisabled(re.handler.obj()) {
 		return // HTML: the handler's realm can no longer run script
 	}
+	prev := r.curReaction
+	r.curReaction = re // the microtask stack traces continue from
+	defer func() { r.curReaction = prev }()
 	var result Value
 	var exc *Exception
 	switch {
@@ -236,6 +250,13 @@ func (r *Runtime) performPromiseThen(p *Object, onFulfilled, onRejected Value, c
 	}
 	fr := &promiseReaction{cap: cap, handler: onFulfilled, realm: r.handlerRealm(onFulfilled)}
 	rr := &promiseReaction{cap: cap, reject: true, handler: onRejected, realm: r.handlerRealm(onRejected)}
+	r.addReactions(p, fr, rr)
+}
+
+// performAwait subscribes the coroutine gs, suspended in an await, to p.
+func (r *Runtime) performAwait(p *Object, gs *genState, onFulfilled, onRejected func(Value) Value) {
+	fr := &promiseReaction{native: onFulfilled, realm: r.realm, awaiter: gs}
+	rr := &promiseReaction{reject: true, native: onRejected, realm: r.realm, awaiter: gs}
 	r.addReactions(p, fr, rr)
 }
 
@@ -549,6 +570,7 @@ func (r *Runtime) promiseCombinator(c Value, iterable Value, kind int) Value {
 					}
 					return Undefined
 				})
+				onF.internal.(*nativeFunc).comb = &combElem{"Promise.all", i, cap}
 				r.invokeCloseOnError(it, next, objVal(onF), cap.rejectValue(r))
 			case combAllSettled:
 				remaining++
@@ -575,7 +597,9 @@ func (r *Runtime) promiseCombinator(c Value, iterable Value, kind int) Value {
 						return Undefined
 					})
 				}
-				r.invokeCloseOnError(it, next, objVal(mk(true)), objVal(mk(false)))
+				onF := mk(true)
+				onF.internal.(*nativeFunc).comb = &combElem{"Promise.allSettled", i, cap}
+				r.invokeCloseOnError(it, next, objVal(onF), objVal(mk(false)))
 			case combAny:
 				remaining++
 				called := false

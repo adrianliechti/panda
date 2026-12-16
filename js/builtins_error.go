@@ -148,6 +148,7 @@ func (r *Runtime) initErrors() {
 				nt = r.errorCtors[kind]
 			}
 			o := r.ordinaryCreateFromConstructor(nt, r.errorProtos[kind], classError)
+			r.addProp(o, atomStack, Undefined, propHidden) // V8's first own property
 			msgIdx := 0
 			switch kind {
 			case errAggregate:
@@ -257,7 +258,10 @@ func (r *Runtime) initCallSite() {
 		})
 	}
 	get("getFunctionName", func(cs *callSiteInfo) Value {
-		n := cs.funcName(r)
+		n := r.frameFuncName(cs)
+		if cs.combinator != "" {
+			n = cs.combinator
+		}
 		if n == "" {
 			return Null
 		}
@@ -270,10 +274,10 @@ func (r *Runtime) initCallSite() {
 		return Undefined
 	})
 	get("getFileName", func(cs *callSiteInfo) Value {
-		if cs.native {
+		if cs.native || cs.code.source == nil || cs.code.source.eval {
 			return Undefined
 		}
-		return StringValue(cs.fileName())
+		return StringValue(cs.code.source.file)
 	})
 	get("getLineNumber", func(cs *callSiteInfo) Value {
 		if cs.native {
@@ -293,10 +297,12 @@ func (r *Runtime) initCallSite() {
 	get("isToplevel", func(cs *callSiteInfo) Value {
 		return Bool(cs.code != nil && cs.code.isProgram || !cs.isCtor && r.isTopLevelReceiver(cs.this))
 	})
-	get("isEval", func(cs *callSiteInfo) Value { return Bool(cs.code != nil && cs.code.isEvalCode) })
+	get("isEval", func(cs *callSiteInfo) Value {
+		return Bool(cs.code != nil && cs.code.source != nil && cs.code.source.eval)
+	})
 	get("isConstructor", func(cs *callSiteInfo) Value { return Bool(cs.isCtor) })
-	get("isAsync", func(cs *callSiteInfo) Value { return Bool(cs.code != nil && cs.code.isAsync) })
-	get("isPromiseAll", func(cs *callSiteInfo) Value { return False })
+	get("isAsync", func(cs *callSiteInfo) Value { return Bool(cs.async) })
+	get("isPromiseAll", func(cs *callSiteInfo) Value { return Bool(cs.combinator == "Promise.all") })
 	get("getThis", func(cs *callSiteInfo) Value { return Undefined })
 	get("getTypeName", func(cs *callSiteInfo) Value {
 		if cs.code != nil && cs.code.isProgram || r.isTopLevelReceiver(cs.this) {
@@ -304,9 +310,24 @@ func (r *Runtime) initCallSite() {
 		}
 		return StringValue(r.receiverTypeName(cs.this))
 	})
-	get("getMethodName", func(cs *callSiteInfo) Value { return Null })
-	get("getEvalOrigin", func(cs *callSiteInfo) Value { return Undefined })
-	get("getPromiseIndex", func(cs *callSiteInfo) Value { return Null })
+	get("getMethodName", func(cs *callSiteInfo) Value {
+		if m := r.methodName(cs); m != "" && !(cs.code != nil && cs.code.isProgram) && !r.isTopLevelReceiver(cs.this) {
+			return StringValue(m)
+		}
+		return Null
+	})
+	get("getEvalOrigin", func(cs *callSiteInfo) Value {
+		if cs.code != nil && cs.code.source != nil && cs.code.source.eval {
+			return StringValue(cs.code.source.evalOrigin())
+		}
+		return Undefined
+	})
+	get("getPromiseIndex", func(cs *callSiteInfo) Value {
+		if cs.combinator != "" {
+			return Int(int64(cs.index))
+		}
+		return Null
+	})
 	get("toString", func(cs *callSiteInfo) Value {
 		s := r.formatStack([]callSiteInfo{*cs})
 		return StringValue(strings.TrimSuffix(strings.TrimPrefix(s, "    at "), "\n"))

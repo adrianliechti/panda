@@ -429,15 +429,15 @@ func (r *Runtime) initReflect() {
 		}
 		return t.obj()
 	}
-	r.defineFunc(re, "apply", 3, func(r *Runtime, this Value, args []Value) Value {
+	hideFrame(r.defineFunc(re, "apply", 3, func(r *Runtime, this Value, args []Value) Value {
 		f := arg(args, 0)
 		if !f.isCallable() {
 			panic(r.newTypeError("Reflect.apply: target is not a function"))
 		}
 		list := r.createListFromArrayLike(arg(args, 2))
 		return r.call(f, arg(args, 1), list...)
-	})
-	r.defineFunc(re, "construct", 2, func(r *Runtime, this Value, args []Value) Value {
+	}), frameHidden)
+	reflectConstruct := r.defineFunc(re, "construct", 2, func(r *Runtime, this Value, args []Value) Value {
 		f := arg(args, 0)
 		if !f.isConstructor() {
 			panic(r.newTypeError("Reflect.construct: target is not a constructor"))
@@ -452,6 +452,7 @@ func (r *Runtime) initReflect() {
 		list := r.createListFromArrayLike(arg(args, 1))
 		return r.construct(f.obj(), list, nt.obj())
 	})
+	hideFrame(reflectConstruct, frameHidden)
 	r.defineFunc(re, "defineProperty", 3, func(r *Runtime, this Value, args []Value) Value {
 		t := target(args, "defineProperty")
 		k := r.toPropertyKey(arg(args, 1))

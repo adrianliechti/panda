@@ -38,6 +38,10 @@ type Lexer struct {
 	file       string
 	// html comments (<!-- and -->) are allowed in scripts, not modules
 	allowHTMLComments bool
+	// sourceURL is the value of the last //# sourceURL= comment (at
+	// sourceURLAt), which names the script in stack traces.
+	sourceURL   string
+	sourceURLAt int
 }
 
 // NewLexer creates a lexer over src.
@@ -175,6 +179,9 @@ func (l *Lexer) skipSpace() bool {
 		case c == ' ' || c == '\t' || c == '\v' || c == '\f':
 			l.pos++
 		case c == '/' && l.pos+1 < len(l.src) && l.src[l.pos+1] == '/':
+			if l.pos+2 < len(l.src) && (l.src[l.pos+2] == '#' || l.src[l.pos+2] == '@') {
+				l.magicComment()
+			}
 			l.skipLineComment()
 		case c == '/' && l.pos+1 < len(l.src) && l.src[l.pos+1] == '*':
 			start := l.pos
@@ -208,6 +215,37 @@ func (l *Lexer) skipSpace() bool {
 		}
 	}
 	return nl
+}
+
+// magicComment reads a "//# sourceURL=value" comment at l.pos the way V8
+// does: whitespace must follow the # (or legacy @), and nothing but
+// whitespace may follow the value.
+func (l *Lexer) magicComment() {
+	at := l.pos
+	end := at
+	for end < len(l.src) && l.src[end] != '\n' && l.src[end] != '\r' {
+		end++
+	}
+	line := l.src[at+3 : end]
+	if line == "" || (line[0] != ' ' && line[0] != '\t') {
+		return
+	}
+	line = strings.TrimLeft(line, " \t")
+	rest, ok := strings.CutPrefix(line, "sourceURL=")
+	if !ok {
+		return
+	}
+	rest = strings.TrimLeft(rest, " \t")
+	value := rest
+	if i := strings.IndexAny(rest, " \t"); i >= 0 {
+		value = rest[:i]
+		if strings.Trim(rest[i:], " \t") != "" {
+			value = ""
+		}
+	}
+	if at >= l.sourceURLAt { // a rescan may see an earlier comment again
+		l.sourceURL, l.sourceURLAt = value, at
+	}
 }
 
 func (l *Lexer) skipLineComment() {

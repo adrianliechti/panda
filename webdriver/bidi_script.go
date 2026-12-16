@@ -547,7 +547,10 @@ func parseStack(s string) []any {
 		}
 		l = strings.TrimPrefix(l, "at ")
 		fn, loc := "", l
-		if i := strings.LastIndex(l, " ("); i >= 0 && strings.HasSuffix(l, ")") {
+		if i := strings.Index(l, " (eval at "); i >= 0 && strings.HasSuffix(l, ")") {
+			// eval code: "eval (eval at f (url:1:2), <anonymous>:1:7)"
+			fn, loc = l[:i], l[strings.LastIndex(l, ", ")+2:len(l)-1]
+		} else if i := strings.LastIndex(l, " ("); i >= 0 && strings.HasSuffix(l, ")") {
 			fn, loc = l[:i], l[i+2:len(l)-1]
 		}
 		url, ln, cn := loc, 0, 0
@@ -562,6 +565,9 @@ func parseStack(s string) []any {
 					}
 				}
 			}
+		}
+		if url == "<anonymous>" {
+			url = "" // an unnamed script
 		}
 		out = append(out, map[string]any{"functionName": fn, "url": url, "lineNumber": max(ln-1, 0), "columnNumber": max(cn-1, 0)})
 	}

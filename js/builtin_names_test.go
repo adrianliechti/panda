@@ -40,7 +40,7 @@ func TestBuiltinScripts(t *testing.T) {
 		{`String(Math.max)`, "function max() { [native code] }"},
 		{`String(function f() { return 1 })`, "function f() { return 1 }"},
 		// the builtin frame is left out: the stack shows the page's frames only
-		{`(() => { try { new Thing().boom(); } catch (e) { return e.stack.split('\n').slice(1).join('|'); } })()`, "    at t:1:16|    at t:1:2"},
+		{`(() => { try { new Thing().boom(); } catch (e) { return e.stack.split('\n').slice(1).join('|'); } })()`, "    at t:1:28|    at t:1:101"}, // V8 places calls at the method name, or at the ( of a parenthesized callee
 		{`new Thing().callback(() => new Error('x').stack.split('\n').length) + ''`, "3"},
 	} {
 		v, err := re.RunScript("t", c.expr)

@@ -501,6 +501,12 @@ func (r *Runtime) initRegExp() {
 		}
 		return r.regexpSplit(this.obj(), r.toString(arg(args, 0)), arg(args, 1))
 	})
+	// V8 shows String.prototype.replace, not the @@replace it calls.
+	for _, sym := range []Atom{symMatch, symMatchAll, symReplace, symSearch, symSplit} {
+		if i := proto.shape.find(sym); i >= 0 && proto.slots[i].k == KindObject {
+			hideFrame(proto.slots[i].obj(), frameUnderNative)
+		}
+	}
 	// snapshot for the fast paths (fastRegExp)
 	r.regexpInstShape = r.rootShape.withProp(atomLastIndex, propWritable)
 	r.regexpProtoShape = proto.shape

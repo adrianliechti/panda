@@ -101,6 +101,39 @@ func (re *Realm) RunScript(name, src string) (v Value, err error) {
 	return v, err
 }
 
+// RunScriptAt is RunScript for a script that starts at line and col
+// (1-based) of the resource named name, such as an inline script of a
+// document: positions in stack traces count from the resource, unless a
+// //# sourceURL= comment names the script.
+func (re *Realm) RunScriptAt(name, src string, line, col int) (v Value, err error) {
+	r := re.rt
+	var fc *funcCode
+	r.inRealm(re.in(), func() { fc, err = r.compileScriptAt(name, src, max(line-1, 0), max(col-1, 0), false) })
+	if err != nil {
+		return Undefined, err
+	}
+	err = r.enter(re.in(), func() { v = r.runProgramCode(fc, r.globalThis()) })
+	return v, err
+}
+
+// CompileHandler creates the function of an event handler content
+// attribute, "function fnName(params) {\nbody\n}", whose body starts at
+// line and col (1-based) of the resource named name (line 0: unknown).
+func (re *Realm) CompileHandler(name, fnName, params, body string, line, col int) (v Value, err error) {
+	r := re.rt
+	si := &sourceInfo{file: name, src: "(function " + fnName + "(" + params + ") {\n" + body + "\n})"}
+	if line > 0 {
+		si.lineOff, si.colOff, si.colLine = line-2, max(col-1, 0), 2
+	}
+	var fc *funcCode
+	r.inRealm(re.in(), func() { fc, err = r.compileSource(si, false) })
+	if err != nil {
+		return Undefined, err
+	}
+	err = r.enter(re.in(), func() { v = r.runProgramCode(fc, r.globalThis()) })
+	return v, err
+}
+
 // RunBuiltin is RunScript for the embedder's own platform code: the
 // functions it creates behave as built-ins (see CompileBuiltin).
 func (re *Realm) RunBuiltin(name, src string) (v Value, err error) {
@@ -504,7 +537,7 @@ func compileShared(name, src string, builtin bool) (s *Script, err error) {
 	if err != nil {
 		return nil, err
 	}
-	c := newCompiler(nil, prog, &sourceInfo{file: name, src: src, builtin: builtin})
+	c := newCompiler(nil, prog, &sourceInfo{file: name, src: src, builtin: builtin, sourceURL: prog.SourceURL})
 	fc, err := c.compileProgram(progScript, nil)
 	if err != nil {
 		if ce, ok := err.(*parser.SyntaxError); ok {

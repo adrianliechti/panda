@@ -66,10 +66,29 @@ func (e *Exception) Error() (s string) {
 	} else {
 		msg = e.r.safeToString(v)
 	}
-	if frames := stackFrames(stack); frames != "" {
+	frames := stackFrames(stack)
+	if v.k == KindObject {
+		if loc := e.r.syntaxErrorLocation(v.obj()); loc != "" {
+			frames = strings.TrimSuffix("    at "+loc+"\n"+frames, "\n")
+		}
+	}
+	if frames != "" {
 		return msg + "\n" + frames
 	}
 	return msg
+}
+
+// syntaxErrorLocation is "file:line:col" for a SyntaxError of a script
+// that did not compile, "" for other values.
+func (r *Runtime) syntaxErrorLocation(o *Object) string {
+	if o.class != classError {
+		return ""
+	}
+	f, l, c := o.shape.find(atomFileName), o.shape.find(atomLineNumber), o.shape.find(atomColumnNumber)
+	if f < 0 || l < 0 || c < 0 || o.slots[f].k != KindString || o.slots[l].k != KindNumber || o.slots[c].k != KindNumber {
+		return ""
+	}
+	return o.slots[f].str().String() + ":" + itoa(int(o.slots[l].n)) + ":" + itoa(int(o.slots[c].n))
 }
 
 // stackFrames returns the "    at ..." lines of a V8-style stack string
@@ -163,20 +182,23 @@ type Runtime struct {
 
 	// misc state
 	inPrepareStack bool
-	callDepthGo    int
-	finRegs        []*Object
-	jsonDepth      int
-	joinStack      []*Object
-	keptAlive      []*Object
-	pendingFin     *pendingFinalizers
-	inbox          *runtimeInbox
-	callPool       [][]Call
-	nativeFrames   [][]frame
-	freeFrames     []*frame
-	scriptCache    map[*Script]*scriptInstance
-	reMachine      *regexp.Machine // reused by every regexp match
-	deadlineMu     sync.Mutex
-	deadline       *time.Timer
+	// curReaction is the promise reaction whose job is running: stack
+	// traces continue from it with async frames, as V8's do
+	curReaction  *promiseReaction
+	callDepthGo  int
+	finRegs      []*Object
+	jsonDepth    int
+	joinStack    []*Object
+	keptAlive    []*Object
+	pendingFin   *pendingFinalizers
+	inbox        *runtimeInbox
+	callPool     [][]Call
+	nativeFrames [][]frame
+	freeFrames   []*frame
+	scriptCache  map[*Script]*scriptInstance
+	reMachine    *regexp.Machine // reused by every regexp match
+	deadlineMu   sync.Mutex
+	deadline     *time.Timer
 }
 
 // realm holds the per-realm state (ECMA-262 §9.3 Realm Records): the
@@ -370,6 +392,7 @@ func sprintf(format string, args []any) string {
 // newError creates an error object of the given kind with stack trace.
 func (r *Runtime) newError(kind int, msg string) *Object {
 	o := r.newObjectProto(r.errorProtos[kind], classError)
+	r.addProp(o, atomStack, Undefined, propHidden) // V8's first own property
 	if msg != "" || kind == errError {
 		r.addProp(o, atomMessage, StringValue(msg), propHidden)
 	}
@@ -415,6 +438,11 @@ type callSiteInfo struct {
 	native bool
 	isCtor bool
 	this   Value
+	// async frames: an async function awaiting the code above, or a
+	// Promise.all (combinator) waiting for its element index
+	async      bool
+	combinator string
+	index      int
 }
 
 func (cs *callSiteInfo) funcName(r *Runtime) string {
@@ -427,7 +455,7 @@ func (cs *callSiteInfo) funcName(r *Runtime) string {
 				return n
 			}
 		}
-		return cs.code.name
+		return cs.code.debugName()
 	}
 	if cs.fn != nil {
 		return r.functionNameOf(cs.fn)
@@ -437,7 +465,7 @@ func (cs *callSiteInfo) funcName(r *Runtime) string {
 
 func (cs *callSiteInfo) fileName() string {
 	if cs.code != nil && cs.code.source != nil {
-		return cs.code.source.file
+		return cs.code.source.name()
 	}
 	return ""
 }
@@ -484,13 +512,69 @@ func (r *Runtime) collectStack(skipUntil *Object, limit int) []callSiteInfo {
 			if isHostFunction(fr.fnObj) {
 				continue // Web API frames are not shown, as in browsers
 			}
+			if fr.fnObj != nil {
+				if nf, ok := fr.fnObj.internal.(*nativeFunc); ok {
+					if nf.frame == frameHidden || nf.frame == frameUnderNative && i > 0 && r.frames[i-1].code == nil {
+						continue // V8 shows neither trampolines nor inner builtins
+					}
+				}
+			}
 			cs.native = true
 		} else if fr.code.source != nil && fr.code.source.builtin {
 			continue // nor are those of Web APIs written in JavaScript
 		}
 		sites = append(sites, cs)
 	}
+	return r.appendAsyncSites(sites, limit)
+}
+
+// appendAsyncSites adds V8's async frames: when a promise job is running,
+// the async functions (and Promise.all calls) waiting for its outcome,
+// found by following the chain of promises with a single reaction.
+func (r *Runtime) appendAsyncSites(sites []callSiteInfo, limit int) []callSiteInfo {
+	re := r.curReaction
+	if re == nil || len(sites) >= limit {
+		return sites
+	}
+	var p *Object
+	if re.awaiter != nil {
+		p = re.awaiter.resultPromise()
+	} else if re.cap != nil && re.cap.promise.k == KindObject {
+		p = re.cap.promise.obj()
+	}
+	for steps := 0; p != nil && len(sites) < limit && steps < 1000; steps++ {
+		pd := promiseOf(p)
+		if pd == nil || pd.state != promisePending || len(pd.fulfill) != 1 {
+			break
+		}
+		next := pd.fulfill[0]
+		p = nil
+		switch {
+		case next.awaiter != nil:
+			fr := next.awaiter.fr
+			if fr == nil || fr.code == nil {
+				return sites
+			}
+			sites = append(sites, callSiteInfo{fn: fr.fnObj, code: fr.code, pc: fr.pc - 1, this: fr.this, async: true})
+			p = next.awaiter.resultPromise()
+		case next.handler.k == KindObject && combElemOf(next.handler.obj()) != nil:
+			c := combElemOf(next.handler.obj())
+			sites = append(sites, callSiteInfo{native: true, async: true, combinator: c.name, index: c.index})
+			if c.cap != nil && c.cap.promise.k == KindObject {
+				p = c.cap.promise.obj()
+			}
+		case next.cap != nil && next.cap.promise.k == KindObject:
+			p = next.cap.promise.obj() // a then() chain
+		}
+	}
 	return sites
+}
+
+func combElemOf(f *Object) *combElem {
+	if nf, ok := f.internal.(*nativeFunc); ok {
+		return nf.comb
+	}
+	return nil
 }
 
 func (r *Runtime) stackTraceLimit() int {
@@ -524,39 +608,60 @@ func (r *Runtime) formatStack(sites []callSiteInfo) string {
 
 // writeCallSite writes a V8 call site description: "f (url:1:2)",
 // "new C (url:1:2)", "Type.method (url:1:2)", "JSON.parse (<anonymous>)",
-// or just "url:1:2" for top-level code and anonymous functions.
+// "eval (eval at f (url:1:2), <anonymous>:1:7)", or just "url:1:2" for
+// top-level code and anonymous functions.
 func (r *Runtime) writeCallSite(b *strings.Builder, cs *callSiteInfo) {
+	if cs.async {
+		b.WriteString("async ")
+		if cs.combinator != "" {
+			b.WriteString(cs.combinator + " (index " + itoa(cs.index) + ")")
+			return
+		}
+	}
 	desc := ""
-	switch {
+	switch name := r.frameFuncName(cs); {
 	case cs.code != nil && cs.code.isProgram:
-		if cs.code.isEvalCode {
-			desc = "eval"
+		desc = name
+	case cs.isCtor:
+		if name == "" {
+			name = "<anonymous>"
 		}
+		desc = "new " + name
+	case strings.ContainsAny(name, ". "):
+		desc = name // V8 shows "get x" and "a.b" as they are
+	case !(cs.code != nil && cs.code.isArrow) && !r.isTopLevelReceiver(cs.this):
+		typ := r.receiverTypeName(cs.this)
+		method := r.methodName(cs)
+		if name == "" {
+			name, method = method, ""
+			if name == "" {
+				name = "<anonymous>"
+			}
+		}
+		if typ != "" {
+			name = typ + "." + name
+		}
+		if method != "" && !strings.HasSuffix(name, "."+method) {
+			name += " [as " + method + "]"
+		}
+		desc = name
 	default:
-		name := cs.funcName(r)
-		switch {
-		case cs.isCtor:
-			if name == "" {
-				name = "<anonymous>"
-			}
-			desc = "new " + name
-		case !(cs.code != nil && cs.code.isArrow) && !r.isTopLevelReceiver(cs.this):
-			typ := r.receiverTypeName(cs.this)
-			if name == "" {
-				name = "<anonymous>"
-			}
-			if typ != "" && !strings.HasPrefix(name, typ+".") {
-				name = typ + "." + name
-			}
-			desc = name
-		default:
-			desc = name
-		}
+		desc = name
 	}
 	loc := "<anonymous>"
 	if !cs.native {
 		l, col := cs.lineCol()
-		loc = fmt.Sprintf("%s:%d:%d", cs.fileName(), l, col)
+		file := ""
+		if si := cs.code.source; si != nil {
+			if si.eval && si.sourceURL == "" {
+				file = si.origin + ", "
+			}
+			file += si.name()
+			if si.name() == "" {
+				file += "<anonymous>"
+			}
+		}
+		loc = file + ":" + itoa(l) + ":" + itoa(col)
 	}
 	if desc == "" {
 		b.WriteString(loc)
@@ -566,6 +671,87 @@ func (r *Runtime) writeCallSite(b *strings.Builder, cs *callSiteInfo) {
 	b.WriteString(" (")
 	b.WriteString(loc)
 	b.WriteByte(')')
+}
+
+// frameFuncName is V8's GetFunctionName for a frame: "" for top-level
+// code, "eval" for eval code and the anonymous functions it defines.
+func (r *Runtime) frameFuncName(cs *callSiteInfo) string {
+	if cs.code != nil && cs.code.isProgram {
+		if cs.code.isEvalCode {
+			return "eval"
+		}
+		return ""
+	}
+	name := cs.funcName(r)
+	if cs.code == nil || cs.code.source == nil || !cs.code.source.eval {
+		return name
+	}
+	if name == "anonymous" && cs.code.source.dynFn && cs.code.name == "anonymous" {
+		name = "" // a Function constructor's function
+	}
+	if name == "" {
+		name = "eval"
+	}
+	return name
+}
+
+// methodName finds the property under which a method call found its
+// function, like V8's GetMethodName ("Type.f [as m]" when the names
+// differ): the function's own name if the receiver holds it there, else
+// the one enumerable key of the receiver or its prototypes that holds it.
+// Only data properties and accessor slots are read; no code runs.
+func (r *Runtime) methodName(cs *callSiteInfo) string {
+	if cs.this.k != KindObject || cs.fn == nil || cs.code == nil {
+		return ""
+	}
+	recv, fn := cs.this.obj(), cs.fn
+	holds := func(v Value, flags propFlags) bool {
+		if flags&propAccessor != 0 {
+			if v.k != kindAccessor {
+				return false
+			}
+			a := v.accessor()
+			return a != nil && (a.get == fn || a.set == fn)
+		}
+		return v.k == KindObject && v.obj() == fn
+	}
+	name := strings.TrimPrefix(strings.TrimPrefix(cs.code.name, "get "), "set ")
+	if name != "" {
+		if key, ok := r.atoms.lookup(NewString(name)); ok {
+			for o, depth := recv, 0; o != nil && depth < 100; o, depth = o.proto, depth+1 {
+				if o.exotic != nil && o.class == classProxy {
+					break
+				}
+				if i := o.shape.find(key); i >= 0 {
+					if holds(o.slots[i], o.shape.entries[i].flags) {
+						return name
+					}
+					break
+				}
+			}
+		}
+	}
+	found := ""
+	scanned := 0
+	for o, depth := recv, 0; o != nil && depth < 100; o, depth = o.proto, depth+1 {
+		if o.exotic != nil && o.class == classProxy {
+			break
+		}
+		for i := range o.shape.entries {
+			if scanned++; scanned > 10000 {
+				return "" // V8 would look on; a stack trace is not worth it
+			}
+			e := o.shape.entries[i]
+			if e.flags&propEnumerable == 0 || e.key.isIndex() || r.atoms.isSymbol(e.key) || !holds(o.slots[i], e.flags) {
+				continue
+			}
+			if found != "" {
+				return "" // ambiguous
+			}
+			found = r.atoms.toString(e.key).String()
+		}
+	}
+	return found
 }
 
 // isHostFunction reports whether f is implemented by the embedder (a
@@ -616,6 +802,11 @@ func (r *Runtime) receiverTypeName(this Value) string {
 	o := this.obj()
 	if o.hclass != nil {
 		return o.hclass.spec.Name
+	}
+	if o.flags&objCallable != 0 {
+		if n := r.functionNameOf(o); n != "" {
+			return n // a static method's class
+		}
 	}
 	dataProp := func(key Atom) (Value, bool) {
 		for p, depth := o, 0; p != nil && depth < 100; p, depth = p.proto, depth+1 {
@@ -668,9 +859,6 @@ func (r *Runtime) captureErrorStack(o, newTarget *Object) {
 }
 
 func (r *Runtime) captureStack(o *Object, skipUntil *Object) {
-	if r.inPrepareStack {
-		return
-	}
 	limit := r.stackTraceLimit()
 	sites := r.collectStack(skipUntil, limit)
 	header := r.errorHeader(o)
@@ -681,7 +869,7 @@ func (r *Runtime) captureStack(o *Object, skipUntil *Object) {
 			prepare = ec.slots[i]
 		}
 	}
-	if prepare.isCallable() {
+	if prepare.isCallable() && !r.inPrepareStack { // not while it runs, as in V8
 		arr := make([]Value, len(sites))
 		for i := range sites {
 			arr[i] = objVal(r.newCallSite(sites[i]))
