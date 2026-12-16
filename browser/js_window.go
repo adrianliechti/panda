@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
 	"sort"
@@ -772,7 +773,7 @@ func (c *Context) formatConsole(args []js.Value) string {
 	}
 	var parts []string
 	start := 0
-	if s, ok := exportValue(args[0]).(string); ok && strings.Contains(s, "%") && len(args) > 1 {
+	if s, ok := args[0].AsString(); ok && strings.Contains(s, "%") && len(args) > 1 {
 		var sb strings.Builder
 		ai := 1
 		for i := 0; i < len(s); i++ {
@@ -783,9 +784,13 @@ func (c *Context) formatConsole(args []js.Value) string {
 						switch s[i+1] {
 						case 'c':
 						case 'd', 'i':
-							sb.WriteString(strconv.FormatInt(toInt(args[ai]), 10))
+							if n := consoleNumber(args[ai]); n != n || math.IsInf(n, 0) {
+								sb.WriteString(formatNumber(n))
+							} else {
+								sb.WriteString(strconv.FormatFloat(math.Trunc(n), 'f', -1, 64))
+							}
 						case 'f':
-							sb.WriteString(formatNumber(toNum(args[ai])))
+							sb.WriteString(formatNumber(consoleNumber(args[ai])))
 						default:
 							sb.WriteString(c.FormatValue(args[ai], 1))
 						}
@@ -814,7 +819,18 @@ func (c *Context) formatConsole(args []js.Value) string {
 	return strings.Join(parts, " ")
 }
 
-// FormatValue renders a value for logs (depth limits nesting).
+// consoleNumber converts a %d/%i/%f argument without running script: an
+// object is NaN rather than its valueOf.
+func consoleNumber(v js.Value) float64 {
+	if _, ok := asObj(v); ok {
+		return math.NaN()
+	}
+	return toNum(v)
+}
+
+// FormatValue renders a value for logs (depth limits nesting). It runs no
+// page script (no getter, Proxy trap, toString or valueOf), so logging a
+// value is invisible to the page, as it is in Chrome.
 func (c *Context) FormatValue(v js.Value, depth int) string {
 	switch {
 	case v.IsUndefined():
@@ -824,7 +840,7 @@ func (c *Context) FormatValue(v js.Value, depth int) string {
 	}
 	o, ok := asObj(v)
 	if !ok {
-		if s, ok := exportValue(v).(string); ok {
+		if s, ok := v.AsString(); ok {
 			if depth < 2 {
 				return strconv.Quote(s)
 			}
@@ -848,48 +864,69 @@ func (c *Context) FormatValue(v js.Value, depth int) string {
 		}
 		return nodeName(n)
 	}
-	if _, isFn := assertFunction(o.Value()); isFn {
-		name := jsGet(o, "name")
-		if !name.IsUndefined() && toStr(name) != "" {
-			return "ƒ " + toStr(name) + "()"
+	if o.IsCallable() {
+		if name, acc, ok := o.PeekOwn("name"); ok && !acc {
+			if s, ok := name.AsString(); ok && s != "" {
+				return "ƒ " + s + "()"
+			}
 		}
 		return "ƒ ()"
 	}
-	if o.ClassName() == "Error" {
-		if st := jsGet(o, "stack"); !st.IsUndefined() {
-			return toStr(st)
+	if target, _, ok := o.ProxyTarget(); ok {
+		if target == nil {
+			return "Proxy"
 		}
-		return toStr(o.Value())
+		return "Proxy(" + target.ConstructorName() + ")"
 	}
-	if depth <= 0 {
-		if o.ClassName() == "Array" {
-			return "[...]"
+	n, _ := o.PeekLength()
+	switch o.ClassName() {
+	case "Error":
+		return o.ErrorDescription()
+	case "Date":
+		t, _ := o.DateValue()
+		return o.Runtime().DateString(t)
+	case "RegExp":
+		src, flags, _ := o.RegExpSource()
+		return "/" + src + "/" + flags
+	case "Promise":
+		return "Promise"
+	case "Map", "Set":
+		return fmt.Sprintf("%s(%d)", o.ClassName(), n)
+	}
+	field := func(key string) string {
+		v, acc, ok := o.PeekOwn(key)
+		switch {
+		case !ok:
+			return "empty"
+		case acc:
+			return "(...)"
 		}
-		return "{...}"
+		return c.FormatValue(v, depth-1)
 	}
 	if o.ClassName() == "Array" {
-		l := int(toInt(jsGet(o, "length")))
-		items := make([]string, 0, min(l, 100))
-		for i := 0; i < l && i < 100; i++ {
-			items = append(items, c.FormatValue(jsGet(o, strconv.Itoa(i)), depth-1))
+		if depth <= 0 {
+			return "[...]"
 		}
-		if l > 100 {
-			items = append(items, fmt.Sprintf("... %d more", l-100))
+		items := make([]string, 0, min(n, 100))
+		for i := 0; i < n && i < 100; i++ {
+			items = append(items, field(strconv.Itoa(i)))
+		}
+		if n > 100 {
+			items = append(items, fmt.Sprintf("... %d more", n-100))
 		}
 		return "[" + strings.Join(items, ", ") + "]"
 	}
-	switch o.ClassName() {
-	case "Date", "RegExp", "Promise", "Map", "Set":
-		return toStr(o.Value())
+	if depth <= 0 {
+		return "{...}"
 	}
-	keys := keysOf(o)
+	keys := o.PeekKeys()
 	items := make([]string, 0, len(keys))
 	for i, k := range keys {
 		if i >= 50 {
 			items = append(items, "...")
 			break
 		}
-		items = append(items, k+": "+c.FormatValue(jsGet(o, k), depth-1))
+		items = append(items, k+": "+field(k))
 	}
 	return "{" + strings.Join(items, ", ") + "}"
 }

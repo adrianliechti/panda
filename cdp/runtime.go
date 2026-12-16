@@ -127,8 +127,11 @@ func (ec *execContext) remote(v js.Value, byValue bool, group string) (map[strin
 		}
 		return ro, nil
 	}
+	// Nothing below runs page script: no getter, Proxy trap or toString
+	// is called, so a page cannot tell that it is being inspected (as a
+	// console.log of an object with a "stack" getter would otherwise show).
 	ro := map[string]any{"type": "object", "objectId": ec.t.addObject(ec, v, group)}
-	className := ec.className(o)
+	className := o.ConstructorName()
 	ro["className"] = className
 	c := ec.ctx
 	if n := c.NodeOf(o.Value()); n != nil {
@@ -136,42 +139,53 @@ func (ec *execContext) remote(v js.Value, byValue bool, group string) (map[strin
 		ro["description"] = nodeDescription(n)
 		return ro, nil
 	}
-	if _, fn := assertFunction(o.Value()); fn {
+	if o.IsCallable() {
 		ro["type"] = "function"
 		ro["className"] = "Function"
 		ro["description"] = ec.funcSource(o)
 		return ro, nil
 	}
+	if target, _, ok := o.ProxyTarget(); ok {
+		ro["subtype"] = "proxy"
+		ro["className"] = "Object"
+		ro["description"] = "Proxy"
+		if target != nil {
+			ro["description"] = "Proxy(" + target.ConstructorName() + ")"
+		}
+		return ro, nil
+	}
+	n, _ := o.PeekLength()
 	switch o.ClassName() {
 	case "Array":
 		ro["subtype"] = "array"
-		ro["description"] = fmt.Sprintf("%s(%d)", className, toInt(jsGet(o, "length")))
+		ro["description"] = fmt.Sprintf("%s(%d)", className, n)
 	case "Error":
 		ro["subtype"] = "error"
-		ro["description"] = errorDescription(o)
+		ro["description"] = o.ErrorDescription()
 	case "RegExp":
 		ro["subtype"] = "regexp"
-		ro["description"] = safeString(o)
+		src, flags, _ := o.RegExpSource()
+		ro["description"] = "/" + src + "/" + flags
 	case "Date":
 		ro["subtype"] = "date"
-		ro["description"] = safeString(o)
-	case "Map", "Set", "WeakMap", "WeakSet":
+		t, _ := o.DateValue()
+		ro["description"] = o.Runtime().DateString(t)
+	case "Map", "Set":
 		ro["subtype"] = strings.ToLower(o.ClassName())
-		if sz := jsGet(o, "size"); !sz.IsUndefined() {
-			ro["description"] = fmt.Sprintf("%s(%d)", o.ClassName(), toInt(sz))
-		} else {
-			ro["description"] = o.ClassName()
-		}
+		ro["description"] = fmt.Sprintf("%s(%d)", o.ClassName(), n)
+	case "WeakMap", "WeakSet":
+		ro["subtype"] = strings.ToLower(o.ClassName())
+		ro["description"] = o.ClassName()
 	case "Promise":
 		ro["subtype"] = "promise"
 		ro["description"] = "Promise"
 	case "ArrayBuffer":
 		ro["subtype"] = "arraybuffer"
-		ro["description"] = fmt.Sprintf("ArrayBuffer(%d)", toInt(jsGet(o, "byteLength")))
+		ro["description"] = fmt.Sprintf("ArrayBuffer(%d)", n)
 	default:
-		if strings.HasSuffix(className, "Array") && !jsGet(o, "BYTES_PER_ELEMENT").IsUndefined() && !jsGet(o, "BYTES_PER_ELEMENT").IsUndefined() {
+		if o.IsTypedArray() {
 			ro["subtype"] = "typedarray"
-			ro["description"] = fmt.Sprintf("%s(%d)", className, toInt(jsGet(o, "length")))
+			ro["description"] = fmt.Sprintf("%s(%d)", className, n)
 		} else {
 			ro["description"] = className
 		}
@@ -193,22 +207,6 @@ func numberObject(x float64) map[string]any {
 	return map[string]any{"type": "number", "value": x, "description": strconv.FormatFloat(x, 'g', -1, 64)}
 }
 
-func (ec *execContext) className(o *js.Object) (name string) {
-	defer func() {
-		if recover() != nil {
-			name = o.ClassName()
-		}
-	}()
-	if p := protoOf(o); p != nil {
-		if ctor, ok := asObj(jsGet(p, "constructor")); ok {
-			if n := jsGet(ctor, "name"); !n.IsUndefined() && toStr(n) != "" {
-				return toStr(n)
-			}
-		}
-	}
-	return o.ClassName()
-}
-
 func (ec *execContext) funcSource(o *js.Object) string {
 	h := ec.t.helpersFor(ec.ctx)
 	if h.funcStr != nil {
@@ -219,47 +217,9 @@ func (ec *execContext) funcSource(o *js.Object) string {
 	return "function () { [native code] }"
 }
 
-func safeString(o *js.Object) (s string) {
-	defer func() {
-		if recover() != nil {
-			s = o.ClassName()
-		}
-	}()
-	return toStr(o.Value())
-}
-
-var gojaFrameSuffix = regexp.MustCompile(`:(\d+):(\d+)\(\d+\)`) // goja-era frames; the engine's are V8-style
-
-// errorDescription renders an error like V8 does: "Name: message\n    at ...".
-func errorDescription(o *js.Object) (desc string) {
-	defer func() {
-		if recover() != nil {
-			desc = "Error"
-		}
-	}()
-	head := "Error"
-	if n := jsGet(o, "name"); !n.IsUndefined() {
-		head = toStr(n)
-	}
-	if m := jsGet(o, "message"); !m.IsUndefined() && toStr(m) != "" {
-		head += ": " + toStr(m)
-	}
-	st := jsGet(o, "stack")
-	if st.IsUndefined() {
-		return head
-	}
-	var frames []string
-	for _, line := range strings.Split(toStr(st), "\n") {
-		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "at ") {
-			frames = append(frames, "    "+gojaFrameSuffix.ReplaceAllString(line, ":$1:$2"))
-		}
-	}
-	if len(frames) == 0 {
-		return head
-	}
-	return head + "\n" + strings.Join(frames, "\n")
-}
+// errorDescription renders an error like V8 does: "Name: message\n    at ...",
+// from its stack without calling a getter.
+func errorDescription(o *js.Object) string { return o.ErrorDescription() }
 
 func nodeDescription(n *html.Node) string {
 	switch n.Type {
