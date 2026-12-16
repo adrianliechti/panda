@@ -77,6 +77,7 @@ out.ops['screenshot (viewport)'] = await timed(10, () => page.screenshot());
 const rows = Array.from({ length: 2000 }, (_, i) => `<tr><td>${i}</td><td>row ${i}</td><td><a href="#${i}">link</a></td></tr>`).join('');
 out.ops['setContent 2000-row table'] = await timed(5, () => page.setContent(`<table>${rows}</table>`));
 out.ops['querySelectorAll 6000 cells'] = await timed(20, () => page.evaluate(() => document.querySelectorAll('td').length));
+out.ops['screenshot 2000-row table'] = await timed(5, () => page.screenshot());
 
 out.memMB['after workload'] = pssMB();
 await browser.close();
