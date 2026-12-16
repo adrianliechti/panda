@@ -247,7 +247,7 @@ func (c *Context) parseFragment(markup string, ctxNode *html.Node) []*html.Node 
 			holder.AppendChild(n)
 		}
 		var host *html.Node
-		if origCtx.Type == html.ElementNode && !isTag(origCtx, "template") {
+		if origCtx.Type == html.ElementNode && !isTag(origCtx, "template") && !c.dsdNoContextHost {
 			host = origCtx
 		}
 		c.attachDeclarativeShadows(holder, host)

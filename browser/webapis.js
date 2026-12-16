@@ -1507,8 +1507,12 @@
     const c = configFromOptions(options, safe);
     html = String(html);
     if (c === null) {
-      if (target.nodeType === 11) target.innerHTML = html;
-      else nativeSetHTMLUnsafe.call(target, html);
+      if (target.nodeType === 11) {
+        // Parsed natively, so that nested declarative shadow roots are
+        // marked declarative (a later attachShadow() returns them).
+        if (typeof N.shadowSetHTMLUnsafe === 'function') { N.shadowSetHTMLUnsafe(target, html); return; }
+        target.innerHTML = html;
+      } else nativeSetHTMLUnsafe.call(target, html);
       attachDeclarativeShadowRoots(isHTMLTemplate(target) ? target.content : target);
       return;
     }

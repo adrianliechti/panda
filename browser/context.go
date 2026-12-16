@@ -61,6 +61,7 @@ type Context struct {
 	serialShadows           func(host *html.Node) *html.Node
 	manualAssigned          map[*html.Node][]*html.Node
 	dsdParse                bool
+	dsdNoContextHost        bool // ShadowRoot.setHTMLUnsafe: top-level templates stay templates
 	sp                      *parserState
 	orderedScripts          []*scriptRun
 	preloads                map[string]*scriptFetch // URL -> unconsumed speculative fetch
@@ -176,6 +177,7 @@ type Context struct {
 	templateContent map[*html.Node]*html.Node
 	handlerCache    map[*html.Node]map[string]js.Value
 	shadowRoots     map[*html.Node]*html.Node
+	attrElements    map[attrElemKey]*html.Node // explicitly set attr-elements (popover.go)
 	shadowHosts     map[*html.Node]*html.Node
 	mutationVersion int
 	layoutCache     *layoutState

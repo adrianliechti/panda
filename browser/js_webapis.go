@@ -27,6 +27,20 @@ func (c *Context) installWebAPIHelpers(n *js.Object) {
 		es.trusted = true
 		return js.Bool(c.dispatch(t, ev)), nil
 	}))
+	// shadowSetHTMLUnsafe(shadowRoot, html) parses html with declarative
+	// shadow roots in the context of the host and replaces the shadow
+	// root's children (ShadowRoot.setHTMLUnsafe).
+	_ = n.Set("shadowSetHTMLUnsafe", newFn(vm, "shadowSetHTMLUnsafe", func(call *js.Call) (js.Value, error) {
+		root := c.nodeArg(call.Arg(0))
+		host := c.shadowHosts[root]
+		if host == nil {
+			return js.Undefined, js.TypeError("shadowSetHTMLUnsafe: not a shadow root")
+		}
+		c.dsdParse, c.dsdNoContextHost = true, true
+		defer func() { c.dsdParse, c.dsdNoContextHost = false, false }()
+		c.replaceChildren(root, c.parseFragment(call.String(1), host))
+		return js.Undefined, nil
+	}))
 	// policyAllows(feature) reports whether the permissions policy lets this
 	// document use feature (one whose default allowlist is 'self').
 	_ = n.Set("policyAllows", newFn(vm, "policyAllows", func(call *js.Call) (js.Value, error) {
