@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unsafe"
 
 	"golang.org/x/net/html"
 	"golang.org/x/net/html/atom"
@@ -646,7 +647,13 @@ func (c *Context) installDOMClasses() {
 		case 0:
 			return js.Int(0), nil
 		case 2:
-			return js.Int(1 | 32 | 4), nil
+			// Disconnected: order the two trees by their roots' addresses
+			// (Go's heap does not move), so that the answer is consistent
+			// and a.compare(b) and b.compare(a) disagree.
+			if uintptr(unsafe.Pointer(rootOf(a))) < uintptr(unsafe.Pointer(rootOf(b))) {
+				return js.Int(1 | 32 | 4), nil
+			}
+			return js.Int(1 | 32 | 2), nil
 		case -1: // a precedes b
 			if containsNode(a, b) {
 				return js.Int(16 | 4), nil
