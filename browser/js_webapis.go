@@ -36,9 +36,12 @@ func (c *Context) installWebAPIHelpers(n *js.Object) {
 		if host == nil {
 			return js.Undefined, js.TypeError("shadowSetHTMLUnsafe: not a shadow root")
 		}
-		c.dsdParse, c.dsdNoContextHost = true, true
-		defer func() { c.dsdParse, c.dsdNoContextHost = false, false }()
-		c.replaceChildren(root, c.parseFragment(call.String(1), host))
+		html := call.String(1)
+		c.ceScope(func() { // a [CEReactions] method
+			c.dsdParse, c.dsdNoContextHost = true, true
+			defer func() { c.dsdParse, c.dsdNoContextHost = false, false }()
+			c.replaceChildren(root, c.parseFragment(html, host))
+		})
 		return js.Undefined, nil
 	}))
 	// policyAllows(feature) reports whether the permissions policy lets this
