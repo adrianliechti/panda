@@ -97,6 +97,8 @@ var xhtmlPublicIDs = map[string]bool{
 	"-//W3C//DTD XHTML 1.1 plus MathML 2.0 plus SVG 1.1//EN": true,
 	"-//W3C//DTD MathML 2.0//EN":                             true,
 	"-//WAPFORUM//DTD XHTML Mobile 1.0//EN":                  true,
+	"-//WAPFORUM//DTD XHTML Mobile 1.1//EN":                  true,
+	"-//WAPFORUM//DTD XHTML Mobile 1.2//EN":                  true,
 }
 
 // parseXMLTree parses src into a new document node. CDATA sections and
