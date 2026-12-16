@@ -64,7 +64,10 @@
     return out;
   }
 
-  const USAGES = ['encrypt', 'decrypt', 'sign', 'verify', 'deriveKey', 'deriveBits', 'wrapKey', 'unwrapKey'];
+  // KeyUsage, with the KEM usages of the modern algorithms (no algorithm here
+  // allows them, so they fail as bad usages rather than as unknown values).
+  const USAGES = ['encrypt', 'decrypt', 'sign', 'verify', 'deriveKey', 'deriveBits', 'wrapKey', 'unwrapKey',
+    'encapsulateKey', 'encapsulateBits', 'decapsulateKey', 'decapsulateBits'];
   const toUsages = (v) => sequence(v, 'keyUsages').map((u) => {
     const s = domString(u);
     if (!USAGES.includes(s)) throw new TypeError(`The provided value '${s}' is not a valid enum value of type KeyUsage.`);
