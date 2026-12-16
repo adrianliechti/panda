@@ -88,6 +88,7 @@ func (ss *Session) newElemIDLocked(c *browser.Context) string {
 // ownerContext finds the document of n among the page's browsing contexts
 // (a script may return nodes of same-origin frames).
 func ownerContext(c *browser.Context, n *html.Node) *browser.Context {
+	c = c.MainWorld() // a node has one id in all the document's worlds
 	if c.IsConnected(n) {
 		return c
 	}

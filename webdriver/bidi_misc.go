@@ -48,7 +48,7 @@ func (ss *Session) onConsole(ps *pageState, e browser.ConsoleEvent) {
 	if b == nil || e.Context.Disposed() {
 		return
 	}
-	re := ss.realmOf(e.Context, "", b)
+	re := ss.realmOfWorld(e.Context, b)
 	args := []any{}
 	for _, a := range e.Args {
 		v, err := ss.serialize(e.Context, re, a, serOpts{maxDom: 0, maxObj: 1, shadow: "none"}, "none")
@@ -87,7 +87,7 @@ func (ss *Session) onException(ps *pageState, e browser.ExceptionEvent) {
 	}
 	src := map[string]any{"context": b.id}
 	if !e.Context.Disposed() {
-		src["realm"] = ss.realmOf(e.Context, "", b).id
+		src["realm"] = ss.realmOfWorld(e.Context, b).id
 	}
 	ss.emit("log.entryAdded", b.id, map[string]any{
 		"type":       "javascript",

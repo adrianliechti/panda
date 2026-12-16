@@ -62,11 +62,13 @@ type realmKey struct {
 	sandbox string
 }
 
-// realm is a script realm: a document's global, or a sandbox of it (panda
-// runs sandboxes in the document's realm, like CDP isolated worlds).
+// realm is a script realm: a document's global, or a sandbox of it: an
+// isolated world of the document (browser.Context.IsolatedWorld), as in
+// Chrome, where a sandbox is the CDP isolated world of that name.
 type realm struct {
 	id      string
-	c       *browser.Context
+	c       *browser.Context // the document (its main world)
+	w       *browser.Context // the world scripts run in (c for no sandbox)
 	sandbox string
 	ctx     *bctx
 	handles map[string]js.Value
@@ -225,6 +227,9 @@ func (ss *Session) realmForLocked(c *browser.Context, sandbox string, b *bctx) (
 		return r, false
 	}
 	r = &realm{id: newID(), c: c, sandbox: sandbox, ctx: b, handles: map[string]js.Value{}}
+	if sandbox == "" {
+		r.w = c
+	}
 	ss.bidi.byDoc[k] = r
 	ss.bidi.realms[r.id] = r
 	return r, true

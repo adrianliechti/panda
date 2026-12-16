@@ -84,16 +84,43 @@ func (ss *Session) realmOf(c *browser.Context, sandbox string, b *bctx) *realm {
 	ss.mu.Lock()
 	r, created := ss.realmForLocked(c, sandbox, b)
 	ss.mu.Unlock()
+	ss.worldOf(r)
 	if created {
 		ss.emit("script.realmCreated", b.id, realmInfo(r, c.Origin()))
 	}
 	return r
 }
 
-// sharedNode resolves a node's shared id in document c.
+// worldOf returns the world realm r's scripts run in, creating a sandbox's
+// isolated world (on the page loop, without ss.mu: creating it emits page
+// events).
+func (ss *Session) worldOf(r *realm) *browser.Context {
+	ss.mu.Lock()
+	w := r.w
+	ss.mu.Unlock()
+	if w != nil {
+		return w
+	}
+	w = r.c.IsolatedWorld(r.sandbox)
+	if w == nil {
+		w = r.c
+	}
+	ss.mu.Lock()
+	r.w = w
+	ss.mu.Unlock()
+	return w
+}
+
+// realmOfWorld returns the realm of the world c (a document's main world or
+// one of its isolated worlds).
+func (ss *Session) realmOfWorld(c *browser.Context, b *bctx) *realm {
+	return ss.realmOf(c.MainWorld(), c.WorldName(), b)
+}
+
+// sharedNode resolves a node's shared id in document c (any of its worlds).
 func (ss *Session) sharedNode(c *browser.Context, id string) (*html.Node, error) {
 	r := ss.lookup(id)
-	if r == nil || r.gone || r.c != c || r.c.Disposed() {
+	if r == nil || r.gone || r.c != c.MainWorld() || r.c.Disposed() {
 		return nil, errorf(errNoSuchNode, "no such node: %s", id)
 	}
 	return r.n, nil
@@ -184,9 +211,10 @@ func (ss *Session) inRealm(b *bctx, sandbox string, fixed *realm, fn func(c *bro
 			if fixed.c != c || c.Disposed() {
 				return errorf(errNoSuchFrame, "no such frame: the realm's document is gone")
 			}
-			return fn(c, fixed)
+			return fn(ss.worldOf(fixed), fixed)
 		}
-		return fn(c, ss.realmOf(c, sandbox, b))
+		re := ss.realmOf(c, sandbox, b)
+		return fn(re.w, re)
 	})
 }
 
@@ -566,11 +594,11 @@ func (ss *Session) runPreloads(b *bctx, c *browser.Context) {
 	ss.mu.Unlock()
 	for _, p := range run {
 		re := ss.realmOf(c, p.sandbox, b)
-		args, err := ss.deserialize(c, re, p.args...)
+		args, err := ss.deserialize(re.w, re, p.args...)
 		if err != nil {
 			continue
 		}
-		if _, err := c.CallFunction(p.fn, js.Undefined, args...); err != nil {
+		if _, err := re.w.CallFunction(p.fn, js.Undefined, args...); err != nil {
 			ss.srv.log.Debug("webdriver: preload script failed", "err", err)
 		}
 	}

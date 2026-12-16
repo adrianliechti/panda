@@ -333,14 +333,14 @@ func domResolveNode(r *request) (any, error) {
 		}
 		ec := t.defaultExec(c)
 		if p.ExecutionContextID != 0 {
-			if e := t.exec(p.ExecutionContextID); e != nil && e.ctx == c {
+			if e := t.exec(p.ExecutionContextID); e != nil && e.ctx.MainWorld() == c.MainWorld() {
 				ec = e
 			}
 		}
 		if ec == nil {
 			return nil, serverError("Cannot find context with specified id")
 		}
-		ro, err := ec.remote(c.Wrap(n), false, p.ObjectGroup)
+		ro, err := ec.remote(ec.ctx.Wrap(n), false, p.ObjectGroup)
 		if err != nil {
 			return nil, err
 		}

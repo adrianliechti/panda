@@ -73,7 +73,9 @@ type Page struct {
 
 	cfgMu        sync.Mutex
 	initScripts  []InitScript
-	bindings     []string
+	initSeq      int
+	bindings     []Binding
+	worldNames   []string // isolated worlds of every new document (AddWorld)
 	extraHeaders http.Header
 	userAgent    string
 }
@@ -82,6 +84,14 @@ type Page struct {
 type InitScript struct {
 	ID     string
 	Source string
+	World  string // the isolated world to run it in; "" for the main world
+}
+
+// Binding is a function that automation clients add to new documents
+// (Runtime.addBinding): calling it emits BindingCalledEvent.
+type Binding struct {
+	Name  string
+	World string // "" for the main world
 }
 
 type navRequest struct {
@@ -331,11 +341,17 @@ func (p *Page) emit(ev Event) {
 // Configuration used by automation clients
 
 // AddInitScript registers a script that runs at the start of every new document.
-func (p *Page) AddInitScript(source string) string {
+func (p *Page) AddInitScript(source string) string { return p.AddWorldInitScript("", source) }
+
+// AddWorldInitScript registers a script that runs at the start of every
+// new document in its isolated world named world, which the document gets
+// for it ("" is the main world).
+func (p *Page) AddWorldInitScript(world, source string) string {
 	p.cfgMu.Lock()
 	defer p.cfgMu.Unlock()
-	id := fmt.Sprint(len(p.initScripts) + 1)
-	p.initScripts = append(p.initScripts, InitScript{ID: id, Source: source})
+	p.initSeq++
+	id := fmt.Sprint(p.initSeq)
+	p.initScripts = append(p.initScripts, InitScript{ID: id, Source: source, World: world})
 	return id
 }
 
@@ -353,21 +369,65 @@ func (p *Page) RemoveInitScript(id string) {
 
 // AddBinding installs a global function name(payload) in every document of
 // the page; calls are reported as BindingCalledEvent.
-func (p *Page) AddBinding(name string) {
+func (p *Page) AddBinding(name string) { p.AddWorldBinding("", name) }
+
+// AddWorldBinding installs a binding in the isolated worlds named world of
+// the page's documents, existing and new ("" is the main world).
+func (p *Page) AddWorldBinding(world, name string) {
 	p.cfgMu.Lock()
 	for _, b := range p.bindings {
-		if b == name {
+		if b == (Binding{Name: name, World: world}) {
 			p.cfgMu.Unlock()
 			return
 		}
 	}
-	p.bindings = append(p.bindings, name)
+	p.bindings = append(p.bindings, Binding{Name: name, World: world})
 	p.cfgMu.Unlock()
 	p.post(func() {
-		if p.ctx != nil {
-			p.ctx.installBinding(name)
+		if p.ctx == nil {
+			return
+		}
+		for _, c := range p.ctx.allWorlds() {
+			if c.worldName == world {
+				c.installBinding(name)
+			}
 		}
 	})
+}
+
+// AddWorld gives every new document of the page an isolated world named
+// name, as soon as the document is created.
+func (p *Page) AddWorld(name string) {
+	p.cfgMu.Lock()
+	defer p.cfgMu.Unlock()
+	for _, w := range p.worldNames {
+		if w == name {
+			return
+		}
+	}
+	p.worldNames = append(p.worldNames, name)
+}
+
+// configuredWorlds lists the isolated worlds a new document gets: those
+// asked for with AddWorld, and those with new-document scripts.
+func (p *Page) configuredWorlds() []string {
+	p.cfgMu.Lock()
+	defer p.cfgMu.Unlock()
+	seen := map[string]bool{"": true}
+	var out []string
+	add := func(w string) {
+		if !seen[w] {
+			seen[w] = true
+			out = append(out, w)
+		}
+	}
+	for _, w := range p.worldNames {
+		add(w)
+	}
+	for _, s := range p.initScripts {
+		add(s.World)
+	}
+	return out
 }
 
 // SetExtraHeaders sets headers sent with every request of the page.
@@ -393,10 +453,10 @@ func (p *Page) userAgentString() string {
 	return p.b.opts.UserAgent
 }
 
-func (p *Page) config() ([]InitScript, []string, http.Header) {
+func (p *Page) config() ([]InitScript, []Binding, http.Header) {
 	p.cfgMu.Lock()
 	defer p.cfgMu.Unlock()
-	return append([]InitScript(nil), p.initScripts...), append([]string(nil), p.bindings...), p.extraHeaders.Clone()
+	return append([]InitScript(nil), p.initScripts...), append([]Binding(nil), p.bindings...), p.extraHeaders.Clone()
 }
 
 // ---------------------------------------------------------------------------
@@ -683,6 +743,7 @@ func (p *Page) navigate(req *navRequest) {
 		c.historyState = c.restoreClassicState(p.hist.current())
 	}
 	p.emit(ContextCreatedEvent{Context: c})
+	c.createConfiguredWorlds() // world.go
 	p.emit(FrameEvent{Kind: FrameCommitted, Frame: Frame{p.pf().top}, URL: res.url.String(), LoaderID: loaderID, Context: c})
 	commit(loaderID, nil)
 

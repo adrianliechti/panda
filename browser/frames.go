@@ -125,6 +125,7 @@ func (p *Page) runAllTimers() {
 	if c := p.ctx; c != nil && !c.disposed {
 		cs = append([]*Context{c}, cs...)
 	}
+	cs = append(cs, p.worldContexts(cs)...)
 	if len(cs) > 1 {
 		sort.SliceStable(cs, func(i, j int) bool {
 			a, b := cs[i].timers, cs[j].timers
@@ -156,10 +157,11 @@ func (p *Page) nextTimerDelay() (time.Duration, bool) {
 			best, found = d, true
 		}
 	}
+	cs := p.frameContexts()
 	if p.ctx != nil {
-		check(p.ctx)
+		cs = append(cs, p.ctx)
 	}
-	for _, c := range p.frameContexts() {
+	for _, c := range append(cs, p.worldContexts(cs)...) {
 		check(c)
 	}
 	return best, found

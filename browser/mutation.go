@@ -30,6 +30,7 @@ type mutationRegistration struct {
 }
 
 type mutationObserver struct {
+	ctx      *Context // the world it was made in, which gets its records
 	obj      *js.Object
 	callback callable
 	regs     []mutationRegistration
@@ -140,9 +141,13 @@ func (c *Context) deliverMutations() {
 		if len(mo.records) == 0 {
 			continue
 		}
-		recs := c.recordsToJS(mo.records)
+		if mo.ctx.realm == nil || (mo.ctx != c && mo.ctx.mainWorld != nil && !mo.ctx.inDocument()) {
+			mo.records = nil
+			continue
+		}
+		recs := mo.ctx.recordsToJS(mo.records)
 		mo.records = nil
-		_, _ = c.Call(mo.callback, mo.obj.Value(), recs, mo.obj.Value())
+		_, _ = mo.ctx.Call(mo.callback, mo.obj.Value(), recs, mo.obj.Value())
 	}
 	c.fireSlotChanges(slots)
 }
@@ -182,7 +187,7 @@ func (c *Context) installMutationObserver() {
 		if !ok {
 			return nil, js.TypeError("Failed to construct 'MutationObserver': parameter 1 is not of type 'MutationCallback'.")
 		}
-		mos[this] = &mutationObserver{obj: this, callback: fn}
+		mos[this] = &mutationObserver{ctx: c, obj: this, callback: fn}
 		return nil, nil
 	})
 	get := func(this js.Value) *mutationObserver {

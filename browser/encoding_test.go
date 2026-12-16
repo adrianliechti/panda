@@ -171,7 +171,7 @@ func TestEncPctEncodeQuery(t *testing.T) {
 }
 
 func TestExternalScriptText(t *testing.T) {
-	c := &Context{}
+	c := &Context{docState: &docState{}}
 	run := func(body, ct, fallback string, kind scriptKind) string {
 		f := &scriptFetch{}
 		f.setBody([]byte(body), ct)

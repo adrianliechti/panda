@@ -264,12 +264,18 @@ func pageAddScript(r *request) (any, error) {
 		return nil, err
 	}
 	t := r.s.target
-	id := t.page.AddInitScript(p.Source)
-	if p.WorldName != "" {
-		t.addWorld(p.WorldName)
-	}
+	// A script with a world name runs in that isolated world, which every
+	// new document gets for it.
+	id := t.page.AddWorldInitScript(p.WorldName, p.Source)
 	if p.RunImmediately && strings.TrimSpace(p.Source) != "" {
-		_ = t.page.Do(func(c *browser.Context) { _, _ = c.Evaluate(p.Source) })
+		_ = t.page.Do(func(c *browser.Context) {
+			if p.WorldName != "" {
+				c = c.IsolatedWorld(p.WorldName)
+			}
+			if c != nil {
+				_, _ = c.Evaluate(p.Source)
+			}
+		})
 	}
 	return map[string]any{"identifier": id}, nil
 }
@@ -286,22 +292,18 @@ func pageCreateIsolatedWorld(r *request) (any, error) {
 	if p.FrameID != "" && p.FrameID != t.id {
 		return nil, serverError("No frame for given id found")
 	}
-	t.addWorld(p.WorldName)
+	t.page.AddWorld(p.WorldName)
 	var id int64
 	err := t.page.Do(func(c *browser.Context) {
-		t.mu.Lock()
-		for _, ec := range t.byCtx[c] {
-			if ec.world == p.WorldName {
+		if w := c.IsolatedWorld(p.WorldName); w != nil {
+			if ec := t.execOf(w); ec != nil {
 				id = ec.id
 			}
 		}
-		t.mu.Unlock()
-		if id == 0 {
-			ec := t.newExec(c, p.WorldName)
-			id = ec.id
-			t.announceExec(ec)
-		}
 	})
+	if err == nil && id == 0 {
+		return nil, serverError("Cannot create isolated world")
+	}
 	if err != nil {
 		return nil, err
 	}

@@ -55,6 +55,9 @@ type eventState struct {
 	fields           map[string]js.Value
 	class            string
 	targetRanges     []js.Value // InputEvent
+	// worldObjs are the event's objects in the document's worlds, the
+	// one it was made in included, once another world needed one (world.go).
+	worldObjs map[*Context]*js.Object
 }
 
 // eventRealm is the per-realm state of the event bindings.
@@ -262,9 +265,9 @@ func (c *Context) installEventClasses() {
 	})
 	_ = defineData(c.evr.isTrusted.Object(), "name", js.Str("get isTrusted"), false, true, false)
 	evc.getter("type", func(this js.Value) (js.Value, error) { return js.Str(st(this).typ), nil })
-	evc.getter("target", func(this js.Value) (js.Value, error) { return nilToNull(st(this).target), nil })
-	evc.getter("srcElement", func(this js.Value) (js.Value, error) { return nilToNull(st(this).target), nil })
-	evc.getter("currentTarget", func(this js.Value) (js.Value, error) { return nilToNull(st(this).currentTarget), nil })
+	evc.getter("target", func(this js.Value) (js.Value, error) { return c.own(nilToNull(st(this).target)), nil })
+	evc.getter("srcElement", func(this js.Value) (js.Value, error) { return c.own(nilToNull(st(this).target)), nil })
+	evc.getter("currentTarget", func(this js.Value) (js.Value, error) { return c.own(nilToNull(st(this).currentTarget)), nil })
 	evc.getter("eventPhase", func(this js.Value) (js.Value, error) { return js.Int(int64(st(this).phase)), nil })
 	evc.getter("bubbles", func(this js.Value) (js.Value, error) { return js.Bool(st(this).bubbles), nil })
 	evc.getter("cancelable", func(this js.Value) (js.Value, error) { return js.Bool(st(this).cancelable), nil })
@@ -302,7 +305,11 @@ func (c *Context) installEventClasses() {
 		return js.Undefined, nil
 	})
 	evc.method("composedPath", func(call *js.Call) (js.Value, error) {
-		return c.array(c.composedPath(st(call.This()))).Value(), nil
+		path := c.composedPath(st(call.This()))
+		for i, v := range path {
+			path[i] = c.own(v)
+		}
+		return c.array(path).Value(), nil
 	})
 	evc.method("initEvent", func(call *js.Call) (js.Value, error) {
 		c.initEventArgs(call, "initEvent", "Event")
@@ -333,11 +340,14 @@ func (c *Context) installEventClasses() {
 			cl.getter(name, func(this js.Value) (js.Value, error) {
 				es := st(this)
 				if isRelated && es.dispatching && !es.relatedTarget.IsUndefined() {
-					return es.relatedTarget, nil
+					return c.own(es.relatedTarget), nil
 				}
 				v, ok := es.fields[name]
 				if !ok || v.IsUndefined() {
 					return js.Null, nil
+				}
+				if v.IsObject() {
+					return c.own(v), nil // view, relatedTarget: in this world
 				}
 				if floor && es.class != "PointerEvent" {
 					// Chrome floors MouseEvent coordinates (PointerEvent
@@ -1156,8 +1166,28 @@ func (c *Context) composedPath(es *eventState) []js.Value {
 // invokeListeners is "inner invoke": the listeners of t for the phase, in
 // registration order (the event handler runs at its registration slot).
 func (c *Context) invokeListeners(t *js.Object, ev *js.Object, es *eventState, capture bool) {
+	// currentTarget is the dispatching world's object; other worlds read
+	// their own (Context.own).
 	es.currentTarget = t.Value()
-	if !capture {
+	if len(c.worlds) == 0 {
+		c.invokeOwnListeners(t, ev, es, capture)
+		return
+	}
+	// The listeners of every world of the document, each with its own
+	// objects for the target and the event: the main world's first.
+	for _, w := range c.allWorlds() {
+		if wt := c.sameTarget(w, t); wt != nil && w.realm != nil {
+			w.invokeOwnListeners(wt, c.eventIn(w, ev, es), es, capture)
+			if es.stopImmediate || c.disposed {
+				break
+			}
+		}
+	}
+}
+
+// invokeOwnListeners runs the listeners of c's world on t.
+func (c *Context) invokeOwnListeners(t *js.Object, ev *js.Object, es *eventState, capture bool) {
+	if !capture && c.worldName == "" { // content attribute handlers are the main world's
 		c.ensureHandlerSlot(t, es.typ)
 	}
 	ls := append([]*listener(nil), c.listeners[t]...)

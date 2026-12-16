@@ -179,6 +179,27 @@ the browser the User-Agent claims, Chrome by default. After the polyfills,
 `fingerprint_test.go` and `fetch_metadata_test.go` check these against
 Chrome's values.
 
+Automation clients are not visible either:
+
+- Isolated worlds (world.go): a document's Context holds the document's
+  state in an embedded `*docState`, shared by its main world and the
+  isolated worlds automation clients create (CDP `Page.createIsolatedWorld`
+  and `worldName`, `Runtime.addBinding`'s `executionContextName`, BiDi
+  sandboxes). Each world is a Context with its own realm, built-ins, DOM
+  interfaces and wrappers. A listener of any world hears events of all,
+  with an Event object of its own world, and values handed out by shared
+  state (an event's target, a mutation record's nodes) are converted to the
+  receiving world (`Context.own`). `Page.AddWorldInitScript` and
+  `Page.AddWorldBinding` set up a world in every new document.
+- Logging and serializing values run no page code: the console text, CDP
+  RemoteObjects and BiDi remote values use the js package's inspection API
+  (`PeekOwn`, `PeekKeys`, `ProxyTarget`, ...) instead of getters, Proxy
+  traps and `toString`. BiDi reads ordinary objects' properties with
+  [[Get]], as the spec and Chrome do.
+
+`world_test.go`, `cdp/serialize_test.go` and
+`webdriver/bidi_serialize_test.go` check this.
+
 ## tools/gojaport
 
 The codemod type-checks goja-era sources with go/types and rewrites the

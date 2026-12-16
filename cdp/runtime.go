@@ -40,11 +40,14 @@ func init() {
 		return nil, nil
 	}
 	handlers["Runtime.addBinding"] = func(r *request) (any, error) {
-		var p struct{ Name string }
+		var p struct {
+			Name                 string
+			ExecutionContextName string // the worlds of that name
+		}
 		if err := r.decode(&p); err != nil {
 			return nil, err
 		}
-		r.s.target.page.AddBinding(p.Name)
+		r.s.target.page.AddWorldBinding(p.ExecutionContextName, p.Name)
 		return nil, nil
 	}
 	handlers["Runtime.removeBinding"] = func(r *request) (any, error) { return nil, nil }
@@ -64,7 +67,10 @@ func runtimeEnable(r *request) (any, error) {
 	err := t.page.Do(func(c *browser.Context) {
 		r.s.setEnabled("Runtime", true)
 		t.mu.Lock()
-		ecs := append([]*execContext(nil), t.byCtx[c]...)
+		var ecs []*execContext
+		for _, w := range append([]*browser.Context{c.MainWorld()}, c.IsolatedWorlds()...) {
+			ecs = append(ecs, t.byCtx[w]...)
+		}
 		t.mu.Unlock()
 		for _, ec := range ecs {
 			r.s.event("Runtime.executionContextCreated", map[string]any{"context": t.execDescription(ec)})
