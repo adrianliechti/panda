@@ -598,6 +598,9 @@ type Style struct {
 	// IconFont: the text is in an icon web font panda does not load;
 	// each word (ligature name) takes 1em and paints nothing.
 	IconFont bool
+	// NativeAppearance: a form control painted in the platform's look
+	// (appearance: auto, and no author background, border or radius).
+	NativeAppearance bool
 }
 
 // WebkitAlign is a text-align of -webkit-left, -webkit-center or

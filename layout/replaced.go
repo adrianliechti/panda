@@ -6,8 +6,6 @@ import (
 	"strings"
 
 	"golang.org/x/net/html"
-
-	"panda/layout/font"
 )
 
 // Replaced elements (CSS 2.1 §10.3.2, §10.6.2) and form controls, sized
@@ -124,9 +122,12 @@ func (lc *lctx) natural(b *Box, cbW float64) (w, h float64, hasW, hasH bool, rat
 			size = 4
 		}
 		if size > 1 {
-			return math.Ceil(wmax) + 4, float64(size) * (m.lh + 2), true, true, 0
+			return wmax + 4, float64(size) * (m.lh + 2), true, true, 0
 		}
-		return math.Ceil(wmax) + 16, m.lh + 2, true, true, 0
+		// Chrome's menu list: 4px before the text, 16px after it for the
+		// arrow, and a line of the font's ascent and descent with 1px
+		// above and below
+		return math.Ceil(wmax) + 20, m.asc + m.desc + 2, true, true, 0
 	case "input":
 		return lc.inputSize(b)
 	}
@@ -180,15 +181,17 @@ func textContent(n *html.Node) string {
 func collapseSpace(s string) string { return strings.Join(strings.Fields(s), " ") }
 
 // charWidths returns the average and maximum character widths text
-// fields size by: a monospace font's advance, or Chrome's values for
-// Arial-like fonts (0.525em and 0.9em).
+// fields size by, as Blink takes them from the font: its OS/2 average
+// character width (the width of "0" when it has none) and its bounding
+// box width.
 func (lc *lctx) charWidths(st *Style) (avg, max float64) {
 	m := lc.metrics(st)
-	if m.f.Class() == font.Mono {
-		a := m.f.Advance('0', m.size)
-		return a, a
+	fm := m.f.Metrics(m.size)
+	avg = fm.AvgCharWidth
+	if avg <= 0 {
+		avg = m.f.Advance('0', m.size)
 	}
-	return 0.525 * m.size, 0.9 * m.size
+	return avg, fm.MaxCharWidth
 }
 
 func (lc *lctx) inputSize(b *Box) (w, h float64, hasW, hasH bool, ratio float64) {
@@ -205,8 +208,10 @@ func (lc *lctx) inputSize(b *Box) (w, h float64, hasW, hasH bool, ratio float64)
 	case "image":
 		return 0, 0, true, true, 0
 	case "file":
+		// Chrome: room for 34 digits, or the button and its label
 		bw := lc.measureText("Choose File", st) + 16
-		return math.Ceil(bw + 5 + lc.measureText("No file chosen", st)), m.lh + 6, true, true, 0
+		w := math.Max(34*m.f.Advance('0', m.size), bw+4+lc.measureText("No file chosen", st))
+		return math.Ceil(w), m.lh + 6, true, true, 0
 	case "submit", "reset", "button":
 		label := st.ControlText
 		if label == "" && !hasAttr(n, "value") {
@@ -219,6 +224,11 @@ func (lc *lctx) inputSize(b *Box) (w, h float64, hasW, hasH bool, ratio float64)
 		}
 		return lc.measureText(label, st), m.lh, true, true, 0
 	}
+	if f, fields := DateFieldFormat(typ); f != "" {
+		// Chrome's date and time fields: the fields (1px padding each
+		// side), then the picker indicator
+		return math.Ceil((lc.measureText(f, st)+2*float64(fields)+2.188*m.size+4.82)*64) / 64, math.Max(m.lh, 1.3*m.size), true, true, 0
+	}
 	avg, maxc := lc.charWidths(st)
 	avg, maxc = math.Round(avg), math.Round(maxc)
 	size := intAttr(n, "size", 20)
@@ -227,6 +237,25 @@ func (lc *lctx) inputSize(b *Box) (w, h float64, hasW, hasH bool, ratio float64)
 		cw = avg * float64(size)
 	}
 	return cw, m.lh, true, true, 0
+}
+
+// DateFieldFormat returns the placeholder Chrome shows in an empty date or
+// time input of type typ (en-US) and its number of fields; "" for other
+// types.
+func DateFieldFormat(typ string) (string, int) {
+	switch typ {
+	case "date":
+		return "mm/dd/yyyy", 3
+	case "datetime-local":
+		return "mm/dd/yyyy, --:-- --", 6
+	case "month":
+		return "--------- ----", 2
+	case "week":
+		return "Week --, ----", 2
+	case "time":
+		return "--:-- --", 3
+	}
+	return "", 0
 }
 
 // controlBaseline reports whether a replaced element aligns by its text
@@ -362,6 +391,11 @@ func (lc *lctx) layoutReplaced(b *Box, c cons) {
 		a, _ := m.leading()
 		top := b.Border[Top] + b.Padding[Top] + math.Max(0, (inner-m.lh)/2)
 		b.baseline, b.hasBaseline = top+a, true
+		b.firstBL, b.hasFirstBL = b.baseline, true
+	} else if n := b.Node; n != nil && n.Namespace == "" && n.Data == "input" && strings.EqualFold(strings.TrimSpace(attr(n, "type")), "color") {
+		// Chrome: the bottom of the color swatch, 4px above the content
+		// box's end
+		b.baseline, b.hasBaseline = b.H-b.Border[Bottom]-b.Padding[Bottom]-4, true
 		b.firstBL, b.hasFirstBL = b.baseline, true
 	}
 }

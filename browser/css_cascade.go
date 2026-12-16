@@ -186,7 +186,26 @@ bdo { unicode-bidi: bidi-override; }
 [dir] { unicode-bidi: isolate; }
 address, blockquote, center, div, figure, figcaption, footer, form, header, hr, legend, listing, main, p, plaintext, pre, search, xmp { unicode-bidi: isolate; }
 button { text-align: center; }
-input, textarea, select, button { font: -webkit-small-control; letter-spacing: normal; word-spacing: normal; text-transform: none; text-indent: 0; text-shadow: none; }
+input, textarea, select, button { margin: 0em; font: -webkit-small-control; color: black; letter-spacing: normal; word-spacing: normal; line-height: normal; text-transform: none; text-indent: 0; text-shadow: none; text-align: start; appearance: auto; }
+input { padding-block: 1px; padding-inline: 2px; background-color: white; border: 2px inset rgb(118, 118, 118); cursor: text; }
+input[type=search i] { box-sizing: border-box; }
+input[type=date i], input[type=time i], input[type=datetime-local i], input[type=month i], input[type=week i] { font-family: monospace; padding-block: 0; padding-inline: 1px 0; cursor: default; }
+input[type=hidden i], input[type=file i], input[type=image i] { appearance: none; padding: 0; background-color: transparent; border: none; cursor: default; }
+input[type=file i] { align-items: baseline; white-space: pre; }
+input[type=checkbox i], input[type=radio i] { background-color: transparent; cursor: default; padding: 0; border: none; box-sizing: border-box; }
+input[type=checkbox i] { margin: 3px 3px 3px 4px; }
+input[type=radio i] { margin: 3px 3px 0px 5px; border-radius: 50%; }
+input[type=range i] { margin: 2px; padding: 0; border: none; cursor: default; color: rgb(157, 150, 142); }
+input[type=color i] { background-color: rgb(239, 239, 239); cursor: default; border: 1px solid; padding: 1px 2px; box-sizing: border-box; width: 50px; height: 27px; }
+button, input[type=button i], input[type=submit i], input[type=reset i] { text-align: center; cursor: default; padding-block: 1px; padding-inline: 6px; border: 2px outset black; background-color: rgb(239, 239, 239); box-sizing: border-box; }
+input[type=button i], input[type=submit i], input[type=reset i] { white-space: pre; }
+textarea { background-color: white; border: 1px solid rgb(118, 118, 118); padding: 2px; resize: both; cursor: text; overflow-wrap: break-word; font-family: monospace; }
+select { box-sizing: border-box; align-items: center; border: 1px solid rgb(118, 118, 118); white-space: pre; background-color: rgb(239, 239, 239); cursor: default; }
+select[multiple], select[size]:not([size="0"]):not([size="1"]) { background-color: white; border-radius: 2px; white-space: nowrap; vertical-align: text-bottom; }
+input:disabled, textarea:disabled { color: rgb(84, 84, 84); background-color: rgba(239, 239, 239, 0.3); border-color: rgba(118, 118, 118, 0.3); }
+button:disabled, input[type=button i]:disabled, input[type=submit i]:disabled, input[type=reset i]:disabled, input[type=color i]:disabled { color: rgba(16, 16, 16, 0.3); background-color: rgba(239, 239, 239, 0.3); border-color: rgba(118, 118, 118, 0.3); }
+select:disabled { color: rgb(128, 128, 128); border-color: rgba(118, 118, 118, 0.3); }
+progress, meter { appearance: auto; box-sizing: border-box; vertical-align: -0.2em; }
 `
 
 var (

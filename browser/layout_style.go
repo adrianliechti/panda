@@ -607,10 +607,43 @@ func (s *lyStyler) compute(es *cssElemStyle, n *html.Node, pseudo string) *layou
 		}
 		if n.Namespace == "" {
 			s.replaced(st, n)
+			st.NativeAppearance = s.nativeAppearance(es, n, get)
 		}
 	}
 	return st
 }
+
+// nativeAppearance reports whether a form control keeps its native look:
+// appearance is not none and the author has set none of the properties
+// that make Chrome paint it with CSS instead (background, border, border
+// radius).
+func (s *lyStyler) nativeAppearance(es *cssElemStyle, n *html.Node, get func(string) string) bool {
+	switch n.Data {
+	case "input", "button", "select", "textarea", "progress", "meter":
+	default:
+		return false
+	}
+	if get("appearance") == "none" {
+		return false
+	}
+	for _, p := range authorStyledControlProps {
+		if _, _, m, ok := s.c.cssDeclFor(es, p); ok && (m == nil || !m.ua) {
+			return false
+		}
+	}
+	return true
+}
+
+var authorStyledControlProps = func() []string {
+	ps := []string{"background-color", "background-image"}
+	for _, side := range []string{"top", "right", "bottom", "left"} {
+		ps = append(ps, "border-"+side+"-width", "border-"+side+"-style", "border-"+side+"-color")
+	}
+	for _, c := range []string{"top-left", "top-right", "bottom-right", "bottom-left"} {
+		ps = append(ps, "border-"+c+"-radius")
+	}
+	return ps
+}()
 
 // size returns width or height without layout (the computed value).
 func (s *lyStyler) size(es *cssElemStyle, prop string, fs float64) layout.Length {

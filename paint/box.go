@@ -5,6 +5,7 @@ import (
 	"image/color"
 	"image/draw"
 	"math"
+	"strings"
 
 	xdraw "golang.org/x/image/draw"
 	"golang.org/x/net/html"
@@ -96,13 +97,16 @@ func (p *painter) decorations(dst *image.RGBA, b *layout.Box, r layout.Rect, fir
 	if !hasBorder && (!bg || !hasBackground(st)) {
 		return
 	}
+	native := nativeControl(b)
+	if native && selfPainted(b.Node) {
+		return // the native control is all the replaced content
+	}
 	o := p.frect(b, r)
 	// snap the border box to device pixels
 	sr := o.snap()
 	o = frect{float64(sr.Min.X), float64(sr.Min.Y), float64(sr.Max.X), float64(sr.Max.Y)}
 	rad := p.boxRadii(st, r.W, r.H, first, last)
 	bw := p.borderWidths(b, first, last)
-	native := nativeControl(b)
 	if native {
 		for i := range bw {
 			if bw[i] > 0 {
@@ -114,7 +118,9 @@ func (p *painter) decorations(dst *image.RGBA, b *layout.Box, r layout.Rect, fir
 			rad = radii{{rv, rv}, {rv, rv}, {rv, rv}, {rv, rv}}
 		}
 	}
-	if bg && hasBackground(st) {
+	if bg && native && b.Node.Data == "select" {
+		p.fillRounded(dst, o, rad, p.col(white)) // menu lists are white whatever their background-color
+	} else if bg && hasBackground(st) {
 		p.background(dst, b, o, rad, bw)
 	}
 	if hasBorder {
@@ -143,21 +149,29 @@ func (p *painter) borderWidths(b *layout.Box, first, last bool) [4]float64 {
 	return w
 }
 
-// nativeControl reports whether a box is a form control with the UA's
-// inset/outset border, painted in Chrome's native look (1px gray border,
-// small radius).
+// nativeControl reports whether a box is a form control painted in
+// Chrome's native look (its UA border drawn as a 1px gray line with a
+// small radius) rather than by its CSS (layout.Style.NativeAppearance).
 func nativeControl(b *layout.Box) bool {
 	n := b.Node
-	if n == nil || n.Type != html.ElementNode || n.Namespace != "" {
-		return false
-	}
+	return b.Style.NativeAppearance && n != nil && n.Type == html.ElementNode && n.Namespace == ""
+}
+
+// selfPainted reports whether a native control draws its whole look in
+// its content box (checkboxes, sliders, progress bars), so that its CSS
+// background and border are not painted.
+func selfPainted(n *html.Node) bool {
 	switch n.Data {
-	case "input", "select", "textarea", "button":
-	default:
-		return false
+	case "progress", "meter":
+		return true
+	case "input":
+		t, _ := attr(n, "type")
+		switch strings.ToLower(strings.TrimSpace(t)) {
+		case "checkbox", "radio", "range":
+			return true
+		}
 	}
-	s := b.Style.BorderSt
-	return (s[0] == layout.BorderInset || s[0] == layout.BorderOutset) && s[0] == s[1] && s[1] == s[2] && s[2] == s[3]
+	return false
 }
 
 // background paints background-color and background-image layers.
@@ -370,7 +384,9 @@ func (p *painter) borders(dst *image.RGBA, b *layout.Box, o frect, rad radii, bw
 	for i := range 4 {
 		cols[i] = p.col(st.BorderCol[i])
 		if native {
-			cols[i] = p.col(color.NRGBA{0x76, 0x76, 0x76, 0xff})
+			// the native gray, as opaque as the UA's border color (less
+			// for disabled controls)
+			cols[i] = p.col(color.NRGBA{0x76, 0x76, 0x76, st.BorderCol[i].A})
 			continue
 		}
 		switch st.BorderSt[i] {
