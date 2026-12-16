@@ -293,3 +293,55 @@ div { display: block; width: 20px; height: 10px }
 		}
 	}
 }
+
+// TestCSSInlineStyleKeepsMatches checks that a style attribute change
+// keeps the matched rules of the elements below (they inherit again only),
+// and that what they inherit, and every other change, still restyles them.
+func TestCSSInlineStyleKeepsMatches(t *testing.T) {
+	_, p := newTestPage(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	src := `<!DOCTYPE html><style>
+#v { width: var(--w, 10px); display: block }
+#k.on::before { content: "on" }
+#k::before { content: "k" }
+[style*="lime"] .s { width: 77px }
+.s { display: block }
+</style><body>
+<div id=p><span id=c>text</span><span id=v></span><div id=k>k</div><span class=s id=s></span></div>
+</body>`
+	if err := p.SetContent(ctx, src); err != nil {
+		t.Fatal(err)
+	}
+	var kept bool
+	p.Do(func(c *Context) {
+		c.Evaluate(`document.body.offsetWidth`)
+		c.Evaluate(`p.style.paddingLeft = '3px'`)
+		kept = c.css.matchKept[findByID(c.doc, "c")] && !c.css.matchKept[findByID(c.doc, "p")]
+	})
+	if !kept {
+		t.Error("the matched rules below the element are not kept")
+	}
+	for _, tc := range []struct{ js, want string }{
+		{`getComputedStyle(c).color`, "rgb(0, 0, 0)"},
+		{`p.style.color = 'rgb(1, 2, 3)'; getComputedStyle(c).color`, "rgb(1, 2, 3)"},
+		{`p.style.setProperty('--w', '33px'); v.offsetWidth`, "33"},
+		{`p.style.removeProperty('--w'); v.offsetWidth`, "10"},
+		// a selector reads the style attribute
+		{`s.offsetWidth > 77`, "true"},
+		{`p.style.background = 'lime'; s.offsetWidth`, "77"},
+		{`p.style.background = ''; s.offsetWidth > 77`, "true"},
+		// a class change drops k (and ::before) to be matched again; its
+		// style is computed again, not its ::before, before the parent's
+		// style changes
+		{`k.className = 'on'; getComputedStyle(k).color; p.style.color = 'red'; getComputedStyle(k, '::before').content`, `"on"`},
+		{`getComputedStyle(k).color`, "rgb(255, 0, 0)"},
+		// every style dropped (none cached), then a class change
+		{`k.className = ''; getComputedStyle(k, '::before').content`, `"k"`},
+		{`document.documentElement.style.color = 'blue'; k.className = 'on'; getComputedStyle(k, '::before').content`, `"on"`},
+	} {
+		if got := eval(t, p, tc.js); got != tc.want {
+			t.Errorf("%s = %q, want %q", tc.js, got, tc.want)
+		}
+	}
+}

@@ -50,7 +50,10 @@ type cssState struct {
 	stalePseudo map[*html.Node]map[string]*cssElemStyle
 	// new styles that give children the same values as the dropped style
 	// they replace (cssStandIn), so the children keep their styles
-	standIns    map[*cssElemStyle]cssStandIn
+	standIns map[*cssElemStyle]cssStandIn
+	// elements whose dropped styles still have their matched rules: only
+	// what they inherit may have changed (cssInvalidator.dropInherited)
+	matchKept   map[*html.Node]bool
 	inline      map[*html.Node]*cssInlineCache
 	hints       map[*html.Node]*cssInlineCache // presentational hints (css_hints.go)
 	quirkBlocks map[string]*cssDeclBlock
@@ -878,9 +881,14 @@ func (c *Context) cssStyleOf(n *html.Node, pseudo string) *cssElemStyle {
 	}
 	es := &cssElemStyle{n: n, pseudo: pseudo, computed: map[string]string{}}
 	st.putStyle(es)
-	es.matched = c.cssMatch(n, pseudo)
+	old := st.takeStale(n, pseudo)
+	if old != nil && st.matchKept[n] {
+		es.matched = old.matched
+	} else {
+		es.matched = c.cssMatch(n, pseudo)
+	}
 	es.parent = c.cssParentStyle(es)
-	if old := st.takeStale(n, pseudo); old != nil {
+	if old != nil {
 		if st.reuseStyle(old, es) {
 			old.parent = es.parent
 			st.putStyle(old)

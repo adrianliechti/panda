@@ -162,7 +162,9 @@ func (c *Context) cssMutation(rec *mutationRecord) (inert bool) {
 	}
 	st.accounted = c.mutationVersion
 	if len(st.styles) == 0 && len(st.pseudoStyles) == 0 {
-		// nothing cached: only sheet changes matter
+		// nothing cached: only sheet changes matter, and every dropped
+		// style is matched again (its matched rules may no longer hold)
+		st.matchKept = nil
 		if c.cssMutationTouchesSheets(rec) {
 			st.sheetEpoch++
 		}
@@ -197,6 +199,7 @@ type cssInvalidator struct {
 	sheets   bool // the style sheets of a tree may have changed
 	scanOnly bool // only look for sheet changes
 	inert    bool // the change cannot change what any selector matches
+	ownDecls bool // only the declarations of the element change (no selector's result)
 	visits   int  // elements visited to drop styles
 	budget   int
 }
@@ -222,10 +225,10 @@ func (inv *cssInvalidator) record(rec *mutationRecord) {
 			return
 		}
 		for _, n := range rec.removed {
-			inv.drop(n, true)
+			inv.drop(n, true, false)
 		}
 		for _, n := range rec.added {
-			inv.drop(n, true)
+			inv.drop(n, true, false)
 		}
 		if inv.scanOnly || inv.all || inv.sheets {
 			return
@@ -271,6 +274,12 @@ func (inv *cssInvalidator) record(rec *mutationRecord) {
 		if rec.attrName == "slot" || isTag(t, "slot") || inv.feat&cssFeatForm != 0 ||
 			inv.feat&cssFeatFormState != 0 && isTag(t, "input", "select", "option", "textarea", "button", "form", "fieldset") {
 			inv.all = true
+			return
+		}
+		if rec.attrName == "style" && !inv.styleAttrRead(t, rec) {
+			// only the element's own declarations change
+			inv.ownDecls = true
+			inv.dropInherited(t)
 			return
 		}
 		if !inv.attrMatters(t, rec) {
@@ -607,7 +616,7 @@ func (a *cssHasAnchor) matches(e *html.Node) bool {
 // those of the anchors whose descendants (or siblings) changed, with their
 // subtrees and following siblings.
 func (inv *cssInvalidator) hasAnchors(rec *mutationRecord) {
-	if inv.all || inv.scanOnly || inv.inert {
+	if inv.all || inv.scanOnly || inv.inert || inv.ownDecls {
 		return
 	}
 	var anchors []cssHasAnchor
@@ -762,11 +771,29 @@ func cssWasEmpty(rec *mutationRecord) bool {
 }
 
 // dropTree drops the cached styles of a subtree (with its shadow trees).
-func (inv *cssInvalidator) dropTree(root *html.Node) { inv.drop(root, false) }
+func (inv *cssInvalidator) dropTree(root *html.Node) { inv.drop(root, false, false) }
+
+// dropInherited drops the cached styles of a subtree after a change of the
+// root's own declarations: below the root, the matched rules still hold
+// (only what the elements inherit may change), so cssStyleOf does not
+// match them again.
+func (inv *cssInvalidator) dropInherited(root *html.Node) { inv.drop(root, false, true) }
+
+// styleAttrRead reports whether a change of the style attribute changes
+// what a selector matches ([style] selectors).
+func (inv *cssInvalidator) styleAttrRead(t *html.Node, rec *mutationRecord) bool {
+	old := ""
+	if rec.oldValue != nil {
+		old = *rec.oldValue
+	}
+	cur, has := getAttr(t, "style")
+	return inv.attrSelsChange("style", old, rec.oldValue != nil, cur, has)
+}
 
 // drop drops the cached styles of a subtree; for inserted and removed
-// trees (sheets), it also looks for <style> and <link> elements.
-func (inv *cssInvalidator) drop(root *html.Node, sheets bool) {
+// trees (sheets), it also looks for <style> and <link> elements. kept
+// keeps the matched rules of the elements below the root (dropInherited).
+func (inv *cssInvalidator) drop(root *html.Node, sheets, kept bool) {
 	if !sheets && (inv.all || inv.scanOnly) {
 		return
 	}
@@ -784,7 +811,11 @@ func (inv *cssInvalidator) drop(root *html.Node, sheets bool) {
 				if isTag(n, "slot") {
 					inv.all = true // slotted elements inherit from it
 				}
-				st.dropStyles(n)
+				if kept && n != root {
+					st.dropKept(n)
+				} else {
+					st.dropStyles(n)
+				}
 				delete(st.blooms, n)
 				inv.visits++
 				if inv.visits > inv.budget {
@@ -809,9 +840,32 @@ const cssMaxStale = 1 << 17
 // dropStyles moves the styles of n (and of its pseudo-elements, which
 // inherit from it) to the dropped styles cssStyleOf may reuse.
 func (st *cssState) dropStyles(n *html.Node) {
+	delete(st.matchKept, n)
+	st.moveStale(n)
+}
+
+// dropKept drops the styles of n keeping their matched rules: an
+// ancestor's declarations changed, n's are the same (dropInherited). The
+// mark covers every dropped style of n: one dropped by an earlier change
+// that changed what matches leaves them all to be matched again.
+func (st *cssState) dropKept(n *html.Node) {
+	_, had := st.staleStyles[n]
+	had = had || len(st.stalePseudo[n]) > 0
+	if !st.moveStale(n) || had && !st.matchKept[n] {
+		return
+	}
+	if st.matchKept == nil {
+		st.matchKept = map[*html.Node]bool{}
+	}
+	st.matchKept[n] = true
+}
+
+// moveStale moves the styles of n to the dropped styles, reporting whether
+// it had any.
+func (st *cssState) moveStale(n *html.Node) bool {
 	es, ps := st.styles[n], st.pseudoStyles[n]
 	if es == nil && ps == nil {
-		return
+		return false
 	}
 	if st.staleStyles == nil || len(st.staleStyles) >= cssMaxStale {
 		st.clearStale()
@@ -826,15 +880,17 @@ func (st *cssState) dropStyles(n *html.Node) {
 		st.stalePseudo[n] = ps
 		delete(st.pseudoStyles, n)
 	}
+	return true
 }
 
 // clearStale forgets the dropped styles.
 func (st *cssState) clearStale() {
-	st.staleStyles, st.stalePseudo, st.standIns = nil, nil, nil
+	st.staleStyles, st.stalePseudo, st.standIns, st.matchKept = nil, nil, nil, nil
 }
 
 // keepStyles drops every cached style, keeping them for reuse.
 func (st *cssState) keepStyles() {
+	st.matchKept = nil // (a state or a sheet changes what matches)
 	for n := range st.styles {
 		st.dropStyles(n)
 	}
