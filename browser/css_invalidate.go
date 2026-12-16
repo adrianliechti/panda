@@ -251,7 +251,7 @@ func (inv *cssInvalidator) record(rec *mutationRecord) {
 		}
 		inv.siblings(before, after, inv.feat&cssFeatNext != 0, inv.feat&cssFeatAllNext != 0,
 			inv.feat&cssFeatPrev != 0, inv.feat&cssFeatAllPrev != 0)
-		if inv.feat&cssFeatEmpty != 0 && t.Type == html.ElementNode {
+		if inv.feat&cssFeatEmpty != 0 && t.Type == html.ElementNode && cssWasEmpty(rec) != cssIsEmpty(t) {
 			inv.elementChanged(t)
 		}
 	case "attributes":
@@ -492,7 +492,9 @@ func cssHasToken(v, tok string) bool {
 type cssHasAnchor struct {
 	tag, id string
 	classes []string
-	sibling bool // a relative selector reaches siblings (+, ~)
+	// how far a relative selector reaches along the following siblings
+	// (+ + is 2): 0 none, -1 all (~)
+	reach int
 }
 
 // cssHasKeyed reports whether a compound with :has() names a tag, an id or
@@ -539,13 +541,10 @@ func cssCollectHas(l *selectorList, out []cssHasAnchor) []cssHasAnchor {
 					}
 					if s.list != nil {
 						for _, rel := range s.list.sels {
-							if rel.rel == '+' || rel.rel == '~' {
-								a.sibling = true
-							}
-							for _, comb := range rel.combs {
-								if comb == '+' || comb == '~' {
-									a.sibling = true
-								}
+							if r := cssSiblingReach(rel); r < 0 || a.reach < 0 {
+								a.reach = -1
+							} else if r > a.reach {
+								a.reach = r
 							}
 						}
 					}
@@ -558,6 +557,28 @@ func cssCollectHas(l *selectorList, out []cssHasAnchor) []cssHasAnchor {
 		}
 	}
 	return out
+}
+
+// cssSiblingReach returns how far a relative selector reaches along the
+// anchor's following siblings: its leading sibling combinators (combinators
+// after a descendant one reach into a sibling's or the anchor's subtree).
+func cssSiblingReach(rel *complexSel) int {
+	n := 0
+	for i := -1; i < len(rel.combs); i++ {
+		c := rel.rel
+		if i >= 0 {
+			c = rel.combs[i]
+		}
+		switch c {
+		case '+':
+			n++
+		case '~':
+			return -1
+		default:
+			return n
+		}
+	}
+	return n
 }
 
 // matches reports whether e may be the anchor.
@@ -596,11 +617,18 @@ func (inv *cssInvalidator) hasAnchors(rec *mutationRecord) {
 	}
 	sibling := false
 	for i := range anchors {
-		sibling = sibling || anchors[i].sibling
+		sibling = sibling || anchors[i].reach != 0
 	}
-	check := func(e *html.Node) {
+	// check drops e when it may be an anchor whose :has() changed: e an
+	// ancestor of the change (dist 0), or a previous sibling of the
+	// change or of one of its ancestors, dist elements before it
+	check := func(e *html.Node, dist int) {
 		for i := range anchors {
-			if anchors[i].matches(e) {
+			a := &anchors[i]
+			if dist > 0 && (a.reach == 0 || a.reach > 0 && dist > a.reach) {
+				continue
+			}
+			if a.matches(e) {
 				inv.dropTree(e)
 				for s := e.NextSibling; s != nil; s = s.NextSibling {
 					if s.Type == html.ElementNode {
@@ -611,6 +639,14 @@ func (inv *cssInvalidator) hasAnchors(rec *mutationRecord) {
 			}
 		}
 	}
+	checkPrev := func(s *html.Node) {
+		for dist := 1; s != nil; s = s.PrevSibling {
+			if s.Type == html.ElementNode {
+				check(s, dist)
+				dist++
+			}
+		}
+	}
 	// the changed node: the parent of inserted or removed nodes, the
 	// element whose attributes or text changed
 	t := rec.target
@@ -618,46 +654,30 @@ func (inv *cssInvalidator) hasAnchors(rec *mutationRecord) {
 	switch rec.typ {
 	case "childList":
 		if t.Type == html.ElementNode {
-			check(t)
+			check(t, 0)
 		}
 		if sibling {
 			prev := rec.prev
 			if len(rec.added) > 0 {
 				prev = rec.added[0].PrevSibling
 			}
-			for s := prev; s != nil; s = s.PrevSibling {
-				if s.Type == html.ElementNode {
-					check(s)
-				}
-			}
+			checkPrev(prev)
 		}
 		first = t
 	case "attributes":
 		first = t
-		if sibling {
-			for s := t.PrevSibling; s != nil; s = s.PrevSibling {
-				if s.Type == html.ElementNode {
-					check(s)
-				}
-			}
-		}
 	default:
 		first = t.Parent
 		if first != nil && first.Type == html.ElementNode {
-			check(first)
+			check(first, 0)
 		}
 	}
-	if first == nil {
-		return
-	}
-	for x := first.Parent; x != nil && x.Type == html.ElementNode; x = x.Parent {
-		check(x)
+	for x := first; x != nil && x.Type == html.ElementNode; x = x.Parent {
+		if x != first {
+			check(x, 0)
+		}
 		if sibling {
-			for s := x.PrevSibling; s != nil; s = s.PrevSibling {
-				if s.Type == html.ElementNode {
-					check(s)
-				}
-			}
+			checkPrev(x.PrevSibling)
 		}
 	}
 }
@@ -701,6 +721,41 @@ func (inv *cssInvalidator) siblings(before, after *html.Node, next, allNext, pre
 			}
 		}
 	}
+}
+
+// cssIsEmpty reports whether :empty matches an element: no element and no
+// non-empty text child.
+func cssIsEmpty(n *html.Node) bool {
+	for ch := n.FirstChild; ch != nil; ch = ch.NextSibling {
+		if !cssEmptyChild(ch) {
+			return false
+		}
+	}
+	return true
+}
+
+func cssEmptyChild(ch *html.Node) bool {
+	return ch.Type != html.ElementNode && (ch.Type != html.TextNode || ch.Data == "")
+}
+
+// cssWasEmpty reports whether the target of a childList record was empty
+// before it: its children but the added ones, and the removed ones.
+func cssWasEmpty(rec *mutationRecord) bool {
+	added := map[*html.Node]bool{}
+	for _, n := range rec.added {
+		added[n] = true
+	}
+	for ch := rec.target.FirstChild; ch != nil; ch = ch.NextSibling {
+		if !added[ch] && !cssEmptyChild(ch) {
+			return false
+		}
+	}
+	for _, n := range rec.removed {
+		if !cssEmptyChild(n) {
+			return false
+		}
+	}
+	return true
 }
 
 // dropTree drops the cached styles of a subtree (with its shadow trees).
