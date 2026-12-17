@@ -32,6 +32,7 @@ type item struct {
 	parent int // the enclosing iOpen item, -1 for the container
 	shift  float64
 	a, d   float64 // line-height box of an inline box
+	edge   float64 // iOpen, iClose: the inline box's start or end edges
 }
 
 type atom struct {
@@ -50,7 +51,11 @@ type ifcData struct {
 	atoms []atom
 }
 
-func (lc *lctx) prepareInline(b *Box, cw float64) *ifcData {
+// prepareInline collects the inline content of b, the inline boxes'
+// percentage edges resolved against cw (< 0: zero). For layout it also
+// resets the inline boxes' fragments and edges; for intrinsic sizes it
+// changes no box, as their current layout may be one the cache keeps.
+func (lc *lctx) prepareInline(b *Box, cw float64, layout bool) *ifcData {
 	d := &ifcData{}
 	prevSpace := true
 	rootM := lc.metrics(b.Style)
@@ -60,22 +65,29 @@ func (lc *lctx) prepareInline(b *Box, cw float64) *ifcData {
 			ch.container = b
 			switch {
 			case ch.kind == kText:
-				ch.Frags = ch.Frags[:0]
+				if layout {
+					ch.Frags = ch.Frags[:0]
+				}
 				td := lc.prepared(ch, &prevSpace)
 				if len(td.segs) == 0 {
 					continue
 				}
 				d.items = append(d.items, item{kind: iText, box: ch, text: td.out, segs: td.segs, m: td.m, parent: parent})
 			case ch.kind == kBreak:
-				ch.Frags = ch.Frags[:0]
+				if layout {
+					ch.Frags = ch.Frags[:0]
+				}
 				d.items = append(d.items, item{kind: iBreak, box: ch, m: lc.metrics(ch.Style), parent: parent})
 				prevSpace = true
 			case ch.kind == kInline:
-				ch.Frags = ch.Frags[:0]
-				ch.edges(cw)
+				if layout {
+					ch.Frags = ch.Frags[:0]
+					ch.edges(cw)
+				}
+				start, end := inlineEdges(ch, cw)
 				m := lc.metrics(ch.Style)
 				open := len(d.items)
-				it := item{kind: iOpen, box: ch, m: m, parent: parent}
+				it := item{kind: iOpen, box: ch, m: m, parent: parent, edge: start}
 				it.a, it.d = m.leading()
 				pm := rootM
 				if parent >= 0 {
@@ -85,7 +97,7 @@ func (lc *lctx) prepareInline(b *Box, cw float64) *ifcData {
 				it.shift += vshift(ch.Style, pm, it.a, it.d, m.lh)
 				d.items = append(d.items, it)
 				walk(ch, open)
-				d.items = append(d.items, item{kind: iClose, box: ch, m: m, parent: open})
+				d.items = append(d.items, item{kind: iClose, box: ch, m: m, parent: open, edge: end})
 			case ch.isOutOfFlow():
 				d.items = append(d.items, item{kind: iAbs, box: ch, parent: parent})
 			case ch.Style.Float != FloatNone:
@@ -110,18 +122,8 @@ func (lc *lctx) prepareInline(b *Box, cw float64) *ifcData {
 				d.atoms = append(d.atoms, atom{kind: iText, it: i, ts: s.start, twe: s.wordEnd, te: s.end,
 					ss: s.src, swe: s.srcWordEnd, se: s.srcEnd, w: s.w, sw: s.sw, spaces: s.spaces, brk: s.brk, forced: s.forced})
 			}
-		case iOpen:
-			w := 0.0
-			if !it.box.noStart {
-				w = it.box.Margin[Left] + it.box.Border[Left] + it.box.Padding[Left]
-			}
-			d.atoms = append(d.atoms, atom{kind: iOpen, it: i, w: w})
-		case iClose:
-			w := 0.0
-			if !it.box.noEnd {
-				w = it.box.Margin[Right] + it.box.Border[Right] + it.box.Padding[Right]
-			}
-			d.atoms = append(d.atoms, atom{kind: iClose, it: i, w: w})
+		case iOpen, iClose:
+			d.atoms = append(d.atoms, atom{kind: it.kind, it: i, w: it.edge})
 		case iAtomic:
 			ws := it.box.Style.WhiteSpace
 			if it.box.Parent != nil {
@@ -158,11 +160,26 @@ func vshift(st *Style, pm *fmetrics, a, d, lh float64) float64 {
 	return 0
 }
 
+// inlineEdges returns the widths of an inline box's start and end edges
+// (margin, border and padding), percentages resolved against cw (< 0:
+// zero), as edges sets them.
+func inlineEdges(b *Box, cw float64) (start, end float64) {
+	st := b.Style
+	pb := math.Max(0, cw)
+	if !b.noStart {
+		start = st.Margin[Left].Or(pb, 0) + st.Border[Left] + math.Max(0, st.Padding[Left].Or(pb, 0))
+	}
+	if !b.noEnd {
+		end = st.Margin[Right].Or(pb, 0) + st.Border[Right] + math.Max(0, st.Padding[Right].Or(pb, 0))
+	}
+	return start, end
+}
+
 // layoutInline lays out the inline content of b, whose content box is cw
 // wide with its origin at (cx, cy) in BFC coordinates. It returns the
 // content height.
 func (lc *lctx) layoutInline(b *Box, cw, cbH float64, f *floats, cx, cy float64) float64 {
-	d := lc.prepareInline(b, cw)
+	d := lc.prepareInline(b, cw, true)
 	ox, oy := b.Border[Left]+b.Padding[Left], b.Border[Top]+b.Padding[Top]
 	// atomic inlines first: their sizes
 	for i := range d.atoms {

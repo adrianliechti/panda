@@ -382,7 +382,11 @@ func (lc *lctx) layoutTable(b *Box, c cons) {
 		row := g.rows[cl.row]
 		cb := cl.b
 		content := cb.H
-		cb.H = math.Max(cb.H, h)
+		if h > content {
+			// stretched to its rows: no longer the layout its constraints give
+			cb.H = h
+			cb.altered()
+		}
 		cb.x = colX[cl.col] - row.x
 		cb.y = 0
 		// vertical-align in the cell

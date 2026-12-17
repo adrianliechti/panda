@@ -21,6 +21,7 @@ type flexItem struct {
 	c0, c1           float64 // cross-axis margins
 	ac0, ac1         bool
 	cross            float64 // border-box cross size
+	measured         result  // the layout at its main size (flexCross)
 	pos, cpos        float64 // margin-box start offsets in the content box
 	align            Align
 	bl               float64 // baseline from the margin-box cross start
@@ -153,7 +154,7 @@ func (lc *lctx) layoutFlex(b *Box, c cons) {
 	// cross sizes
 	for _, ln := range lines {
 		for _, it := range ln.items {
-			lc.flexCross(it, row, cw, ch, crossAvail)
+			lc.flexCross(it, row, cw, ch)
 		}
 	}
 	// line cross sizes (baseline alignment included)
@@ -163,7 +164,7 @@ func (lc *lctx) layoutFlex(b *Box, c cons) {
 			oc := it.cross + it.c0 + it.c1
 			if row && (it.align == AlignBaseline || it.align == AlignLastBaseline) && !it.ac0 && !it.ac1 {
 				bl := it.c0 + it.cross
-				if v, ok := flexItemBaseline(it.b); ok {
+				if v, ok := it.measured.itemBaseline(); ok {
 					bl = it.c0 + v
 				}
 				it.bl, it.hasBL = bl, true
@@ -227,25 +228,23 @@ func (lc *lctx) layoutFlex(b *Box, c cons) {
 			ln.pos = containerCross - ln.pos - ln.cross
 		}
 	}
-	// stretch, then cross positions
+	// the final layouts: stretched, else as flexCross measured; then
+	// cross positions
 	for _, ln := range lines {
 		for _, it := range ln.items {
+			final := it.measured.c
 			if it.align == AlignStretch && !it.ac0 && !it.ac1 && lc.crossAuto(it.b, row) {
 				target := math.Max(0, ln.cross-it.c0-it.c1)
 				if row {
 					target = it.b.clampH(target, ch)
+					final = cons{cbW: cw, cbH: ch, w: it.main, h: target}
 				} else {
 					target = it.b.clampW(target, cw)
+					final = cons{cbW: cw, cbH: ch, w: target, h: it.main}
 				}
-				if target != it.cross || true {
-					it.cross = target
-					if row {
-						lc.layout(it.b, cons{cbW: cw, cbH: ch, w: it.main, h: target, defH: true}, nil, 0, 0)
-					} else {
-						lc.layout(it.b, cons{cbW: cw, cbH: ch, w: target, h: it.main}, nil, 0, 0)
-					}
-				}
+				it.cross = target
 			}
+			lc.layout(it.b, final, nil, 0, 0)
 			oc := it.cross + it.c0 + it.c1
 			free := ln.cross - oc
 			switch {
@@ -466,8 +465,7 @@ func (lc *lctx) flexBase(ib *Box, row bool, cw, ch, availMain, crossAvail float6
 	contentMain := func() float64 {
 		if row {
 			if ib.kind == kReplaced && ib.Style.Height.Fixed() {
-				lc.layout(ib, cons{cbW: cw, cbH: ch, w: -1, h: -1, shrink: true, availW: cw}, nil, 0, 0)
-				return ib.W
+				return lc.measure(ib, cons{cbW: cw, cbH: ch, w: -1, h: -1, shrink: true, availW: cw}).w
 			}
 			_, mx := lc.intrinsic(ib)
 			return mx
@@ -476,9 +474,7 @@ func (lc *lctx) flexBase(ib *Box, row bool, cw, ch, availMain, crossAvail float6
 		if it.align == AlignStretch && ib.Style.Width.IsAuto() && !it.ac0 && !it.ac1 {
 			w = math.Max(0, cw-it.c0-it.c1)
 		}
-		cc := cons{cbW: cw, cbH: ch, w: w, h: -1, shrink: w < 0, availW: math.Max(0, cw)}
-		lc.layout(ib, cc, nil, 0, 0)
-		return ib.H
+		return lc.measure(ib, cons{cbW: cw, cbH: ch, w: w, h: -1, shrink: w < 0, availW: math.Max(0, cw)}).h
 	}
 	if !ok {
 		if !row && ib.Style.AspectRatio > 0 {
@@ -545,15 +541,13 @@ func mainSpec(b *Box, row bool, cw, ch float64) (float64, bool) {
 func (lc *lctx) flexContentHeight(it *flexItem, cw, ch float64) float64 {
 	ib := it.b
 	if ib.kind == kReplaced {
-		lc.layout(ib, cons{cbW: cw, cbH: -1, w: -1, h: -1, shrink: true, availW: cw}, nil, 0, 0)
-		return ib.H
+		return lc.measure(ib, cons{cbW: cw, cbH: -1, w: -1, h: -1, shrink: true, availW: cw}).h
 	}
 	w := -1.0
 	if it.align == AlignStretch && ib.Style.Width.IsAuto() && !it.ac0 && !it.ac1 {
 		w = math.Max(0, cw-it.c0-it.c1)
 	}
-	lc.layout(ib, cons{cbW: cw, cbH: -1, w: w, h: -1, shrink: w < 0, availW: math.Max(0, cw), ignoreH: true}, nil, 0, 0)
-	return ib.H
+	return lc.measure(ib, cons{cbW: cw, cbH: -1, w: w, h: -1, shrink: w < 0, availW: math.Max(0, cw), ignoreH: true}).h
 }
 
 // resolveFlexible distributes free space on a line (css-flexbox-1 §9.7).
@@ -660,12 +654,13 @@ func resolveFlexible(items []*flexItem, avail, gap float64) {
 	}
 }
 
-// flexCross lays out an item at its main size and finds its cross size.
-func (lc *lctx) flexCross(it *flexItem, row bool, cw, ch, crossAvail float64) {
+// flexCross measures an item at its main size: its hypothetical cross
+// size (§9.4).
+func (lc *lctx) flexCross(it *flexItem, row bool, cw, ch float64) {
 	ib := it.b
 	if row {
-		lc.layout(ib, cons{cbW: cw, cbH: ch, w: it.main, h: -1}, nil, 0, 0)
-		it.cross = ib.H
+		it.measured = lc.measure(ib, cons{cbW: cw, cbH: ch, w: it.main, h: -1})
+		it.cross = it.measured.h
 		return
 	}
 	w := -1.0
@@ -673,8 +668,8 @@ func (lc *lctx) flexCross(it *flexItem, row bool, cw, ch, crossAvail float64) {
 	if stretch {
 		w = ib.clampW(math.Max(0, cw-it.c0-it.c1), cw)
 	}
-	lc.layout(ib, cons{cbW: cw, cbH: ch, w: w, h: it.main, shrink: w < 0, availW: math.Max(0, cw-it.c0-it.c1)}, nil, 0, 0)
-	it.cross = ib.W
+	it.measured = lc.measure(ib, cons{cbW: cw, cbH: ch, w: w, h: it.main, shrink: w < 0, availW: math.Max(0, cw-it.c0-it.c1)})
+	it.cross = it.measured.w
 }
 
 // flexIntrinsic returns a flex container's min- and max-content widths

@@ -124,7 +124,7 @@ func (lc *lctx) computeIntrinsicW(b *Box, ignoreWidth bool) (float64, float64) {
 // inlineIntrinsic returns the min- and max-content widths of inline
 // content: the widest unbreakable run and the widest line.
 func (lc *lctx) inlineIntrinsic(b *Box) (float64, float64) {
-	d := lc.prepareInline(b, -1)
+	d := lc.prepareInline(b, -1, false)
 	indent := b.Style.TextIndent.Or(0, 0)
 	mn, mx := 0.0, 0.0
 	run, runSW := 0.0, 0.0 // the current unbreakable run, its trailing spaces

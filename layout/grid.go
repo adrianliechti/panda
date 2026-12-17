@@ -677,8 +677,8 @@ func (lc *lctx) layoutGrid(b *Box, c cons) {
 		mn, mx := lc.intrinsic(it.b)
 		m := it.b.mH()
 		if it.b.kind == kReplaced && !it.b.Style.Width.Fixed() {
-			lc.layout(it.b, cons{cbW: cw, cbH: -1, w: -1, h: -1, shrink: true, availW: cw}, nil, 0, 0)
-			mn, mx = it.b.W, it.b.W
+			w := lc.measure(it.b, cons{cbW: cw, cbH: -1, w: -1, h: -1, shrink: true, availW: cw}).w
+			mn, mx = w, w
 		}
 		if it.b.Style.isScrollContainer() && it.b.Style.MinWidth.IsAuto() {
 			mn = 0
@@ -705,8 +705,8 @@ func (lc *lctx) layoutGrid(b *Box, c cons) {
 	for _, it := range items {
 		aw := areaW(it)
 		w, _ := itemW(it)
-		lc.layout(it.b, cons{cbW: aw, cbH: -1, w: w, h: -1, shrink: w < 0, availW: aw}, nil, 0, 0)
-		it.rh = it.b.H + it.b.mV()
+		r := lc.measure(it.b, cons{cbW: aw, cbH: -1, w: w, h: -1, shrink: w < 0, availW: aw})
+		it.rh = r.h + r.margin[Top] + r.margin[Bottom]
 	}
 	stretchRows := st.AlignContent == AlignNormal || st.AlignContent == AlignStretch
 	rows := sizeTracks(rowsT, items, false, ch, rowGap, stretchRows, func(it *gridItem) (float64, float64) {
@@ -739,7 +739,7 @@ func (lc *lctx) layoutGrid(b *Box, c cons) {
 		if it.aalign == AlignStretch && it.b.Style.Height.IsAuto() && !it.b.Style.Margin[Top].IsAuto() && !it.b.Style.Margin[Bottom].IsAuto() {
 			h = it.b.clampH(math.Max(0, ah-it.b.mV()), ah)
 		}
-		lc.layout(it.b, cons{cbW: aw, cbH: ah, w: w, h: h, shrink: w < 0, availW: aw, defH: h >= 0}, nil, 0, 0)
+		lc.layout(it.b, cons{cbW: aw, cbH: ah, w: w, h: h, shrink: w < 0, availW: aw}, nil, 0, 0)
 		ib := it.b
 		fx := aw - ib.W - ib.mH()
 		fy := ah - ib.H - ib.mV()
