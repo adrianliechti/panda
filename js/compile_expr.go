@@ -6,6 +6,7 @@ import (
 	"strconv"
 
 	"panda/js/parser"
+	"panda/js/regexp"
 )
 
 // method definition flags (OpDefineMethod B operand)
@@ -112,8 +113,15 @@ func (fs *funcState) emitExprNamed(e parser.Expr, sc *scope, name string) {
 	case *parser.RegExpLit:
 		fs.setPos(n)
 		pat := StringValue(n.Pattern)
-		if re, msg := cachedRegExp(pat.str(), n.Flags); re == nil {
-			fs.c.syntaxErrorAt(n.Pos(), msg) // early error (§13.2.7.2)
+		if re, _ := cachedRegExp(pat.str(), n.Flags); re == nil {
+			// early error (§13.2.7.2), with the messages V8's scanner and
+			// parser give literals
+			msg := "Invalid regular expression flags"
+			if _, ferr := regexp.ParseFlags(n.Flags); ferr == nil {
+				_, err := regexp.Compile(pat.str().U16(), n.Flags)
+				msg = regexpErrorMessage(pat.str(), n.Flags, err)
+			}
+			fs.c.syntaxErrorAt(n.Pos(), msg)
 		}
 		fs.emit(OpRegExp, fs.constIdx(pat), fs.constIdx(StringValue(n.Flags)))
 	case *parser.ArrayLit:

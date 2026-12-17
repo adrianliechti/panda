@@ -174,6 +174,23 @@ func (r *Runtime) compileRegExp(pattern *String, flags string) *regexp.Regexp {
 	return re
 }
 
+// regexpErrorMessage is V8's message for a pattern syntax error.
+func regexpErrorMessage(pattern *String, flags string, err error) string {
+	return "Invalid regular expression: /" + pattern.String() + "/" + flags + ": " + err.Error()
+}
+
+// canonicalRegExpFlags orders flags as the RegExp constructor's errors
+// show them.
+func canonicalRegExpFlags(flags string) string {
+	var b []byte
+	for _, c := range "dgimsuvy" {
+		if strings.ContainsRune(flags, c) {
+			b = append(b, byte(c))
+		}
+	}
+	return string(b)
+}
+
 // cachedRegExp compiles a regular expression through the process-wide
 // cache; on error it returns nil and the SyntaxError message. The compiler
 // uses it for the early errors of regular expression literals.
@@ -184,14 +201,10 @@ func cachedRegExp(pattern *String, flags string) (*regexp.Regexp, string) {
 	}
 	re, err := regexp.Compile(pattern.U16(), flags)
 	if err != nil {
-		msg := err.Error()
-		if strings.Contains(msg, "flags") {
-			return nil, "invalid regular expression flags"
+		if _, ferr := regexp.ParseFlags(flags); ferr != nil {
+			return nil, "Invalid flags supplied to RegExp constructor '" + flags + "'"
 		}
-		if !strings.Contains(msg, "regular expression") {
-			msg += " in regular expression"
-		}
-		return nil, msg
+		return nil, regexpErrorMessage(pattern, canonicalRegExpFlags(flags), err)
 	}
 	if regexpCacheCount.Load() < regexpCacheMax {
 		if _, loaded := regexpCache.LoadOrStore(key, re); !loaded {

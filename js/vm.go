@@ -1759,18 +1759,18 @@ func (r *Runtime) globalDeclInstantiation(gd *globalDecl) {
 	g := r.global
 	for _, name := range gd.lexical {
 		if r.globalVar[name] {
-			panic(r.newSyntaxError("redeclaration of '%s'", r.atoms.goString(name)))
+			panic(r.newSyntaxError("Identifier '%s' has already been declared", r.atoms.goString(name)))
 		}
 		if _, ok := r.globalLex[name]; ok {
-			panic(r.newSyntaxError("redeclaration of '%s'", r.atoms.goString(name)))
+			panic(r.newSyntaxError("Identifier '%s' has already been declared", r.atoms.goString(name)))
 		}
 		if d, ok := r.getOwnProperty(g, name); ok && !d.Configurable {
-			panic(r.newSyntaxError("redeclaration of '%s'", r.atoms.goString(name)))
+			panic(r.newSyntaxError("Identifier '%s' has already been declared", r.atoms.goString(name)))
 		}
 	}
 	check := func(name Atom) {
 		if _, ok := r.globalLex[name]; ok {
-			panic(r.newSyntaxError("redeclaration of '%s'", r.atoms.goString(name)))
+			panic(r.newSyntaxError("Identifier '%s' has already been declared", r.atoms.goString(name)))
 		}
 	}
 	for _, name := range gd.vars {

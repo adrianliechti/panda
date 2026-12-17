@@ -112,10 +112,18 @@ type parser struct {
 	totalCaps int
 	backNames []*node
 	nameAlts  map[string][]int
+	inClass   int // nesting of character classes
 }
 
 func (p *parser) errorf(format string, args ...any) {
 	panic(&Error{fmt.Sprintf(format, args...)})
+}
+
+func (p *parser) propertyError() {
+	if p.inClass > 0 {
+		p.errorf("Invalid property name in character class")
+	}
+	p.errorf("Invalid property name")
 }
 
 func (p *parser) eof() bool { return p.pos >= len(p.src) }
@@ -211,9 +219,9 @@ func parse(pattern []uint16, flags Flags) (n *node, p *parser, err error) {
 	n = p.parseDisjunction()
 	if !p.eof() {
 		if p.peek() == ')' {
-			p.errorf("unmatched ')'")
+			p.errorf("Unmatched ')'")
 		}
-		p.errorf("unexpected character")
+		p.errorf("Unexpected character")
 	}
 	if err := p.resolveNamed(); err != nil {
 		return nil, nil, err
@@ -231,7 +239,7 @@ func (p *parser) resolveNamed() error {
 			}
 		}
 		if len(idx) == 0 {
-			return &Error{"group name not defined"}
+			return &Error{"Invalid named capture referenced"}
 		}
 		b.names = idx
 		b.set = nil
@@ -305,7 +313,7 @@ func (p *parser) parseTerm() *node {
 			}
 			d := p.parseDisjunction()
 			if p.peek() != ')' {
-				p.errorf("expecting ')'")
+				p.errorf("Unterminated group")
 			}
 			p.pos++
 			atom = &node{kind: nLook, subs: []*node{d}, neg: neg, behind: behind}
@@ -313,11 +321,11 @@ func (p *parser) parseTerm() *node {
 			quantifiable = !behind && !p.unicode
 			if !quantifiable {
 				if q := p.peek(); q == '*' || q == '+' || q == '?' || (q == '{' && p.unicode) {
-					p.errorf("nothing to repeat")
+					p.errorf("Invalid quantifier")
 				}
 				if q := p.peek(); q == '{' && behind {
 					if _, _, ok := p.tryQuantifierBraces(); ok {
-						p.errorf("nothing to repeat")
+						p.errorf("Invalid quantifier")
 					}
 				}
 				return atom
@@ -332,19 +340,19 @@ func (p *parser) parseTerm() *node {
 		p.pos++
 		atom = &node{kind: nSet, set: p.parseClass()}
 	case '*', '+', '?':
-		p.errorf("nothing to repeat")
+		p.errorf("Nothing to repeat")
 	case '{':
-		if p.unicode {
-			p.errorf("nothing to repeat")
-		}
 		if _, _, ok := p.tryQuantifierBraces(); ok {
-			p.errorf("nothing to repeat")
+			p.errorf("Nothing to repeat")
+		}
+		if p.unicode {
+			p.errorf("Lone quantifier brackets")
 		}
 		p.pos++
 		atom = &node{kind: nChar, c: '{'}
 	case '}', ']':
 		if p.unicode {
-			p.errorf("syntax error")
+			p.errorf("Lone quantifier brackets")
 		}
 		p.pos++
 		atom = &node{kind: nChar, c: c}
@@ -416,7 +424,7 @@ func (p *parser) parseQuantifier(atom *node, groupsBefore int) *node {
 		mn, mx, ok := p.tryQuantifierBraces()
 		if !ok {
 			if p.unicode {
-				p.errorf("incomplete quantifier")
+				p.errorf("Incomplete quantifier")
 			}
 			return atom
 		}
@@ -455,7 +463,7 @@ func (p *parser) parseGroup() *node {
 			idx := p.ngroups
 			p.ensureNames()
 			if p.nameDefinedInSameAlt(name) {
-				p.errorf("duplicate group name")
+				p.errorf("Duplicate capture group name")
 			}
 			p.names[idx] = name
 			p.nameAlts[name] = append(p.nameAlts[name], idx)
@@ -479,8 +487,14 @@ func (p *parser) parseGroup() *node {
 				p.pos++
 				continue
 			}
-			if c != 'i' && c != 'm' && c != 's' || seen[c] {
-				p.errorf("invalid group")
+			if c == '-' {
+				p.errorf("Multiple dashes in flag group")
+			}
+			if c != 'i' && c != 'm' && c != 's' {
+				p.errorf("Invalid group")
+			}
+			if seen[c] {
+				p.errorf("Repeated flag in flag group")
 			}
 			seen[c] = true
 			f := &add
@@ -498,7 +512,7 @@ func (p *parser) parseGroup() *node {
 			p.pos++
 		}
 		if neg && !rem.IgnoreCase && !rem.Multiline && !rem.DotAll && !add.IgnoreCase && !add.Multiline && !add.DotAll {
-			p.errorf("invalid group")
+			p.errorf("Invalid flag group")
 		}
 		d := p.parseDisjunction()
 		p.expectClose()
@@ -608,7 +622,7 @@ func (p *parser) separatedByAlt(prevIdx int) bool {
 
 func (p *parser) expectClose() {
 	if p.peek() != ')' {
-		p.errorf("expecting ')'")
+		p.errorf("Unterminated group")
 	}
 	p.pos++
 }
@@ -623,12 +637,12 @@ func (p *parser) parseGroupName() string {
 			break
 		}
 		if c == -1 {
-			p.errorf("invalid group name")
+			p.errorf("Invalid capture group name")
 		}
 		p.pos++
 		if c == '\\' {
 			if p.peek() != 'u' {
-				p.errorf("invalid group name")
+				p.errorf("Invalid capture group name")
 			}
 			p.pos++
 			c = p.parseUnicodeEscapeInName()
@@ -640,16 +654,16 @@ func (p *parser) parseGroupName() string {
 		}
 		if first {
 			if !isIDStart(c) {
-				p.errorf("invalid group name")
+				p.errorf("Invalid capture group name")
 			}
 		} else if !isIDPart(c) {
-			p.errorf("invalid group name")
+			p.errorf("Invalid capture group name")
 		}
 		first = false
 		b = append(b, c)
 	}
 	if len(b) == 0 {
-		p.errorf("invalid group name")
+		p.errorf("Invalid capture group name")
 	}
 	return string(b)
 }
@@ -662,24 +676,24 @@ func (p *parser) parseUnicodeEscapeInName() rune {
 		for p.peek() != '}' {
 			d := hexVal(p.peek())
 			if d < 0 {
-				p.errorf("invalid group name")
+				p.errorf("Invalid Unicode escape")
 			}
 			v = v*16 + d
 			if v > 0x10ffff {
-				p.errorf("invalid group name")
+				p.errorf("Invalid Unicode escape")
 			}
 			p.pos++
 			n++
 		}
 		p.pos++
 		if n == 0 {
-			p.errorf("invalid group name")
+			p.errorf("Invalid Unicode escape")
 		}
 		return rune(v)
 	}
 	v, ok := p.hex(4)
 	if !ok {
-		p.errorf("invalid group name")
+		p.errorf("Invalid Unicode escape")
 	}
 	if v >= 0xd800 && v <= 0xdbff && p.peek() == '\\' && p.peekAt(1) == 'u' {
 		save := p.pos
@@ -746,7 +760,7 @@ func (p *parser) parseAtomEscape() *node {
 			return &node{kind: nBackref, idx: n}
 		}
 		if p.unicode {
-			p.errorf("back reference out of range in regular expression")
+			p.errorf("Invalid escape")
 		}
 		p.pos = save
 		// legacy octal escape or identity
@@ -760,7 +774,7 @@ func (p *parser) parseAtomEscape() *node {
 		if p.unicode || p.hasNamed {
 			p.pos++
 			if p.peek() != '<' {
-				p.errorf("expecting group name")
+				p.errorf("Invalid named reference")
 			}
 			p.pos++
 			name := p.parseGroupName()
@@ -824,13 +838,13 @@ func (p *parser) parseClassEscape() *charSet {
 		}
 		p.pos++
 		if p.peek() != '{' {
-			p.errorf("expecting '{' after \\p")
+			p.propertyError()
 		}
 		p.pos++
 		start := p.pos
 		for p.peek() != '}' {
 			if p.peek() == -1 {
-				p.errorf("expecting '}'")
+				p.propertyError()
 			}
 			p.pos++
 		}
@@ -838,11 +852,11 @@ func (p *parser) parseClassEscape() *charSet {
 		p.pos++
 		s, strs := lookupProperty(body, p.vmode)
 		if s == nil {
-			p.errorf("unknown unicode property name")
+			p.propertyError()
 		}
 		if c == 'P' {
 			if strs {
-				p.errorf("invalid property name")
+				p.propertyError()
 			}
 			s = s.complement()
 		}
@@ -882,13 +896,13 @@ func (p *parser) parseCharacterEscape(inClass bool) (rune, bool) {
 			return d % 32, true
 		}
 		if p.unicode {
-			p.errorf("invalid escape sequence in regular expression")
+			p.errorf("Invalid Unicode escape")
 		}
 		return 0, false
 	case '0':
 		if d := p.peekAt(1); d >= '0' && d <= '9' {
 			if p.unicode {
-				p.errorf("invalid decimal escape in regular expression")
+				p.errorf("Invalid decimal escape")
 			}
 			return p.legacyOctal(), true
 		}
@@ -900,7 +914,7 @@ func (p *parser) parseCharacterEscape(inClass bool) (rune, bool) {
 			return rune(v), true
 		}
 		if p.unicode {
-			p.errorf("invalid escape sequence in regular expression")
+			p.errorf("Invalid escape")
 		}
 		return 'x', true
 	case 'u':
@@ -912,17 +926,17 @@ func (p *parser) parseCharacterEscape(inClass bool) (rune, bool) {
 			for p.peek() != '}' {
 				d := hexVal(p.peek())
 				if d < 0 {
-					p.errorf("invalid unicode escape in regular expression")
+					p.errorf("Invalid Unicode escape")
 				}
 				v = v*16 + d
 				if v > 0x10ffff {
-					p.errorf("invalid unicode escape in regular expression")
+					p.errorf("Invalid Unicode escape")
 				}
 				p.pos++
 				n++
 			}
 			if n == 0 {
-				p.errorf("invalid unicode escape in regular expression")
+				p.errorf("Invalid Unicode escape")
 			}
 			p.pos++
 			return rune(v), true
@@ -939,13 +953,16 @@ func (p *parser) parseCharacterEscape(inClass bool) (rune, bool) {
 			return rune(v), true
 		}
 		if p.unicode {
-			p.errorf("invalid unicode escape in regular expression")
+			p.errorf("Invalid Unicode escape")
 		}
 		return 'u', true
 	}
 	if c >= '1' && c <= '9' && inClass {
 		if p.unicode {
-			p.errorf("invalid class escape in regular expression")
+			if c >= '8' {
+				p.errorf("Invalid escape")
+			}
+			p.errorf("Invalid decimal escape")
 		}
 		if c >= '8' {
 			p.pos++
@@ -959,10 +976,10 @@ func (p *parser) parseCharacterEscape(inClass bool) (rune, bool) {
 			p.pos++
 			return c, true
 		}
-		p.errorf("invalid escape sequence in regular expression")
+		p.errorf("Invalid escape")
 	}
 	if c == 'k' && p.hasNamed && !inClass {
-		p.errorf("invalid escape sequence in regular expression")
+		p.errorf("Invalid named reference")
 	}
 	p.pos++
 	return c, true
@@ -972,6 +989,8 @@ func (p *parser) parseCharacterEscape(inClass bool) (rune, bool) {
 // character classes
 
 func (p *parser) parseClass() *charSet {
+	p.inClass++
+	defer func() { p.inClass-- }()
 	if p.vmode {
 		return p.parseClassSetExpression()
 	}
@@ -983,7 +1002,7 @@ func (p *parser) parseClass() *charSet {
 	s := &charSet{}
 	for {
 		if p.eof() {
-			p.errorf("unterminated character class")
+			p.errorf("Unterminated character class")
 		}
 		if p.peek() == ']' {
 			p.pos++
@@ -995,7 +1014,7 @@ func (p *parser) parseClass() *charSet {
 			b, bset := p.parseClassAtom()
 			if aset != nil || bset != nil {
 				if p.unicode {
-					p.errorf("invalid class range")
+					p.errorf("Invalid character class")
 				}
 				// Annex B: treat '-' literally
 				if aset != nil {
@@ -1012,7 +1031,7 @@ func (p *parser) parseClass() *charSet {
 				continue
 			}
 			if a > b {
-				p.errorf("invalid class range")
+				p.errorf("Range out of order in character class")
 			}
 			s.addRange(a, b)
 			continue
@@ -1079,23 +1098,23 @@ func (p *parser) parseClassSetExpression() *charSet {
 		switch {
 		case p.lookingAt("&&"):
 			if isRange {
-				p.errorf("invalid set operation in regular expression")
+				p.errorf("Invalid set operation in character class")
 			}
 			result = first
 			for p.lookingAt("&&") {
 				p.pos += 2
 				if p.peek() == '&' {
-					p.errorf("invalid character in class in regular expression")
+					p.errorf("Invalid character in character class")
 				}
 				result = result.intersect(p.parseClassSetOperand())
 			}
 			if p.peek() != ']' {
-				p.errorf("invalid set operation in regular expression")
+				p.errorf("Invalid set operation in character class")
 			}
 			p.pos++
 		case p.lookingAt("--"):
 			if isRange {
-				p.errorf("invalid set operation in regular expression")
+				p.errorf("Invalid set operation in character class")
 			}
 			result = first
 			for p.lookingAt("--") {
@@ -1103,21 +1122,21 @@ func (p *parser) parseClassSetExpression() *charSet {
 				result = result.subtract(p.parseClassSetOperand())
 			}
 			if p.peek() != ']' {
-				p.errorf("invalid set operation in regular expression")
+				p.errorf("Invalid set operation in character class")
 			}
 			p.pos++
 		default:
 			result = first
 			for {
 				if p.eof() {
-					p.errorf("unterminated character class")
+					p.errorf("Unterminated character class")
 				}
 				if p.peek() == ']' {
 					p.pos++
 					break
 				}
 				if p.lookingAt("&&") || p.lookingAt("--") {
-					p.errorf("invalid set operation in regular expression")
+					p.errorf("Invalid set operation in character class")
 				}
 				item, _ := p.parseClassSetItem()
 				result.addSet(item)
@@ -1127,7 +1146,7 @@ func (p *parser) parseClassSetExpression() *charSet {
 	result.normalize()
 	if neg {
 		if len(result.strs) > 0 {
-			p.errorf("negated character class may contain strings")
+			p.errorf("Negated character class may contain strings")
 		}
 		result = result.complement()
 	}
@@ -1137,7 +1156,7 @@ func (p *parser) parseClassSetExpression() *charSet {
 // parseClassSetItem parses a ClassSetRange or ClassSetOperand.
 func (p *parser) parseClassSetItem() (*charSet, bool) {
 	if p.eof() {
-		p.errorf("unterminated character class")
+		p.errorf("Unterminated character class")
 	}
 	save := p.pos
 	a, isChar := p.parseClassSetCharacterMaybe()
@@ -1145,8 +1164,11 @@ func (p *parser) parseClassSetItem() (*charSet, bool) {
 		if p.peek() == '-' && p.peekAt(1) != '-' {
 			p.pos++
 			b, ok := p.parseClassSetCharacterMaybe()
-			if !ok || a > b {
-				p.errorf("invalid class range")
+			if !ok {
+				p.errorf("Invalid character class")
+			}
+			if a > b {
+				p.errorf("Range out of order in character class")
 			}
 			s := &charSet{}
 			s.addRange(a, b)
@@ -1157,7 +1179,11 @@ func (p *parser) parseClassSetItem() (*charSet, bool) {
 		return s, false
 	}
 	p.pos = save
-	return p.parseClassSetOperand(), false
+	s := p.parseClassSetOperand()
+	if p.peek() == '-' && p.peekAt(1) != '-' {
+		p.errorf("Invalid character class") // a range needs characters
+	}
+	return s, false
 }
 
 func isClassSetSyntax(c rune) bool {
@@ -1190,18 +1216,18 @@ func (p *parser) parseClassSetCharacterMaybe() (rune, bool) {
 		p.pos++
 		r, ok := p.parseCharacterEscape(true)
 		if !ok {
-			p.errorf("invalid escape sequence in regular expression")
+			p.errorf("Invalid escape")
 		}
 		return r, true
 	}
 	if isClassSetSyntax(c) && c != '-' {
-		p.errorf("invalid character in class in regular expression")
+		p.errorf("Invalid character in character class")
 	}
 	if c == '-' {
-		p.errorf("invalid character in class in regular expression")
+		p.errorf("Invalid character in character class")
 	}
 	if isClassSetReservedDouble(c) && p.peekAt(1) == c {
-		p.errorf("invalid set operation in regular expression")
+		p.errorf("Invalid set operation in character class")
 	}
 	p.pos++
 	return c, true
@@ -1222,14 +1248,14 @@ func (p *parser) parseClassSetOperand() *charSet {
 		if d == 'q' {
 			p.pos += 2
 			if p.peek() != '{' {
-				p.errorf("expecting '{' after \\q")
+				p.errorf("Invalid escape")
 			}
 			p.pos++
 			s := &charSet{}
 			var cur []rune
 			for {
 				if p.eof() {
-					p.errorf("unterminated class string disjunction")
+					p.errorf("Unterminated character class")
 				}
 				c := p.peek()
 				if c == '}' {
@@ -1252,7 +1278,7 @@ func (p *parser) parseClassSetOperand() *charSet {
 					}
 					r, ok := p.parseCharacterEscape(true)
 					if !ok {
-						p.errorf("invalid escape sequence in regular expression")
+						p.errorf("Invalid escape")
 					}
 					cur = append(cur, r)
 					continue
@@ -1271,7 +1297,7 @@ func (p *parser) parseClassSetOperand() *charSet {
 	}
 	r, ok := p.parseClassSetCharacterMaybe()
 	if !ok {
-		p.errorf("invalid character in class in regular expression")
+		p.errorf("Invalid character in character class")
 	}
 	s := &charSet{}
 	s.addRange(r, r)

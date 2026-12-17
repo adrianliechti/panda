@@ -75,6 +75,9 @@ type (
 		// with an initializer ({a = 1}); such a literal is only valid as a
 		// destructuring assignment target.
 		CoverInit bool
+		// DupProto is the offset of a second __proto__: key plus one, or 0;
+		// a duplicate is an error unless the literal is a pattern.
+		DupProto int
 	}
 	FuncLit struct {
 		pos

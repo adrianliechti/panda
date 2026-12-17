@@ -167,12 +167,12 @@ func (r *Runtime) compileSource(si *sourceInfo, strict bool) (*funcCode, error) 
 			c.Line, c.Column = si.inResource(se.Line, se.Column)
 			err = &c
 		}
-		return nil, r.syntaxErrorFrom(err)
+		return nil, r.syntaxError(err, true)
 	}
 	si.sourceURL = prog.SourceURL
 	fc, err := r.compile(prog, si, progScript, nil)
 	if err != nil {
-		return nil, r.syntaxErrorFrom(err)
+		return nil, r.syntaxError(err, true)
 	}
 	return fc, nil
 }

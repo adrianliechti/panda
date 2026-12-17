@@ -458,15 +458,25 @@ func (r *Runtime) createDynamicFunction(args []Value, kind string, newTarget *Ob
 }
 
 // syntaxErrorFrom converts a parser error to a SyntaxError exception.
-func (r *Runtime) syntaxErrorFrom(err error) *Exception {
+func (r *Runtime) syntaxErrorFrom(err error) *Exception { return r.syntaxError(err, false) }
+
+// syntaxLocation is where the SyntaxError of code that did not compile is.
+// The error keeps it internally (V8's errors have no such properties): the
+// embedder reads it with Exception.SyntaxLocation, and the stack, as in V8,
+// holds just the frames that compiled the code.
+type syntaxLocation struct {
+	file      string
+	line, col int
+}
+
+// syntaxError converts a parse or compile error into a SyntaxError
+// exception. It records where the error is for a named resource, or for
+// any script when script is set (a script's error event reports it).
+func (r *Runtime) syntaxError(err error, script bool) *Exception {
 	if se, ok := err.(*parser.SyntaxError); ok {
 		o := r.newError(errSyntax, se.Msg)
-		if se.File != "" {
-			// Where the error is, for the embedder (Exception.Error); the
-			// stack, as in V8, holds just the frames that compiled it.
-			r.setOwn(o, atomFileName, StringValue(se.File), propHidden)
-			r.setOwn(o, atomLineNumber, Int(int64(se.Line)), propHidden)
-			r.setOwn(o, atomColumnNumber, Int(int64(se.Column)), propHidden)
+		if (se.File != "" || script) && se.Line > 0 {
+			o.internal = &syntaxLocation{se.File, se.Line, se.Column}
 		}
 		return r.exception(objVal(o))
 	}

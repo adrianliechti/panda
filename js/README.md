@@ -93,6 +93,16 @@ page, an HTML event loop, ES modules). It is documented in [doc.go](doc.go)
   - Messages use Chrome's wording: "Cannot read properties of undefined
     (reading 'x')", "o.f is not a function" (the callee as V8's
     CallPrinter renders it), "x is not iterable".
+  - Syntax errors carry V8's messages and positions ("Unexpected
+    identifier 'b'", "missing ) after argument list", "Unexpected strict
+    mode reserved word", at the token V8 blames), and so do RegExp errors
+    ("Invalid regular expression: /(/: Unterminated group") and JSON.parse
+    errors ("Expected ',' or '}' after property value in JSON at position
+    7 (line 1 column 8)", "Unexpected token 'x', "...x..." is not valid
+    JSON"). A script that does not compile keeps where the error is
+    internally (`Exception.SyntaxLocation`); the error has no `fileName`
+    or `lineNumber` property, as in V8. `syntax_v8_test.go` holds Chrome's
+    output for these.
   - `Error.captureStackTrace`, `Error.prepareStackTrace` (CallSite objects)
     and `Error.stackTraceLimit` are supported.
   - Error constructors omit their own frames.
@@ -174,6 +184,10 @@ Chrome) where QuickJS has its own conventions:
   native too, and their frames stay out of stack traces.
 - `test_builtin.js` / `test_number` expects QuickJS's digits for
   `(1.3).toString(7)`. panda gives V8's, `1.204620462046204621`.
+
+One assertion of `test_builtin.js` / `test_regexp` is changed to V8's
+message for `/[a-]/v` ("Invalid regular expression: /[a-]/v: Invalid
+character in character class"), so the rest of that test still runs.
 
 The other three:
 

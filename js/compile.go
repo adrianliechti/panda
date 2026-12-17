@@ -2,6 +2,7 @@ package js
 
 import (
 	"math"
+	"slices"
 	"sync"
 
 	"panda/js/parser"
@@ -344,6 +345,25 @@ func newCompiler(r *Runtime, prog *parser.Program, src *sourceInfo) *compiler {
 		classInit:  map[*parser.ClassDef][2]*parser.Func{},
 		defCtors:   map[*parser.ClassDef]*parser.Func{},
 	}
+}
+
+// dotBefore is the offset of the '.' (or '?.') before the property name
+// at off, or off.
+func (c *compiler) dotBefore(off int) int {
+	src := c.src.src
+	for i := off - 1; i >= 0; i-- {
+		switch src[i] {
+		case ' ', '\t', '\n', '\r':
+			continue
+		case '.':
+			if i > 0 && src[i-1] == '?' {
+				return i - 1
+			}
+			return i
+		}
+		break
+	}
+	return off
 }
 
 func (c *compiler) syntaxErrorAt(off int, msg string) {
@@ -918,6 +938,55 @@ const (
 )
 
 // compileProgram compiles a script, eval code or module body.
+// checkRedeclarations reports a name a script, eval code or function body
+// declares lexically and declares again (§16.1.1, §15.2.1), at the later
+// declaration as V8 does, before declaration instantiation can create any
+// binding.
+func (c *compiler) checkRedeclarations(body []parser.Stmt) {
+	type decl struct {
+		pos  int
+		name string
+		lex  bool
+	}
+	var ds []decl
+	collectVarNames(body, func(id *parser.Identifier) { ds = append(ds, decl{id.Pos(), id.Name, false}) }, nil)
+	for _, st := range body {
+		for {
+			ls, ok := st.(*parser.LabeledStmt)
+			if !ok {
+				break
+			}
+			st = ls.Body
+		}
+		switch n := st.(type) {
+		case *parser.FuncDecl:
+			ds = append(ds, decl{n.Pos(), n.F.Name.Name, false})
+		case *parser.VarDecl:
+			if n.Kind != parser.DeclVar {
+				for _, d := range n.List {
+					parser.WalkPatternNames(d.Target, func(id *parser.Identifier) { ds = append(ds, decl{id.Pos(), id.Name, true}) })
+				}
+			}
+		case *parser.ClassDecl:
+			if n.C.Name != nil {
+				ds = append(ds, decl{n.C.Name.Pos(), n.C.Name.Name, true})
+			}
+		}
+	}
+	slices.SortStableFunc(ds, func(a, b decl) int { return a.pos - b.pos })
+	lex, vars := map[string]bool{}, map[string]bool{}
+	for _, d := range ds {
+		if lex[d.name] || d.lex && vars[d.name] {
+			c.syntaxErrorAt(d.pos, "Identifier '"+d.name+"' has already been declared")
+		}
+		if d.lex {
+			lex[d.name] = true
+		} else {
+			vars[d.name] = true
+		}
+	}
+}
+
 func (c *compiler) compileProgram(kind int, ev *evalContext) (fc *funcCode, err error) {
 	defer func() {
 		if rec := recover(); rec != nil {
@@ -963,6 +1032,9 @@ func (c *compiler) compileProgram(kind int, ev *evalContext) (fc *funcCode, err 
 			}
 		}
 		rs.declareLexical(prog.Body, top, true)
+	}
+	if !fs.module {
+		c.checkRedeclarations(prog.Body)
 	}
 	switch {
 	case fs.module:

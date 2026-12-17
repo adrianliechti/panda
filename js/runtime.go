@@ -78,17 +78,29 @@ func (e *Exception) Error() (s string) {
 	return msg
 }
 
-// syntaxErrorLocation is "file:line:col" for a SyntaxError of a script
-// that did not compile, "" for other values.
+// syntaxErrorLocation is "file:line:col" for a SyntaxError of a named
+// script that did not compile, "" for other values.
 func (r *Runtime) syntaxErrorLocation(o *Object) string {
-	if o.class != classError {
+	loc, ok := o.internal.(*syntaxLocation)
+	if o.class != classError || !ok || loc.file == "" {
 		return ""
 	}
-	f, l, c := o.shape.find(atomFileName), o.shape.find(atomLineNumber), o.shape.find(atomColumnNumber)
-	if f < 0 || l < 0 || c < 0 || o.slots[f].k != KindString || o.slots[l].k != KindNumber || o.slots[c].k != KindNumber {
-		return ""
+	return loc.file + ":" + itoa(loc.line) + ":" + itoa(loc.col)
+}
+
+// SyntaxLocation reports where the SyntaxError of a script that did not
+// compile is: the script's name ("" if unnamed) and the 1-based line and
+// column. ok is false for other exceptions.
+func (e *Exception) SyntaxLocation() (file string, line, col int, ok bool) {
+	if e.val.k != KindObject {
+		return "", 0, 0, false
 	}
-	return o.slots[f].str().String() + ":" + itoa(int(o.slots[l].n)) + ":" + itoa(int(o.slots[c].n))
+	o := e.val.obj()
+	loc, isLoc := o.internal.(*syntaxLocation)
+	if o.class != classError || !isLoc {
+		return "", 0, 0, false
+	}
+	return loc.file, loc.line, loc.col, true
 }
 
 // stackFrames returns the "    at ..." lines of a V8-style stack string

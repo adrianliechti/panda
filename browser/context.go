@@ -118,6 +118,7 @@ type docState struct {
 	customElements          map[string]*customElementDef
 	customState             map[*html.Node]string
 	ce                      ceState
+	calls                   []domCall // the DOM methods and setters running, innermost last
 	quietMove               *html.Node
 	inertDocs               map[*html.Node]*html.Node // document -> template contents owner
 	dynamicMarkupBlock      int
@@ -607,6 +608,8 @@ func (cl *class) method(name string, fn js.Func) *class {
 		if d := c.foreignOwner(call); d != nil {
 			return c.forwardMember(d, cl, call, name, memberMethod)
 		}
+		c.calls = append(c.calls, domCall{cl.name, name, false})
+		defer c.popCall()
 		c.ce.stack = append(c.ce.stack, nil)
 		defer c.cePop()
 		return fn(call)
@@ -614,6 +617,35 @@ func (cl *class) method(name string, fn js.Func) *class {
 	self = cl.proto.DefineFunc(name, idlMethodLength[name], wrapped, js.FlagsDefault)
 	cl.member(name).method = wrapped
 	return cl
+}
+
+// domCall is a DOM method or attribute setter that is running.
+type domCall struct {
+	iface, name string
+	set         bool
+}
+
+func (c *Context) popCall() { c.calls = c.calls[:len(c.calls)-1] }
+
+// callContext is the context Chrome's bindings give an exception raised
+// in the innermost DOM call ("Failed to execute 'append' on 'Element': "),
+// "" outside of one. A script that the call runs and that does not compile
+// reports its SyntaxError with it.
+func (c *Context) callContext() string {
+	if len(c.calls) == 0 {
+		return ""
+	}
+	dc := c.calls[len(c.calls)-1]
+	if !dc.set {
+		return "Failed to execute '" + dc.name + "' on '" + dc.iface + "': "
+	}
+	iface := dc.iface
+	if dc.name == "textContent" || dc.name == "innerText" {
+		// a setter that runs a script sets the script's own text, and
+		// HTMLScriptElement overrides these (for Trusted Types)
+		iface = "HTMLScriptElement"
+	}
+	return "Failed to set the '" + dc.name + "' property on '" + iface + "': "
 }
 
 // tagClasses gives the prototypes of the Go-defined interfaces their
@@ -707,6 +739,8 @@ func (cl *class) accessor(name string, get getterFunc, set setterFunc) *class {
 			if d := c.foreignOwner(call); d != nil {
 				return c.forwardMember(d, cl, call, name, memberSet)
 			}
+			c.calls = append(c.calls, domCall{cl.name, name, true})
+			defer c.popCall()
 			c.ce.stack = append(c.ce.stack, nil)
 			defer c.cePop()
 			return js.Undefined, set(call.This(), call.Arg(0))
@@ -928,6 +962,19 @@ func (c *Context) reportException(err error) {
 	case errors.As(err, &ex):
 		val := c.adoptForeign(ex.Value())
 		msg := ex.Error()
+		file, line, col := errorPosition(ex.String())
+		prefix := ""
+		if f, l, col1, ok := ex.SyntaxLocation(); ok {
+			// A script that did not compile: Chrome reports where in it
+			// the error is, in the document when the script is unnamed,
+			// and prefixes the message with the context of the DOM call
+			// that ran it (not the stack, made before).
+			file, line, col = f, l, col1
+			if file == "" {
+				file = c.url.String()
+			}
+			prefix = c.callContext()
+		}
 		if o, ok := asObj(val); ok {
 			// The message is read once (a getter may be expensive).
 			if m := jsGet(o, "message"); !m.IsUndefined() {
@@ -936,14 +983,13 @@ func (c *Context) reportException(err error) {
 					name = toStr(n)
 				}
 				ms := toStr(m)
-				if v8 := v8Message(ms); v8 != ms {
+				if v8 := prefix + v8Message(ms); v8 != ms {
 					_ = o.Set("message", js.Str(v8))
 					ms = v8
 				}
 				msg = name + ": " + ms
 			}
 		}
-		file, line, col := errorPosition(ex.String())
 		c.page.emit(ExceptionEvent{Context: c, Message: msg, Stack: ex.String(), URL: c.url.String(), Value: val})
 		c.dispatchErrorEventAt(msg, val, file, line, col)
 	case isThrowable(err):

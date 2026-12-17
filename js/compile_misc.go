@@ -282,7 +282,7 @@ func (c *compiler) declareModuleScope(fs *funcState, rs *resolver) {
 	}
 	checkRedecl := func(name string, pos int) {
 		if _, ok := top.vars[name]; ok {
-			c.syntaxErrorAt(pos, "redeclaration of '"+name+"'")
+			c.syntaxErrorAt(pos, "Identifier '"+name+"' has already been declared")
 		}
 	}
 	// [[RequestedModules]] in source order (evaluation order)
