@@ -168,22 +168,122 @@
     return out;
   }
 
-  // Parses a MIME type into { essence, params } (lowercased essence/keys).
-  function parseMime(s) {
-    if (s === null || s === undefined) return null;
-    const parts = String(s).split(';');
-    const essence = parts[0].trim().toLowerCase();
-    if (!/^[!#$%&'*+\-.^_`|~0-9a-z]+\/[!#$%&'*+\-.^_`|~0-9a-z]+$/.test(essence)) return null;
+  // ---------------------------------------------------------------- MIME types
+  // https://mimesniff.spec.whatwg.org/#parsing-a-mime-type: { essence, params }
+  // (a Map), or null on failure.
+  const TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+  const QUOTED_TOKEN = /^[\t\x20-\x7e\x80-\xff]*$/;
+  const HTTP_WS = '\t\n\r ';
+  // Collects an HTTP quoted string at s[pos] (a '"'): [value, new pos].
+  function quotedString(s, pos, extract) {
+    const start = pos;
+    let value = '';
+    pos++;
+    for (;;) {
+      while (pos < s.length && s[pos] !== '"' && s[pos] !== '\\') value += s[pos++];
+      if (pos >= s.length) break;
+      const c = s[pos++];
+      if (c === '\\') {
+        if (pos >= s.length) { value += '\\'; break; }
+        value += s[pos++];
+      } else break;
+    }
+    return [extract ? value : s.slice(start, pos), pos];
+  }
+  function parseMime(input) {
+    if (input === null || input === undefined) return null;
+    let s = String(input);
+    let a = 0, b = s.length;
+    while (a < b && HTTP_WS.includes(s[a])) a++;
+    while (b > a && HTTP_WS.includes(s[b - 1])) b--;
+    s = s.slice(a, b);
+    let pos = s.indexOf('/');
+    if (pos < 0) return null;
+    const type = s.slice(0, pos);
+    if (!TOKEN.test(type)) return null;
+    pos++;
+    let end = s.indexOf(';', pos);
+    if (end < 0) end = s.length;
+    let subtype = s.slice(pos, end);
+    let t = subtype.length;
+    while (t > 0 && HTTP_WS.includes(subtype[t - 1])) t--;
+    subtype = subtype.slice(0, t);
+    if (!TOKEN.test(subtype)) return null;
+    pos = end;
+    const essence = (type + '/' + subtype).toLowerCase();
     const params = new Map();
-    for (const p of parts.slice(1)) {
-      const i = p.indexOf('=');
-      if (i < 0) continue;
-      const k = p.slice(0, i).trim().toLowerCase();
-      let v = p.slice(i + 1).trim();
-      if (v.startsWith('"')) v = v.slice(1, v.endsWith('"') && v.length > 1 ? -1 : undefined).replace(/\\(.)/g, '$1');
-      if (k && !params.has(k)) params.set(k, v);
+    while (pos < s.length) {
+      pos++; // the ';'
+      while (pos < s.length && HTTP_WS.includes(s[pos])) pos++;
+      let n = pos;
+      while (n < s.length && s[n] !== ';' && s[n] !== '=') n++;
+      const name = s.slice(pos, n).toLowerCase();
+      pos = n;
+      if (pos < s.length) {
+        if (s[pos] === ';') continue;
+        pos++; // the '='
+      }
+      if (pos >= s.length) break;
+      let value;
+      if (s[pos] === '"') {
+        [value, pos] = quotedString(s, pos, true);
+        while (pos < s.length && s[pos] !== ';') pos++;
+      } else {
+        let e = s.indexOf(';', pos);
+        if (e < 0) e = s.length;
+        value = s.slice(pos, e);
+        pos = e;
+        let v = value.length;
+        while (v > 0 && HTTP_WS.includes(value[v - 1])) v--;
+        value = value.slice(0, v);
+        if (value === '') continue;
+      }
+      if (name !== '' && TOKEN.test(name) && QUOTED_TOKEN.test(value) && !params.has(name)) params.set(name, value);
     }
     return { essence, params };
+  }
+  function serializeMime(m) {
+    let out = m.essence;
+    for (const [k, v] of m.params) {
+      out += ';' + k + '=' + (v !== '' && TOKEN.test(v) ? v : '"' + v.replace(/(["\\])/g, '\\$1') + '"');
+    }
+    return out;
+  }
+  // https://fetch.spec.whatwg.org/#header-value-get-decode-and-split
+  function splitHeaderValue(input) {
+    const values = [];
+    let pos = 0, tmp = '';
+    for (;;) {
+      while (pos < input.length && input[pos] !== '"' && input[pos] !== ',') tmp += input[pos++];
+      if (pos < input.length && input[pos] === '"') {
+        let q;
+        [q, pos] = quotedString(input, pos, false);
+        tmp += q;
+        if (pos < input.length) continue;
+      }
+      values.push(tmp.replace(/^[\t ]+|[\t ]+$/g, ''));
+      tmp = '';
+      if (pos >= input.length) return values;
+      pos++; // the ','
+    }
+  }
+  // https://fetch.spec.whatwg.org/#concept-header-extract-mime-type, from the
+  // combined Content-Type value (null when absent).
+  function extractMime(value) {
+    if (value === null || value === undefined) return null;
+    let mime = null, charset = null, essence = null;
+    for (const v of splitHeaderValue(String(value))) {
+      const m = parseMime(v);
+      if (!m || m.essence === '*/*') continue;
+      mime = m;
+      if (m.essence !== essence) {
+        charset = m.params.has('charset') ? m.params.get('charset') : null;
+        essence = m.essence;
+      } else if (!m.params.has('charset') && charset !== null) {
+        m.params.set('charset', charset);
+      }
+    }
+    return mime;
   }
 
   function parseMultipart(bytes, boundary) {
@@ -412,6 +512,8 @@
     return { body: { stream, bytes, used: false, fetch: null }, type };
   }
   N.parseMime = parseMime;
+  N.serializeMime = serializeMime;
+  N.extractMime = extractMime;
   N.isForbiddenRequestHeader = isForbiddenRequestHeader;
   N.extractBody = (o) => { const r = extractBody(o); return { bytes: r.body.bytes, type: r.type, stream: r.body.stream }; };
 
@@ -490,9 +592,8 @@
     return { stream: s2, bytes: null, used: false, fetch: b.fetch };
   }
   const mimeOf = (st) => {
-    const ct = combined(hs(st.headers).list, 'content-type');
-    const m = parseMime(ct);
-    return m ? m.essence + [...m.params].map(([k, v]) => ';' + k + '=' + (/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(v) ? v : '"' + v.replace(/(["\\])/g, '\\$1') + '"')).join('') : '';
+    const m = extractMime(combined(hs(st.headers).list, 'content-type'));
+    return m ? serializeMime(m) : '';
   };
   function installBody(proto, iface) {
     Object.defineProperty(proto, 'body', {
@@ -502,11 +603,11 @@
     Object.defineProperty(proto, 'bodyUsed', { get() { return bodyUsed(owner(this).body); }, configurable: true, enumerable: true });
     const methods = {
       arrayBuffer() { return consume(this, (b) => b.slice().buffer); },
-      blob() { return consume(this, (b) => new Blob([b], { type: mimeOf(owner(this)) })); },
+      blob() { return consume(this, (b) => N.makeBlob(b.slice(), mimeOf(owner(this)))); },
       bytes() { return consume(this, (b) => b.slice()); },
       formData() {
         return consume(this, (b) => {
-          const m = parseMime(combined(hs(owner(this).headers).list, 'content-type'));
+          const m = extractMime(combined(hs(owner(this).headers).list, 'content-type'));
           if (m && m.essence === 'multipart/form-data') {
             const boundary = m.params.get('boundary');
             if (!boundary) throw new TypeError('Failed to parse body as FormData: missing boundary.');
