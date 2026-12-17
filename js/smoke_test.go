@@ -35,6 +35,10 @@ func TestSmoke(t *testing.T) {
 		{"new Uint8Array([1,2,300]).join()", "1,2,44"},
 		{"'a-b-c'.split('-').length", "3"},
 		{"'x'.padStart(3, 'ab')", "abx"},
+		// a lexical declaration named arguments replaces the arguments object
+		{"function f() { const arguments = [1, 2]; return arguments.length } f(7)", "2"},
+		{"function f(a) { let arguments = a * 2; return arguments } f(4)", "8"},
+		{"function f() { { let arguments = 1 } return arguments.length } f(1, 2, 3)", "3"},
 	}
 	for _, c := range cases {
 		got := runJS(t, c.src)

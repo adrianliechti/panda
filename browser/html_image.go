@@ -510,7 +510,7 @@ func (c *Context) imgFetch(n *html.Node, gen int, u *url.URL) {
 			}
 		}()
 		res, err := p.doRequest(ctx, resourceRequest{url: u, typ: "Image", loaderID: loaderID, referrer: referrer,
-			dest: "image", initiator: docURL, headers: http.Header{"Accept": {"image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"}}})
+			dest: "image", mode: "no-cors", initiator: docURL, headers: http.Header{"Accept": {"image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"}}})
 		if err != nil || res.status == 0 || res.status >= 400 {
 			return
 		}
@@ -675,6 +675,10 @@ func (c *Context) imgMutation(rec *mutationRecord) {
 			case "src", "srcset", "sizes", "crossorigin", "referrerpolicy":
 				c.updateImage(t, true)
 			}
+		case "input":
+			if rec.attrName == "src" || rec.attrName == "type" {
+				c.updateInputImage(t)
+			}
 		case "source":
 			switch rec.attrName {
 			case "srcset", "sizes", "media", "type", "width", "height":
@@ -731,7 +735,7 @@ func (c *Context) imgInserted(parent *html.Node, added []*html.Node) {
 	for _, m := range added {
 		// The parser inserts elements before their children: a childless
 		// element other than an img needs no walk.
-		if m.Type == html.ElementNode && (m.FirstChild != nil || isHTMLTag(m, "img")) {
+		if m.Type == html.ElementNode && (m.FirstChild != nil || isHTMLTag(m, "img") || isImageInput(m)) {
 			need = true
 			break
 		}
@@ -753,6 +757,12 @@ func (c *Context) imgInserted(parent *html.Node, added []*html.Node) {
 			if hs.img[n] != nil {
 				c.updateImage(n, false)
 			} else if hasAttr(n, "src") || hasAttr(n, "srcset") {
+				c.updateImage(n, true)
+			}
+		} else if isImageInput(n) {
+			if hs.img[n] != nil {
+				c.updateImage(n, false)
+			} else if hasAttr(n, "src") {
 				c.updateImage(n, true)
 			}
 		}

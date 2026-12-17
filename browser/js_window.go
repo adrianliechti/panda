@@ -38,9 +38,10 @@ func (c *Context) installWindow() {
 	}
 
 	// [LegacyUnforgeable] attributes are not configurable (top, location:
-	// installFrameWindow, below).
+	// installFrameWindow, below), except in a worker realm, whose global
+	// drops them (worker.js).
 	unforgeable := func(name string, get func() js.Value) {
-		_ = defineAccessorProp(w, name, newFn(vm, "", func(*js.Call) (js.Value, error) { return get(), nil }), js.Undefined, false, true)
+		_ = defineAccessorProp(w, name, newFn(vm, "", func(*js.Call) (js.Value, error) { return get(), nil }), js.Undefined, c.worker != nil, true)
 	}
 	unforgeable("window", func() js.Value { return w.Value() })
 	ro := func(name string, get func() js.Value) {
@@ -73,9 +74,8 @@ func (c *Context) installWindow() {
 
 	c.installLocation()
 	_ = defineAccessorProp(w, "location", newFn(vm, "", func(*js.Call) (js.Value, error) { return c.location.Value(), nil }), newFn(vm, "", func(call *js.Call) (js.Value, error) {
-		_ = c.location.Set("href", call.Arg(0))
-		return js.Undefined, nil
-	}), false, true)
+		return js.Undefined, c.location.Set("href", call.Arg(0))
+	}), c.worker != nil, true)
 	c.installHistory()
 	ro("history", func() js.Value { return c.history.Value() })
 	nav := c.installNavigator()
@@ -354,7 +354,7 @@ func (c *Context) installLocation() {
 		if entry.disposed {
 			return // called by a function whose realm is gone (frames.go)
 		}
-		u, err := entry.resolve(raw)
+		u, err := entry.resolveNav(raw)
 		if err != nil {
 			c.throwDOM("SyntaxError", "'"+raw+"' is not a valid URL.")
 		}
@@ -378,9 +378,27 @@ func (c *Context) installLocation() {
 			}
 			return urlPart(c.url, part)
 		}, func(v string) {
-			u := *c.url
-			setURLPart(&u, part, v)
-			navigateTo(u.String(), false)
+			// The setters run the URL parser with a state override on a
+			// copy of the URL; an invalid scheme throws, other failures
+			// leave the component as it was.
+			w, err := whatwgParse(c.url.String(), nil)
+			if err != nil {
+				u := *c.url
+				setURLPart(&u, part, v)
+				navigateTo(u.String(), false)
+				return
+			}
+			if part == "protocol" {
+				if w.parse(v+":", nil, stSchemeStart) != nil {
+					c.throwDOM("SyntaxError", "Failed to set the 'protocol' property on 'Location': '"+v+"' is an invalid protocol.")
+				}
+				if w.scheme != "http" && w.scheme != "https" {
+					return
+				}
+			} else {
+				w.set(part, v, false)
+			}
+			navigateTo(w.String(), false)
 		})
 	}
 	def("hash", func() string { return urlPart(c.url, "hash") }, func(v string) {

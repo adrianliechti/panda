@@ -747,6 +747,8 @@
   tag(Blob, 'Blob');
   defineGlobal('Blob', Blob);
   N.blobBytes = (b) => { const d = blobData.get(b); return d ? d.bytes : null; };
+  // A Blob of these bytes, with this type as it is (Body's blob()).
+  N.makeBlob = (bytes, type) => makeBlob(Blob.prototype, bytes, type);
 
   class File extends Blob {
     constructor(fileBits, fileName, options = undefined) {

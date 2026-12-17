@@ -64,6 +64,9 @@ func (prof Profile) navigationAccept() string {
 
 // dest is the request destination of the navigation's document fetch.
 func (req *navRequest) dest() string {
+	if req.frameDest != "" {
+		return req.frameDest
+	}
 	if req.nested {
 		return "iframe"
 	}

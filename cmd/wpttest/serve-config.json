@@ -1,0 +1,55 @@
+{
+  "browser_host": "web-platform.test",
+  "alternate_hosts": {
+    "alt": "not-web-platform.test"
+  },
+  "server_host": "127.0.0.1",
+  "check_subdomains": false,
+  "ports": {
+    "http": [
+      8000,
+      8001
+    ],
+    "http-local": [
+      8002
+    ],
+    "http-public": [
+      8003
+    ],
+    "https": [
+      8443,
+      8444
+    ],
+    "https-local": [
+      8445
+    ],
+    "https-public": [
+      8446
+    ],
+    "h2": [
+      9000
+    ],
+    "ws": [
+      8666
+    ],
+    "wss": [
+      8667
+    ],
+    "webtransport-h3": [
+      11000
+    ],
+    "websocket-h3": [
+      11001
+    ],
+    "dns": [
+      8053
+    ],
+    "websocket-h3-https": [
+      11002
+    ]
+  },
+  "logging": {
+    "level": "warning",
+    "suppress_handler_traceback": true
+  }
+}

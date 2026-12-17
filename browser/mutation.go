@@ -614,6 +614,7 @@ func (c *Context) setAttribute(n *html.Node, name, val string) {
 	}
 	c.queueMutation(rec)
 	c.attributeChanged(n, name, old, had, &val)
+	c.attrElementChanged(n, name) // popover.go
 	c.frameAttrChanged(n, name)
 	c.eventAttrChanged(n, name) // js_events.go
 	c.cssAttrChanged(n, name)
@@ -633,6 +634,7 @@ func (c *Context) removeAttribute(n *html.Node, name string) {
 	}
 	c.queueMutation(mutationRecord{typ: "attributes", target: n, attrName: name, oldValue: &old})
 	c.attributeChanged(n, name, old, had, nil)
+	c.attrElementChanged(n, name) // popover.go
 	c.frameAttrChanged(n, name)
 	c.eventAttrChanged(n, name) // js_events.go
 	c.cssAttrChanged(n, name)

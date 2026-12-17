@@ -11,6 +11,7 @@ import (
 	"sync"
 
 	"golang.org/x/net/html"
+	"panda/internal/htmlparse"
 	"panda/js"
 )
 
@@ -92,7 +93,17 @@ func (c *Context) fetchScript(u *url.URL) *scriptFetch {
 		delete(c.preloads, u.String())
 		return f
 	}
-	return c.startFetch(u)
+	return c.startFetch(u, "no-cors")
+}
+
+// moduleFetch is fetchScript for a module script (a cors request), adopting
+// a preload of it.
+func (c *Context) moduleFetch(u *url.URL) *scriptFetch {
+	if f := c.preloads[u.String()]; f != nil {
+		delete(c.preloads, u.String())
+		return f
+	}
+	return c.startFetch(u, "cors")
 }
 
 // preload starts a speculative fetch of u for a later consumer.
@@ -103,7 +114,7 @@ func (c *Context) preload(u *url.URL) *scriptFetch {
 	if f := c.preloads[u.String()]; f != nil {
 		return f
 	}
-	f := c.startFetch(u)
+	f := c.startFetch(u, "no-cors")
 	c.preloads[u.String()] = f
 	return f
 }
@@ -164,7 +175,9 @@ func (c *Context) linkConnected(n *html.Node) {
 	}()
 }
 
-func (c *Context) startFetch(u *url.URL) *scriptFetch {
+// startFetch fetches a script in the given request mode (no-cors for a
+// classic script, cors for a module).
+func (c *Context) startFetch(u *url.URL, mode string) *scriptFetch {
 	f := &scriptFetch{done: make(chan struct{}), url: u, reqURL: u.String()}
 	p := c.page
 	p.requestStarted()
@@ -174,7 +187,7 @@ func (c *Context) startFetch(u *url.URL) *scriptFetch {
 		defer close(f.done)
 		defer p.post(func() { untrack(); p.requestFinished() })
 		res, err := p.doRequest(ctx, resourceRequest{url: u, typ: "Script", loaderID: c.loaderID, referrer: referrer,
-			dest: "script", initiator: docURL, headers: http.Header{"Accept": {"*/*"}}})
+			dest: "script", mode: mode, initiator: docURL, headers: http.Header{"Accept": {"*/*"}}})
 		if err != nil {
 			f.err = err
 			return
@@ -190,12 +203,41 @@ func (c *Context) startFetch(u *url.URL) *scriptFetch {
 }
 
 func (c *Context) resolve(ref string) (*url.URL, error) {
+	// The URL parser drops leading and trailing C0 controls and spaces,
+	// and ASCII tabs and newlines anywhere.
+	ref = strings.TrimFunc(ref, func(r rune) bool { return r <= ' ' })
+	if strings.ContainsAny(ref, "\t\n\r") {
+		ref = strings.Map(func(r rune) rune {
+			if r == '\t' || r == '\n' || r == '\r' {
+				return -1
+			}
+			return r
+		}, ref)
+	}
 	base := c.baseURL()
-	r, err := url.Parse(strings.TrimSpace(ref))
+	r, err := url.Parse(ref)
 	if err != nil {
+		// Go rejects some input the WHATWG parser accepts.
+		if w := c.parseURLW(ref); w != nil {
+			return w.toNetURL(), nil
+		}
 		return nil, err
 	}
 	return base.ResolveReference(r), nil
+}
+
+// resolveNav resolves a navigation URL (location setters, window.open):
+// it fails, like the WHATWG parser, on input that isn't a valid URL even
+// where Go's lenient parser would accept it.
+func (c *Context) resolveNav(ref string) (*url.URL, error) {
+	w := c.parseURLW(ref)
+	if w == nil {
+		return nil, errInvalidURL
+	}
+	if u, err := c.resolve(ref); err == nil {
+		return u, nil
+	}
+	return w.toNetURL(), nil
 }
 
 func (c *Context) baseURL() *url.URL {
@@ -554,7 +596,7 @@ func (c *Context) parserWrite(markup string) bool {
 		holder.Data, holder.DataAtom, holder.Namespace = "body", 0, ""
 	}
 	ctx := &html.Node{Type: html.ElementNode, Data: holder.Data, DataAtom: holder.DataAtom, Namespace: holder.Namespace}
-	nodes, err := html.ParseFragmentWithOptions(strings.NewReader(markup), ctx, html.ParseOptionEnableScripting(true))
+	nodes, err := htmlparse.ParseFragmentWithOptions(strings.NewReader(markup), ctx, htmlparse.ParseOptionEnableScripting(true), htmlparse.ParseOptionHeadContextInHead())
 	if err != nil {
 		return true
 	}

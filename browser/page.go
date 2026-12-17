@@ -60,6 +60,7 @@ type Page struct {
 	jsDepth        int                       // nesting of Context.guard across the page's realms
 	turn           uint64                    // tasks and script entries run: animations sample one time per turn (css_anim.go)
 	wrappers       map[*html.Node]*js.Object // node wrappers of every realm (jsruntime.go)
+	fragments      map[*html.Node]bool       // DocumentNodes that are fragments, for every realm
 	globals        map[*js.Object]*Context   // realms' global objects (jsruntime.go)
 	proxyFrames    map[*js.Object]*frame     // WindowProxy objects of every realm
 	classOwner     map[*js.Class]*Context    // the realm of each host class
@@ -115,6 +116,7 @@ type navRequest struct {
 	initiator     *Context      // the document that started the navigation
 	initiatorURL  *url.URL      // its URL when the fetch starts (Sec-Fetch-Site)
 	nested        bool          // a child frame's navigation (Sec-Fetch-Dest: iframe)
+	frameDest     string        // a frame, object or embed element's navigation (Sec-Fetch-Dest)
 	source        *html.Node    // the link or form submitter that started it
 	formEntries   []formEntry   // a form submission's entries
 	navState      js.Value      // navigation API state for the new entry

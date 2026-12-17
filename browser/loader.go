@@ -70,6 +70,9 @@ type resourceResponse struct {
 
 var requestSeq atomic.Int64
 
+// fetchDocument fetches a navigation's document; dest is its fetch
+// destination (document, iframe, frame...) and initiator the URL of the
+// document that started it (nil for the user).
 func (p *Page) fetchDocument(req *navRequest, loaderID string) (*fetchedDocument, error) {
 	method := req.method
 	if method == "" {
@@ -83,7 +86,13 @@ func (p *Page) fetchDocument(req *navRequest, loaderID string) (*fetchedDocument
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), p.b.opts.NavigationTimeout)
 	defer cancel()
-	timing := &navTiming{start: time.Now()}
+	timing := &navTiming{start: time.Now(), typ: "navigate"}
+	switch {
+	case req.reload:
+		timing.typ = "reload"
+	case req.histEntry != nil || req.histIndex >= 0:
+		timing.typ = "back_forward"
+	}
 	res, err := p.doRequest(ctx, resourceRequest{
 		url: req.url, method: method, headers: h, body: req.body,
 		typ: "Document", loaderID: loaderID, referrer: req.referrer,

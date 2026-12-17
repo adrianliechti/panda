@@ -449,7 +449,7 @@
     if (s !== undefined && s !== null && (typeof s !== 'object' && typeof s !== 'function')) throw new TypeError("Failed to construct 'ImageData': The provided value is not of type 'ImageDataSettings'.");
     const o = s || {};
     const colorSpace = o.colorSpace === undefined ? 'srgb' : String(o.colorSpace);
-    if (colorSpace !== 'srgb' && colorSpace !== 'display-p3') throw new TypeError(`Failed to construct 'ImageData': The provided value '${colorSpace}' is not a valid enum value of type PredefinedColorSpace.`);
+    if (!['srgb', 'display-p3', 'srgb-linear', 'display-p3-linear'].includes(colorSpace)) throw new TypeError(`Failed to construct 'ImageData': The provided value '${colorSpace}' is not a valid enum value of type PredefinedColorSpace.`);
     const pixelFormat = o.pixelFormat === undefined ? 'rgba-unorm8' : String(o.pixelFormat);
     if (pixelFormat !== 'rgba-unorm8' && pixelFormat !== 'rgba-float16') throw new TypeError(`Failed to construct 'ImageData': The provided value '${pixelFormat}' is not a valid enum value of type ImageDataPixelFormat.`);
     return { colorSpace, pixelFormat };

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"golang.org/x/net/html"
+	"panda/internal/htmlparse"
 	"panda/js"
 )
 
@@ -129,6 +130,8 @@ type docState struct {
 	serialShadows           func(host *html.Node) *html.Node
 	manualAssigned          map[*html.Node][]*html.Node
 	dsdParse                bool
+	dsdNoContextHost        bool // ShadowRoot.setHTMLUnsafe: top-level templates stay templates
+	forceHTMLParse          bool // the HTML parsing methods: the HTML parser in XML documents too
 	sp                      *parserState
 	orderedScripts          []*scriptRun
 	preloads                map[string]*scriptFetch // URL -> unconsumed speculative fetch
@@ -184,6 +187,9 @@ type docState struct {
 	clicking                map[*html.Node]bool
 	dirty                   map[*html.Node]bool
 	hovered, pressed        *html.Node
+	drag                    *dragState  // the drag of a document without a browsing context (dnd.go dragSlot)
+	hoverDoc, pressDoc      *Context    // the child frame documents the pointer is over and was pressed in
+	pressFrame              *html.Node  // the frame element of pressDoc
 	mouse                   mouseState  // input_mouse.go
 	focusSource             bool        // focus moves by mouse or keyboard (FocusEvent.sourceCapabilities)
 	clickEvent              *eventState // the click whose activation behavior runs
@@ -212,10 +218,12 @@ type docState struct {
 	templateContent map[*html.Node]*html.Node
 	handlerCache    map[*html.Node]map[string]js.Value
 	shadowRoots     map[*html.Node]*html.Node
+	attrElements    map[attrElemKey]*html.Node // explicitly set attr-elements (popover.go)
 	shadowHosts     map[*html.Node]*html.Node
 	mutationVersion int
 	layoutCache     *layoutState
-	ly              *lyState // layout inputs and caches (layout.go)
+	ly              *lyState                  // layout inputs and caches (layout.go)
+	cvColors        map[cvColorKey][4]float64 // parsed canvas colors (canvas2d.go)
 	// css is the style sheet and cascade state (css_cascade.go).
 	css          *cssState
 	hs           *htmlState    // per-document HTML element state (html_elements.go)
@@ -240,7 +248,7 @@ type jsHelpers struct {
 }
 
 func newContext(p *Page, u *url.URL, body []byte, mimeType, loaderID string) *Context {
-	doc, err := html.ParseWithOptions(bytes.NewReader(body), html.ParseOptionEnableScripting(true))
+	doc, err := htmlparse.ParseWithOptions(bytes.NewReader(body), htmlparse.ParseOptionEnableScripting(true))
 	if err != nil || doc == nil {
 		doc, _ = html.Parse(strings.NewReader("<html><head></head><body></body></html>"))
 	}
@@ -273,7 +281,7 @@ func newContext(p *Page, u *url.URL, body []byte, mimeType, loaderID string) *Co
 			selectedState:     map[*html.Node]bool{},
 			startedScripts:    map[*html.Node]bool{},
 			parserScripts:     map[*html.Node]bool{},
-			fragments:         map[*html.Node]bool{},
+			fragments:         p.fragmentSet(),
 			templateContent:   map[*html.Node]*html.Node{},
 			handlerCache:      map[*html.Node]map[string]js.Value{},
 			shadowRoots:       map[*html.Node]*html.Node{},

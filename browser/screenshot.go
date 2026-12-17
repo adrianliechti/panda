@@ -356,8 +356,10 @@ func (c *Context) replacedURL(n *html.Node) string {
 // paintImage returns the content of a replaced element.
 func (c *Context) paintImage(n *html.Node) image.Image {
 	if isHTMLTag(n, "canvas") {
-		if bitmap := c.lyState().canvases[n]; bitmap != nil {
-			return bitmap
+		if s := c.lyState().cvSurfaces[n]; s != nil {
+			if bitmap := s.display(); bitmap != nil {
+				return bitmap
+			}
 		}
 		return nil
 	}

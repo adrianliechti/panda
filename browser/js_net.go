@@ -15,6 +15,7 @@ import (
 
 	"golang.org/x/net/html"
 	"golang.org/x/net/html/charset"
+	"panda/internal/htmlparse"
 	"panda/js"
 )
 
@@ -80,6 +81,8 @@ func (c *Context) installNetwork() {
 	c.installNavNatives(n)
 	c.installWebCrypto(n)
 	c.installCanvasNatives(n)
+	c.installCanvas2D(n)       // canvas2d.go
+	c.installImageBitmap(n)    // imagebitmap.go
 	c.installBlobURLNatives(n) // blob_urls.go
 	_ = n.Set("documentURL", newFn(vm, "documentURL", func(*js.Call) (js.Value, error) { return js.Str(c.baseURL().String()), nil }))
 	_ = n.Set("utf8Encode", newFn(vm, "utf8Encode", func(call *js.Call) (js.Value, error) {
@@ -164,7 +167,7 @@ func (c *Context) installNetwork() {
 	}))
 	_ = n.Set("fetch", newFn(vm, "fetch", c.nativeFetch))
 	_ = n.Set("parseHTMLDocument", newFn(vm, "parseHTMLDocument", func(call *js.Call) (js.Value, error) {
-		d, err := html.ParseWithOptions(strings.NewReader(call.String(0)), html.ParseOptionEnableScripting(false))
+		d, err := htmlparse.ParseWithOptions(strings.NewReader(call.String(0)), htmlparse.ParseOptionEnableScripting(false))
 		if err != nil {
 			return js.Null, nil
 		}

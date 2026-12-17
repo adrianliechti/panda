@@ -56,7 +56,10 @@ func (c *Context) htmlMutation(rec *mutationRecord) {
 		switch t.Data {
 		case "canvas":
 			if c.ly != nil && (rec.attrName == "width" || rec.attrName == "height") {
-				delete(c.ly.canvases, t)
+				// Setting either attribute resets the bitmap.
+				if s := c.ly.cvSurfaces[t]; s != nil {
+					s.resize(canvasDim(t, "width", 300), canvasDim(t, "height", 150))
+				}
 			}
 		case "option":
 			if rec.attrName == "selected" {

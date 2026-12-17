@@ -155,6 +155,7 @@
         nav.redirectStart = t.redirectStart;
         nav.redirectEnd = t.redirectEnd;
       }
+      if (t.type) nav.type = t.type;
       const fs = t.fetchStart;
       for (const k of ['fetchStart', 'domainLookupStart', 'domainLookupEnd', 'connectStart', 'connectEnd', 'requestStart']) nav[k] = fs;
       if (t.responseEnd >= fs) nav.responseStart = nav.responseEnd = t.responseEnd;

@@ -217,7 +217,7 @@ func (c *Context) radioGroup(n *html.Node) []*html.Node {
 }
 
 func (c *Context) formOwner(n *html.Node) *html.Node {
-	if id, ok := getAttr(n, "form"); ok && (isFormControl(n) || c.isFACE(n)) && c.isConnected(n) {
+	if id, ok := getAttr(n, "form"); ok && (isFormControl(n) || isTag(n, "output", "object") || c.isFACE(n)) && c.isConnected(n) {
 		if f := findFirst(rootOf(n), func(x *html.Node) bool { return attr(x, "id") == id }); f != nil && isTag(f, "form") {
 			return f
 		}
@@ -989,8 +989,7 @@ func (c *Context) installFormElements() {
 	c.reflectInt(input, "maxLength", "maxlength", -1, true)
 	c.reflectInt(input, "minLength", "minlength", -1, true)
 	c.reflectULong(input, "size", "size", 20, true)
-	c.reflectULong(input, "width", "width", 0, false)
-	c.reflectULong(input, "height", "height", 0, false)
+	c.installInputImageSize(input) // width, height (html_input_image.go)
 	input.getter("list", func(this js.Value) (js.Value, error) {
 		n := c.thisElement(this)
 		id := attr(n, "list")
@@ -1249,7 +1248,11 @@ func (c *Context) installFormElements() {
 	btn := c.classes["HTMLButtonElement"]
 	c.reflectEnum(btn, "type", "type", []string{"submit", "reset", "button"}, "submit", "submit")
 	c.reflectString(btn, "value", "value")
-	c.reflectString(btn, "popoverTargetAction", "popovertargetaction")
+	// PopoverInvokerElement
+	for _, cl := range []*class{btn, c.classes["HTMLInputElement"]} {
+		c.reflectElement(cl, "popoverTargetElement", "popovertarget") // popover.go
+		c.reflectEnum(cl, "popoverTargetAction", "popovertargetaction", []string{"toggle", "show", "hide"}, "toggle", "toggle")
+	}
 
 	// <form>
 	form := c.classes["HTMLFormElement"]

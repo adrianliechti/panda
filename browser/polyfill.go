@@ -81,7 +81,8 @@ var polyfillPrograms = func() []polyfillFile {
 		{"cssom.js", cssomPolyfillSource},
 		{"svg.js", svgSource},
 		{"navigation.js", navigationSource}, // navigation.go
-		{"worker.js", workerSource},         // last: reshapes a worker realm's global
+		{"worker.js", workerSource},         // reshapes a worker realm's global
+		{"idl.js", idlFixupSource},          // last: WebIDL shape of the interfaces above
 	} {
 		p, err := js.CompileBuiltin("panda:"+f.name, f.src)
 		if err != nil {
@@ -91,6 +92,36 @@ var polyfillPrograms = func() []polyfillFile {
 	}
 	return out
 }()
+
+// idlFixupSource gives the interfaces defined with JavaScript class syntax
+// the property attributes of WebIDL: their attributes and operations,
+// static ones included, are enumerable (class members are not).
+const idlFixupSource = `(function () {
+  'use strict';
+  const G = globalThis;
+  const fnToString = Function.prototype.toString;
+  const enumerate = (obj, skip) => {
+    for (const k of Object.getOwnPropertyNames(obj)) {
+      if (skip.has(k)) continue;
+      const d = Object.getOwnPropertyDescriptor(obj, k);
+      if (d.enumerable || !d.configurable) continue;
+      d.enumerable = true;
+      Object.defineProperty(obj, k, d);
+    }
+  };
+  const protoSkip = new Set(['constructor']);
+  const staticSkip = new Set(['length', 'name', 'prototype']);
+  for (const k of Object.getOwnPropertyNames(G)) {
+    if (!/^[A-Z]/.test(k)) continue;
+    const v = Object.getOwnPropertyDescriptor(G, k).value;
+    if (typeof v !== 'function' || !v.prototype) continue;
+    let src;
+    try { src = fnToString.call(v); } catch (e) { continue; }
+    if (!src.startsWith('class')) continue;
+    enumerate(v.prototype, protoSkip);
+    enumerate(v, staticSkip);
+  }
+})`
 
 // runPolyfill installs the JavaScript part of the platform (URL, fetch,
 // Blob, observers, ...). Each file receives the native helper object.

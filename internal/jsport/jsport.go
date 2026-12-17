@@ -451,7 +451,10 @@ func SortedKeys[V any](m map[string]V) []string {
 // bool, int64 (integral numbers), float64, string, []any (arrays),
 // map[string]any (other objects, enumerable own properties), or the
 // *js.Object for functions.
-func ExportValue(v js.Value) any {
+func ExportValue(v js.Value) any { return exportValue(v, map[*js.Object]bool{}) }
+
+// exportValue exports v; an object already being exported (a cycle) is nil.
+func exportValue(v js.Value, path map[*js.Object]bool) any {
 	switch v.Kind() {
 	case js.KindUndefined, js.KindNull:
 		return nil
@@ -476,17 +479,22 @@ func ExportValue(v js.Value) any {
 		if o.Class() == goValueClass {
 			return o.Host()
 		}
+		if path[o] {
+			return nil
+		}
+		path[o] = true
+		defer delete(path, o)
 		if o.IsArray() {
 			els := Must(o.Elements())
 			out := make([]any, len(els))
 			for i, e := range els {
-				out[i] = ExportValue(e)
+				out[i] = exportValue(e, path)
 			}
 			return out
 		}
 		m := map[string]any{}
 		for _, k := range KeysOf(o) {
-			m[k] = ExportValue(Get(o, k))
+			m[k] = exportValue(Get(o, k), path)
 		}
 		return m
 	}

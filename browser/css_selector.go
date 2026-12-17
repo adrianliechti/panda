@@ -61,6 +61,7 @@ var cssKnownPseudoClasses = map[string]bool{
 	"-webkit-any-link": true, "-webkit-autofill": true, "-webkit-full-screen": true, "-moz-focusring": false,
 	"xr-overlay": true, "matches": false, "-webkit-any": true, "active-view-transition": true,
 	"active-view-transition-type": true, "target-current": true, "has-slotted": true,
+	"heading": true,
 }
 
 var cssKnownPseudoElements = map[string]bool{
@@ -320,6 +321,11 @@ func cssParseCompound(vals []cssValue, nested bool) (cssCompound, int, bool) {
 						}
 					}
 					s.text = ":" + name + "(" + cssSerializeNth(args) + ")"
+				case "heading":
+					if _, err := compileSelector(":heading(" + cssSourceText(cssTrimWS(args)) + ")"); err != nil {
+						return comp, 0, false
+					}
+					s.text = ":" + name + "(" + cssSerializeValues(cssTrimWS(args)) + ")"
 				default:
 					s.text = ":" + name + "(" + cssSerializeValues(cssTrimWS(args)) + ")"
 				}

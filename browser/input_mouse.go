@@ -86,12 +86,16 @@ func (c *Context) newMouseEvent(e mouseEv, m MouseInit) *js.Object {
 	typ := e.typ
 	pointer := isPointerEventType(typ)
 	clickLike := typ == "click" || typ == "auxclick" || typ == "contextmenu"
-	enterLeave := strings.HasSuffix(typ, "enter") || strings.HasSuffix(typ, "leave")
+	drag := strings.HasPrefix(typ, "drag") || typ == "drop"
+	enterLeave := !drag && (strings.HasSuffix(typ, "enter") || strings.HasSuffix(typ, "leave"))
 	class := "MouseEvent"
 	cancelable := !enterLeave && typ != "pointerrawupdate" && typ != "gotpointercapture" && typ != "lostpointercapture"
 	switch {
 	case pointer, clickLike:
 		class = "PointerEvent"
+	case drag:
+		class = "DragEvent"
+		cancelable = typ != "dragleave" && typ != "dragend"
 	case typ == "wheel":
 		class = "WheelEvent"
 		cancelable = c.wheelBlocking()
@@ -230,22 +234,127 @@ func (c *Context) layerOrigin(n *html.Node) (float64, float64) {
 }
 
 // MouseEvent handles a CDP-style mouse event (mouseMoved, mousePressed,
-// mouseReleased, mouseWheel) at a point of the synthetic layout.
+// mouseReleased, mouseWheel) at a point of the synthetic layout. While an
+// HTML drag is in progress the input goes to the drag-and-drop processing
+// model instead (dnd.go).
 func (c *Context) MouseEvent(kind string, m MouseInit) {
+	if c.dragInput(kind, m) {
+		return
+	}
+	c.mouseInput(kind, m, inputRoute{root: c})
+	if kind == "mouseMoved" {
+		c.dragMoved(m)
+	}
+}
+
+// inputRoute is the document pointer input entered (root) and the origin
+// of the document it was routed to in root's viewport.
+type inputRoute struct {
+	root   *Context
+	ox, oy float64
+}
+
+// frameDoc returns the document of a frame element whose content is under
+// the pointer, and the origin of its viewport in c's.
+func (c *Context) frameDoc(n *html.Node) (*Context, float64, float64) {
+	if n == nil || !isFrameElement(n) {
+		return nil, 0, 0
+	}
+	f := c.frameOf(n)
+	if f == nil || f.ctx == nil || f.ctx.disposed || f.ctx.realm == nil || f.ctx.doc == nil {
+		return nil, 0, 0
+	}
+	ox, oy := c.paddingOrigin(n)
+	if lb := c.lyBox(n); lb != nil {
+		ox += lb.Padding[layout.Left]
+		oy += lb.Padding[layout.Top]
+	}
+	return f.ctx, ox, oy
+}
+
+// mouseInput delivers pointer input at a point of c's viewport to the
+// innermost document under it: over a frame, the frame's document gets the
+// input (and the frame element only the boundary events), unless an
+// element of c's has pointer capture. A release goes to the document that
+// got the press.
+func (c *Context) mouseInput(kind string, m MouseInit, in inputRoute) {
+	if kind == "mouseReleased" && c.pressFrame != nil {
+		fe := c.pressFrame
+		c.pressFrame = nil
+		if ch, ox, oy := c.frameDoc(fe); ch != nil && ch == c.pressDoc {
+			m.X, m.Y = m.X-ox, m.Y-oy
+			ch.mouseInput(kind, m, inputRoute{in.root, in.ox + ox, in.oy + oy})
+			return
+		}
+	}
 	hit := c.hitTest(m.X, m.Y)
 	if hit == nil {
+		if kind == "mouseMoved" && c.hoverDoc != nil {
+			c.hoverDoc.pointerLeft(m)
+			c.hoverDoc = nil
+		}
 		return
+	}
+	var child *Context
+	var ox, oy float64
+	if t := c.mouse.capture; t == nil || !c.isConnected(t) {
+		child, ox, oy = c.frameDoc(hit)
+	}
+	cm := m
+	cm.X, cm.Y = m.X-ox, m.Y-oy
+	cin := inputRoute{in.root, in.ox + ox, in.oy + oy}
+	if kind == "mouseMoved" && c.hoverDoc != nil && c.hoverDoc != child {
+		c.hoverDoc.pointerLeft(m)
+		c.hoverDoc = nil
+	}
+	if child != nil {
+		c.setHover(hit, m, -1, moveButton(m.Buttons))
+		c.mouse.known, c.mouse.x, c.mouse.y = true, m.X, m.Y
 	}
 	switch kind {
 	case "mouseMoved":
+		if child != nil {
+			c.hoverDoc = child
+			child.mouseInput(kind, cm, cin)
+			return
+		}
 		c.mouseMove(hit, m)
 	case "mousePressed":
-		c.mousePress(hit, m)
+		if child != nil {
+			c.hoverDoc = child
+			c.pressFrame, c.pressDoc = hit, child
+			child.mouseInput(kind, cm, cin)
+			// The frame's browsing context got the focus: its container is
+			// this document's focused area.
+			if m.Button == 0 && !c.disposed && c.focused != hit && c.isFocusable(hit) {
+				c.focus(hit)
+			}
+			return
+		}
+		c.mousePress(hit, m, in)
 	case "mouseReleased":
-		c.mouseRelease(hit, m)
+		c.mouseRelease(hit, m, in)
 	case "mouseWheel":
+		if child != nil {
+			child.mouseInput(kind, cm, cin)
+			return
+		}
 		c.mouseWheel(hit, m)
 	}
+}
+
+// pointerLeft fires the boundary events of the pointer leaving c's
+// document (into its parent's).
+func (c *Context) pointerLeft(m MouseInit) {
+	if c.disposed || c.realm == nil {
+		return
+	}
+	if c.hoverDoc != nil {
+		c.hoverDoc.pointerLeft(m)
+		c.hoverDoc = nil
+	}
+	c.setHover(nil, m, -1, moveButton(m.Buttons))
+	c.mouse.known = false
 }
 
 // pointerTarget is the target of the mouse's pointer events: the element
@@ -283,8 +392,9 @@ func (c *Context) mouseMove(hit *html.Node, m MouseInit) {
 	c.mouse.known, c.mouse.x, c.mouse.y = true, m.X, m.Y
 }
 
-// mousePress presses m.Button over hit.
-func (c *Context) mousePress(hit *html.Node, m MouseInit) {
+// mousePress presses m.Button over hit; a press of the primary button
+// whose mousedown is not canceled may start a drag (dnd.go).
+func (c *Context) mousePress(hit *html.Node, m MouseInit, in inputRoute) {
 	c.processPendingCapture(m, -1)
 	target := c.pointerTarget(hit)
 	c.setHover(target, m, -1, moveButton(c.mouse.buttons))
@@ -301,6 +411,7 @@ func (c *Context) mousePress(hit *html.Node, m MouseInit) {
 		return
 	}
 	c.pressed = target
+	*in.root.dragSlot() = nil
 	ok := c.fireMouse(mouseEv{typ: "pointerdown", target: target, button: m.Button}, m)
 	if !ok {
 		c.mouse.noCompat = true
@@ -308,6 +419,7 @@ func (c *Context) mousePress(hit *html.Node, m MouseInit) {
 		ok = c.fireMouse(mouseEv{typ: "mousedown", target: target, button: m.Button, detail: m.ClickCount}, m)
 	}
 	if ok && !c.disposed && c.isConnected(target) {
+		c.dragPress(target, m, in)
 		c.mouseDownDefault(target)
 	}
 	if m.Button == 2 && !c.contextMenuOnMouseUp() && !c.disposed {
@@ -356,7 +468,7 @@ func (c *Context) contextMenuOnMouseUp() bool {
 
 // mouseRelease releases m.Button over hit; hover returns there when
 // pointer capture ends.
-func (c *Context) mouseRelease(hit *html.Node, m MouseInit) {
+func (c *Context) mouseRelease(hit *html.Node, m MouseInit, in inputRoute) {
 	c.processPendingCapture(m, -1)
 	target := c.pointerTarget(hit)
 	c.setHover(target, m, -1, moveButton(c.mouse.buttons))
@@ -370,6 +482,7 @@ func (c *Context) mouseRelease(hit *html.Node, m MouseInit) {
 		}
 		return
 	}
+	*in.root.dragSlot() = nil
 	c.fireMouse(mouseEv{typ: "pointerup", target: target, button: m.Button}, m)
 	if !c.mouse.noCompat {
 		c.fireMouse(mouseEv{typ: "mouseup", target: target, button: m.Button, detail: m.ClickCount}, m)
@@ -669,10 +782,10 @@ func (c *Context) Click(n *html.Node) {
 	m := MouseInit{X: b.x + b.w/2, Y: b.y + b.h/2, ClickCount: 1, Force: math.NaN()}
 	c.mouseMove(n, m)
 	m.Buttons = 1
-	c.mousePress(n, m)
+	c.mousePress(n, m, inputRoute{root: c})
 	m.Buttons = 0
 	if !c.disposed {
-		c.mouseRelease(n, m)
+		c.mouseRelease(n, m, inputRoute{root: c})
 	}
 }
 

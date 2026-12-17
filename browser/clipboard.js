@@ -57,10 +57,14 @@
   const dts = (o) => DT.get(o) || illegalInvocation();
   const dropEffects = ['none', 'copy', 'link', 'move'];
   const allowedEffects = ['none', 'copy', 'copyLink', 'copyMove', 'link', 'linkMove', 'move', 'all', 'uninitialized'];
+  // A format is matched after stripping whitespace, ASCII
+  // case-insensitively; "text" and text/plain with parameters are
+  // text/plain, "url" (which converts to a URL) and text/uri-list with
+  // parameters are text/uri-list.
   const normalizeFormat = (f) => {
-    f = String(f).toLowerCase();
-    if (f === 'text') return ['text/plain', false];
-    if (f === 'url') return ['text/uri-list', true];
+    f = String(f).replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, '').replace(/[A-Z]+/g, (x) => x.toLowerCase());
+    if (f === 'text' || f.startsWith('text/plain;')) return ['text/plain', false];
+    if (f === 'url' || f.startsWith('text/uri-list')) return ['text/uri-list', f === 'url'];
     return [f, false];
   };
   const items = (st) => (st.store ? st.store.items : []);
@@ -152,12 +156,14 @@
     clearData(format) {
       const st = dts(this);
       if (!st.store || st.store.mode !== 'readwrite') return;
+      const before = st.store.items.length;
       if (format === undefined) st.store.items = st.store.items.filter((x) => x.kind !== 'string');
       else {
         const [f] = normalizeFormat(format);
         st.store.items = st.store.items.filter((x) => !(x.kind === 'string' && x.type === f));
       }
-      sync(st);
+      // types stays the same object while the item list is unchanged
+      if (st.store.items.length !== before) sync(st);
     }
     get files() { return dts(this).files; }
   }
@@ -198,7 +204,7 @@
     }
     clear() {
       const st = dtl(this);
-      if (!st.store || st.store.mode !== 'readwrite') return;
+      if (!st.store || st.store.mode !== 'readwrite' || !st.store.items.length) return;
       st.store.items = [];
       sync(st);
     }
@@ -255,6 +261,28 @@
   }
   N.clipboardData = clipboardData;
   N.detachDataTransfer = detach;
+
+  // The DataTransfer of a drag-and-drop event (dnd.go): a new object per
+  // event, over a copy of the drag data store's items, in the store mode
+  // the event gets. dragTransferDone ends the association and returns the
+  // store's items (which only dragstart can change) and effects.
+  N.dragTransfer = (mode, entries, allowed, dropEffect) => {
+    const dt = new DataTransfer();
+    const st = DT.get(dt);
+    st.store = { mode, items: Array.from(entries, (e) => ({ kind: e.kind, type: e.type, data: e.data })) };
+    st.effectAllowed = allowed;
+    st.dropEffect = dropEffect;
+    sync(st);
+    return dt;
+  };
+  N.dragTransferDone = (dt) => {
+    const st = DT.get(dt);
+    const out = { items: st.store ? st.store.items.map((e) => ({ kind: e.kind, type: e.type, data: e.data })) : [],
+      allowed: st.effectAllowed, dropEffect: st.dropEffect };
+    st.store = null;
+    sync(st);
+    return out;
+  };
 
   // ---------------------------------------------------------------- Clipboard
   const permission = (name) => (N.permissionState ? N.permissionState(name) : 'prompt');

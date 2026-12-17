@@ -218,12 +218,29 @@ dependencies.
 go test ./...
 ```
 
-Two conformance runners need external checkouts:
+Three conformance runners need external checkouts:
 
 ```sh
 go run ./js/test262 -dir /path/to/test262      # ECMAScript conformance
 go run ./cmd/lptest -dir /path/to/lightpanda   # Lightpanda's web API tests
+go run ./cmd/wpttest -dir /path/to/wpt         # web-platform-tests
 ```
+
+[`cmd/wpttest`](cmd/wpttest) runs the
+[web-platform-tests](https://web-platform-tests.org) testharness.js tests
+of a basic set of directories (DOM, HTML, networking, storage, workers,
+events, CSSOM, selectors), without the internationalization and
+right-to-left tests (`-intl` adds them). It needs a `MANIFEST.json` and a
+running WPT server, but no hosts file entries:
+
+```sh
+cd /path/to/wpt
+./wpt manifest
+./wpt serve --config /path/to/panda/cmd/wpttest/serve-config.json --no-websocket-h3
+```
+
+`-json` writes a `wptreport.json`, and `-summary` merges several of them
+into one table.
 
 [`tools/chromecompare`](tools/chromecompare) runs the same Selenium,
 WebdriverIO and Puppeteer suites against `panda driver` and against

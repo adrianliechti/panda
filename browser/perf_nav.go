@@ -13,6 +13,7 @@ import (
 // navTiming is the fetch timing of a navigation (loader.go fetchDocument).
 type navTiming struct {
 	start       time.Time // navigation start: the document's time origin
+	typ         string    // the navigation type: navigate, reload or back_forward
 	redirects   int
 	redirectEnd time.Time // the last redirect response
 	responseEnd time.Time
@@ -62,6 +63,9 @@ func (c *Context) installNavTimingNatives(n *js.Object) {
 			fetchStart = rel(t.redirectEnd)
 		}
 		_ = o.Set("fetchStart", js.Number(fetchStart))
+		if t.typ != "" {
+			_ = o.Set("type", js.Str(t.typ))
+		}
 		_ = o.Set("responseEnd", js.Number(rel(t.responseEnd)))
 		return o.Value(), nil
 	}))

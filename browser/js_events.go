@@ -702,7 +702,7 @@ func (c *Context) convertEventMember(class string, f eventField, v js.Value) js.
 		if v.IsNull() {
 			return js.Null
 		}
-		if _, ok := asObj(v); !ok {
+		if o, ok := asObj(v); !ok || f.name == "dataTransfer" && !c.isDataTransfer(o) {
 			c.throwType("Failed to construct '%s': member %s is not of the expected type.", class, f.name)
 		}
 	}
@@ -1831,4 +1831,22 @@ func (c *Context) reportErrorValue(v js.Value) {
 	if c.dispatchErrorEventAt(text, v, file, line, col) {
 		c.page.emit(ExceptionEvent{Context: c, Message: msg, Value: v})
 	}
+}
+
+// isDataTransfer reports whether o is a DataTransfer of this realm.
+func (c *Context) isDataTransfer(o *js.Object) bool {
+	cls, ok := asObj(jsGet(c.realm.Global(), "DataTransfer"))
+	if !ok {
+		return true
+	}
+	proto, ok := asObj(jsGet(cls, "prototype"))
+	if !ok {
+		return true
+	}
+	for p := protoOf(o); p != nil; p = protoOf(p) {
+		if p == proto {
+			return true
+		}
+	}
+	return false
 }

@@ -1,9 +1,11 @@
 (function (N) {
   'use strict';
-  // The screenshot painter supports drawImage and clearRect on HTML canvases.
-  // Paths, text, pixel readback and serialization are still approximations.
-  // WebGL is disabled (getContext returns null)
-  // while its interfaces stay exposed, as in browsers with WebGL turned off.
+  // The 2D context: state, paths and argument checks live here; the bitmap
+  // and the drawing model (paint, shadows, compositing, clipping, images,
+  // pixel access) are in canvas2d.go, reached through the N.cv* natives.
+  // Text is measured with fixed metrics and not drawn. WebGL is disabled
+  // (getContext returns null) while its interfaces stay exposed, as in
+  // browsers with WebGL turned off.
   const G = globalThis;
   if (typeof G.EventTarget !== 'function') return;
   const define = (obj, name, value) =>
@@ -16,17 +18,24 @@
   const isObject = (v) => v !== null && (typeof v === 'object' || typeof v === 'function');
   const domErr = (msg, name) => new DOMException(msg, name);
   const indexSize = () => domErr('Index or size is negative or greater than the allowed amount', 'IndexSizeError');
+  // imageDataSettings reads an ImageDataSettings dictionary for a context's
+  // createImageData() or getImageData(): the color space defaults to the
+  // context's.
+  const imageDataSettings = (o, c) => {
+    if (o !== undefined && o !== null && typeof o !== 'object' && typeof o !== 'function') throw new TypeError("The provided value is not of type 'ImageDataSettings'.");
+    const colorSpace = o && o.colorSpace !== undefined ? String(o.colorSpace) : c.settings.colorSpace;
+    if (!['srgb', 'display-p3', 'srgb-linear', 'display-p3-linear'].includes(colorSpace)) throw new TypeError(`The provided value '${colorSpace}' is not a valid enum value of type PredefinedColorSpace.`);
+    const pixelFormat = o && o.pixelFormat !== undefined ? String(o.pixelFormat) : 'rgba-unorm8';
+    if (pixelFormat !== 'rgba-unorm8' && pixelFormat !== 'rgba-float16') throw new TypeError(`The provided value '${pixelFormat}' is not a valid enum value of type ImageDataPixelFormat.`);
+    return { colorSpace, pixelFormat };
+  };
   const need = (args, n, method, iface) => {
     if (args.length < n) throw new TypeError(`Failed to execute '${method}' on '${iface}': ${n} argument${n > 1 ? 's' : ''} required, but only ${args.length} present.`);
   };
   const finiteAll = (...xs) => xs.every((x) => Number.isFinite(x));
   const parseColor = (s) => (typeof N.canvasColor === 'function' ? N.canvasColor(String(s)) : null);
   const setTimeoutRef = G.setTimeout;
-
-  // A 1x1 transparent PNG (RGBA, fixed-Huffman deflate).
-  const BLANK_PNG_B64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR42mMAAQAABQABoIJXOQAAAABJRU5ErkJggg==';
-  const blankPNGBytes = () => Uint8Array.from(G.atob(BLANK_PNG_B64), (ch) => ch.charCodeAt(0));
-  const blankPNGBlob = () => new G.Blob([blankPNGBytes()], { type: 'image/png' });
+  const Float64ArrayRef = G.Float64Array;
 
   // [EnforceRange] unsigned long long
   const enforceULL = (v, what) => {
@@ -36,34 +45,45 @@
     }
     return n;
   };
+  // WebIDL long (ToInt32-like truncation, non-finite values are 0).
+  const long = (v) => { const n = Number(v); return Number.isFinite(n) ? Math.max(-2147483648, Math.min(2147483647, Math.trunc(n))) : 0; };
 
   // ---------------------------------------------------------------- CanvasGradient / CanvasPattern
+  // Their records are what canvas2d.go reads: {type, coords, stops} and
+  // {image, rep, matrix}.
   const GRADIENTS = new WeakMap();
   class CanvasGradient {
-    constructor(k) { if (k !== KEY) illegal(); GRADIENTS.set(this, []); }
+    constructor(k, rec) { if (k !== KEY) illegal(); GRADIENTS.set(this, rec); }
     addColorStop(offset, color) {
-      const stops = GRADIENTS.get(this);
-      if (!stops) throw new TypeError('Illegal invocation');
+      const rec = GRADIENTS.get(this);
+      if (!rec) throw new TypeError('Illegal invocation');
       need(arguments, 2, 'addColorStop', 'CanvasGradient');
       const o = Number(offset);
       if (!Number.isFinite(o)) throw new TypeError("Failed to execute 'addColorStop' on 'CanvasGradient': The provided double value is non-finite.");
       if (o < 0 || o > 1) throw domErr(`Failed to execute 'addColorStop' on 'CanvasGradient': The provided value (${o}) is outside the range (0.0, 1.0).`, 'IndexSizeError');
       const c = parseColor(color);
       if (c === null) throw domErr(`Failed to execute 'addColorStop' on 'CanvasGradient': The value provided ('${String(color)}') could not be parsed as a color.`, 'SyntaxError');
-      stops.push([o, c]);
+      rec.stops.push([o, c]);
     }
   }
   tag(CanvasGradient, 'CanvasGradient');
 
-  const PATTERNS = new WeakSet();
+  const PATTERNS = new WeakMap();
   class CanvasPattern {
-    constructor(k) { if (k !== KEY) illegal(); PATTERNS.add(this); }
+    constructor(k, rec) { if (k !== KEY) illegal(); PATTERNS.set(this, rec); }
     setTransform(transform = undefined) {
-      if (!PATTERNS.has(this)) throw new TypeError('Illegal invocation');
-      if (transform !== undefined && transform !== null && G.DOMMatrix && typeof G.DOMMatrix.fromMatrix === 'function') G.DOMMatrix.fromMatrix(transform);
+      const rec = PATTERNS.get(this);
+      if (!rec) throw new TypeError('Illegal invocation');
+      if (transform === undefined || transform === null) { rec.matrix = [1, 0, 0, 1, 0, 0]; return; }
+      if (G.DOMMatrix && typeof G.DOMMatrix.fromMatrix === 'function') {
+        const m = G.DOMMatrix.fromMatrix(transform);
+        const v = [m.a, m.b, m.c, m.d, m.e, m.f];
+        if (finiteAll(...v)) rec.matrix = v;
+      }
     }
   }
   tag(CanvasPattern, 'CanvasPattern');
+  const paintOf = (style) => GRADIENTS.get(style) || PATTERNS.get(style) || style;
 
   // ---------------------------------------------------------------- TextMetrics
   const METRICS = new WeakMap();
@@ -117,47 +137,303 @@
     return { font: s, px };
   }
 
-  // ---------------------------------------------------------------- Path2D and the CanvasPath mixin
-  const PATHS = new WeakSet();
-  // CanvasPath methods: no geometry is kept, but arguments are checked.
-  const pathMethods = (iface) => ({
-    closePath() {},
-    moveTo(x, y) { need(arguments, 2, 'moveTo', iface); },
-    lineTo(x, y) { need(arguments, 2, 'lineTo', iface); },
-    quadraticCurveTo(cpx, cpy, x, y) { need(arguments, 4, 'quadraticCurveTo', iface); },
-    bezierCurveTo(cp1x, cp1y, cp2x, cp2y, x, y) { need(arguments, 6, 'bezierCurveTo', iface); },
+  // ---------------------------------------------------------------- paths
+  // A path is a list of commands canvas2d.go decodes: 0 moveTo x y,
+  // 1 lineTo x y, 2 cubic x1 y1 x2 y2 x y, 3 close. A context's current path
+  // holds device coordinates (points are transformed as they are added); a
+  // Path2D's are its own, transformed when it is drawn.
+  class PathData {
+    constructor() { this.d = []; this.sx = 0; this.sy = 0; this.lx = 0; this.ly = 0; this.has = false; }
+    move(x, y) { this.d.push(0, x, y); this.sx = this.lx = x; this.sy = this.ly = y; this.has = true; }
+    line(x, y) { if (!this.has) { this.move(x, y); return; } this.d.push(1, x, y); this.lx = x; this.ly = y; }
+    cubic(x1, y1, x2, y2, x, y) { this.d.push(2, x1, y1, x2, y2, x, y); this.lx = x; this.ly = y; }
+    // Closing starts a new subpath at the closed one's first point.
+    close() { if (!this.has) return; this.d.push(3, 0, this.sx, this.sy); this.lx = this.sx; this.ly = this.sy; }
+    copy() { const p = new PathData(); Object.assign(p, this); p.d = this.d.slice(); return p; }
+    f64() { return new Float64ArrayRef(this.d); }
+  }
+  const tx = (m, x, y) => (m ? [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]] : [x, y]);
+  const invert = (m) => {
+    const d = m[0] * m[3] - m[1] * m[2];
+    if (!d || !Number.isFinite(d)) return null;
+    return [m[3] / d, -m[1] / d, -m[2] / d, m[0] / d, (m[2] * m[5] - m[3] * m[4]) / d, (m[1] * m[4] - m[0] * m[5]) / d];
+  };
+  const TAU = 2 * Math.PI;
+  // arcSweep adds an elliptical arc as cubic Béziers of at most 90 degrees.
+  function arcSweep(pd, m, x, y, rx, ry, rot, a0, sweep) {
+    if (!sweep) return;
+    const cr = Math.cos(rot), sr = Math.sin(rot);
+    const map = (u, v) => { const ex = rx * u, ey = ry * v; return tx(m, x + ex * cr - ey * sr, y + ex * sr + ey * cr); };
+    const n = Math.max(1, Math.ceil(Math.abs(sweep) / (Math.PI / 2) - 1e-9));
+    const step = sweep / n;
+    const k = 4 / 3 * Math.tan(step / 4);
+    for (let i = 0; i < n; i++) {
+      const t0 = a0 + step * i, t1 = i === n - 1 ? a0 + sweep : t0 + step;
+      const c0 = Math.cos(t0), s0 = Math.sin(t0), c1 = Math.cos(t1), s1 = Math.sin(t1);
+      pd.cubic(...map(c0 - k * s0, s0 + k * c0), ...map(c1 + k * s1, s1 - k * c1), ...map(c1, s1));
+    }
+  }
+  // ellipseTo is the arc()/ellipse() steps: a line to the arc's start, then
+  // the arc, never more than a full turn.
+  function ellipseTo(pd, m, x, y, rx, ry, rot, a0, a1, ccw) {
+    let sweep;
+    if (!ccw) { const d = a1 - a0; sweep = d >= TAU ? TAU : ((d % TAU) + TAU) % TAU; } else { const d = a0 - a1; sweep = d >= TAU ? -TAU : -(((d % TAU) + TAU) % TAU); }
+    const cr = Math.cos(rot), sr = Math.sin(rot);
+    const ex = rx * Math.cos(a0), ey = ry * Math.sin(a0);
+    const [sx, sy] = tx(m, x + ex * cr - ey * sr, y + ex * sr + ey * cr);
+    if (pd.has) pd.line(sx, sy); else pd.move(sx, sy);
+    arcSweep(pd, m, x, y, rx, ry, rot, a0, sweep);
+  }
+  // SVG path data (the Path2D constructor), up to the first error.
+  function parseSVGPath(pd, s) {
+    let i = 0;
+    const n = s.length;
+    const ws = () => { while (i < n && ' \t\n\r\f,'.includes(s[i])) i++; };
+    const NUM = /[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?/y;
+    const num = () => { ws(); NUM.lastIndex = i; const m = NUM.exec(s); if (!m) return NaN; i = NUM.lastIndex; return parseFloat(m[0]); };
+    const flag = () => { ws(); const c = s[i]; if (c === '0' || c === '1') { i++; return c === '1'; } return null; };
+    const nums = (k) => { const out = []; for (let j = 0; j < k; j++) { const v = num(); if (Number.isNaN(v)) return null; out.push(v); } return out; };
+    const numberNext = () => { ws(); return i < n && '+-.0123456789'.includes(s[i]); };
+    let x = 0, y = 0, x0 = 0, y0 = 0, cx = 0, cy = 0, qx = 0, qy = 0, prev = '';
+    ws();
+    let first = true;
+    while (i < n) {
+      const c = s[i];
+      if (!'MmZzLlHhVvCcSsQqTtAa'.includes(c)) return;
+      i++;
+      if (first && c !== 'M' && c !== 'm') return;
+      first = false;
+      const C = c.toUpperCase(), rel = c !== C;
+      if (C === 'Z') { pd.close(); x = x0; y = y0; prev = 'Z'; ws(); continue; }
+      let k = 0;
+      do {
+        const ox = rel ? x : 0, oy = rel ? y : 0;
+        let a;
+        switch (C) {
+          case 'M': case 'L':
+            if (!(a = nums(2))) return;
+            if (C === 'M' && k === 0) { pd.move(a[0] + ox, a[1] + oy); x0 = a[0] + ox; y0 = a[1] + oy; } else pd.line(a[0] + ox, a[1] + oy);
+            x = a[0] + ox; y = a[1] + oy;
+            break;
+          case 'H':
+            if (!(a = nums(1))) return;
+            x = a[0] + ox; pd.line(x, y);
+            break;
+          case 'V':
+            if (!(a = nums(1))) return;
+            y = a[0] + oy; pd.line(x, y);
+            break;
+          case 'C':
+            if (!(a = nums(6))) return;
+            pd.cubic(a[0] + ox, a[1] + oy, a[2] + ox, a[3] + oy, a[4] + ox, a[5] + oy);
+            cx = a[2] + ox; cy = a[3] + oy; x = a[4] + ox; y = a[5] + oy;
+            break;
+          case 'S': {
+            if (!(a = nums(4))) return;
+            const r = prev === 'C' || prev === 'S';
+            const c1x = r ? 2 * x - cx : x, c1y = r ? 2 * y - cy : y;
+            pd.cubic(c1x, c1y, a[0] + ox, a[1] + oy, a[2] + ox, a[3] + oy);
+            cx = a[0] + ox; cy = a[1] + oy; x = a[2] + ox; y = a[3] + oy;
+            break;
+          }
+          case 'Q': case 'T': {
+            let px, py, ex, ey;
+            if (C === 'Q') {
+              if (!(a = nums(4))) return;
+              px = a[0] + ox; py = a[1] + oy; ex = a[2] + ox; ey = a[3] + oy;
+            } else {
+              if (!(a = nums(2))) return;
+              const r = prev === 'Q' || prev === 'T';
+              px = r ? 2 * x - qx : x; py = r ? 2 * y - qy : y; ex = a[0] + ox; ey = a[1] + oy;
+            }
+            pd.cubic(x + 2 / 3 * (px - x), y + 2 / 3 * (py - y), ex + 2 / 3 * (px - ex), ey + 2 / 3 * (py - ey), ex, ey);
+            qx = px; qy = py; x = ex; y = ey;
+            break;
+          }
+          case 'A': {
+            const r = nums(3);
+            if (!r) return;
+            const fa = flag(), fs = flag();
+            if (fa === null || fs === null) return;
+            const e = nums(2);
+            if (!e) return;
+            svgArc(pd, x, y, r[0], r[1], r[2], fa, fs, e[0] + ox, e[1] + oy);
+            x = e[0] + ox; y = e[1] + oy;
+            break;
+          }
+        }
+        prev = C;
+        k++;
+      } while (numberNext());
+    }
+  }
+  // svgArc adds an SVG endpoint arc (SVG 1.1 F.6.5).
+  function svgArc(pd, x1, y1, rx, ry, deg, fa, fs, x2, y2) {
+    if (x1 === x2 && y1 === y2) return;
+    rx = Math.abs(rx); ry = Math.abs(ry);
+    if (!rx || !ry) { pd.line(x2, y2); return; }
+    const phi = deg * Math.PI / 180, cp = Math.cos(phi), sp = Math.sin(phi);
+    const dx = (x1 - x2) / 2, dy = (y1 - y2) / 2;
+    const x1p = cp * dx + sp * dy, y1p = -sp * dx + cp * dy;
+    const lam = (x1p * x1p) / (rx * rx) + (y1p * y1p) / (ry * ry);
+    if (lam > 1) { const k = Math.sqrt(lam); rx *= k; ry *= k; }
+    const num = rx * rx * ry * ry - rx * rx * y1p * y1p - ry * ry * x1p * x1p;
+    const den = rx * rx * y1p * y1p + ry * ry * x1p * x1p;
+    let co = Math.sqrt(Math.max(0, num / den));
+    if (fa === fs) co = -co;
+    const cxp = co * rx * y1p / ry, cyp = -co * ry * x1p / rx;
+    const cx = cp * cxp - sp * cyp + (x1 + x2) / 2, cy = sp * cxp + cp * cyp + (y1 + y2) / 2;
+    const ang = (ux, uy, vx, vy) => Math.atan2(ux * vy - uy * vx, ux * vx + uy * vy);
+    const t1 = ang(1, 0, (x1p - cxp) / rx, (y1p - cyp) / ry);
+    let dt = ang((x1p - cxp) / rx, (y1p - cyp) / ry, (-x1p - cxp) / rx, (-y1p - cyp) / ry);
+    if (!fs && dt > 0) dt -= TAU; else if (fs && dt < 0) dt += TAU;
+    arcSweep(pd, null, cx, cy, rx, ry, phi, t1, dt);
+  }
+  // appendPath is addPath(): b's subpaths transformed by m, then a new
+  // subpath at b's last point.
+  function appendPath(a, b, m) {
+    if (!b.has) return;
+    const d = b.d;
+    for (let i = 0; i < d.length;) {
+      const op = d[i];
+      if (op === 0 || op === 1) { a.d.push(op, ...tx(m, d[i + 1], d[i + 2])); i += 3; } else if (op === 2) {
+        a.d.push(2, ...tx(m, d[i + 1], d[i + 2]), ...tx(m, d[i + 3], d[i + 4]), ...tx(m, d[i + 5], d[i + 6]));
+        i += 7;
+      } else { a.d.push(3); i++; }
+    }
+    a.move(...tx(m, b.lx, b.ly));
+  }
+
+  // The CanvasPath methods; target(this) is {pd, m}: the path data and the
+  // transform its points go through.
+  const pathMethods = (iface, target) => ({
+    closePath() { target(this).pd.close(); },
+    moveTo(x, y) {
+      need(arguments, 2, 'moveTo', iface);
+      const { pd, m } = target(this);
+      x = +x; y = +y;
+      if (finiteAll(x, y)) pd.move(...tx(m, x, y));
+    },
+    lineTo(x, y) {
+      need(arguments, 2, 'lineTo', iface);
+      const { pd, m } = target(this);
+      x = +x; y = +y;
+      if (finiteAll(x, y)) pd.line(...tx(m, x, y));
+    },
+    quadraticCurveTo(cpx, cpy, x, y) {
+      need(arguments, 4, 'quadraticCurveTo', iface);
+      const { pd, m } = target(this);
+      cpx = +cpx; cpy = +cpy; x = +x; y = +y;
+      if (!finiteAll(cpx, cpy, x, y)) return;
+      const [px, py] = tx(m, cpx, cpy), [ex, ey] = tx(m, x, y);
+      if (!pd.has) pd.move(px, py);
+      const lx = pd.lx, ly = pd.ly;
+      pd.cubic(lx + 2 / 3 * (px - lx), ly + 2 / 3 * (py - ly), ex + 2 / 3 * (px - ex), ey + 2 / 3 * (py - ey), ex, ey);
+    },
+    bezierCurveTo(cp1x, cp1y, cp2x, cp2y, x, y) {
+      need(arguments, 6, 'bezierCurveTo', iface);
+      const { pd, m } = target(this);
+      const a = [cp1x, cp1y, cp2x, cp2y, x, y].map(Number);
+      if (!finiteAll(...a)) return;
+      const p1 = tx(m, a[0], a[1]);
+      if (!pd.has) pd.move(...p1);
+      pd.cubic(...p1, ...tx(m, a[2], a[3]), ...tx(m, a[4], a[5]));
+    },
     arcTo(x1, y1, x2, y2, radius) {
       need(arguments, 5, 'arcTo', iface);
+      const { pd, m } = target(this);
+      x1 = +x1; y1 = +y1; x2 = +x2; y2 = +y2;
       const r = Number(radius);
-      if (finiteAll(+x1, +y1, +x2, +y2, r) && r < 0) throw domErr(`Failed to execute 'arcTo' on '${iface}': The radius provided (${r}) is negative.`, 'IndexSizeError');
+      if (!finiteAll(x1, y1, x2, y2, r)) return;
+      if (r < 0) throw domErr(`Failed to execute 'arcTo' on '${iface}': The radius provided (${r}) is negative.`, 'IndexSizeError');
+      if (!pd.has) pd.move(...tx(m, x1, y1));
+      const inv = m ? invert(m) : null;
+      const [x0, y0] = m && inv ? tx(inv, pd.lx, pd.ly) : [pd.lx, pd.ly];
+      const v1x = x0 - x1, v1y = y0 - y1, v2x = x2 - x1, v2y = y2 - y1;
+      const l1 = Math.hypot(v1x, v1y), l2 = Math.hypot(v2x, v2y);
+      const cross = v1x * v2y - v1y * v2x;
+      if ((x0 === x1 && y0 === y1) || (x1 === x2 && y1 === y2) || r === 0 || !l1 || !l2 || Math.abs(cross) <= 1e-12 * l1 * l2) {
+        pd.line(...tx(m, x1, y1));
+        return;
+      }
+      const cos = Math.max(-1, Math.min(1, (v1x * v2x + v1y * v2y) / (l1 * l2)));
+      const angle = Math.acos(cos);
+      const d = r / Math.tan(angle / 2);
+      const t1x = x1 + v1x / l1 * d, t1y = y1 + v1y / l1 * d, t2x = x1 + v2x / l2 * d, t2y = y1 + v2y / l2 * d;
+      const bx = v1x / l1 + v2x / l2, by = v1y / l1 + v2y / l2, bl = Math.hypot(bx, by);
+      const h = r / Math.sin(angle / 2);
+      const cx = x1 + bx / bl * h, cy = y1 + by / bl * h;
+      const a0 = Math.atan2(t1y - cy, t1x - cx), a1 = Math.atan2(t2y - cy, t2x - cx);
+      const turn = (x1 - x0) * (y2 - y1) - (y1 - y0) * (x2 - x1);
+      ellipseTo(pd, m, cx, cy, r, r, 0, a0, a1, turn < 0);
     },
-    rect(x, y, w, h) { need(arguments, 4, 'rect', iface); },
+    rect(x, y, w, h) {
+      need(arguments, 4, 'rect', iface);
+      const { pd, m } = target(this);
+      x = +x; y = +y; w = +w; h = +h;
+      if (!finiteAll(x, y, w, h)) return;
+      pd.move(...tx(m, x, y)); pd.line(...tx(m, x + w, y)); pd.line(...tx(m, x + w, y + h)); pd.line(...tx(m, x, y + h));
+      pd.close();
+    },
     roundRect(x, y, w, h, radii = 0) {
       need(arguments, 4, 'roundRect', iface);
+      const { pd, m } = target(this);
       const list = isObject(radii) && typeof radii[Symbol.iterator] === 'function' ? Array.from(radii) : [radii];
+      const conv = list.map((r) => (isObject(r) ? { x: Number(r.x === undefined ? 0 : r.x), y: Number(r.y === undefined ? 0 : r.y) } : Number(r)));
+      x = +x; y = +y; w = +w; h = +h;
+      if (!finiteAll(x, y, w, h)) return;
       if (list.length < 1 || list.length > 4) throw new RangeError(`Failed to execute 'roundRect' on '${iface}': ${list.length} radii provided. Between one and four radii are necessary.`);
-      for (const r of list) {
-        if (isObject(r)) {
-          const rx = Number(r.x === undefined ? 0 : r.x), ry = Number(r.y === undefined ? 0 : r.y);
-          if (finiteAll(rx, ry) && (rx < 0 || ry < 0)) throw new RangeError(`Failed to execute 'roundRect' on '${iface}': Radius value ${rx < 0 ? rx : ry} is negative.`);
-        } else {
-          const n = Number(r);
-          if (Number.isFinite(n) && n < 0) throw new RangeError(`Failed to execute 'roundRect' on '${iface}': Radius value ${n} is negative.`);
-        }
+      const norm = [];
+      for (const r of conv) {
+        const p = typeof r === 'number' ? { x: r, y: r } : r;
+        if (!finiteAll(p.x, p.y)) return;
+        if (p.x < 0 || p.y < 0) throw new RangeError(`Failed to execute 'roundRect' on '${iface}': Radius value ${p.x < 0 ? p.x : p.y} is negative.`);
+        norm.push({ x: p.x, y: p.y });
       }
+      let ul, ur, lr, ll;
+      switch (norm.length) {
+        case 4: [ul, ur, lr, ll] = norm; break;
+        case 3: ul = norm[0]; ur = norm[1]; lr = norm[2]; ll = { ...norm[1] }; break;
+        case 2: ul = norm[0]; ur = norm[1]; lr = { ...norm[0] }; ll = { ...norm[1] }; break;
+        default: ul = norm[0]; ur = { ...ul }; lr = { ...ul }; ll = { ...ul };
+      }
+      const aw = Math.abs(w), ah = Math.abs(h);
+      const ratio = (len, sum) => (sum > 0 ? len / sum : Infinity);
+      const scale = Math.min(ratio(aw, ul.x + ur.x), ratio(ah, ur.y + lr.y), ratio(aw, lr.x + ll.x), ratio(ah, ul.y + ll.y));
+      if (scale < 1) for (const p of [ul, ur, lr, ll]) { p.x *= scale; p.y *= scale; }
+      const sx = w < 0 ? -1 : 1, sy = h < 0 ? -1 : 1;
+      const P = (px, py) => tx(m, px, py);
+      const K = 0.5522847498307936;
+      // A quarter ellipse from a to b about the corner k.
+      const corner = (ax, ay, kx, ky, bx, by) => pd.cubic(...P(ax + (kx - ax) * K, ay + (ky - ay) * K), ...P(bx + (kx - bx) * K, by + (ky - by) * K), ...P(bx, by));
+      pd.move(...P(x + sx * ul.x, y));
+      pd.line(...P(x + w - sx * ur.x, y));
+      corner(x + w - sx * ur.x, y, x + w, y, x + w, y + sy * ur.y);
+      pd.line(...P(x + w, y + h - sy * lr.y));
+      corner(x + w, y + h - sy * lr.y, x + w, y + h, x + w - sx * lr.x, y + h);
+      pd.line(...P(x + sx * ll.x, y + h));
+      corner(x + sx * ll.x, y + h, x, y + h, x, y + h - sy * ll.y);
+      pd.line(...P(x, y + sy * ul.y));
+      corner(x, y + sy * ul.y, x, y, x + sx * ul.x, y);
+      pd.close();
+      pd.move(...P(x, y));
     },
     arc(x, y, radius, startAngle, endAngle, counterclockwise = false) {
       need(arguments, 5, 'arc', iface);
-      const r = Number(radius);
-      if (finiteAll(+x, +y, r, +startAngle, +endAngle) && r < 0) throw domErr(`Failed to execute 'arc' on '${iface}': The radius provided (${r}) is negative.`, 'IndexSizeError');
+      const { pd, m } = target(this);
+      const a = [x, y, radius, startAngle, endAngle].map(Number);
+      if (!finiteAll(...a)) return;
+      if (a[2] < 0) throw domErr(`Failed to execute 'arc' on '${iface}': The radius provided (${a[2]}) is negative.`, 'IndexSizeError');
+      ellipseTo(pd, m, a[0], a[1], a[2], a[2], 0, a[3], a[4], !!counterclockwise);
     },
     ellipse(x, y, radiusX, radiusY, rotation, startAngle, endAngle, counterclockwise = false) {
       need(arguments, 7, 'ellipse', iface);
-      const rx = Number(radiusX), ry = Number(radiusY);
-      if (finiteAll(+x, +y, rx, ry, +rotation, +startAngle, +endAngle)) {
-        if (rx < 0) throw domErr(`Failed to execute 'ellipse' on '${iface}': The major-axis radius provided (${rx}) is negative.`, 'IndexSizeError');
-        if (ry < 0) throw domErr(`Failed to execute 'ellipse' on '${iface}': The minor-axis radius provided (${ry}) is negative.`, 'IndexSizeError');
-      }
+      const { pd, m } = target(this);
+      const a = [x, y, radiusX, radiusY, rotation, startAngle, endAngle].map(Number);
+      if (!finiteAll(...a)) return;
+      if (a[2] < 0) throw domErr(`Failed to execute 'ellipse' on '${iface}': The major-axis radius provided (${a[2]}) is negative.`, 'IndexSizeError');
+      if (a[3] < 0) throw domErr(`Failed to execute 'ellipse' on '${iface}': The minor-axis radius provided (${a[3]}) is negative.`, 'IndexSizeError');
+      ellipseTo(pd, m, a[0], a[1], a[2], a[3], a[4], a[5], a[6], !!counterclockwise);
     },
   });
   const installMethods = (proto, methods, brand) => {
@@ -173,26 +449,35 @@
     }
   };
 
+  const PATHS = new WeakMap();
   class Path2D {
     constructor(path = undefined) {
-      if (path !== undefined && !PATHS.has(path)) String(path); // an SVG path string; invalid data makes an empty path
-      PATHS.add(this);
+      let pd = new PathData();
+      if (path !== undefined && PATHS.has(path)) pd = PATHS.get(path).copy();
+      else if (path !== undefined) parseSVGPath(pd, String(path)); // invalid data ends the path
+      PATHS.set(this, pd);
     }
     addPath(path, transform = undefined) {
-      if (!PATHS.has(this)) throw new TypeError('Illegal invocation');
+      const pd = PATHS.get(this);
+      if (!pd) throw new TypeError('Illegal invocation');
       need(arguments, 1, 'addPath', 'Path2D');
-      if (!PATHS.has(path)) throw new TypeError("Failed to execute 'addPath' on 'Path2D': parameter 1 is not of type 'Path2D'.");
+      const src = PATHS.get(path);
+      if (!src) throw new TypeError("Failed to execute 'addPath' on 'Path2D': parameter 1 is not of type 'Path2D'.");
+      let m = null;
       if (transform !== undefined && transform !== null) {
         if (!isObject(transform)) throw new TypeError("Failed to execute 'addPath' on 'Path2D': parameter 2 is not of type 'DOMMatrix2DInit'.");
-        if (G.DOMMatrix && typeof G.DOMMatrix.fromMatrix === 'function') G.DOMMatrix.fromMatrix(transform);
+        const dm = G.DOMMatrix.fromMatrix(transform);
+        m = [dm.a, dm.b, dm.c, dm.d, dm.e, dm.f];
+        if (!finiteAll(...m)) return;
       }
+      appendPath(pd, src === pd ? src.copy() : src, m);
     }
   }
-  installMethods(Path2D.prototype, pathMethods('Path2D'), (o) => PATHS.has(o));
+  installMethods(Path2D.prototype, pathMethods('Path2D', (o) => ({ pd: PATHS.get(o), m: null })), (o) => PATHS.has(o));
   tag(Path2D, 'Path2D');
 
   // ---------------------------------------------------------------- 2D context state
-  const COMPOSITE = ['source-over', 'source-in', 'source-out', 'source-atop', 'destination-over', 'destination-in', 'destination-out',
+  const COMPOSITE = ['clear', 'source-over', 'source-in', 'source-out', 'source-atop', 'destination-over', 'destination-in', 'destination-out',
     'destination-atop', 'lighter', 'copy', 'xor', 'multiply', 'screen', 'overlay', 'darken', 'lighten', 'color-dodge', 'color-burn',
     'hard-light', 'soft-light', 'difference', 'exclusion', 'hue', 'saturation', 'color', 'luminosity'];
   const ENUMS = {
@@ -207,13 +492,14 @@
     textRendering: ['auto', 'optimizeSpeed', 'optimizeLegibility', 'geometricPrecision'],
     imageSmoothingQuality: ['low', 'medium', 'high'],
   };
+  // canvas2d.go reads the state object as it is (cvReadState).
   const defaultState = () => ({
     fillStyle: '#000000', strokeStyle: '#000000', globalAlpha: 1, globalCompositeOperation: 'source-over',
     imageSmoothingEnabled: true, imageSmoothingQuality: 'low', lineWidth: 1, lineCap: 'butt', lineJoin: 'miter',
     miterLimit: 10, lineDash: [], lineDashOffset: 0, shadowOffsetX: 0, shadowOffsetY: 0, shadowBlur: 0,
     shadowColor: 'rgba(0, 0, 0, 0)', filter: 'none', font: '10px sans-serif', fontPx: 10, textAlign: 'start',
     textBaseline: 'alphabetic', direction: 'inherit', letterSpacing: '0px', wordSpacing: '0px', fontKerning: 'auto',
-    fontStretch: 'normal', fontVariantCaps: 'normal', textRendering: 'auto', matrix: [1, 0, 0, 1, 0, 0],
+    fontStretch: 'normal', fontVariantCaps: 'normal', textRendering: 'auto', matrix: [1, 0, 0, 1, 0, 0], clip: null,
   });
   const copyState = (s) => Object.assign({}, s, { lineDash: s.lineDash.slice(), matrix: s.matrix.slice() });
 
@@ -223,6 +509,30 @@
     (G.HTMLImageElement && v instanceof G.HTMLImageElement) || (G.HTMLCanvasElement && v instanceof G.HTMLCanvasElement) ||
     (G.HTMLVideoElement && v instanceof G.HTMLVideoElement) || (G.SVGImageElement && v instanceof G.SVGImageElement) ||
     (G.ImageBitmap && v instanceof G.ImageBitmap) || OFFSCREEN.has(v) || (G.VideoFrame && v instanceof G.VideoFrame));
+  // ImageBitmap state: { handle (canvas2d.go cvImage), width, height, closed }.
+  const BITMAPS = new WeakMap();
+  // The handle canvas2d.go reads an image source's pixels from.
+  const sourceOf = (v) => {
+    if (OFFSCREEN.has(v)) return OFFSCREEN.get(v).surface;
+    if (BITMAPS.has(v)) return BITMAPS.get(v).handle;
+    return v;
+  };
+  // A closed ImageBitmap can't be drawn or patterned.
+  const checkBitmap = (v, method, iface) => {
+    const b = BITMAPS.get(v);
+    if (b && b.closed) throw domErr(`Failed to execute '${method}' on '${iface}': The image source is detached.`, 'InvalidStateError');
+  };
+  // imageUsable: false while an img element isn't fully decodable; throws
+  // InvalidStateError when its image is broken.
+  const imageUsable = (img, method, iface) => {
+    if (!(G.HTMLImageElement && img instanceof G.HTMLImageElement)) return true;
+    if (!img.complete) return false;
+    if (img.naturalWidth === 0 || img.naturalHeight === 0) {
+      if (img.currentSrc) throw domErr(`Failed to execute '${method}' on '${iface}': The HTMLImageElement provided is in the 'broken' state.`, 'InvalidStateError');
+      return false;
+    }
+    return true;
+  };
   const fillRuleArg = (v, method, iface) => {
     if (v === undefined) return 'nonzero';
     const s = String(v);
@@ -235,21 +545,20 @@
     m[0] * c + m[2] * d, m[1] * c + m[3] * d,
     m[0] * e + m[2] * f + m[4], m[1] * e + m[3] * f + m[5],
   ];
+  const rectPath = (x, y, w, h) => new Float64ArrayRef([0, x, y, 1, x + w, y, 1, x + w, y + h, 1, x, y + h, 3]);
+  // The path argument of fill(), stroke(), clip() and the hit tests: a
+  // Path2D (drawn through the transform) or the current path.
+  const pathArg = (c, p) => (p !== undefined && PATHS.has(p) ? { pd: PATHS.get(p), m: c.state.matrix } : { pd: c.path, m: null });
 
-  function blit(ctx, src, sx, sy, sw, sh, dx, dy, dw, dh) {
-    const canvas = ctx.canvas, st = ctx.state;
-    if (OFFSCREEN.has(canvas) || !finiteAll(sx, sy, sw, sh, dx, dy, dw, dh) || !sw || !sh || !dw || !dh) return;
-    if (src && st.globalCompositeOperation !== 'source-over') return;
-    if (sw < 0) { sx += sw; sw = -sw; }
-    if (sh < 0) { sy += sh; sh = -sh; }
-    if (dw < 0) { dx += dw; dw = -dw; }
-    if (dh < 0) { dy += dh; dh = -dh; }
-    const x = dw / sw, y = dh / sh;
-    const m = multiply(st.matrix, [x, 0, 0, y, dx - x * sx, dy - y * sy]);
-    if (finiteAll(...m) && m[0] * m[3] !== m[1] * m[2]) {
-      N.canvasBlit(canvas, canvas.width, canvas.height, src, sx, sy, sx + sw, sy + sh, ...m, st.globalAlpha, st.imageSmoothingEnabled);
-    }
-  }
+  // A color for a context: currentColor is the canvas element's color.
+  const ctxColor = (ctx, v) => {
+    const c = parseColor(v);
+    if (c === null || !/^\s*currentcolor\s*$/i.test(String(v))) return c;
+    const el = ctx.canvas;
+    if (!(G.HTMLCanvasElement && el instanceof G.HTMLCanvasElement) || !el.isConnected || typeof G.getComputedStyle !== 'function') return c;
+    const r = parseColor(G.getComputedStyle(el).color);
+    return r === null ? c : r;
+  };
 
   function contextMembers(iface) {
     const props = {
@@ -257,24 +566,24 @@
       fillStyle: {
         get: styleGetter('fillStyle'),
         set(v) {
-          const st = ctxOf(this).state;
+          const ctx = ctxOf(this), st = ctx.state;
           if (GRADIENTS.has(v) || PATTERNS.has(v)) { st.fillStyle = v; return; }
-          const c = parseColor(v);
+          const c = ctxColor(ctx, v);
           if (c !== null) st.fillStyle = c;
         },
       },
       strokeStyle: {
         get: styleGetter('strokeStyle'),
         set(v) {
-          const st = ctxOf(this).state;
+          const ctx = ctxOf(this), st = ctx.state;
           if (GRADIENTS.has(v) || PATTERNS.has(v)) { st.strokeStyle = v; return; }
-          const c = parseColor(v);
+          const c = ctxColor(ctx, v);
           if (c !== null) st.strokeStyle = c;
         },
       },
       shadowColor: {
         get: styleGetter('shadowColor'),
-        set(v) { const st = ctxOf(this).state; const s = String(v); if (parseColor(s) !== null) st.shadowColor = s; },
+        set(v) { const ctx = ctxOf(this); const c = ctxColor(ctx, v); if (c !== null) ctx.state.shadowColor = c; },
       },
       globalAlpha: {
         get: styleGetter('globalAlpha'),
@@ -316,15 +625,15 @@
       props[k] = { get: styleGetter(k), set(v) { const st = ctxOf(this).state; const s = String(v); if (values.includes(s)) st[k] = s; } };
     }
 
-    const methods = Object.assign(pathMethods(iface), {
+    const methods = Object.assign(pathMethods(iface, (o) => { const c = ctxOf(o); return { pd: c.path, m: c.state.matrix }; }), {
       save() { const c = ctxOf(this); c.stack.push(copyState(c.state)); },
       restore() { const c = ctxOf(this); if (c.stack.length) c.state = c.stack.pop(); },
-      reset() {
-        const c = ctxOf(this); c.state = defaultState(); c.stack = [];
-        blit(c, null, 0, 0, 1, 1, 0, 0, c.canvas.width, c.canvas.height);
-      },
+      reset() { resetCtx(this, true); },
       isContextLost() { return false; },
-      getContextAttributes() { return { alpha: true, colorSpace: 'srgb', desynchronized: false, willReadFrequently: false }; },
+      getContextAttributes() {
+        const s = ctxOf(this).settings;
+        return { alpha: s.alpha, colorSpace: s.colorSpace, colorType: s.colorType, desynchronized: s.desynchronized, toneMapping: { mode: s.toneMapping.mode }, willReadFrequently: s.willReadFrequently };
+      },
       scale(x, y) {
         need(arguments, 2, 'scale', iface);
         const st = ctxOf(this).state;
@@ -378,21 +687,24 @@
       createLinearGradient(x0, y0, x1, y1) {
         need(arguments, 4, 'createLinearGradient', iface);
         ctxOf(this);
-        if (!finiteAll(+x0, +y0, +x1, +y1)) throw new TypeError(`Failed to execute 'createLinearGradient' on '${iface}': The provided double value is non-finite.`);
-        return new CanvasGradient(KEY);
+        const a = [x0, y0, x1, y1].map(Number);
+        if (!finiteAll(...a)) throw new TypeError(`Failed to execute 'createLinearGradient' on '${iface}': The provided double value is non-finite.`);
+        return new CanvasGradient(KEY, { type: 'linear', coords: a, stops: [] });
       },
       createRadialGradient(x0, y0, r0, x1, y1, r1) {
         need(arguments, 6, 'createRadialGradient', iface);
         ctxOf(this);
-        if (!finiteAll(+x0, +y0, +r0, +x1, +y1, +r1)) throw new TypeError(`Failed to execute 'createRadialGradient' on '${iface}': The provided double value is non-finite.`);
-        if (+r0 < 0 || +r1 < 0) throw domErr(`Failed to execute 'createRadialGradient' on '${iface}': The ${+r0 < 0 ? 'r0' : 'r1'} provided is less than 0.`, 'IndexSizeError');
-        return new CanvasGradient(KEY);
+        const a = [x0, y0, r0, x1, y1, r1].map(Number);
+        if (!finiteAll(...a)) throw new TypeError(`Failed to execute 'createRadialGradient' on '${iface}': The provided double value is non-finite.`);
+        if (a[2] < 0 || a[5] < 0) throw domErr(`Failed to execute 'createRadialGradient' on '${iface}': The ${a[2] < 0 ? 'r0' : 'r1'} provided is less than 0.`, 'IndexSizeError');
+        return new CanvasGradient(KEY, { type: 'radial', coords: a, stops: [] });
       },
       createConicGradient(startAngle, x, y) {
         need(arguments, 3, 'createConicGradient', iface);
         ctxOf(this);
-        if (!finiteAll(+startAngle, +x, +y)) throw new TypeError(`Failed to execute 'createConicGradient' on '${iface}': The provided double value is non-finite.`);
-        return new CanvasGradient(KEY);
+        const a = [startAngle, x, y].map(Number);
+        if (!finiteAll(...a)) throw new TypeError(`Failed to execute 'createConicGradient' on '${iface}': The provided double value is non-finite.`);
+        return new CanvasGradient(KEY, { type: 'conic', coords: a, stops: [] });
       },
       createPattern(image, repetition) {
         need(arguments, 2, 'createPattern', iface);
@@ -404,37 +716,72 @@
         if (((G.HTMLCanvasElement && image instanceof G.HTMLCanvasElement) || OFFSCREEN.has(image)) && (image.width === 0 || image.height === 0)) {
           throw domErr(`Failed to execute 'createPattern' on '${iface}': The image argument is a canvas element with a width or height of 0.`, 'InvalidStateError');
         }
-        return new CanvasPattern(KEY);
+        checkBitmap(image, 'createPattern', iface);
+        if (!imageUsable(image, 'createPattern', iface)) return null;
+        return new CanvasPattern(KEY, { image: N.cvSnapshot(sourceOf(image)), rep, matrix: [1, 0, 0, 1, 0, 0] });
       },
-      clearRect(x, y, w, h) { need(arguments, 4, 'clearRect', iface); blit(ctxOf(this), null, 0, 0, 1, 1, +x, +y, +w, +h); },
-      fillRect(x, y, w, h) { need(arguments, 4, 'fillRect', iface); ctxOf(this); },
-      strokeRect(x, y, w, h) { need(arguments, 4, 'strokeRect', iface); ctxOf(this); },
-      beginPath() { ctxOf(this); },
+      clearRect(x, y, w, h) {
+        need(arguments, 4, 'clearRect', iface);
+        const c = ctxOf(this);
+        const a = [x, y, w, h].map(Number);
+        if (finiteAll(...a) && a[2] && a[3]) N.cvClearRect(c.surface, ...a, c.state);
+      },
+      fillRect(x, y, w, h) {
+        need(arguments, 4, 'fillRect', iface);
+        const c = ctxOf(this);
+        const a = [x, y, w, h].map(Number);
+        if (finiteAll(...a) && a[2] && a[3]) N.cvFill(c.surface, rectPath(...a), c.state.matrix, false, c.state, paintOf(c.state.fillStyle));
+      },
+      strokeRect(x, y, w, h) {
+        need(arguments, 4, 'strokeRect', iface);
+        const c = ctxOf(this);
+        const [px, py, pw, ph] = [x, y, w, h].map(Number);
+        if (!finiteAll(px, py, pw, ph) || (!pw && !ph)) return;
+        // A line, closed (so with joins and no caps), when one side is zero.
+        const path = pw && ph ? rectPath(px, py, pw, ph) : new Float64ArrayRef([0, px, py, 1, px + pw, py + ph, 3]);
+        N.cvStroke(c.surface, path, c.state.matrix, c.state, paintOf(c.state.strokeStyle));
+      },
+      beginPath() { ctxOf(this).path = new PathData(); },
       fill(a = undefined, b = undefined) {
-        ctxOf(this);
-        if (PATHS.has(a)) fillRuleArg(b, 'fill', iface);
+        const c = ctxOf(this);
+        let rule;
+        if (PATHS.has(a)) rule = fillRuleArg(b, 'fill', iface);
         else if (isObject(a) && arguments.length > 1) throw new TypeError(`Failed to execute 'fill' on '${iface}': parameter 1 is not of type 'Path2D'.`);
-        else fillRuleArg(a, 'fill', iface);
+        else rule = fillRuleArg(a, 'fill', iface);
+        const { pd, m } = pathArg(c, a);
+        N.cvFill(c.surface, pd.f64(), m, rule === 'evenodd', c.state, paintOf(c.state.fillStyle));
       },
       stroke(path = undefined) {
-        ctxOf(this);
+        const c = ctxOf(this);
         if (arguments.length && !PATHS.has(path)) throw new TypeError(`Failed to execute 'stroke' on '${iface}': parameter 1 is not of type 'Path2D'.`);
+        const { pd, m } = pathArg(c, path);
+        N.cvStroke(c.surface, pd.f64(), m, c.state, paintOf(c.state.strokeStyle));
       },
       clip(a = undefined, b = undefined) {
-        ctxOf(this);
-        if (PATHS.has(a)) fillRuleArg(b, 'clip', iface);
+        const c = ctxOf(this);
+        let rule;
+        if (PATHS.has(a)) rule = fillRuleArg(b, 'clip', iface);
         else if (isObject(a) && arguments.length > 1) throw new TypeError(`Failed to execute 'clip' on '${iface}': parameter 1 is not of type 'Path2D'.`);
-        else fillRuleArg(a, 'clip', iface);
+        else rule = fillRuleArg(a, 'clip', iface);
+        const { pd, m } = pathArg(c, a);
+        c.state.clip = N.cvClip(c.surface, pd.f64(), m, rule === 'evenodd', c.state.clip);
       },
       isPointInPath(...args) {
-        ctxOf(this);
-        if (PATHS.has(args[0])) { need(args, 3, 'isPointInPath', iface); fillRuleArg(args[3], 'isPointInPath', iface); } else { need(args, 2, 'isPointInPath', iface); fillRuleArg(args[2], 'isPointInPath', iface); }
-        return false;
+        const c = ctxOf(this);
+        let x, y, rule, p;
+        if (PATHS.has(args[0])) { need(args, 3, 'isPointInPath', iface); p = args[0]; x = +args[1]; y = +args[2]; rule = fillRuleArg(args[3], 'isPointInPath', iface); } else { need(args, 2, 'isPointInPath', iface); x = +args[0]; y = +args[1]; rule = fillRuleArg(args[2], 'isPointInPath', iface); }
+        if (!finiteAll(x, y)) return false;
+        const { pd, m } = pathArg(c, p);
+        return N.cvPointInPath(pd.f64(), m, x, y, rule === 'evenodd');
       },
       isPointInStroke(...args) {
-        ctxOf(this);
-        need(args, PATHS.has(args[0]) ? 3 : 2, 'isPointInStroke', iface);
-        return false;
+        const c = ctxOf(this);
+        const hasPath = PATHS.has(args[0]);
+        need(args, hasPath ? 3 : 2, 'isPointInStroke', iface);
+        const x = +args[hasPath ? 1 : 0], y = +args[hasPath ? 2 : 1];
+        if (!finiteAll(x, y)) return false;
+        const { pd, m } = pathArg(c, hasPath ? args[0] : undefined);
+        return N.cvPointInStroke(pd.f64(), m, x, y, c.state);
       },
       fillText(text, x, y, maxWidth = undefined) { need(arguments, 3, 'fillText', iface); ctxOf(this); },
       strokeText(text, x, y, maxWidth = undefined) { need(arguments, 3, 'strokeText', iface); ctxOf(this); },
@@ -455,44 +802,64 @@
         return m;
       },
       drawImage(image, ...rest) {
-        const ctx = ctxOf(this);
+        const c = ctxOf(this);
         const n = arguments.length;
         if (n !== 3 && n !== 5 && n !== 9) throw new TypeError(`Failed to execute 'drawImage' on '${iface}': Valid arities are: [3, 5, 9], but ${n} arguments provided.`);
         if (!isImageSource(image)) throw new TypeError(`Failed to execute 'drawImage' on '${iface}': The provided value is not of type '(CSSImageValue or HTMLCanvasElement or HTMLImageElement or HTMLVideoElement or ImageBitmap or OffscreenCanvas or SVGImageElement or VideoFrame)'.`);
         if (((G.HTMLCanvasElement && image instanceof G.HTMLCanvasElement) || OFFSCREEN.has(image)) && (image.width === 0 || image.height === 0)) {
           throw domErr(`Failed to execute 'drawImage' on '${iface}': The image argument is a canvas element with a width or height of 0.`, 'InvalidStateError');
         }
-        if (!(G.HTMLImageElement && image instanceof G.HTMLImageElement) && !(G.HTMLCanvasElement && image instanceof G.HTMLCanvasElement)) return;
-        const w = image.naturalWidth ?? image.width, h = image.naturalHeight ?? image.height;
         const args = rest.map(Number);
-        if (n === 3) blit(ctx, image, 0, 0, w, h, args[0], args[1], w, h);
-        else if (n === 5) blit(ctx, image, 0, 0, w, h, ...args);
-        else blit(ctx, image, ...args);
+        checkBitmap(image, 'drawImage', iface);
+        if (!imageUsable(image, 'drawImage', iface)) return;
+        const src = sourceOf(image);
+        const size = N.cvImageSize(src);
+        if (!size) return;
+        const [w, h] = size;
+        if (n === 3) N.cvDrawImage(c.surface, src, 0, 0, w, h, args[0], args[1], w, h, c.state);
+        else if (n === 5) N.cvDrawImage(c.surface, src, 0, 0, w, h, ...args, c.state);
+        else N.cvDrawImage(c.surface, src, ...args, c.state);
       },
       createImageData(a, b, settings = undefined) {
-        ctxOf(this);
+        const c = ctxOf(this);
         need(arguments, 1, 'createImageData', iface);
         if (arguments.length === 1) {
           if (!(a instanceof G.ImageData)) throw new TypeError(`Failed to execute 'createImageData' on '${iface}': parameter 1 is not of type 'ImageData'.`);
-          return new G.ImageData(a.width, a.height);
+          return new G.ImageData(a.width, a.height, { colorSpace: a.colorSpace, pixelFormat: a.pixelFormat });
         }
         const sw = Math.trunc(Number(a)), sh = Math.trunc(Number(b));
         if (!Number.isFinite(sw) || !Number.isFinite(sh)) throw new TypeError(`Failed to execute 'createImageData' on '${iface}': The provided value is non-finite.`);
         if (sw === 0 || sh === 0) throw indexSize();
-        return settings === undefined ? new G.ImageData(Math.abs(sw), Math.abs(sh)) : new G.ImageData(Math.abs(sw), Math.abs(sh), settings);
+        return new G.ImageData(Math.abs(sw), Math.abs(sh), imageDataSettings(settings, c));
       },
       getImageData(sx, sy, sw, sh, settings = undefined) {
         need(arguments, 4, 'getImageData', iface);
-        ctxOf(this);
-        const w = Math.trunc(Number(sw)), h = Math.trunc(Number(sh));
-        if (!finiteAll(+sx, +sy, w, h)) throw new TypeError(`Failed to execute 'getImageData' on '${iface}': The provided value is non-finite.`);
-        if (w <= 0 || h <= 0) throw indexSize();
-        return settings === undefined ? new G.ImageData(w, h) : new G.ImageData(w, h, settings);
+        const c = ctxOf(this);
+        let x = Math.trunc(Number(sx)), y = Math.trunc(Number(sy)), w = Math.trunc(Number(sw)), h = Math.trunc(Number(sh));
+        if (!finiteAll(x, y, w, h)) throw new TypeError(`Failed to execute 'getImageData' on '${iface}': The provided value is non-finite.`);
+        if (w === 0 || h === 0) throw indexSize();
+        if (w < 0) { x += w; w = -w; }
+        if (h < 0) { y += h; h = -h; }
+        const o = imageDataSettings(settings, c);
+        const float = o.pixelFormat === 'rgba-float16';
+        const buf = N.cvGetImageData(c.surface, x, y, w, h, o.colorSpace, float);
+        if (!buf) throw new RangeError(`Failed to execute 'getImageData' on '${iface}': Out of memory at ImageData creation.`);
+        const data = float ? new G.Float16Array(buf) : new G.Uint8ClampedArray(buf);
+        return new G.ImageData(data, w, h, o);
       },
-      putImageData(imagedata, dx, dy) {
+      putImageData(imagedata, dx, dy, dirtyX = undefined, dirtyY = undefined, dirtyWidth = undefined, dirtyHeight = undefined) {
+        const n = arguments.length;
         need(arguments, 3, 'putImageData', iface);
-        ctxOf(this);
+        const c = ctxOf(this);
+        if (n > 3 && n < 7) throw new TypeError(`Failed to execute 'putImageData' on '${iface}': No function was found that matched the signature provided.`);
         if (!(imagedata instanceof G.ImageData)) throw new TypeError(`Failed to execute 'putImageData' on '${iface}': parameter 1 is not of type 'ImageData'.`);
+        const v = [dx, dy, dirtyX, dirtyY, dirtyWidth, dirtyHeight].slice(0, n - 1).map(Number);
+        if (!finiteAll(...v)) throw new TypeError(`Failed to execute 'putImageData' on '${iface}': The provided double value is non-finite.`);
+        let data = imagedata.data;
+        if (data.buffer.detached || (data.length === 0 && imagedata.width)) throw domErr(`Failed to execute 'putImageData' on '${iface}': The source data has been detached.`, 'InvalidStateError');
+        const iw = imagedata.width, ih = imagedata.height;
+        const [x0, y0, w, h] = n >= 7 ? v.slice(2).map(Math.trunc) : [0, 0, iw, ih];
+        N.cvPutImageData(c.surface, data, iw, ih, Math.trunc(v[0]), Math.trunc(v[1]), x0, y0, w, h, imagedata.colorSpace, !(data instanceof G.Uint8ClampedArray));
       },
     });
     return { props, methods };
@@ -519,11 +886,54 @@
   installContext(OffscreenCanvasRenderingContext2D, 'OffscreenCanvasRenderingContext2D', {
     commit() {},
   });
-  const newContext = (cls, canvas) => {
+  // ctxSettings converts getContext()'s options to a
+  // CanvasRenderingContext2DSettings dictionary.
+  const COLOR_SPACES = ['srgb', 'display-p3', 'srgb-linear', 'display-p3-linear'];
+  const ctxSettings = (o, where) => {
+    // getContext() takes any options: other values than objects are none.
+    const r = { alpha: true, colorSpace: 'srgb', colorType: 'unorm8', desynchronized: false, toneMapping: { mode: 'standard' }, willReadFrequently: false };
+    if (!isObject(o)) return r;
+    const enumOf = (k, type, values) => {
+      const v = o[k];
+      if (v === undefined) return;
+      const str = String(v);
+      if (!values.includes(str)) throw new TypeError(`${where}: Failed to read the '${k}' property from 'CanvasRenderingContext2DSettings': The provided value '${str}' is not a valid enum value of type ${type}.`);
+      r[k] = str;
+    };
+    const bool = (k) => { const v = o[k]; if (v !== undefined) r[k] = !!v; };
+    bool('alpha');
+    enumOf('colorSpace', 'PredefinedColorSpace', COLOR_SPACES);
+    enumOf('colorType', 'CanvasColorType', ['unorm8', 'float16']);
+    bool('desynchronized');
+    const tm = o.toneMapping;
+    if (tm !== undefined && tm !== null) {
+      if (!isObject(tm)) throw new TypeError(`${where}: Failed to read the 'toneMapping' property from 'CanvasRenderingContext2DSettings': The provided value is not of type 'CanvasToneMapping'.`);
+      const mode = tm.mode;
+      if (mode !== undefined) {
+        const str = String(mode);
+        if (!['standard', 'extended'].includes(str)) throw new TypeError(`${where}: Failed to read the 'toneMapping' property from 'CanvasRenderingContext2DSettings': Failed to read the 'mode' property from 'CanvasToneMapping': The provided value '${str}' is not a valid enum value of type CanvasToneMappingMode.`);
+        r.toneMapping = { mode: str };
+      }
+    }
+    bool('willReadFrequently');
+    return r;
+  };
+  const newContext = (cls, canvas, surface, settings) => {
     const ctx = new cls(KEY);
-    CTX.set(ctx, { canvas, state: defaultState(), stack: [] });
+    settings = settings || ctxSettings(undefined, '');
+    CTX.set(ctx, { canvas, surface, settings, state: defaultState(), stack: [], path: new PathData() });
+    N.cvConfig(surface, settings.colorSpace, settings.colorType === 'float16', settings.alpha);
     return ctx;
   };
+  // resetCtx resets a context's state (a resized canvas, reset()), and with
+  // clear, its bitmap.
+  const resetCtx = (ctx, clear) => {
+    const c = CTX.get(ctx);
+    if (!c) return;
+    c.state = defaultState(); c.stack = []; c.path = new PathData();
+    if (clear) N.cvResize(c.surface, c.canvas.width, c.canvas.height);
+  };
+  const MIME = (type) => (String(type).toLowerCase() === 'image/jpeg' ? 'image/jpeg' : 'image/png');
 
   // ---------------------------------------------------------------- OffscreenCanvas
   const OFFSCREEN = new WeakMap();
@@ -535,12 +945,12 @@
       const w = enforceULL(width, "Failed to construct 'OffscreenCanvas'");
       const h = enforceULL(height, "Failed to construct 'OffscreenCanvas'");
       super();
-      OFFSCREEN.set(this, { width: w, height: h, context: null, kind: null, detached: false });
+      OFFSCREEN.set(this, { width: w, height: h, context: null, kind: null, detached: false, surface: N.cvNew(null, w, h) });
     }
     get width() { return offState(this).width; }
-    set width(v) { const s = offState(this); s.width = enforceULL(v, "Failed to set the 'width' property on 'OffscreenCanvas'"); if (s.context) resetCtx(s.context); }
+    set width(v) { const s = offState(this); s.width = enforceULL(v, "Failed to set the 'width' property on 'OffscreenCanvas'"); N.cvResize(s.surface, s.width, s.height); if (s.context) resetCtx(s.context); }
     get height() { return offState(this).height; }
-    set height(v) { const s = offState(this); s.height = enforceULL(v, "Failed to set the 'height' property on 'OffscreenCanvas'"); if (s.context) resetCtx(s.context); }
+    set height(v) { const s = offState(this); s.height = enforceULL(v, "Failed to set the 'height' property on 'OffscreenCanvas'"); N.cvResize(s.surface, s.width, s.height); if (s.context) resetCtx(s.context); }
     getContext(contextId, options = undefined) {
       const s = offState(this);
       need(arguments, 1, 'getContext', 'OffscreenCanvas');
@@ -548,15 +958,28 @@
       if (!OFFSCREEN_IDS.includes(id)) throw new TypeError(`Failed to execute 'getContext' on 'OffscreenCanvas': The provided value '${id}' is not a valid enum value of type OffscreenRenderingContextType.`);
       if (s.detached) throw domErr("Failed to execute 'getContext' on 'OffscreenCanvas': OffscreenCanvas object is detached.", 'InvalidStateError');
       if (id !== '2d') return null;
-      if (s.kind === null) { s.kind = '2d'; s.context = newContext(OffscreenCanvasRenderingContext2D, this); }
+      if (s.kind === null) {
+        const settings = ctxSettings(options, "Failed to execute 'getContext' on 'OffscreenCanvas'");
+        s.kind = '2d';
+        s.context = newContext(OffscreenCanvasRenderingContext2D, this, s.surface, settings);
+      }
       return s.kind === '2d' ? s.context : null;
+    }
+    transferToImageBitmap() {
+      const s = offState(this);
+      if (s.detached) throw domErr("Failed to execute 'transferToImageBitmap' on 'OffscreenCanvas': Cannot transfer an ImageBitmap from a detached OffscreenCanvas", 'InvalidStateError');
+      if (s.kind === null) throw domErr("Failed to execute 'transferToImageBitmap' on 'OffscreenCanvas': Cannot transfer an ImageBitmap from an OffscreenCanvas with no context", 'InvalidStateError');
+      return newBitmap(N.cvTransfer(s.surface), s.width, s.height);
     }
     convertToBlob(options = undefined) {
       try {
         const s = offState(this);
         if (s.detached) throw domErr("Failed to execute 'convertToBlob' on 'OffscreenCanvas': OffscreenCanvas object is detached.", 'InvalidStateError');
         if (s.width === 0 || s.height === 0) throw domErr("Failed to execute 'convertToBlob' on 'OffscreenCanvas': The size of the OffscreenCanvas is zero.", 'IndexSizeError');
-        return Promise.resolve(blankPNGBlob());
+        const type = MIME(isObject(options) && options.type !== undefined ? options.type : 'image/png');
+        const bytes = N.cvEncode(s.surface, type, isObject(options) ? options.quality : undefined, false);
+        if (!bytes) throw domErr("Failed to execute 'convertToBlob' on 'OffscreenCanvas': Encoding failed.", 'EncodingError');
+        return Promise.resolve(new G.Blob([bytes], { type }));
       } catch (e) {
         return Promise.reject(e);
       }
@@ -566,7 +989,152 @@
     for (const t of ['contextlost', 'contextrestored']) N.defineEventHandler(OffscreenCanvas.prototype, t);
   }
   tag(OffscreenCanvas, 'OffscreenCanvas');
-  const resetCtx = (ctx) => { const c = CTX.get(ctx); if (c) { c.state = defaultState(); c.stack = []; } };
+
+  // ---------------------------------------------------------------- ImageBitmap
+  const bmState = (o) => { const s = BITMAPS.get(o); if (!s) throw new TypeError('Illegal invocation'); return s; };
+  class ImageBitmap {
+    constructor(k, handle, width, height) {
+      if (k !== KEY) illegal();
+      BITMAPS.set(this, { handle, width, height, closed: false });
+    }
+    get width() { const s = bmState(this); return s.closed ? 0 : s.width; }
+    get height() { const s = bmState(this); return s.closed ? 0 : s.height; }
+    close() { const s = bmState(this); s.closed = true; s.handle = null; }
+  }
+  tag(ImageBitmap, 'ImageBitmap');
+  const newBitmap = (handle, w, h) => new ImageBitmap(KEY, handle, w, h);
+  // Serializable and transferable (polyfill.js), also to other realms (worker.js).
+  if (N.cloneSym) {
+    define(ImageBitmap.prototype, N.cloneSym, function () {
+      const s = bmState(this);
+      if (s.closed) throw domErr('An ImageBitmap is detached and could not be cloned.', 'DataCloneError');
+      return newBitmap(s.handle, s.width, s.height);
+    });
+  }
+  if (N.transferSym) {
+    define(ImageBitmap.prototype, N.transferSym, function () {
+      const s = bmState(this);
+      const b = newBitmap(s.handle, s.width, s.height);
+      s.closed = true; s.handle = null;
+      return b;
+    });
+  }
+  if (N.detachedSym) {
+    Object.defineProperty(ImageBitmap.prototype, N.detachedSym, { get() { const s = BITMAPS.get(this); return !s || s.closed; }, configurable: true });
+  }
+  if (N.realmCloneSym && N.realmDecoders) {
+    define(ImageBitmap.prototype, N.realmCloneSym, function () {
+      const s = bmState(this);
+      if (s.closed) throw domErr('An ImageBitmap is detached and could not be cloned.', 'DataCloneError');
+      return { type: 'ImageBitmap', data: { pixels: N.cvImagePixels(s.handle), width: s.width, height: s.height } };
+    });
+    N.realmDecoders.ImageBitmap = (d) => newBitmap(N.cvImageFromPixels(d.pixels, d.width, d.height), d.width, d.height);
+  }
+
+  const BITMAP_ENUMS = {
+    colorSpaceConversion: ['ColorSpaceConversion', ['none', 'default']],
+    imageOrientation: ['ImageOrientation', ['from-image', 'flipY', 'none']],
+    premultiplyAlpha: ['PremultiplyAlpha', ['none', 'premultiply', 'default']],
+    resizeQuality: ['ResizeQuality', ['pixelated', 'low', 'medium', 'high']],
+  };
+  const bitmapOptions = (o, where) => {
+    if (o !== undefined && o !== null && !isObject(o)) throw new TypeError(`${where}: The provided value is not of type 'ImageBitmapOptions'.`);
+    const r = { colorSpaceConversion: 'default', imageOrientation: 'from-image', premultiplyAlpha: 'default', resizeHeight: undefined, resizeQuality: 'low', resizeWidth: undefined };
+    if (o === undefined || o === null) return r;
+    for (const k of ['colorSpaceConversion', 'imageOrientation', 'premultiplyAlpha', 'resizeHeight', 'resizeQuality', 'resizeWidth']) {
+      const v = o[k];
+      if (v === undefined) continue;
+      if (k === 'resizeWidth' || k === 'resizeHeight') {
+        const n = Number(v);
+        if (!Number.isFinite(n) || Math.trunc(n) < 0 || Math.trunc(n) > 4294967295) throw new TypeError(`${where}: Value is outside the 'unsigned long' value range.`);
+        r[k] = Math.trunc(n);
+      } else {
+        const str = String(v);
+        const [type, values] = BITMAP_ENUMS[k];
+        if (!values.includes(str)) throw new TypeError(`${where}: The provided value '${str}' is not a valid enum value of type ${type}.`);
+        r[k] = str;
+      }
+    }
+    return r;
+  };
+  const isBlob = (v) => G.Blob && v instanceof G.Blob;
+  const isImageDataObj = (v) => G.ImageData && v instanceof G.ImageData;
+  // makeBitmap crops and scales a source (a handle or element canvas2d.go
+  // reads) of size w×h; null when that fails.
+  const makeBitmap = (src, w, h, crop, o) => {
+    let [x, y, sw, sh] = crop || [0, 0, w, h];
+    if (sw < 0) { x += sw; sw = -sw; }
+    if (sh < 0) { y += sh; sh = -sh; }
+    let ow = sw, oh = sh;
+    if (o.resizeWidth !== undefined && o.resizeHeight !== undefined) { ow = o.resizeWidth; oh = o.resizeHeight; }
+    else if (o.resizeWidth !== undefined) { ow = o.resizeWidth; oh = Math.ceil(sh * o.resizeWidth / sw); }
+    else if (o.resizeHeight !== undefined) { oh = o.resizeHeight; ow = Math.ceil(sw * o.resizeHeight / sh); }
+    const handle = N.cvBitmap(src, x, y, sw, sh, ow, oh, o.imageOrientation === 'flipY', o.resizeQuality !== 'pixelated');
+    return handle ? newBitmap(handle, ow, oh) : null;
+  };
+  const inTask = (fn) => new Promise((resolve, reject) => {
+    setTimeoutRef(() => { try { resolve(fn()); } catch (e) { reject(e); } }, 0);
+  });
+  function createImageBitmap(image, ...rest) {
+    const where = `Failed to execute 'createImageBitmap' on '${typeof G.WorkerGlobalScope === 'function' && G instanceof G.WorkerGlobalScope ? 'WorkerGlobalScope' : 'Window'}'`;
+    try {
+      const n = arguments.length;
+      if (n < 1) throw new TypeError(`${where}: 1 argument required, but only 0 present.`);
+      if (n > 2 && n < 5) throw new TypeError(`${where}: Valid arities are: [1, 2, 5, 6], but ${n} arguments provided.`);
+      const isSource = isImageSource(image) || isBlob(image) || isImageDataObj(image);
+      if (!isSource) throw new TypeError(`${where}: The provided value is not of type '(Blob or HTMLCanvasElement or HTMLImageElement or HTMLVideoElement or ImageBitmap or ImageData or OffscreenCanvas or SVGImageElement or VideoFrame)'.`);
+      const crop = n >= 5 ? rest.slice(0, 4).map((v) => Number(v) | 0) : null;
+      const o = bitmapOptions(n >= 5 ? rest[4] : rest[0], where);
+      if (crop && (crop[2] === 0 || crop[3] === 0)) throw new RangeError(`${where}: The crop rect ${crop[2] === 0 ? 'width' : 'height'} is 0.`);
+      if (o.resizeWidth === 0 || o.resizeHeight === 0) throw domErr(`${where}: The resize ${o.resizeWidth === 0 ? 'width' : 'height'} is 0.`, 'InvalidStateError');
+      const bad = (why) => domErr(`${where}: ${why}`, 'InvalidStateError');
+      if (isBlob(image)) {
+        const bytes = N.blobBytes(image);
+        return inTask(() => {
+          const handle = N.cvDecode(bytes, image.type);
+          const size = handle && N.cvImageSize(handle);
+          const b = size && makeBitmap(handle, size[0], size[1], crop, o);
+          if (!b) throw bad('The source image could not be decoded.');
+          return b;
+        });
+      }
+      let src, w, h;
+      if (isImageDataObj(image)) {
+        if (image.data.buffer.detached) throw bad('The source data has been detached.');
+        w = image.width; h = image.height;
+        src = N.cvImageFromData(image.data, w, h, image.colorSpace, image.pixelFormat === 'rgba-float16');
+        if (!src) throw bad('The ImageBitmap could not be allocated.');
+      } else {
+        if (BITMAPS.has(image) && BITMAPS.get(image).closed) throw bad('The image source is detached.');
+        if (OFFSCREEN.has(image) && OFFSCREEN.get(image).detached) throw bad('The image source is detached.');
+        if ((G.HTMLCanvasElement && image instanceof G.HTMLCanvasElement) || OFFSCREEN.has(image)) {
+          if (image.width === 0 || image.height === 0) throw bad(`The image argument is a canvas element with a width or height of 0.`);
+        }
+        if ((G.HTMLVideoElement && image instanceof G.HTMLVideoElement) || (G.VideoFrame && image instanceof G.VideoFrame)) {
+          throw bad('The provided element has not retrieved data.');
+        }
+        if (G.HTMLImageElement && image instanceof G.HTMLImageElement && (!image.complete || !image.naturalWidth || !image.naturalHeight)) {
+          throw bad('No image can be retrieved from the provided element.');
+        }
+        src = sourceOf(image);
+        const size = N.cvImageSize(src);
+        if (!size || !size[0] || !size[1]) throw bad('No image can be retrieved from the provided element.');
+        [w, h] = size;
+        // Canvases are copied now, not when the promise settles.
+        if (!BITMAPS.has(image)) {
+          const big = (crop ? Math.abs(crop[2]) * Math.abs(crop[3]) : w * h) > 1 << 25;
+          if (!big) src = N.cvSnapshot(src) || src;
+        }
+      }
+      const b = makeBitmap(src, w, h, crop, o);
+      if (!b) throw bad('The ImageBitmap could not be allocated.');
+      return inTask(() => b);
+    } catch (e) {
+      return Promise.reject(e);
+    }
+  }
+  Object.defineProperty(createImageBitmap, 'length', { value: 1, configurable: true });
+  defineGlobal('createImageBitmap', createImageBitmap);
 
   // ---------------------------------------------------------------- HTMLCanvasElement
   const CP = typeof G.HTMLCanvasElement === 'function' ? G.HTMLCanvasElement.prototype : null;
@@ -575,7 +1143,7 @@
     const isCanvas = (o) => o instanceof G.HTMLCanvasElement;
     const elState = (el) => {
       let s = ELSTATE.get(el);
-      if (!s) ELSTATE.set(el, (s = { context: null, kind: null, offscreen: false }));
+      if (!s) ELSTATE.set(el, (s = { context: null, kind: null, offscreen: false, surface: null }));
       return s;
     };
     const method = (name, fn) => {
@@ -594,21 +1162,28 @@
       const id = String(contextId);
       if (s.offscreen) throw domErr("Failed to execute 'getContext' on 'HTMLCanvasElement': Cannot get context from a canvas that has transferred its control to offscreen.", 'InvalidStateError');
       if (id !== '2d') return null;
-      if (s.kind === null) { s.kind = '2d'; s.context = newContext(CanvasRenderingContext2D, this); }
+      if (s.kind === null) {
+        const settings = ctxSettings(options, "Failed to execute 'getContext' on 'HTMLCanvasElement'");
+        s.kind = '2d';
+        s.surface = N.cvNew(this, this.width, this.height);
+        s.context = newContext(CanvasRenderingContext2D, this, s.surface, settings);
+      }
       return s.kind === '2d' ? s.context : null;
     });
     method('toDataURL', function (type = undefined, quality = undefined) {
       const s = elState(this);
       if (s.offscreen) throw domErr("Failed to execute 'toDataURL' on 'HTMLCanvasElement': Cannot read from a canvas that has transferred its control to offscreen.", 'InvalidStateError');
       if (this.width === 0 || this.height === 0) return 'data:,';
-      return 'data:image/png;base64,' + BLANK_PNG_B64;
+      return N.cvEncode(s.surface || this, MIME(type === undefined ? 'image/png' : type), quality, true) || 'data:,';
     });
     method('toBlob', function (callback, type = undefined, quality = undefined) {
       need(arguments, 1, 'toBlob', 'HTMLCanvasElement');
       if (typeof callback !== 'function') throw new TypeError("Failed to execute 'toBlob' on 'HTMLCanvasElement': The callback provided as parameter 1 is not a function.");
       const s = elState(this);
       if (s.offscreen) throw domErr("Failed to execute 'toBlob' on 'HTMLCanvasElement': Cannot read from a canvas that has transferred its control to offscreen.", 'InvalidStateError');
-      const blob = this.width === 0 || this.height === 0 ? null : blankPNGBlob();
+      const mime = MIME(type === undefined ? 'image/png' : type);
+      const bytes = this.width === 0 || this.height === 0 ? null : N.cvEncode(s.surface || this, mime, quality, false);
+      const blob = bytes ? new G.Blob([bytes], { type: mime }) : null;
       setTimeoutRef(() => { callback(blob); }, 0);
     });
     method('transferControlToOffscreen', function () {
@@ -620,13 +1195,13 @@
     method('captureStream', function (frameRequestRate = undefined) {
       throw domErr("Failed to execute 'captureStream' on 'HTMLCanvasElement': Media capture is not supported.", 'NotSupportedError');
     });
-    // Resizing a canvas resets its context's state.
+    // Setting the width or height clears the bitmap and resets the context.
     for (const k of ['width', 'height']) {
       const d = Object.getOwnPropertyDescriptor(CP, k);
       if (d && d.set) {
         const set = d.set;
         Object.defineProperty(CP, k, Object.assign({}, d, {
-          set: Object.getOwnPropertyDescriptor({ set [k](v) { set.call(this, v); const s = ELSTATE.get(this); if (s && s.context) resetCtx(s.context); } }, k).set,
+          set: Object.getOwnPropertyDescriptor({ set [k](v) { set.call(this, v); const s = ELSTATE.get(this); if (s && s.context) resetCtx(s.context, true); } }, k).set,
         }));
       }
     }
@@ -644,7 +1219,7 @@
 
   for (const [name, cls] of [['CanvasGradient', CanvasGradient], ['CanvasPattern', CanvasPattern], ['TextMetrics', TextMetrics],
     ['Path2D', Path2D], ['CanvasRenderingContext2D', CanvasRenderingContext2D],
-    ['OffscreenCanvasRenderingContext2D', OffscreenCanvasRenderingContext2D], ['OffscreenCanvas', OffscreenCanvas]]) {
+    ['OffscreenCanvasRenderingContext2D', OffscreenCanvasRenderingContext2D], ['OffscreenCanvas', OffscreenCanvas], ['ImageBitmap', ImageBitmap]]) {
     defineGlobal(name, cls);
   }
 })

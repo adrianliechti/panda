@@ -221,7 +221,7 @@ func (c *Context) cssStartFetch(u *url.URL, parser bool) *cssFetch {
 			}
 		}()
 		res, err := p.doRequest(ctx, resourceRequest{url: u, typ: "Stylesheet", loaderID: loaderID,
-			referrer: referrer, dest: "style", initiator: docURL, headers: http.Header{"Accept": {"text/css,*/*;q=0.1"}}})
+			referrer: referrer, dest: "style", mode: "no-cors", initiator: docURL, headers: http.Header{"Accept": {"text/css,*/*;q=0.1"}}})
 		if err != nil || res.status >= 400 || res.status == 0 {
 			f.err = true
 			return

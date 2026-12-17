@@ -133,8 +133,9 @@
     }
     if (input === null) return null;
     if (input instanceof Date) { const ms = input.getTime(); return Number.isNaN(ms) ? null : { t: DATE, v: ms }; }
-    if (input instanceof ArrayBuffer) return { t: BIN, v: new Uint8Array(input.slice(0)) };
+    if (input instanceof ArrayBuffer) return detached(input) ? null : { t: BIN, v: new Uint8Array(input.slice(0)) };
     if (ArrayBuffer.isView(input)) {
+      if (detached(input.buffer)) return null;
       return { t: BIN, v: new Uint8Array(input.buffer.slice(input.byteOffset, input.byteOffset + input.byteLength)) };
     }
     if (Array.isArray(input)) {
@@ -152,6 +153,16 @@
       return { t: ARR, v: out };
     }
     return null;
+  }
+  function detached(buf) {
+    if (typeof buf.detached === 'boolean') return buf.detached;
+    try { new Uint8Array(buf); return false; } catch (e) { return true; }
+  }
+  // "Potentially valid key range": a key range or a value of a key type,
+  // valid or not (an invalid one is then a DataError, not a dictionary).
+  function keyTyped(v) {
+    return v instanceof IDBKeyRange || typeof v === 'number' || typeof v === 'string' || v instanceof Date ||
+      v instanceof ArrayBuffer || ArrayBuffer.isView(v) || Array.isArray(v);
   }
   function mustKey(v) {
     const k = toKey(v);
@@ -428,7 +439,8 @@
         if (store.keyPath !== null) inject(value, store.keyPath, key.v);
       } else if (key.t === NUM) {
         const v = Math.min(Math.floor(key.v), MAX_SAFE);
-        if (v >= store.current) store.current = v + 1;
+        // 2^53 + 1 isn't a double: past the maximum the generator is spent.
+        if (v >= store.current) store.current = v >= MAX_SAFE ? Infinity : v + 1;
       }
     }
     const i = firstIdx(store.records, (r) => cmp(r.key, key) >= 0);
@@ -958,8 +970,7 @@
   // or an IDBGetAllOptions dictionary.
   function getAllArgs(queryOrOptions, count, dictOnly) {
     if (count !== undefined) count = enforceRange(count, 0xffffffff, 'count');
-    if (!dictOnly && (queryOrOptions === undefined || queryOrOptions === null ||
-        queryOrOptions instanceof IDBKeyRange || toKey(queryOrOptions))) {
+    if (!dictOnly && (queryOrOptions === undefined || queryOrOptions === null || keyTyped(queryOrOptions))) {
       return { query: queryOrOptions, count: count || 0, dir: 'next' };
     }
     if (queryOrOptions !== undefined && queryOrOptions !== null && typeof queryOrOptions !== 'object') {

@@ -190,6 +190,10 @@ func (c *Context) keyTarget() *html.Node {
 // KeyDown dispatches keydown (and keypress plus text insertion when the key
 // produces text) to the focused element.
 func (c *Context) KeyDown(k KeyInit) {
+	// Escape cancels a drag, which has the input until it ends.
+	if k.Key == "Escape" && c.cancelDrag() {
+		return
+	}
 	t := c.keyTarget()
 	if t == nil {
 		return

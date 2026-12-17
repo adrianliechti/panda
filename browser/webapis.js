@@ -1509,6 +1509,23 @@
     if (name.namespace === NS_HTML && name.name === 'template' && el.content) sanitizeTree(el.content, c, handleJS);
     const sr = el.shadowRoot || dsdRoots.get(el);
     if (sr) sanitizeTree(sr, c, handleJS);
+    sanitizeAttributes(el, name, c, handleJS);
+    sanitizeTree(el, c, handleJS);
+    return false;
+  }
+  // sanitizeOne sanitizes a node the streaming parser is about to insert:
+  // 0 keep (its attributes sanitized), 1 drop, 2 replace with its children.
+  function sanitizeOne(node, c, handleJS) {
+    if (node.nodeType === 8) return c.comments ? 0 : 1;
+    if (node.nodeType !== 1) return 0;
+    const name = { name: node.localName, namespace: node.namespaceURI };
+    if (has(c.replaceWithChildrenElements, name)) return 2;
+    if (c.removeElements && has(c.removeElements, name)) return 1;
+    if (c.elements && !has(c.elements, name)) return 1;
+    sanitizeAttributes(node, name, c, handleJS);
+    return 0;
+  }
+  function sanitizeAttributes(el, name, c, handleJS) {
     const local = c.elements ? c.elements.find((x) => sameName(x, name)) : null;
     for (const attr of Array.from(el.attributes)) {
       const an = { name: attr.localName, namespace: attrNamespace(attr) };
@@ -1532,8 +1549,6 @@
         else el.removeAttribute(attr.name);
       }
     }
-    sanitizeTree(el, c, handleJS);
-    return false;
   }
   const nativeSetHTMLUnsafe = Element.prototype.setHTMLUnsafe;
   const isHTMLTemplate = (n) => n && n.nodeType === 1 && n.localName === 'template' && n.namespaceURI === NS_HTML;
@@ -1580,8 +1595,12 @@
     const c = configFromOptions(options, safe);
     html = String(html);
     if (c === null) {
-      if (target.nodeType === 11) target.innerHTML = html;
-      else nativeSetHTMLUnsafe.call(target, html);
+      if (target.nodeType === 11) {
+        // Parsed natively, so that nested declarative shadow roots are
+        // marked declarative (a later attachShadow() returns them).
+        if (typeof N.shadowSetHTMLUnsafe === 'function') { N.shadowSetHTMLUnsafe(target, html); return; }
+        target.innerHTML = html;
+      } else nativeSetHTMLUnsafe.call(target, html);
       attachDeclarativeShadowRoots(isHTMLTemplate(target) ? target.content : target);
       return;
     }
@@ -1601,6 +1620,107 @@
   if (typeof ShadowRoot !== 'undefined') {
     define(ShadowRoot.prototype, 'setHTML', function setHTML(html, options = {}) { setAndFilter(this, html, options, true); });
     define(ShadowRoot.prototype, 'setHTMLUnsafe', function setHTMLUnsafe(html, options = {}) { setAndFilter(this, html, options, false); });
+  }
+  // The HTML parsing methods {append,prepend,before,after,replaceWith}HTML
+  // and their Unsafe variants: parse in the context of the insertion parent
+  // (the HTML parser even in XML documents), sanitize, insert.
+  const isScriptEl = (n) => n && n.nodeType === 1 && n.localName === 'script' && (n.namespaceURI === NS_HTML || n.namespaceURI === NS_SVG);
+  const isHTMLRoot = (n) => n && n.nodeType === 1 && n.localName === 'html' && n.namespaceURI === NS_HTML;
+  const hierarchyError = (what) => new DOMException(`Failed to execute '${what}': the parent cannot hold parsed HTML.`, 'HierarchyRequestError');
+  function parseForInsertion(parent, html, options, safe, inert) {
+    const c = configFromOptions(options, safe);
+    const runScripts = !safe && !inert && isObj(options) && !!options.runScripts;
+    const frag = N.parseHTMLFor(parent, String(html), runScripts);
+    if (frag === null) return null;
+    if (c !== null) sanitizeTree(frag, c, !c.javascriptURLs);
+    return frag;
+  }
+  for (const [pos, safe] of [['append', true], ['append', false], ['prepend', true], ['prepend', false]]) {
+    const name = `${pos}HTML${safe ? '' : 'Unsafe'}`;
+    const method = {
+      [name](html, options = {}) {
+        if (isHTMLRoot(this)) throw hierarchyError(name);
+        if (safe && isScriptEl(this)) return;
+        const target = isHTMLTemplate(this) ? this.content : this;
+        const frag = parseForInsertion(this, html, options, safe, target !== this);
+        if (frag === null) throw hierarchyError(name);
+        if (pos === 'append') target.appendChild(frag);
+        else target.insertBefore(frag, target.firstChild);
+      },
+    }[name];
+    define(Element.prototype, name, method);
+    if (typeof ShadowRoot !== 'undefined') define(ShadowRoot.prototype, name, method);
+  }
+  for (const pos of ['before', 'after', 'replaceWith']) {
+    for (const safe of [true, false]) {
+      const name = `${pos}HTML${safe ? '' : 'Unsafe'}`;
+      const method = {
+        [name](html, options = {}) {
+          const parent = this.parentNode;
+          if (parent === null) return;
+          if (parent.nodeType === 9 || isHTMLRoot(parent) || isHTMLTemplate(parent)) throw hierarchyError(name);
+          if (safe && isScriptEl(parent)) return;
+          const inert = parent.nodeType === 11 && !(typeof ShadowRoot !== 'undefined' && parent instanceof ShadowRoot);
+          const frag = parseForInsertion(parent, html, options, safe, inert);
+          if (frag === null) throw hierarchyError(name);
+          if (this.parentNode !== parent) return;
+          if (pos === 'before') parent.insertBefore(frag, this);
+          else if (pos === 'after') parent.insertBefore(frag, this.nextSibling);
+          else parent.replaceChild(frag, this);
+        },
+      }[name];
+      define(Element.prototype, name, method);
+      define(CharacterData.prototype, name, method);
+    }
+  }
+  // The HTML streaming methods: a WritableStream whose chunks an
+  // incremental fragment parser inserts as they come.
+  function htmlStream(name, parent, ref, options, safe, prepare) {
+    const c = configFromOptions(options, safe);
+    const inert = parent.nodeType === 11 && !(typeof ShadowRoot !== 'undefined' && parent instanceof ShadowRoot);
+    const runScripts = !safe && !inert && isObj(options) && !!options.runScripts;
+    const filter = c === null ? null : (node) => sanitizeOne(node, c, !c.javascriptURLs);
+    if (prepare) prepare();
+    const h = N.streamParser(parent, ref, runScripts, filter);
+    if (h === null) throw hierarchyError(name);
+    return new WritableStream({
+      write(chunk) { h.write('' + chunk); },
+      close() { h.close(); },
+      abort() { h.abort(); },
+    });
+  }
+  const notSupported = (name) => new DOMException(`Failed to execute '${name}': script elements can't be streamed into.`, 'NotSupportedError');
+  for (const [pos, safe] of [['', true], ['', false], ['Append', true], ['Append', false], ['Prepend', true], ['Prepend', false]]) {
+    const name = `stream${pos}HTML${safe ? '' : 'Unsafe'}`;
+    const method = {
+      [name](options = {}) {
+        if (pos !== '' && isHTMLRoot(this)) throw hierarchyError(name);
+        if (isScriptEl(this)) throw notSupported(name);
+        const parent = isHTMLTemplate(this) ? this.content : this;
+        if (N.htmlContextOf && !N.htmlContextOf(this)) throw hierarchyError(name);
+        const ref = pos === 'Prepend' ? parent.firstChild : null;
+        return htmlStream(name, this, ref, options, safe, pos === '' ? () => parent.replaceChildren() : null);
+      },
+    }[name];
+    define(Element.prototype, name, method);
+    if (typeof ShadowRoot !== 'undefined') define(ShadowRoot.prototype, name, method);
+  }
+  for (const pos of ['Before', 'After', 'ReplaceWith']) {
+    for (const safe of [true, false]) {
+      const name = `stream${pos}HTML${safe ? '' : 'Unsafe'}`;
+      const method = {
+        [name](options = {}) {
+          const parent = this.parentNode;
+          if (parent === null || parent.nodeType === 9 || isHTMLRoot(parent) || isHTMLTemplate(parent)) throw hierarchyError(name);
+          if (isScriptEl(parent)) throw notSupported(name);
+          if (!N.htmlContextOf(parent)) throw hierarchyError(name);
+          const ref = pos === 'Before' ? this : this.nextSibling;
+          return htmlStream(name, parent, ref, options, safe, pos === 'ReplaceWith' ? () => this.remove() : null);
+        },
+      }[name];
+      define(Element.prototype, name, method);
+      define(CharacterData.prototype, name, method);
+    }
   }
   function parseDocument(html, options, safe) {
     const c = configFromOptions(options, safe);

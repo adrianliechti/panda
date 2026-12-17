@@ -37,10 +37,11 @@ type frame struct {
 	popup     bool
 	discarded bool
 	navSeq    int
-	delaying  *Context // document whose load event this frame delays
-	creating  bool     // building the initial about:blank document
-	group     int      // browsing context group of a top-level frame (noopener popups get their own)
-	fetching  int      // navigations whose document is being fetched or about to commit (Frame.Loading)
+	delaying  *Context   // document whose load event this frame delays
+	creating  bool       // building the initial about:blank document
+	group     int        // browsing context group of a top-level frame (noopener popups get their own)
+	fetching  int        // navigations whose document is being fetched or about to commit (Frame.Loading)
+	drag      *dragState // the drag of pointer input entering this browsing context (dnd.go)
 }
 
 // pageFrames is the page-wide frame state (owned by the event loop).
@@ -300,10 +301,20 @@ func (f *frame) navigate(req *navRequest, initiator *Context) {
 	cur := f.ctx
 	if u.Scheme == "javascript" {
 		if cur != nil && !cur.disposed {
-			src, _ := url.PathUnescape(strings.TrimPrefix(u.String(), "javascript:"))
+			src := percentDecode(strings.TrimPrefix(u.String(), "javascript:"))
+			// A navigation that starts before the task runs cancels it.
+			seq := f.navSeq
 			p.post(func() {
-				if !cur.disposed {
-					cur.runScriptSource(src, "javascript:")
+				if cur.disposed || f.navSeq != seq {
+					return
+				}
+				v, err := cur.runScriptSource(src, "javascript:")
+				// A string result becomes the frame's new document, at
+				// the URL of the one it replaces, unless the script
+				// started another navigation.
+				if s, ok := stringOf(v); ok && err == nil && f.ctx == cur && !f.discarded && f.navSeq == seq {
+					cu := *cur.url
+					f.navigate(&navRequest{url: &cu, content: &s, replace: true, histIndex: -1}, cur)
 				}
 			})
 		}
@@ -352,11 +363,22 @@ func (f *frame) navigate(req *navRequest, initiator *Context) {
 		frameLoadOwners.Store(loaderID, f.owner) // an iframe resource of its container (perf_nav.go)
 	}
 	f.fetching++
-	req.nested = true
-	if initiator != nil {
+	// The fetch destination (a popup's is a document) and the initiating
+	// document (the container's for a child frame's own navigations).
+	req.nested = f.parent != nil
+	if f.element != nil {
+		switch f.element.Data {
+		case "frame", "object", "embed":
+			req.frameDest = f.element.Data
+		}
+	}
+	switch {
+	case initiator != nil:
 		req.initiatorURL = initiator.url
-	} else if req.initiator != nil {
+	case req.initiator != nil:
 		req.initiatorURL = req.initiator.url
+	case f.owner != nil:
+		req.initiatorURL = f.owner.url
 	}
 	go func() {
 		res, err := p.fetchDocument(req, loaderID)
@@ -995,7 +1017,7 @@ func (c *Context) installFrameWindow() {
 			return c.windowFor(f.top()), nil
 		}
 		return w.Value(), nil
-	}), js.Undefined, false, true)
+	}), js.Undefined, c.worker != nil, true)
 	replaceable("parent", func() js.Value { // [Replaceable]
 		if f := c.bctx(); f != nil && f.parent != nil {
 			return c.windowFor(f.parent)
@@ -1192,7 +1214,7 @@ func (c *Context) windowOpen(call *js.Call) (js.Value, error) {
 	entry := c.incumbent()
 	u := aboutBlankURL
 	if strings.TrimSpace(raw) != "" {
-		r, err := entry.resolve(raw)
+		r, err := entry.resolveNav(raw)
 		if err != nil {
 			return js.Undefined, js.DOMException("SyntaxError", "Failed to execute 'open' on 'Window': Unable to open a window with invalid URL '"+raw+"'.")
 		}
