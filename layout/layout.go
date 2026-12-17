@@ -24,6 +24,9 @@ type Options struct {
 	// ViewportWidth and ViewportHeight are the initial containing block's
 	// size (default 1280x720).
 	ViewportWidth, ViewportHeight float64
+	// ScrollX and ScrollY are the viewport's scroll position, which the
+	// offsets of sticky positioned boxes depend on (see Tree.Scroll).
+	ScrollX, ScrollY float64
 }
 
 // Tree is a laid-out document.
@@ -73,18 +76,41 @@ func Layout(root *html.Node, s Styler, opt Options) *Tree {
 	if t.Root == nil {
 		return t
 	}
-	lc := &lctx{t: t, vw: opt.ViewportWidth, vh: opt.ViewportHeight}
+	lc := &lctx{t: t, vw: opt.ViewportWidth, vh: opt.ViewportHeight, sx: opt.ScrollX, sy: opt.ScrollY}
 	t.lc = lc
 	lc.scroller, _ = s.(Scroller)
 	r := t.Root
 	lc.layout(r, cons{cbW: lc.vw, cbH: lc.vh, w: -1, h: -1}, nil, 0, 0)
 	r.x, r.y = r.Margin[Left], r.Margin[Top]
+	lc.position()
+	return t
+}
+
+// position computes the document positions of the laid-out boxes and the
+// scrollable overflow.
+func (lc *lctx) position() {
+	t, r := lc.t, lc.t.Root
 	lc.absPass(r, 0, 0, false)
 	lc.positionOutOfFlow(r)
 	ow, oh := lc.overflow(r)
 	t.Width = math.Max(lc.vw, ow)
 	t.Height = math.Max(lc.vh, oh)
-	return t
+}
+
+// Scroll moves the sticky positioned boxes to where a scroll position of
+// the viewport puts them. It reports whether t has such boxes: else its
+// layout doesn't depend on the scroll position.
+func (t *Tree) Scroll(x, y float64) bool {
+	lc := t.lc
+	if lc == nil || !lc.sticky {
+		return false
+	}
+	if x != lc.sx || y != lc.sy {
+		lc.sx, lc.sy = x, y
+		lc.position()
+		t.paint = nil
+	}
+	return true
 }
 
 // Box returns the (first) box of a node: an element's principal box, or a
@@ -209,6 +235,8 @@ func blockInInlineRects(pieces []*Box) []Rect {
 type lctx struct {
 	t        *Tree
 	vw, vh   float64
+	sx, sy   float64 // the viewport's scroll position
+	sticky   bool    // the tree has sticky positioned boxes
 	scroller Scroller
 	fm       map[*Style]*fmetrics
 	layouts  int // boxes laid out, not from the cache
@@ -283,6 +311,22 @@ func (r *result) itemBaseline() (float64, bool) {
 type staticPos struct {
 	x, y float64 // relative to the box's container
 	set  bool
+	// in a flex or grid container, the box is aligned in the static
+	// position rectangle (x, y, w, h), at the fractions fx, fy of the free
+	// space
+	w, h, fx, fy float64
+}
+
+// alignFrac returns the fraction of the free space before a box aligned
+// by a, as the sole item for content distribution.
+func alignFrac(a Align) float64 {
+	switch a {
+	case AlignEnd, AlignRight:
+		return 1
+	case AlignCenter, AlignSpaceAround, AlignSpaceEvenly:
+		return 0.5
+	}
+	return 0
 }
 
 // edges sets the used padding, border and margins (auto: 0).
@@ -335,7 +379,41 @@ func (b *Box) toBorderH(v float64) float64 {
 	return math.Max(0, v) + b.bpV()
 }
 
-// clampW applies min-width and max-width to a border-box width.
+// contentKeyword reports whether l is min-content, max-content or
+// fit-content.
+func (l Length) contentKeyword() bool {
+	return l.Kind == LengthMinContent || l.Kind == LengthMaxContent || l.Kind == LengthFitContent
+}
+
+// contentW resolves a content keyword for b's width as a border-box width
+// (css-sizing-3 §3.1): fit-content fills avail between the other two.
+func (lc *lctx) contentW(b *Box, l Length, avail float64) float64 {
+	mn, mx := lc.contentIntrinsic(b)
+	switch l.Kind {
+	case LengthMinContent:
+		return mn
+	case LengthMaxContent:
+		return mx
+	}
+	return math.Min(mx, math.Max(mn, avail))
+}
+
+// clampContentW is clampW with content keywords in min-width and
+// max-width resolved from b's content; the minimum still wins.
+func (lc *lctx) clampContentW(b *Box, w, cbW, avail float64) float64 {
+	st := b.Style
+	if st.MaxWidth.contentKeyword() {
+		w = math.Min(w, lc.contentW(b, st.MaxWidth, avail))
+	}
+	w = b.clampW(w, cbW)
+	if st.MinWidth.contentKeyword() {
+		w = math.Max(w, lc.contentW(b, st.MinWidth, avail))
+	}
+	return w
+}
+
+// clampW applies min-width and max-width to a border-box width; content
+// keywords count as none and auto (see clampContentW).
 func (b *Box) clampW(w, cbW float64) float64 {
 	st := b.Style
 	if v, ok := st.MaxWidth.Resolve(cbW); ok {
@@ -494,23 +572,23 @@ func (lc *lctx) resolveWidth(b *Box, c cons) float64 {
 			w = mn
 		}
 	}
+	avail := c.availW
+	if avail <= 0 && !c.shrink {
+		avail = c.cbW
+	}
+	if c.shrink && avail == 0 {
+		avail = c.cbW
+	}
+	avail -= b.mH()
 	if !ok {
 		if c.shrink || b.inlineLevel || b.kind == kTable || st.Width.Kind == LengthFitContent {
-			avail := c.availW
-			if avail <= 0 && !c.shrink {
-				avail = c.cbW
-			}
-			if c.shrink && avail == 0 {
-				avail = c.cbW
-			}
-			avail -= b.mH()
 			mn, mx := lc.intrinsic(b)
 			w = math.Min(math.Max(mn, avail), mx)
 		} else {
 			w = c.cbW - b.mH()
 		}
 	}
-	w = b.clampW(w, c.cbW)
+	w = lc.clampContentW(b, w, c.cbW, avail)
 	if !c.shrink && !b.inlineLevel && c.cbW >= 0 {
 		// auto margins of a block-level box (CSS 2.1 §10.3.3)
 		ml, mr := st.Margin[Left].IsAuto(), st.Margin[Right].IsAuto()
@@ -587,6 +665,23 @@ func (lc *lctx) heightFromRatio(b *Box, c cons) bool {
 	return !ok
 }
 
+// ratioDefiniteH is definiteH for flex and grid containers: a height
+// from the aspect ratio is no less than the content's height, as
+// min-height: auto makes it (css-sizing-4 §5.2.1; layoutFlow raises a
+// block container's after laying it out, but these size their items in
+// it, so they measure their content first).
+func (lc *lctx) ratioDefiniteH(b *Box, c cons) (float64, bool) {
+	h, ok := lc.definiteH(b, c)
+	if !ok || !lc.heightFromRatio(b, c) || !b.Style.MinHeight.IsAuto() || b.Style.clips() {
+		return h, ok
+	}
+	m := c
+	m.h, m.ignoreH = -1, true
+	h = math.Max(h, lc.measure(b, m).h) // (clamped to max-height)
+	b.hDef = true                       // (the measure's definiteH cleared it)
+	return h, true
+}
+
 // absPass computes document positions: (ox, oy) is the document position
 // of the box b's x/y are relative to.
 func (lc *lctx) absPass(b *Box, ox, oy float64, fixed bool) {
@@ -595,8 +690,13 @@ func (lc *lctx) absPass(b *Box, ox, oy float64, fixed bool) {
 	}
 	b.fixed = fixed
 	b.ax, b.ay = ox+b.x, oy+b.y
-	if b.Style.Position == PositionRelative || b.Style.Position == PositionSticky {
+	switch b.Style.Position {
+	case PositionRelative:
 		dx, dy := lc.relOffset(b)
+		b.ax += dx
+		b.ay += dy
+	case PositionSticky:
+		dx, dy := lc.stickyOffset(b, fixed)
 		b.ax += dx
 		b.ay += dy
 	}
@@ -650,9 +750,6 @@ func (lc *lctx) absPassInline(b *Box, cx, cy float64, fixed bool) {
 
 // relOffset returns the offset of a relatively positioned box.
 func (lc *lctx) relOffset(b *Box) (float64, float64) {
-	if b.Style.Position == PositionSticky {
-		return 0, 0
-	}
 	cbW, cbH := lc.cbSize(b)
 	st := b.Style
 	dx, dy := 0.0, 0.0
@@ -669,6 +766,70 @@ func (lc *lctx) relOffset(b *Box) (float64, float64) {
 	// the used insets: the start sides win, the end ones mirror them
 	b.insets = [4]float64{Top: dy, Right: -dx, Bottom: -dy, Left: dx}
 	b.hasInsets = true
+	return dx, dy
+}
+
+// stickyOffset returns the offset of a sticky positioned box at its
+// document position (css-position-3 §3.4, as Chrome computes it): for each
+// side with an inset, it moves inward of its sticky view rectangle (the
+// content box of its nearest scrollport: the viewport, scrolled, when it
+// has none) by the inset, a percentage of that rectangle's size, as far as
+// its margin box stays in its containing block's content box. A cell
+// sticks within its table. fixed: b is inside a fixed box, in viewport
+// coordinates.
+func (lc *lctx) stickyOffset(b *Box, fixed bool) (float64, float64) {
+	cont := containerOf(b)
+	if b.IsInline() || cont == nil {
+		return 0, 0 // (sticky inline boxes aren't supported)
+	}
+	lc.sticky = true
+	view := Rect{lc.sx, lc.sy, lc.vw, lc.vh}
+	if fixed {
+		view.X, view.Y = 0, 0
+	}
+	for p := b.Parent; p != nil; p = p.Parent {
+		if p.IsScrollContainer() {
+			view = p.ContentBox()
+			break
+		}
+	}
+	for cont.Parent != nil && (cont.kind == kRow || cont.kind == kRowGroup) {
+		cont = cont.Parent
+	}
+	cb := cont.ContentBox()
+	if cont.IsScrollContainer() {
+		// its content scrolls, to the end of its scrollable overflow
+		cb = Rect{cb.X - cont.scrollX, cb.Y - cont.scrollY, math.Inf(1), math.Inf(1)}
+	}
+	st := b.Style
+	cbW := cont.W - cont.bpH()
+	var m [4]float64 // auto: 0
+	for i := range m {
+		m[i] = st.Margin[i].Or(cbW, 0)
+	}
+	cb = Rect{cb.X + m[Left], cb.Y + m[Top], cb.W - m[Left] - m[Right], cb.H - m[Top] - m[Bottom]}
+	r := b.BorderBox()
+	var dx, dy float64
+	if v, ok := st.Inset[Right].Resolve(view.W); ok {
+		if d, room := view.Right()-v-r.Right(), r.X-cb.X; d < 0 && room > 0 {
+			dx += math.Max(d, -room)
+		}
+	}
+	if v, ok := st.Inset[Left].Resolve(view.W); ok {
+		if d, room := view.X+v-r.X, cb.Right()-r.Right(); d > 0 && room > 0 {
+			dx += math.Min(d, room)
+		}
+	}
+	if v, ok := st.Inset[Bottom].Resolve(view.H); ok {
+		if d, room := view.Bottom()-v-r.Bottom(), r.Y-cb.Y; d < 0 && room > 0 {
+			dy += math.Max(d, -room)
+		}
+	}
+	if v, ok := st.Inset[Top].Resolve(view.H); ok {
+		if d, room := view.Y+v-r.Y, cb.Bottom()-r.Bottom(); d > 0 && room > 0 {
+			dy += math.Min(d, room)
+		}
+	}
 	return dx, dy
 }
 

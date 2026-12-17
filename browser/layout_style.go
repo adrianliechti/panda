@@ -1,6 +1,7 @@
 package browser
 
 import (
+	"image"
 	"image/color"
 	"math"
 	"strconv"
@@ -9,6 +10,7 @@ import (
 	"golang.org/x/net/html"
 
 	"panda/layout"
+	"panda/paint"
 )
 
 // The bridge to panda/layout: computed styles mapped to layout.Style (cached
@@ -41,7 +43,7 @@ func (s *lyStyler) Style(n *html.Node) *layout.Style {
 	es := s.c.cssStyleOf(n, "")
 	if e, ok := s.old[n]; ok && e.es == es && !isTag(n.Parent, "details") {
 		// (whether a child of <details> is rendered depends on its parent)
-		if e.ls != nil && lyHasState(n) {
+		if e.ls != nil && (lyHasState(n) || e.ls.ContentImage != "") {
 			// a control's value or an image's size changes without its
 			// style changing
 			cp := *e.ls
@@ -53,8 +55,10 @@ func (s *lyStyler) Style(n *html.Node) *layout.Style {
 	}
 	var ls *layout.Style
 	if s.c.renderedSelfIn(n, true, s.st) {
-		if es.vals != nil && lyShareable(n) {
-			// elements sharing computed values share their layout style
+		// elements sharing computed values share their layout style (not
+		// out-of-flow ones: their display is their specified one)
+		pos := s.c.cssGet(es, "position")
+		if es.vals != nil && lyShareable(n) && pos != "absolute" && pos != "fixed" {
 			var ok bool
 			if ls, ok = s.byVals[es.vals]; !ok {
 				ls = s.compute(es, n, "")
@@ -314,6 +318,17 @@ func (s *lyStyler) compute(es *cssElemStyle, n *html.Node, pseudo string) *layou
 	case "sticky", "-webkit-sticky":
 		st.Position = layout.PositionSticky
 	}
+	if st.Position == layout.PositionAbsolute || st.Position == layout.PositionFixed {
+		// layout blockifies it, but places it in its line when it was
+		// inline-level (its static position)
+		spec, _, _ := c.cssSpecified(es, "display")
+		if spec == "" {
+			spec = "inline"
+		}
+		if d := lyDisplay(spec); d.IsInlineLevel() {
+			st.Display = d
+		}
+	}
 	switch get("float") {
 	case "left", "inline-start":
 		st.Float = layout.FloatLeft
@@ -393,7 +408,30 @@ func (s *lyStyler) compute(es *cssElemStyle, n *html.Node, pseudo string) *layou
 	}
 	if ar := get("aspect-ratio"); ar != "" && ar != "auto" {
 		st.AspectRatio = lyRatio(ar)
+		st.AspectRatioAuto = strings.HasPrefix(ar, "auto ")
 	}
+	for _, v := range strings.Fields(get("contain")) {
+		switch v {
+		case "layout":
+			st.Contain |= layout.ContainLayout
+		case "paint":
+			st.Contain |= layout.ContainPaint
+		case "content", "strict":
+			st.Contain |= layout.ContainLayout | layout.ContainPaint
+		}
+	}
+	for _, v := range strings.Fields(get("container-type")) {
+		if v == "size" || v == "inline-size" {
+			st.Contain |= layout.ContainSizeQuery
+		}
+	}
+	if get("content-visibility") == "auto" {
+		st.Contain |= layout.ContainLayout | layout.ContainPaint
+	}
+	st.Isolated = get("isolation") == "isolate" || get("mix-blend-mode") != "normal" ||
+		get("filter") != "none" || get("backdrop-filter") != "none" || get("clip-path") != "none" ||
+		get("mask-image") != "none" || get("perspective") != "none" || get("transform-style") == "preserve-3d" ||
+		lyWillChangeIsolates(get("will-change"))
 
 	// text
 	st.FontFamily = lyFamilies(get("font-family"))
@@ -656,8 +694,9 @@ func (s *lyStyler) compute(es *cssElemStyle, n *html.Node, pseudo string) *layou
 		st.ColumnGap = layout.Auto
 	}
 	if st.Display == layout.DisplayGrid || st.Display == layout.DisplayInlineGrid {
-		st.GridTemplateColumns = s.tracks(es, get("grid-template-columns"), fs)
-		st.GridTemplateRows = s.tracks(es, get("grid-template-rows"), fs)
+		cols, rows := get("grid-template-columns"), get("grid-template-rows")
+		st.GridTemplateColumns, st.SubgridColumns = s.tracks(es, cols, fs), strings.HasPrefix(cols, "subgrid")
+		st.GridTemplateRows, st.SubgridRows = s.tracks(es, rows, fs), strings.HasPrefix(rows, "subgrid")
 		st.GridAutoColumns = s.autoTracks(es, get("grid-auto-columns"), fs)
 		st.GridAutoRows = s.autoTracks(es, get("grid-auto-rows"), fs)
 		af := get("grid-auto-flow")
@@ -711,12 +750,29 @@ func (s *lyStyler) compute(es *cssElemStyle, n *html.Node, pseudo string) *layou
 			st.ObjectPosition = [2]layout.Length{s.position(es, op[0], fs), s.position(es, op[1], fs)}
 		}
 		if n.Namespace == "" {
+			if !isTag(n, "button", "input", "select", "textarea") { // as in Chrome
+				st.ContentImage = lyContentImage(get("content"))
+			}
 			s.replaced(st, n)
 			st.NativeAppearance = s.nativeAppearance(es, n, get)
 			st.MenuList = s.c.cssMenuList(es)
 		}
 	}
 	return st
+}
+
+// lyWillChangeIsolates reports whether a will-change value names a
+// property whose non-initial values make a stacking context, which makes
+// one (css-will-change-1).
+func lyWillChangeIsolates(v string) bool {
+	for _, p := range strings.Split(v, ",") {
+		switch strings.TrimSpace(p) {
+		case "opacity", "transform", "translate", "rotate", "scale", "filter", "backdrop-filter", "isolation",
+			"mix-blend-mode", "clip-path", "mask", "mask-image", "perspective", "contain":
+			return true
+		}
+	}
+	return false
 }
 
 // nativeAppearance reports whether a form control keeps its native look
@@ -779,23 +835,55 @@ func (s *lyStyler) size(es *cssElemStyle, prop string, fs float64) layout.Length
 	return s.length(es, spec, fs)
 }
 
+// lyNatural sets st's natural size to that of the loaded image im: an
+// SVG's from its root's width and height alone, else only its viewBox's
+// ratio.
+func lyNatural(st *layout.Style, im image.Image) {
+	st.HasNatural = true
+	if sv, ok := im.(*paint.SVG); ok {
+		st.NaturalW, st.NaturalH, st.NaturalRatio = sv.NaturalSize()
+		return
+	}
+	b := im.Bounds()
+	st.NaturalW, st.NaturalH = float64(b.Dx()), float64(b.Dy())
+	if b.Dy() > 0 {
+		st.NaturalRatio = st.NaturalW / st.NaturalH
+	}
+}
+
+// placeholderColor returns the color of control n's ::placeholder.
+func (s *lyStyler) placeholderColor(n *html.Node) color.NRGBA {
+	return lyColor(s.c.cssGet(s.c.cssStyleOf(n, "placeholder"), "color"))
+}
+
 // replaced fills in the data of replaced elements and controls.
 func (s *lyStyler) replaced(st *layout.Style, n *html.Node) {
 	c := s.c
-	st.HasNatural, st.NaturalW, st.NaturalH = false, 0, 0
+	st.HasNatural, st.NaturalW, st.NaturalH, st.NaturalRatio = false, 0, 0, 0
 	st.ControlText, st.ControlPlaceholder = "", false
+	if st.ContentImage != "" {
+		if ly := c.ly; ly != nil {
+			if im := ly.images[st.ContentImage]; im != nil {
+				lyNatural(st, im)
+			}
+		}
+		return
+	}
 	switch n.Data {
 	case "img":
-		if is := c.hstate().img[n]; is != nil && !is.broken && is.natW > 0 && is.natH > 0 {
-			st.HasNatural, st.NaturalW, st.NaturalH = true, float64(is.natW), float64(is.natH)
+		is := c.hstate().img[n]
+		if is != nil && !is.broken && is.natW > 0 && is.natH > 0 {
+			w, h, ratio, isSVG := svgNaturalSize(is.encoded)
+			if !isSVG {
+				w, h = float64(is.natW), float64(is.natH)
+				ratio = w / h
+			}
+			st.HasNatural, st.NaturalW, st.NaturalH, st.NaturalRatio = true, w, h, ratio
 			return
 		}
-		if ly := c.ly; ly != nil && ly.images != nil {
-			if is := c.hstate().img[n]; is != nil && is.url != "" {
-				if im := ly.images[is.url]; im != nil {
-					b := im.Bounds()
-					st.HasNatural, st.NaturalW, st.NaturalH = true, float64(b.Dx()), float64(b.Dy())
-				}
+		if ly := c.ly; ly != nil && is != nil && is.url != "" {
+			if im := ly.images[is.url]; im != nil {
+				lyNatural(st, im)
 			}
 		}
 	case "input":
@@ -814,7 +902,7 @@ func (s *lyStyler) replaced(st *layout.Style, n *html.Node) {
 			st.ControlText = v
 		case "image":
 			if w, h, ok := c.inputImageSize(n); ok && w > 0 && h > 0 {
-				st.HasNatural, st.NaturalW, st.NaturalH = true, w, h
+				st.HasNatural, st.NaturalW, st.NaturalH, st.NaturalRatio = true, w, h, w/h
 			}
 		case "checkbox", "radio", "range", "color", "file", "hidden":
 		default:
@@ -822,6 +910,7 @@ func (s *lyStyler) replaced(st *layout.Style, n *html.Node) {
 			if v == "" {
 				if ph, ok := getAttr(n, "placeholder"); ok {
 					st.ControlText, st.ControlPlaceholder = strings.ReplaceAll(ph, "\n", ""), true
+					st.PlaceholderColor = s.placeholderColor(n)
 				}
 				return
 			}
@@ -832,6 +921,7 @@ func (s *lyStyler) replaced(st *layout.Style, n *html.Node) {
 		if v == "" {
 			if ph, ok := getAttr(n, "placeholder"); ok {
 				st.ControlText, st.ControlPlaceholder = ph, true
+				st.PlaceholderColor = s.placeholderColor(n)
 			}
 			return
 		}
@@ -853,10 +943,16 @@ func lyFields(v string) []string {
 	start := -1
 	for i := 0; i < len(v); i++ {
 		switch ch := v[i]; {
-		case ch == '(':
+		case ch == '(' || ch == '[': // [a b]: one list of grid line names
 			depth++
-		case ch == ')':
+		case ch == ')' || ch == ']':
 			depth--
+			if depth == 0 && start >= 0 && i+1 < len(v) && v[i+1] != ' ' {
+				// it ends a token: minmax(0,1fr)max(…)
+				out = append(out, v[start:i+1])
+				start = -1
+				continue
+			}
 		case ch == ' ' && depth == 0:
 			if start >= 0 {
 				out = append(out, v[start:i])
@@ -1107,13 +1203,30 @@ func lyGridLine(v string) layout.GridLine {
 	return g
 }
 
-// tracks parses grid-template-rows/columns.
+// tracks parses grid-template-rows/columns: an entry per track, with the
+// line names before it, and per repeat(), with the names of its lines.
+// Names before a repeat() or after the last track get an entry of their
+// own, without tracks, as do a subgrid's line name lists.
 func (s *lyStyler) tracks(es *cssElemStyle, v string, fs float64) []layout.TrackEntry {
-	if v == "none" || v == "" || strings.HasPrefix(v, "subgrid") || v == "masonry" {
+	if v == "none" || v == "" || v == "masonry" {
 		return nil
 	}
 	var out []layout.TrackEntry
+	if names, ok := strings.CutPrefix(v, "subgrid"); ok {
+		for _, tok := range lyFields(strings.TrimSpace(names)) {
+			if strings.HasPrefix(tok, "[") {
+				out = append(out, layout.TrackEntry{Count: 1, Names: [][]string{strings.Fields(strings.Trim(tok, "[]"))}})
+			}
+		}
+		return out
+	}
 	var names []string
+	flush := func() {
+		if len(names) > 0 {
+			out = append(out, layout.TrackEntry{Count: 1, Names: [][]string{names}})
+			names = nil
+		}
+	}
 	for _, tok := range lyFields(v) {
 		if tok == "" {
 			continue
@@ -1123,6 +1236,7 @@ func (s *lyStyler) tracks(es *cssElemStyle, v string, fs float64) []layout.Track
 			continue
 		}
 		if strings.HasPrefix(tok, "repeat(") {
+			flush()
 			inner := tok[7 : len(tok)-1]
 			cnt, list, _ := strings.Cut(inner, ",")
 			e := layout.TrackEntry{Count: 1}
@@ -1137,37 +1251,26 @@ func (s *lyStyler) tracks(es *cssElemStyle, v string, fs float64) []layout.Track
 					e.Count = 1
 				}
 			}
+			// the repeated list's entries: one track each, but for the
+			// names after its last track
 			for _, sub := range s.tracks(es, strings.TrimSpace(list), fs) {
 				e.Sizes = append(e.Sizes, sub.Sizes...)
-			}
-			if len(names) > 0 {
-				e.Names = [][]string{names}
-				for len(e.Names) <= len(e.Sizes) {
+				e.Names = append(e.Names, sub.Names...)
+				for len(e.Names) < len(e.Sizes) {
 					e.Names = append(e.Names, nil)
 				}
-				names = nil
 			}
 			out = append(out, e)
 			continue
 		}
 		e := layout.TrackEntry{Count: 1, Sizes: []layout.TrackSize{s.trackSize(es, tok, fs)}}
 		if len(names) > 0 {
-			e.Names = [][]string{names, nil}
+			e.Names = [][]string{names}
 			names = nil
 		}
 		out = append(out, e)
 	}
-	if len(names) > 0 && len(out) > 0 {
-		last := &out[len(out)-1]
-		for len(last.Names) < len(last.Sizes) {
-			last.Names = append(last.Names, nil)
-		}
-		if len(last.Names) > len(last.Sizes) {
-			last.Names[len(last.Sizes)] = append(last.Names[len(last.Sizes)], names...)
-		} else {
-			last.Names = append(last.Names, names)
-		}
-	}
+	flush()
 	return out
 }
 
@@ -1230,6 +1333,25 @@ func lyURL(v string) string {
 		}
 	}
 	return ""
+}
+
+// lyContentImage returns the URL of the image the content value v of an
+// element replaces its content with: a url(), alone or with "/ alt text";
+// "" for other values.
+func lyContentImage(v string) string {
+	if !strings.HasPrefix(v, "url(") {
+		return ""
+	}
+	vals := cssTrimWS(cssParseComponents(v))
+	for _, x := range vals[1:] {
+		if !x.isWS() {
+			if !x.isDelim("/") {
+				return ""
+			}
+			break
+		}
+	}
+	return lyURL(v)
 }
 
 // backgrounds maps the background-* lists to layers (top layer first).

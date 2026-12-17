@@ -98,12 +98,12 @@ func (pb *plBuilder) computeClips(b *Box, flow, abs clipInfo) {
 	}
 	pb.clips[b] = c
 	cc := c
-	if !b.IsInline() && b.Style.clips() && b.kind != kReplaced {
+	if cx, cy := b.Style.clipsAxes(); (cx || cy) && !b.IsInline() && b.kind != kReplaced {
 		r := b.PaddingBox()
-		if b.Style.OverflowX == OverflowVisible {
+		if !cx {
 			r.X, r.W = -1e9, 2e9
 		}
-		if b.Style.OverflowY == OverflowVisible {
+		if !cy {
 			r.Y, r.H = -1e9, 2e9
 		}
 		r = c.xf.Rect(r)
@@ -111,12 +111,12 @@ func (pb *plBuilder) computeClips(b *Box, flow, abs clipInfo) {
 			r = cc.r.Intersect(r)
 		}
 		cc.r, cc.ok = r, true
-		if b.Style.HasRadius() && b.Style.OverflowX != OverflowVisible && b.Style.OverflowY != OverflowVisible {
+		if b.Style.HasRadius() && cx && cy {
 			cc.round = b
 		}
 	}
 	ca := abs
-	if b.Style.isPositioned() || b.Style.Transform != nil || b == pb.root {
+	if b.Style.containsAbs() || b == pb.root {
 		ca = cc // b is its absolutely positioned descendants' containing block
 	} else {
 		ca.xf = cc.xf
@@ -134,17 +134,25 @@ func (pb *plBuilder) emit(kind ItemKind, b *Box, frag int) {
 // isLayer reports whether a descendant box paints as its own (pseudo)
 // stacking context in the enclosing stacking context's positioned phases.
 func isLayer(b *Box) bool {
-	st := b.Style
 	if b.kind == kText {
 		return false // a text run shares its element's style
 	}
-	if st.isPositioned() {
+	return b.Style.isPositioned() || createsSC(b)
+}
+
+// createsSC reports whether b establishes a stacking context (css-position
+// 4, css-contain, Chrome): its positioned descendants and stacking contexts
+// are painted in it, not in the enclosing one.
+func createsSC(b *Box) bool {
+	st := b.Style
+	switch {
+	case st.Opacity < 1 || st.Transform != nil || st.Isolated:
 		return true
-	}
-	if st.Opacity < 1 || st.Transform != nil {
+	case st.Position == PositionFixed || st.Position == PositionSticky:
 		return true
-	}
-	if !st.ZAuto && b.inFlexOrGrid() {
+	case !st.ZAuto && (st.isPositioned() || b.inFlexOrGrid()):
+		return true
+	case st.contained() && !b.IsInline():
 		return true
 	}
 	return false
@@ -165,21 +173,26 @@ func (pb *plBuilder) stackingContext(b *Box) {
 		pb.items = append(pb.items, DisplayItem{Kind: ItemPushOpacity, Box: b, Opacity: math.Max(0, op)})
 	}
 	pb.emitBox(b)
+	// A box painted as if it made a stacking context (a positioned box with
+	// z-index auto, a float, an atomic inline) leaves its positioned
+	// descendants and stacking contexts to the enclosing stacking context
+	// (CSS 2.1 Appendix E), which collects them through it.
 	var layers []*Box
 	var collect func(p *Box)
 	collect = func(p *Box) {
 		for _, ch := range p.Children {
 			if isLayer(ch) {
 				layers = append(layers, ch)
-				continue
-			}
-			if ch.isFloat() || ch.inlineLevel && !ch.IsInline() {
-				continue // painted as pseudo stacking contexts
+				if createsSC(ch) {
+					continue
+				}
 			}
 			collect(ch)
 		}
 	}
-	collect(b)
+	if b == pb.root || createsSC(b) {
+		collect(b)
+	}
 	var neg, zero, pos []*Box
 	for _, l := range layers {
 		switch z := zOf(l); {
@@ -213,7 +226,13 @@ func (pb *plBuilder) stackingContext(b *Box) {
 // emitBox emits a box's own background (and replaced content, marker).
 func (pb *plBuilder) emitBox(b *Box) {
 	if b.IsInline() {
-		pb.inlineBox(b)
+		// a positioned inline box (or <br>): its content follows in the
+		// inline phase
+		if b.kind == kInline {
+			for i := range b.Frags {
+				pb.emit(ItemInline, b, i)
+			}
+		}
 		return
 	}
 	pb.emit(ItemBox, b, 0)

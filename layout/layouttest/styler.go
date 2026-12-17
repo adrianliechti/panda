@@ -962,8 +962,10 @@ func (s *Styler) apply(st *layout.Style, name, v string, parent *layout.Style) {
 		st.ColumnGap = L(lv)
 	case "grid-template-columns":
 		st.GridTemplateColumns = s.tracks(lv, fs)
+		st.SubgridColumns = strings.HasPrefix(lv, "subgrid")
 	case "grid-template-rows":
 		st.GridTemplateRows = s.tracks(lv, fs)
+		st.SubgridRows = strings.HasPrefix(lv, "subgrid")
 	case "grid-auto-rows":
 		for _, e := range s.tracks(lv, fs) {
 			st.GridAutoRows = append(st.GridAutoRows, e.Sizes...)
@@ -1059,6 +1061,14 @@ func gridLine(v string) layout.GridLine {
 func (s *Styler) tracks(v string, fs float64) []layout.TrackEntry {
 	var out []layout.TrackEntry
 	v = strings.TrimSpace(v)
+	if rest, ok := strings.CutPrefix(v, "subgrid"); ok {
+		// a subgrid's line names: an entry per line
+		for _, ns := range strings.Split(rest, "[")[1:] {
+			ns, _, _ = strings.Cut(ns, "]")
+			out = append(out, layout.TrackEntry{Count: 1, Names: [][]string{strings.Fields(ns)}})
+		}
+		return out
+	}
 	var names []string
 	for len(v) > 0 {
 		v = strings.TrimSpace(v)
@@ -1098,12 +1108,10 @@ func (s *Styler) tracks(v string, fs float64) []layout.TrackEntry {
 		}
 		out = append(out, e)
 	}
-	if len(names) > 0 && len(out) > 0 {
-		last := &out[len(out)-1]
-		for len(last.Names) < len(last.Sizes) {
-			last.Names = append(last.Names, nil)
-		}
-		last.Names = append(last.Names, names)
+	if len(names) > 0 {
+		// the names after the last track (a repeat()'s own trailing names
+		// recur after each repetition)
+		out = append(out, layout.TrackEntry{Count: 1, Names: [][]string{names}})
 	}
 	return out
 }

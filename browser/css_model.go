@@ -1006,7 +1006,7 @@ func cssBlockSet(b *cssDeclBlock, name string, vals []cssValue, important bool, 
 	if name == "" {
 		return false
 	}
-	vals = cssTrimWS(vals)
+	vals = cssSeparate(cssTrimWS(vals))
 	if len(vals) == 0 {
 		return false
 	}

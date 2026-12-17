@@ -2,6 +2,9 @@ package browser
 
 import (
 	"context"
+	"fmt"
+	"math/rand/v2"
+	"strings"
 	"testing"
 	"time"
 )
@@ -25,15 +28,19 @@ func testCSSInvalidation(t *testing.T, src string, drops []cssDropCase, cases []
 		t.Fatal(err)
 	}
 	for _, tc := range drops {
-		var kept bool
+		var kept, cached bool
 		p.Do(func(c *Context) {
 			c.Evaluate(`document.body.offsetWidth`)
 			n := findByID(c.doc, tc.id)
+			c.cssStyleOf(n, "")
 			before := c.css.styles[n]
+			cached = before != nil
 			c.Evaluate(tc.js)
 			kept = before != nil && c.css.styles[n] == before && !c.css.dropAll
 		})
-		if kept != tc.kept {
+		if !cached {
+			t.Errorf("%s: style of %s not cached before", tc.js, tc.id)
+		} else if kept != tc.kept {
 			t.Errorf("%s: style of %s kept = %v, want %v", tc.js, tc.id, kept, tc.kept)
 		}
 	}
@@ -195,5 +202,292 @@ func TestCSSInvalidationHas(t *testing.T) {
 		{`getComputedStyle(ga).color`, "rgb(0, 0, 0)"},
 		{`(() => { const e = document.createElement('i'); e.className = 'gy'; gx.append(e); return getComputedStyle(ga).color })()`, "rgb(0, 128, 0)"},
 		{`gx.firstChild.remove(); getComputedStyle(ga).color`, "rgb(0, 0, 0)"},
+	})
+}
+
+// :has() whose anchor has no tag, id or class of its own (*, in :not(),
+// :is() or :where(), an attribute) no longer drops every style: only
+// mutations touching what its arguments read do, and only where its
+// relative selectors reach.
+func TestCSSInvalidationHasUnkeyed(t *testing.T) {
+	testCSSInvalidation(t, `<!DOCTYPE html><style>
+*:has(> .tip) { color: rgb(0, 128, 0) }
+.site:not(:has(> a)) { order: 10 }
+[data-type=img]:has(.ph) { order: 5 }
+.w:where(:has(.tl)) + .w { order: 20 }
+.m > *:not(:last-child):not(:has(+ *:empty)) { order: 7 }
+*:has(> .q) + .ny { order: 3 }
+:where(:has([data-on])) > .dz { order: 4 }
+.ae:has(> * > *) { order: 8 }
+.tg:has(> div > u) { order: 9 }
+.nh:has(> .p:has(> .c)) { order: 11 } /* invalid: :has() does not nest */
+</style><body>
+<div id=p1><span id=s1></span></div>
+<div class=site id=site><span id=s2></span></div>
+<div data-type=img id=di><i id=i1></i></div>
+<div class=w id=w1></div><div class=w id=w2></div>
+<div class=m id=m><b id=m1>x</b><b id=m2>y</b><b id=m3>z</b></div>
+<div id=far><p id=fp>far</p></div>
+<div id=nx><i id=nq></i></div><div class=ny id=ny></div>
+<section id=dw><div id=dd><p class=dz id=dz></p><span id=don></span></div></section>
+<div class=ae id=ae><p id=aep></p></div>
+<div class=tg id=tg><div id=tgd></div></div>
+<div class=nh id=nh><div class=p><i id=nc></i></div></div>
+</body>`, []cssDropCase{
+		// an element any compound of the argument matches, two levels down
+		{"ae", `aep.append(document.createElement('s'))`, false},
+		// a tag the argument names
+		{"tg", `tgd.append(document.createElement('u'))`, false},
+		{"tg", `tgd.append(document.createElement('s'))`, true},
+
+		// :has() followed by +: the anchor's next sibling
+		{"ny", `nq.className = 'q'`, false},
+		{"ny", `nq.className = ''`, false},
+		// an attribute an argument names, one level down
+		{"dz", `don.setAttribute('data-on', '')`, false},
+		{"dz", `don.removeAttribute('data-on')`, false},
+		// two levels down, through an insertion
+		{"dd", `dz.append(document.createElement('b'))`, true},
+		{"dd", `(() => { const e = document.createElement('div'); e.innerHTML = '<b data-on></b>'; dz.append(e) })()`, false},
+		// a class no :has() argument names: nothing else is dropped
+		{"fp", `s1.className = 'other'`, true},
+		{"p1", `s1.className = 'other2'`, true},
+		// > .tip reaches the parent only
+		{"p1", `s1.className = 'tip'`, false},
+		{"fp", `s1.className = ''`, true},
+		// an insertion without .tip, a, .ph or .tl into an unrelated subtree
+		{"p1", `fp.append(document.createElement('span'))`, true},
+		// an <a> into .site: its :not(:has(> a)) changes
+		{"site", `site.append(document.createElement('a'))`, false},
+		{"fp", `site.lastChild.remove()`, true},
+		// an attribute anchor
+		{"di", `i1.className = 'ph'`, false},
+		{"fp", `i1.className = ''`, true},
+	}, []cssEvalCase{
+		{`getComputedStyle(p1).color`, "rgb(0, 0, 0)"},
+		{`s1.className = 'tip'; getComputedStyle(p1).color`, "rgb(0, 128, 0)"},
+		{`s1.className = ''; getComputedStyle(p1).color`, "rgb(0, 0, 0)"},
+		{`getComputedStyle(site).order`, "10"},
+		{`site.append(document.createElement('a')); getComputedStyle(site).order`, "0"},
+		{`site.lastChild.remove(); getComputedStyle(site).order`, "10"},
+		{`getComputedStyle(di).order`, "0"},
+		{`i1.className = 'ph'; getComputedStyle(di).order`, "5"},
+		{`getComputedStyle(w2).order`, "0"},
+		{`w1.innerHTML = '<i class=tl></i>'; getComputedStyle(w2).order`, "20"},
+		{`getComputedStyle(ny).order + getComputedStyle(dz).order`, "04"},
+		{`nq.className = 'q'; getComputedStyle(ny).order`, "3"},
+		{`dz.lastChild.remove(); getComputedStyle(dz).order`, "0"},
+		{`don.dataset.on = ''; getComputedStyle(dz).order`, "4"},
+		{`nc.className = 'c'; getComputedStyle(ae).order + getComputedStyle(tg).order + getComputedStyle(nh).order`, "890"},
+		{`aep.textContent = ''; tgd.textContent = ''; nc.className = ''; getComputedStyle(ae).order + getComputedStyle(tg).order + getComputedStyle(nh).order`, "000"},
+		{`getComputedStyle(m1).order`, "7"},
+		{`m2.textContent = ''; getComputedStyle(m1).order`, "0"},
+		{`m2.textContent = 'y'; getComputedStyle(m1).order`, "7"},
+	})
+}
+
+// Changes to form controls drop the styles of the select, form and
+// fieldset whose validity they may change, and of :has() anchors reading
+// form state, not every style.
+func TestCSSInvalidationForm(t *testing.T) {
+	testCSSInvalidation(t, `<!DOCTYPE html><style>
+form:invalid { order: 1 }
+select:invalid { order: 2 }
+fieldset:invalid { order: 3 }
+.hu:has(> textarea:placeholder-shown) { order: 4 }
+.c:invalid { color: rgb(255, 0, 0) }
+</style><body>
+<form id=f1></form><input id=fi form=f1>
+<select required id=sl><option id=o1 value="">a<option id=o2 value=v>b</select>
+<fieldset id=fs></fieldset>
+<div class=hu id=hu><textarea id=ht placeholder=p></textarea></div>
+<p id=far>far</p>
+</body>`, []cssDropCase{
+		// the form owner, by the form attribute
+		{"f1", `fi.setAttribute('required', '')`, false},
+		{"far", `fi.removeAttribute('required')`, true},
+		// the select of an option
+		{"sl", `o2.setAttribute('selected', '')`, false},
+		{"far", `o2.removeAttribute('selected')`, true},
+		// a fieldset a control is inserted into
+		{"fs", `fs.insertAdjacentHTML('beforeend', '<div><input required></div>')`, false},
+		{"far", `fs.lastChild.remove()`, true},
+		// the text of a textarea, one level below the anchor's child
+		{"hu", `ht.append('x')`, false},
+		{"far", `ht.textContent = ''`, true},
+	}, []cssEvalCase{
+		{`getComputedStyle(f1).order + getComputedStyle(sl).order + getComputedStyle(fs).order + getComputedStyle(hu).order`, "0204"},
+		{`fi.required = true; getComputedStyle(f1).order`, "1"},
+		{`o2.setAttribute('selected', ''); getComputedStyle(sl).order`, "0"},
+		{`fs.insertAdjacentHTML('beforeend', '<div><input required></div>'); getComputedStyle(fs).order`, "3"},
+		{`ht.append('x'); getComputedStyle(hu).order`, "0"},
+		{`ht.textContent = ''; getComputedStyle(hu).order`, "4"},
+	})
+}
+
+// Styles kept up to date across random mutations equal styles computed
+// from scratch, for many forms of :has().
+func TestCSSInvalidationHasRandom(t *testing.T) {
+	rules := []string{
+		`*:has(> .x) { --a: 1 }`,
+		`.p:not(:has(> .x)) { --b: 1 }`,
+		`[data-q]:has(+ .y) { --c: 1 }`,
+		`:is(div, li):where(:has(.z .x)) { --d: 1 }`,
+		`*:not(:last-child):not(:has(+ *:empty)) { --e: 1 }`,
+		`li:has(~ .x) { --f: 1 }`,
+		`.p:has(> b:first-child) { --g: 1 }`,
+		`section:has(.x) > b { --h: 1 }`,
+		`:has(> [data-q=on]) + * { --i: 1 }`,
+		`.k .p:has(.y) .x { --j: 1 }`,
+		`[data-q]:not(.k):has(> span:empty) { --l: 1 }`,
+		`div:has(> .y:nth-child(2)) { --m: 1 }`,
+	}
+	tags := []string{"div", "section", "b", "li", "span"}
+	classes := []string{"", "x", "y", "z", "k", "p", "x y", "p k"}
+	testCSSRandom(t, rules, 40, func(r *rand.Rand, el string) string {
+		pick := func(vs []string) string { return vs[r.IntN(len(vs))] }
+		switch r.IntN(4) {
+		case 0:
+			return fmt.Sprintf(`%s.className = %q`, el, pick(classes))
+		case 1:
+			return fmt.Sprintf(`%s.setAttribute('data-q', %q)`, el, []string{"on", "off"}[r.IntN(2)])
+		case 2:
+			return fmt.Sprintf(`%s.removeAttribute('data-q')`, el)
+		}
+		return fmt.Sprintf(`(() => { const e = document.createElement(%q); e.className = %q; %s.append(e) })()`, pick(tags), pick(classes), el)
+	}, func(r *rand.Rand) string {
+		return fmt.Sprintf(`<%[1]s class="%[2]s"%[3]s>`, tags[r.IntN(len(tags))], classes[r.IntN(len(classes))],
+			[]string{"", ` data-q=on`, ` data-q=off`}[r.IntN(3)])
+	})
+}
+
+// The same for the selectors that read form validity and state: of the
+// element, of a form's or fieldset's controls, of a select's options.
+func TestCSSInvalidationFormRandom(t *testing.T) {
+	rules := []string{
+		`.c:invalid { --a: 1 }`,
+		`form:invalid .x { --b: 1 }`,
+		`fieldset:valid { --c: 1 }`,
+		`.c:default { --d: 1 }`,
+		`select:invalid { --e: 1 }`,
+		`:checked + .x { --f: 1 }`,
+		`input:placeholder-shown ~ .x { --g: 1 }`,
+		`.c:in-range { --h: 1 }`,
+		`.x:has(:invalid) { --i: 1 }`,
+		`:not(form):valid { --j: 1 }`,
+		`.c:required { --k: 1 }`,
+		`fieldset:disabled .c { --l: 1 }`,
+	}
+	opens := []string{`form class=c`, `fieldset class=c`, `div class=x`, `select class=c required`, `textarea class=c required`,
+		`input class=c`, `input class=c type=number min=1 max=5 value=3`, `input class=c type=checkbox required`,
+		`input class=c type=email value=a`, `button class=c`, `option value=""`, `option value=v selected`, `span class=x`,
+		`input class=c placeholder=p`, `button class=c type=submit`}
+	attrs := [][2]string{{"required", ""}, {"value", ""}, {"value", "9"}, {"value", "a@b.c"}, {"min", "4"}, {"max", "2"},
+		{"pattern", "[0-9]+"}, {"disabled", ""}, {"checked", ""}, {"selected", ""}, {"placeholder", "q"}, {"class", "x"},
+		{"class", "c"}, {"readonly", ""}, {"type", "submit"}, {"type", "reset"}, {"minlength", "3"}}
+	testCSSRandom(t, rules, 40, func(r *rand.Rand, el string) string {
+		switch r.IntN(4) {
+		case 0, 1:
+			a := attrs[r.IntN(len(attrs))]
+			return fmt.Sprintf(`%s.setAttribute(%q, %q)`, el, a[0], a[1])
+		case 2:
+			return fmt.Sprintf(`%s.removeAttribute(%q)`, el, attrs[r.IntN(len(attrs))][0])
+		}
+		return fmt.Sprintf(`%s.insertAdjacentHTML('beforeend', %q)`, el, "<"+opens[r.IntN(len(opens))]+">")
+	}, func(r *rand.Rand) string { return "<" + opens[r.IntN(len(opens))] + ">" })
+}
+
+// testCSSRandom loads random trees of elements (open returns a start tag)
+// with the rules, applies random mutations (mutate is given an expression
+// for a random element) and generic ones (removals, text, moves), and
+// compares the styles kept up to date with styles computed from scratch:
+// the custom properties the rules set.
+func testCSSRandom(t *testing.T, rules []string, seeds int, mutate func(r *rand.Rand, el string) string, open func(r *rand.Rand) string) {
+	t.Helper()
+	_, p := newTestPage(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	var props []string
+	for _, rule := range rules {
+		i := strings.Index(rule, "--")
+		props = append(props, rule[i:i+strings.Index(rule[i:], ":")])
+	}
+	for seed := uint64(1); seed <= uint64(seeds); seed++ {
+		r := rand.New(rand.NewPCG(seed, 7))
+		var sb strings.Builder
+		sb.WriteString(`<!DOCTYPE html><style>` + strings.Join(rules, "\n") + `</style><body>`)
+		var tree func(depth int)
+		tree = func(depth int) {
+			for range 1 + r.IntN(3) {
+				tag := open(r)
+				sb.WriteString(tag)
+				if depth < 5 && r.IntN(3) > 0 {
+					tree(depth + 1)
+				} else if r.IntN(2) == 0 {
+					sb.WriteString("t")
+				}
+				fmt.Fprintf(&sb, `</%s>`, strings.Fields(strings.Trim(tag, "<>"))[0])
+			}
+		}
+		tree(0)
+		sb.WriteString(`</body>`)
+		if err := p.SetContent(ctx, sb.String()); err != nil {
+			t.Fatal(err)
+		}
+		dump := `(() => { const ps = ["` + strings.Join(props, `", "`) + `"]; return [...document.body.querySelectorAll('*')].map((e, i) => i + e.tagName + ':' + ps.map(p => getComputedStyle(e).getPropertyValue(p)).join(',')).join('\n') })()`
+		var steps []string
+		for step := range 60 {
+			el := fmt.Sprintf(`(() => { const all = document.body.querySelectorAll('*'); return all[%d %% Math.max(all.length, 1)] || document.body })()`, r.IntN(1000))
+			var js string
+			switch r.IntN(6) {
+			case 0:
+				js = fmt.Sprintf(`(() => { const e = %s; if (e !== document.body) e.remove() })()`, el)
+			case 1:
+				js = fmt.Sprintf(`(() => { const e = %s; e.textContent ? (e.textContent = '') : e.append('t') })()`, el)
+			case 2:
+				js = fmt.Sprintf(`(() => { const a = %s, b = %s; if (a !== document.body && !a.contains(b)) b.prepend(a) })()`, el, fmt.Sprintf(`document.body.querySelectorAll('*')[%d] || document.body`, r.IntN(30)))
+			default:
+				js = mutate(r, el)
+			}
+			steps = append(steps, js)
+			var inc, full string
+			p.Do(func(c *Context) {
+				if _, err := c.Evaluate(js); err != nil {
+					t.Fatalf("seed %d step %d: %s: %v", seed, step, js, err)
+				}
+				v, err := c.Evaluate(dump)
+				if err != nil {
+					t.Fatal(err)
+				}
+				inc = v.String()
+				c.cssChanged()
+				v, _ = c.Evaluate(dump)
+				full = v.String()
+			})
+			if inc != full {
+				il, fl := strings.Split(inc, "\n"), strings.Split(full, "\n")
+				for i := range min(len(il), len(fl)) {
+					if il[i] != fl[i] {
+						t.Errorf("seed %d after step %d: element %s, kept up to date %s, from scratch %s (%v)\nsteps:\n%s\npage:\n%s",
+							seed, step, il[i][:strings.Index(il[i], ":")], il[i], fl[i], props, strings.Join(steps, "\n"), sb.String())
+						break
+					}
+				}
+				break
+			}
+		}
+	}
+}
+
+// Adding and deleting custom states restyles (:state()).
+func TestCSSInvalidationCustomState(t *testing.T) {
+	testCSSInvalidation(t, `<!DOCTYPE html><style>x-s:state(on) { order: 2 } x-s:has(:state(on)) { order: 3 }</style><body>
+<x-s id=a></x-s><x-s id=b><x-s id=c></x-s></x-s>
+<script>customElements.define('x-s', class extends HTMLElement { constructor() { super(); this.i = this.attachInternals() } })</script>
+</body>`, nil, []cssEvalCase{
+		{`getComputedStyle(a).order + getComputedStyle(b).order`, "00"},
+		{`a.i.states.add('on'); c.i.states.add('on'); getComputedStyle(a).order + getComputedStyle(b).order`, "23"},
+		{`a.i.states.add('on'); getComputedStyle(a).order`, "2"},
+		{`a.i.states.delete('on'); c.i.states.clear(); getComputedStyle(a).order + getComputedStyle(b).order`, "00"},
 	})
 }

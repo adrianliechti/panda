@@ -7,6 +7,7 @@ package browser
 
 import (
 	"encoding/binary"
+	"fmt"
 	"net/url"
 	"reflect"
 	"slices"
@@ -41,8 +42,11 @@ type cssState struct {
 	inlineObjs map[*html.Node]*js.Object
 
 	// cascade cache
-	cacheKey     cssCacheKey
-	scopes       map[*html.Node]*cssScope
+	cacheKey cssCacheKey
+	scopes   map[*html.Node]*cssScope
+	// compiled scopes by their sheets: roots with the same sheets share
+	// one (cssScopeFor)
+	compiled     map[string]*cssScope
 	styles       map[*html.Node]*cssElemStyle            // element styles
 	blooms       map[*html.Node]*cssBloom                // ancestor filters (css_match.go)
 	pseudoStyles map[*html.Node]map[string]*cssElemStyle // by element, then pseudo-element
@@ -98,7 +102,6 @@ type cssCacheKey struct {
 	form, elems                  uint64
 	designMode                   string
 	vw, vh                       float64
-	cq                           int // container sizes (cssCQ.version)
 }
 
 func (c *Context) cssState() *cssState {
@@ -210,6 +213,7 @@ button { text-align: center; }
 input, textarea, select, button { margin: 0em; font: -webkit-small-control; color: black; letter-spacing: normal; word-spacing: normal; line-height: normal; text-transform: none; text-indent: 0; text-shadow: none; text-align: start; appearance: auto; }
 input { padding-block: 1px; padding-inline: 2px; background-color: white; border: 2px inset rgb(118, 118, 118); cursor: text; }
 input[type=search i] { box-sizing: border-box; }
+input::placeholder, textarea::placeholder { color: #757575; }
 input[type=date i], input[type=time i], input[type=datetime-local i], input[type=month i], input[type=week i] { font-family: monospace; padding-block: 0; padding-inline: 1px 0; cursor: default; }
 input[type=hidden i], input[type=file i], input[type=image i] { appearance: none; padding: 0; background-color: transparent; border: none; cursor: default; }
 input[type=file i] { align-items: baseline; white-space: pre; }
@@ -380,11 +384,7 @@ type cssScopeCond struct {
 type cssScope struct {
 	root       *html.Node
 	entries    []*cssEntry
-	other      []int            // entries with no key
-	byID       map[string][]int // entries by the subject's id, class, tag or attribute (lowercased)
-	byClass    map[string][]int
-	byTag      map[string][]int
-	byAttr     map[string][]int
+	cssIndex         // of the entries
 	hostIdx    []int // entries that may match the host
 	slotted    []int
 	layers     *cssLayer
@@ -393,7 +393,8 @@ type cssScope struct {
 	fontFaces  []*cssRule
 	keyframes  []*cssRule
 	properties []*cssRule
-	animIdx    []int // entries whose block declares animations (css_anim.go)
+	animIdx    []int    // entries whose block declares animations (css_anim.go)
+	anim       cssIndex // of those
 	features   cssFeatures
 	containers bool     // container-type or @container rules (css_container.go)
 	refs       *cssRefs // names its selectors use (css_invalidate.go)
@@ -420,7 +421,6 @@ func (c *Context) cssValidateCache() *cssState {
 	}
 	key.elems = c.cssElemStateFingerprint()
 	key.designMode = c.designMode
-	key.cq = st.cq.version
 	if st.validMut != c.mutationVersion {
 		st.validMut = c.mutationVersion
 		if !c.cssAdoptedUnchanged(st) {
@@ -430,15 +430,21 @@ func (c *Context) cssValidateCache() *cssState {
 	}
 	if st.scopes == nil || key != st.cacheKey || st.dropAll || st.accounted != c.mutationVersion {
 		// scopes only depend on the tree's sheets (cssScopeFor)
-		if st.scopes == nil || key.css != st.cacheKey.css || key.vw != st.cacheKey.vw || key.vh != st.cacheKey.vh ||
-			key.shadows != st.cacheKey.shadows || key.cq != st.cacheKey.cq {
+		rules := st.scopes == nil || key.css != st.cacheKey.css || key.vw != st.cacheKey.vw || key.vh != st.cacheKey.vh
+		if rules {
+			// other sheets or another viewport: other rules (a shadow
+			// root attached leaves the scopes of the others alone:
+			// cssScopeFor checks a root's sheets)
 			st.scopes = map[*html.Node]*cssScope{}
+			st.compiled = nil
 			st.formState = c.cssFeaturesInUse(st)&cssFeatFormState != 0
 			if st.formState && key.form == 0 {
 				key.form = c.cssFormFingerprint()
 			}
-			// other rules, another viewport or other container sizes: no
-			// computed value is reusable
+		}
+		if rules || key.shadows != st.cacheKey.shadows {
+			// other rules, another viewport, other container sizes or
+			// another flat tree: no computed value is reusable
 			st.clearStale()
 			st.cq.nearest = nil
 		} else {
@@ -486,25 +492,11 @@ func (c *Context) cssAdoptedUnchanged(st *cssState) bool {
 var cssUsesDefined atomic.Bool
 
 // cssElemStateFingerprint summarizes element states that selectors read:
-// popovers, modal dialogs, custom element definitions.
+// popovers, modal dialogs, custom element definitions. A version bumped
+// when one changes: hashing the states at every style lookup costs as
+// much as there are custom elements.
 func (c *Context) cssElemStateFingerprint() uint64 {
-	h := uint64(len(c.sel.flags)*13 + len(c.sel.popovers)*7)
-	for n, f := range c.sel.flags {
-		h += cssNodeHash(n) * uint64(f)
-	}
-	for n := range c.sel.popovers {
-		if c.selPopoverOpen(n) {
-			h += cssNodeHash(n) * 3
-		}
-	}
-	if cssUsesDefined.Load() {
-		for n := range c.customState {
-			if c.isDefinedElement(n) {
-				h += cssNodeHash(n) * 5
-			}
-		}
-	}
-	return h
+	return c.elemStateVersion
 }
 
 // cssFormFingerprint summarizes form state selectors may depend on.
@@ -602,7 +594,24 @@ func (c *Context) cssScopeFor(root *html.Node) *cssScope {
 		st.clearStale()
 		st.share = nil
 	}
-	sc = cssCompileScope(c, root, sheets, false)
+	// roots with the same sheets (the shadow roots of a component's
+	// instances, which adopt the same sheets) share the compiled rules, as
+	// Blink shares a sheet's rule set: a copy gets its own root's fields
+	key := make([]byte, 0, 20*len(sheets))
+	for _, s := range sheets {
+		key = fmt.Appendf(key, "%p%t,", s, !s.disabled && c.cssMediaMatches(s.media))
+	}
+	if base := st.compiled[string(key)]; base != nil {
+		cp := *base
+		sc = &cp
+		sc.root = root
+	} else {
+		sc = cssCompileScope(c, root, sheets, false)
+		if st.compiled == nil {
+			st.compiled = map[string]*cssScope{}
+		}
+		st.compiled[string(key)] = sc
+	}
 	sc.sheets = sheets
 	sc.adopted = c.cssAdoptedSheets(root)
 	sc.active = make([]bool, len(sheets))
@@ -631,8 +640,7 @@ type cssCompiler struct {
 }
 
 func cssCompileScope(c *Context, root *html.Node, sheets []*cssSheet, ua bool) *cssScope {
-	sc := &cssScope{root: root, byID: map[string][]int{}, byClass: map[string][]int{}, byTag: map[string][]int{},
-		byAttr: map[string][]int{}, layers: newCSSLayer("", nil), refs: newCSSRefs()}
+	sc := &cssScope{root: root, layers: newCSSLayer("", nil), refs: newCSSRefs()}
 	cc := &cssCompiler{c: c, sc: sc, ua: ua}
 	for _, s := range sheets {
 		if s.disabled || !c.cssMediaMatches(s.media) {
@@ -721,7 +729,7 @@ func (cc *cssCompiler) addRule(r *cssRule, sheet *cssSheet, layer *cssLayer, par
 		for _, l := range append(cond.start[:len(cond.start):len(cond.start)], cond.end...) {
 			cc.sc.features |= cssSelFeatures(l)
 			cc.sc.refs.add(l)
-			cc.sc.hasAnchors = cssCollectHas(l, cc.sc.hasAnchors)
+			cc.sc.collectHas(l)
 		}
 		cc.addRules(r.children, sheet, layer, nil, cond, depth+1)
 	case cssRuleImport:
@@ -812,7 +820,7 @@ func (cc *cssCompiler) addBlockSels(sels []*cssComplexSel, b *cssDeclBlock, shee
 			layer: layer, ua: cc.ua, scope: scope, base: base, cq: cc.cq}
 		cc.sc.features |= cssSelFeatures(compiled)
 		cc.sc.refs.add(compiled)
-		cc.sc.hasAnchors = cssCollectHas(compiled, cc.sc.hasAnchors)
+		cc.sc.collectHas(compiled)
 		e.anc = cssAncestorHashes(compiled)
 		e.spec = cs.specificity(0)
 		if len(compiled.sels) == 1 {
@@ -844,8 +852,14 @@ func (cc *cssCompiler) addBlockSels(sels []*cssComplexSel, b *cssDeclBlock, shee
 		}
 		idx := len(cc.sc.entries)
 		cc.sc.entries = append(cc.sc.entries, e)
+		key := cs.key()
 		if !cc.ua && cssBlockAnimates(b) {
 			cc.sc.animIdx = append(cc.sc.animIdx, idx)
+			k := key
+			if e.slotted != nil || e.host {
+				k = "" // the key is not the element's
+			}
+			cc.sc.anim.add(k, idx)
 		}
 		if e.slotted != nil {
 			cc.sc.slotted = append(cc.sc.slotted, idx)
@@ -854,27 +868,46 @@ func (cc *cssCompiler) addBlockSels(sels []*cssComplexSel, b *cssDeclBlock, shee
 		if e.host {
 			cc.sc.hostIdx = append(cc.sc.hostIdx, idx)
 		}
-		// the subject compound's id, class, tag or attribute name (keys
-		// are lowercased: quirks mode matches classes and ids that way)
-		switch k := cs.key(); {
-		case k == "":
-			cc.sc.other = append(cc.sc.other, idx)
-		case k[0] == '#':
-			cc.sc.byID[strings.ToLower(k[1:])] = append(cc.sc.byID[strings.ToLower(k[1:])], idx)
-		case k[0] == '.':
-			cc.sc.byClass[strings.ToLower(k[1:])] = append(cc.sc.byClass[strings.ToLower(k[1:])], idx)
-		case k[0] == '[':
-			cc.sc.byAttr[k[1:]] = append(cc.sc.byAttr[k[1:]], idx)
-		default:
-			cc.sc.byTag[k] = append(cc.sc.byTag[k], idx)
+		cc.sc.add(key, idx)
+	}
+}
+
+// cssIndex finds the entries whose subject compound may match an element
+// by the id, class, tag or attribute name the compound requires (Blink's
+// rule set buckets).
+type cssIndex struct {
+	other                        []int // entries with no key
+	byID, byClass, byTag, byAttr map[string][]int
+}
+
+// add indexes entry idx by key, its subject compound's id, class, tag or
+// attribute name (cssComplexSel.key; lowercased: quirks mode matches
+// classes and ids that way).
+func (ix *cssIndex) add(key string, idx int) {
+	put := func(m *map[string][]int, k string) {
+		if *m == nil {
+			*m = map[string][]int{}
 		}
+		(*m)[k] = append((*m)[k], idx)
+	}
+	switch {
+	case key == "":
+		ix.other = append(ix.other, idx)
+	case key[0] == '#':
+		put(&ix.byID, strings.ToLower(key[1:]))
+	case key[0] == '.':
+		put(&ix.byClass, strings.ToLower(key[1:]))
+	case key[0] == '[':
+		put(&ix.byAttr, key[1:])
+	default:
+		put(&ix.byTag, key)
 	}
 }
 
 // candidates returns the entries whose subject compound may match n, in
 // source order.
-func (sc *cssScope) candidates(n *html.Node, buf []int) []int {
-	buf = append(buf, sc.other...)
+func (ix *cssIndex) candidates(n *html.Node, buf []int) []int {
+	buf = append(buf, ix.other...)
 	// (duplicates are removed below)
 	for _, a := range n.Attr {
 		key := a.Key
@@ -885,11 +918,11 @@ func (sc *cssScope) candidates(n *html.Node, buf []int) []int {
 		} else {
 			switch key {
 			case "id":
-				if a.Val != "" && len(sc.byID) > 0 {
-					buf = append(buf, sc.byID[cssLowerASCII(a.Val)]...)
+				if a.Val != "" && len(ix.byID) > 0 {
+					buf = append(buf, ix.byID[cssLowerASCII(a.Val)]...)
 				}
 			case "class":
-				if len(sc.byClass) == 0 {
+				if len(ix.byClass) == 0 {
 					break
 				}
 				cls := a.Val
@@ -902,17 +935,17 @@ func (sc *cssScope) candidates(n *html.Node, buf []int) []int {
 						j++
 					}
 					if j > i {
-						buf = append(buf, sc.byClass[cssLowerASCII(cls[i:j])]...)
+						buf = append(buf, ix.byClass[cssLowerASCII(cls[i:j])]...)
 					}
 					i = j
 				}
 			}
 		}
-		if len(sc.byAttr) > 0 {
-			buf = append(buf, sc.byAttr[cssLowerASCII(key)]...)
+		if len(ix.byAttr) > 0 {
+			buf = append(buf, ix.byAttr[cssLowerASCII(key)]...)
 		}
 	}
-	buf = append(buf, sc.byTag[cssLowerASCII(n.Data)]...)
+	buf = append(buf, ix.byTag[cssLowerASCII(n.Data)]...)
 	sort.Ints(buf)
 	// dedupe
 	out := buf[:0]
@@ -1120,7 +1153,7 @@ func (st *cssState) standIn(old, es *cssElemStyle) {
 func cssChildBlind(prop string) bool {
 	info := cssProps[prop]
 	if info == nil || info.inherited {
-		return false // also custom properties, and all
+		return false // also custom properties
 	}
 	switch prop {
 	case "display", "float", "position", "zoom", "content-visibility":
@@ -1130,14 +1163,14 @@ func cssChildBlind(prop string) bool {
 }
 
 // cssInheritsAny reports whether the declarations may give one of props
-// the parent's value: inherit, all, or a var() that may give inherit.
+// the parent's value: inherit, or a var() that may give inherit.
 func cssInheritsAny(matched []cssMatched, props map[string]bool) bool {
 	if len(props) == 0 {
 		return false
 	}
 	for _, m := range matched {
 		for _, e := range m.block.longhands() {
-			if (props[e.name] || e.name == "all") &&
+			if props[e.name] &&
 				(e.shorthand != "" || cssHasVarText(e.value) || strings.Contains(strings.ToLower(e.value), "inherit")) {
 				return true
 			}
@@ -1586,11 +1619,17 @@ func (b *cssDeclBlock) expand() {
 	b.expandedList = b.expandedList[:0]
 	put := func(e cssExpanded) {
 		if i, ok := b.expanded[e.name]; ok {
-			old := b.expandedList[i]
-			if old.important && !e.important {
+			l := b.expandedList
+			if l[i].important && !e.important {
 				return
 			}
-			b.expandedList[i] = e
+			// the later declaration moves to the end: the order decides
+			// between a longhand and its logical twin (cssDeclFor)
+			copy(l[i:], l[i+1:])
+			l[len(l)-1] = e
+			for j := i; j < len(l); j++ {
+				b.expanded[l[j].name] = j
+			}
 			return
 		}
 		b.expanded[e.name] = len(b.expandedList)

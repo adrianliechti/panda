@@ -3,7 +3,6 @@ package browser
 import (
 	"fmt"
 	"net/url"
-	"regexp"
 	"strings"
 
 	"panda/js"
@@ -157,16 +156,134 @@ func (c *Context) resolveModuleSpecifier(spec string, base *url.URL) (*url.URL, 
 // before it runs, while the event loop keeps going (timers, other scripts),
 // so that the engine then links the graph synchronously.
 
-var staticImportRe = regexp.MustCompile(`(?m)(?:^|[;}\s])(?:import\s*(?:[\w$*{}\s,]+?\s*from\s*)?|export\s*(?:\*(?:\s*as\s+[\w$]+)?|\{[^}]*\})\s*from\s*)["']([^"'\n]+)["']`)
-
 // moduleDeps lists the static import specifiers of module source code (a
-// cheap scan; the engine does the real parse).
+// cheap scan; the engine does the real parse): the strings of
+//
+//	import "x"; import a, {b} from "x"; export * as n from "x"; export {a} from "x"
+//
+// after the start, a newline, ';', '}' or a space. (A hand-written scan:
+// a regular expression took seconds on megabytes of bundles.)
 func moduleDeps(code string) []string {
 	var out []string
-	for _, m := range staticImportRe.FindAllStringSubmatch(code, -1) {
-		out = append(out, m[1])
+	for i := 0; ; {
+		k := strings.Index(code[i:], "port")
+		if k < 0 {
+			return out
+		}
+		at := i + k - 2 // of "import" or "export"
+		i += k + 4
+		if at < 0 || at > 0 && !moduleSpaceByte(code[at-1]) && code[at-1] != ';' && code[at-1] != '}' {
+			continue
+		}
+		rest := code[i:]
+		var n int
+		switch code[at : at+2] {
+		case "im":
+			n = moduleImportLen(rest)
+		case "ex":
+			n = moduleExportLen(rest)
+		}
+		if n > 0 {
+			q := strings.LastIndexAny(rest[:n-1], `"'`)
+			out = append(out, rest[q+1:n-1])
+			i += n
+		}
 	}
-	return out
+}
+
+// moduleImportLen returns the length of the rest of an import declaration
+// up to its specifier's closing quote: `"x"` or `a, {b as c} from "x"` (0:
+// none).
+func moduleImportLen(s string) int {
+	if n := moduleSpecLen(s); n > 0 {
+		return n
+	}
+	// a clause of names, braces, stars, commas and spaces, then from
+	for j := 1; j < len(s) && moduleClauseByte(s[j-1]); j++ {
+		if s[j] != 'f' && !moduleSpaceByte(s[j]) {
+			continue
+		}
+		r := moduleSkipSpace(s[j:])
+		if r, ok := strings.CutPrefix(r, "from"); ok {
+			if n := moduleSpecLen(r); n > 0 {
+				return len(s) - len(r) + n
+			}
+		}
+	}
+	return 0
+}
+
+// moduleExportLen is moduleImportLen for a re-export: `* from "x"`,
+// `* as n from "x"` or `{a, b} from "x"`.
+func moduleExportLen(s string) int {
+	r := moduleSkipSpace(s)
+	switch {
+	case strings.HasPrefix(r, "*"):
+		r = r[1:]
+		if a := moduleSkipSpace(r); strings.HasPrefix(a, "as") && len(a) > 2 && moduleSpaceByte(a[2]) {
+			a = moduleSkipSpace(a[2:])
+			n := 0
+			for n < len(a) && (moduleWordByte(a[n]) || a[n] == '$') {
+				n++
+			}
+			if n > 0 {
+				r = a[n:]
+			}
+		}
+	case strings.HasPrefix(r, "{"):
+		end := strings.IndexByte(r, '}')
+		if end < 0 {
+			return 0
+		}
+		r = r[end+1:]
+	default:
+		return 0
+	}
+	r, ok := strings.CutPrefix(moduleSkipSpace(r), "from")
+	if !ok {
+		return 0
+	}
+	if n := moduleSpecLen(r); n > 0 {
+		return len(s) - len(r) + n
+	}
+	return 0
+}
+
+// moduleSpecLen returns the length of spaces and a quoted specifier at the
+// start of s, closing quote included (either quote ends it, as the
+// pattern this replaced had it); 0 if there is none.
+func moduleSpecLen(s string) int {
+	r := moduleSkipSpace(s)
+	if r == "" || r[0] != '"' && r[0] != '\'' {
+		return 0
+	}
+	n := 1
+	for n < len(r) && r[n] != '"' && r[n] != '\'' && r[n] != '\n' {
+		n++
+	}
+	if n == 1 || n == len(r) || r[n] == '\n' {
+		return 0
+	}
+	return len(s) - len(r) + n + 1
+}
+
+func moduleSkipSpace(s string) string {
+	for len(s) > 0 && moduleSpaceByte(s[0]) {
+		s = s[1:]
+	}
+	return s
+}
+
+func moduleSpaceByte(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\f' || b == '\r'
+}
+
+func moduleWordByte(b byte) bool {
+	return b == '_' || '0' <= b && b <= '9' || 'a' <= b && b <= 'z' || 'A' <= b && b <= 'Z'
+}
+
+func moduleClauseByte(b byte) bool {
+	return moduleWordByte(b) || moduleSpaceByte(b) || b == '$' || b == '*' || b == '{' || b == '}' || b == ','
 }
 
 // loadModuleGraph fetches every module statically imported (transitively)

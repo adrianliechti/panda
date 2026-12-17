@@ -6,6 +6,7 @@ package browser
 import (
 	"math"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -197,6 +198,8 @@ func (c *Context) cssComputedShorthand(es *cssElemStyle, name string) string {
 	}
 	get := func(l string) string { return c.cssComputedValue(es.n, es.pseudo, l) }
 	switch name {
+	case "all":
+		return "" // as Chrome
 	case "border", "border-top", "border-right", "border-bottom", "border-left":
 		sides := []string{"top", "right", "bottom", "left"}
 		if name != "border" {
@@ -574,9 +577,25 @@ func (c *Context) cssSubstVals(es *cssElemStyle, vals []cssValue, depth int) ([]
 	if depth > 32 {
 		return nil, false
 	}
+	// Substitution is of tokens: words meeting at its edges stay apart
+	// ("4px" and "solid" in "var(--w)solid" with --w: 4px), and the text
+	// the result serializes to is re-tokenized, so spaces keep them apart.
 	var out []cssValue
+	subst := false // the last values appended were substituted
+	join := func(sub []cssValue) {
+		sub = cssTrimWS(sub)
+		if len(sub) > 0 && len(out) > 0 && cssWordLike(&out[len(out)-1]) && cssWordLike(&sub[0]) {
+			out = append(out, cssSpace)
+		}
+		out = append(out, sub...)
+		subst = true
+	}
 	for i := range vals {
 		v := vals[i]
+		if subst && len(out) > 0 && cssWordLike(&out[len(out)-1]) && cssWordLike(&v) {
+			out = append(out, cssSpace)
+		}
+		subst = false
 		if v.fn && strings.EqualFold(v.tok.value, "var") {
 			args := cssTrimWS(v.children)
 			if len(args) == 0 || !args[0].isToken(tkIdent) || !strings.HasPrefix(args[0].tok.value, "--") {
@@ -593,7 +612,7 @@ func (c *Context) cssSubstVals(es *cssElemStyle, vals []cssValue, depth int) ([]
 				if !ok2 {
 					return nil, false
 				}
-				out = append(out, sub...)
+				join(sub)
 				continue
 			}
 			if len(rest) > 0 && rest[0].isToken(tkComma) {
@@ -601,22 +620,34 @@ func (c *Context) cssSubstVals(es *cssElemStyle, vals []cssValue, depth int) ([]
 				if !ok2 {
 					return nil, false
 				}
-				out = append(out, fb...)
+				join(fb)
 				continue
 			}
 			return nil, false
 		}
 		if v.fn && strings.EqualFold(v.tok.value, "env") {
-			args := cssSplitCommas(cssTrimWS(v.children))
-			if len(args) > 1 {
-				fb, ok2 := c.cssSubstVals(es, args[1], depth+1)
-				if !ok2 {
-					return nil, false
-				}
-				out = append(out, cssTrimWS(fb)...)
-				continue
+			// env(name [, fallback]): a known variable is used even when
+			// its fallback is invalid
+			args := cssTrimWS(v.children)
+			comma := slices.IndexFunc(args, func(a cssValue) bool { return a.isToken(tkComma) })
+			name := args
+			if comma >= 0 {
+				name = cssTrimWS(args[:comma])
 			}
-			out = append(out, cssValue{tok: cssTk{typ: tkDimension, num: 0, value: "px", repr: "0"}})
+			if len(name) == 1 && name[0].isToken(tkIdent) {
+				if tk, ok := cssEnvVars[name[0].tok.value]; ok {
+					join([]cssValue{{tok: tk}})
+					continue
+				}
+			}
+			if comma < 0 {
+				return nil, false
+			}
+			fb, ok := c.cssSubstVals(es, args[comma+1:], depth+1)
+			if !ok {
+				return nil, false
+			}
+			join(fb)
 			continue
 		}
 		if v.fn || v.block != 0 {
@@ -630,6 +661,23 @@ func (c *Context) cssSubstVals(es *cssElemStyle, vals []cssValue, depth int) ([]
 	}
 	return out, true
 }
+
+// cssEnvVars are the environment variables Chrome defines on a desktop
+// screen (css-env §2): no unsafe area, no virtual keyboard. Other names
+// (titlebar-area-*, viewport-segment-*) are undefined there and take the
+// fallback. Names are case-sensitive.
+var cssEnvVars = func() map[string]cssTk {
+	zero := cssTk{typ: tkDimension, value: "px", repr: "0", isInt: true}
+	m := map[string]cssTk{"preferred-text-scale": {typ: tkNumber, num: 1, repr: "1", isInt: true}}
+	for _, side := range []string{"top", "right", "bottom", "left"} {
+		m["safe-area-inset-"+side] = zero
+		m["safe-area-max-inset-"+side] = zero
+		m["keyboard-inset-"+side] = zero
+	}
+	m["keyboard-inset-width"] = zero
+	m["keyboard-inset-height"] = zero
+	return m
+}()
 
 // registered custom properties (@property, CSS.registerProperty)
 type cssRegProp struct {

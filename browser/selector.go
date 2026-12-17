@@ -1840,6 +1840,50 @@ func selIsSpace(b byte) bool {
 }
 
 // selHasToken reports whether the whitespace-separated list v contains tok.
+// selClassSet is the classes of a long class attribute, split once: a
+// style computation tests one class per candidate rule, and utility-class
+// pages have elements with dozens of rules and hundreds of bytes of classes
+// (Blink keeps class lists split, as atoms).
+type selClassSet struct {
+	val string // the attribute value split
+	set map[string]struct{}
+}
+
+// selClassSetMin is the attribute length from which a set pays off.
+const selClassSetMin = 64
+
+// hasClass reports whether n, with class attribute v, has class name.
+func (m *selMatcher) hasClass(n *html.Node, v, name string) bool {
+	c := m.c
+	if len(v) < selClassSetMin || m.quirks || c == nil {
+		return selHasToken(v, name, m.quirks)
+	}
+	cs := c.classSets[n]
+	// (an unchanged attribute is the same string: compared by pointer)
+	if cs == nil || cs.val != v {
+		if c.classSets == nil || len(c.classSets) >= 1<<14 {
+			c.classSets = map[*html.Node]*selClassSet{}
+		}
+		cs = &selClassSet{val: v, set: map[string]struct{}{}}
+		for i := 0; i < len(v); {
+			for i < len(v) && selIsSpace(v[i]) {
+				i++
+			}
+			j := i
+			for j < len(v) && !selIsSpace(v[j]) {
+				j++
+			}
+			if j > i {
+				cs.set[v[i:j]] = struct{}{}
+			}
+			i = j
+		}
+		c.classSets[n] = cs
+	}
+	_, ok := cs.set[name]
+	return ok
+}
+
 func selHasToken(v, tok string, ci bool) bool {
 	for i := 0; i < len(v); {
 		for i < len(v) && selIsSpace(v[i]) {
@@ -1913,7 +1957,7 @@ func (m *selMatcher) matchSimple(s *simpleSel, n *html.Node) bool {
 	case skClass:
 		for _, a := range n.Attr {
 			if a.Key == "class" && a.Namespace == "" {
-				return selHasToken(a.Val, s.name, m.quirks)
+				return m.hasClass(n, a.Val, s.name)
 			}
 		}
 		return false
@@ -2777,6 +2821,9 @@ type selectorState struct {
 }
 
 func (c *Context) setElemFlag(n *html.Node, f elemFlag, on bool) {
+	if c.hasElemFlag(n, f) != on {
+		c.elemStateVersion++
+	}
 	if on {
 		if c.sel.flags == nil {
 			c.sel.flags = map[*html.Node]elemFlag{}

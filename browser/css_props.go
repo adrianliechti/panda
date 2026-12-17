@@ -705,6 +705,15 @@ func init() {
 		}
 	}
 	cssComputedList = append(std, webkit...)
+	// all sets every longhand but direction and unicode-bidi (css-cascade
+	// §3.2); the logical ones resolve through their physical twins
+	var all []string
+	for _, n := range cssComputedList {
+		if n != "direction" && n != "unicode-bidi" && cssLogicalToPhysical[n] == "" {
+			all = append(all, n)
+		}
+	}
+	cssWholeShorthands["all"] = all
 }
 
 // cssCanonicalProperty maps a property name (lowercase) to the property it

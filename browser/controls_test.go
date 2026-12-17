@@ -22,13 +22,13 @@ func TestDefaultFormControls(t *testing.T) {
 		t.Fatal(err)
 	}
 	rects := map[string]string{
-		"t":   "185x21",
+		"t":   "153x21", // Mac Chrome's text field widths (layout.charWidths)
 		"b":   "67x21",
 		"s":   "84x19", // Mac Chrome's menu list: 16px beside the text
 		"ta":  "182x36",
 		"cb":  "13x13",
 		"f":   "253x21",
-		"red": "183x19",
+		"red": "151x19",
 		"d":   "125x21",
 	}
 	for id, want := range rects {
@@ -73,5 +73,35 @@ func TestDefaultFormControls(t *testing.T) {
 	// author border: CSS painting
 	if c := at("red", 0, 10); c != (color.RGBA{255, 0, 0, 255}) {
 		t.Errorf("author border pixel %v, want red", c)
+	}
+}
+
+// TestPlaceholderColor covers ::placeholder styles: Chrome's gray by
+// default, an author's color, and transparent (galaxus.ch's search field
+// hides its placeholder under a label of its own).
+func TestPlaceholderColor(t *testing.T) {
+	_, p := newTestPage(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := p.SetContent(ctx, `<!DOCTYPE html><style>body{margin:0} input,textarea{display:block;font:40px Arial;border:0;padding:0;width:300px;height:50px;resize:none}
+		.r::placeholder{color:red} .t::placeholder{color:transparent}</style>
+		<input id=d placeholder="█████"><input id=r class=r placeholder="█████"><input id=t class=t placeholder="█████"><textarea id=ta class=r placeholder="█████"></textarea>`); err != nil {
+		t.Fatal(err)
+	}
+	if got := eval(t, p, `[getComputedStyle(document.getElementById("d"), "::placeholder").color, getComputedStyle(document.getElementById("r"), "::placeholder").color].join()`); got != "rgb(117, 117, 117),rgb(255, 0, 0)" {
+		t.Errorf("computed ::placeholder colors: %s", got)
+	}
+	img, err := p.ScreenshotImage(ctx, ScreenshotOptions{Scale: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// the middle of the first block glyph of each field
+	for _, c := range []struct {
+		y    int
+		want color.RGBA
+	}{{25, color.RGBA{117, 117, 117, 255}}, {75, color.RGBA{255, 0, 0, 255}}, {125, color.RGBA{255, 255, 255, 255}}, {175, color.RGBA{255, 0, 0, 255}}} {
+		if got := img.RGBAAt(12, c.y); got != c.want {
+			t.Errorf("placeholder pixel at y %d: %v, want %v", c.y, got, c.want)
+		}
 	}
 }

@@ -124,6 +124,9 @@ type docState struct {
 	writeDepth              int
 	customElements          map[string]*customElementDef
 	customState             map[*html.Node]string
+	elemStateVersion        uint64                      // bumped when an element state selectors read changes (cssElemStateFingerprint)
+	urlCache                *urlCache                   // parseURLW
+	classSets               map[*html.Node]*selClassSet // long class attributes, split (selector.go)
 	ce                      ceState
 	calls                   []domCall // the DOM methods and setters running, innermost last
 	quietMove               *html.Node
