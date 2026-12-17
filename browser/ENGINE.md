@@ -196,8 +196,40 @@ Automation clients are not visible either:
   (`PeekOwn`, `PeekKeys`, `ProxyTarget`, ...) instead of getters, Proxy
   traps and `toString`. BiDi reads ordinary objects' properties with
   [[Get]], as the spec and Chrome do.
+- Dispatched input looks like a user's (input_mouse.go). CDP
+  `Input.dispatchMouseEvent`, WebDriver actions and BiDi
+  `input.performActions` drive one mouse. It produces Chrome's event
+  sequence: `pointerrawupdate`, then the pointer boundary events, then the
+  mouse ones (`relatedTarget` set; enter and leave only where someone
+  listens for them), then `pointermove` and `mousemove`.
+  - Attribute values follow Chrome:
+    - `screenX/Y` include the window's place and its frame;
+    - `offsetX/Y` are relative to the padding edge;
+    - `layerX/Y` are relative to the enclosing layer;
+    - `movementX/Y` are the distance from the last position;
+    - the "no button" value is -1, which `MouseEvent.button` shows as 0;
+    - pointer events have detail 0, `persistentDeviceId` 1 and the
+      driver's force as pressure;
+    - `click`, `auxclick` and `contextmenu` are non-primary PointerEvents
+      in whole pixels;
+    - `sourceCapabilities` is the window's `InputDeviceCapabilities` on
+      mouse, keyboard and input-caused focus events, and null on pointer
+      events.
+  - Pointer capture retargets the pointer (`gotpointercapture` and
+    `lostpointercapture`). A canceled `pointerdown` suppresses the
+    compatibility mouse events and focus.
+  - A release without a click count clicks nothing.
+  - Wheel events carry Chrome's `wheelDelta`. They are cancelable only
+    when a listener is not passive; scroll-blocking listeners on the
+    window, document, root and body are passive by default. A wheel that
+    is not canceled scrolls.
+  - Activations without a pointer have `pointerId` -1 and no position.
+    This covers `click()`, Enter (on keypress), Space (on keyup) and
+    implicit submission. A label forwards its click's pointer and position.
+  - Tab past either end leaves the page and comes back, as in headless
+    Chrome.
 
-`world_test.go`, `cdp/serialize_test.go` and
+`world_test.go`, `input_mouse_test.go`, `cdp/serialize_test.go` and
 `webdriver/bidi_serialize_test.go` check this.
 
 ## tools/gojaport

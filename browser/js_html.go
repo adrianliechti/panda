@@ -1388,6 +1388,9 @@ func (c *Context) fireFocusEvent(n *html.Node, typ string, bubbles bool, related
 	if related != nil {
 		c.setEventField(ev, "relatedTarget", c.wrap(related))
 	}
+	if c.focusSource {
+		c.setEventField(ev, "sourceCapabilities", false) // moved by the mouse or keyboard
+	}
 	c.dispatch(c.wrap(n).Object(), ev)
 }
 

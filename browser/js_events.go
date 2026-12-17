@@ -74,6 +74,10 @@ type eventRealm struct {
 	stackHelper callable
 	// pointerCapture is the mouse pointer's pending capture target override.
 	pointerCapture *html.Node
+	// idc maps InputDeviceCapabilities objects to their firesTouchEvents;
+	// idcShared are the window's own, which trusted events carry.
+	idc       map[*js.Object]bool
+	idcShared [2]*js.Object
 }
 
 // eventField describes an attribute of an event interface. conv is the
@@ -112,7 +116,8 @@ var mouseCoordFields = []string{"screenX", "screenY", "clientX", "clientY", "pag
 
 var eventClassDefs = []eventClassDef{
 	{"CustomEvent", "Event", []eventField{fld("detail", 'a', nil)}},
-	{"UIEvent", "Event", []eventField{fld("view", 'o', nil), fld("detail", 'l', 0), fld("which", 'L', 0)}},
+	{"UIEvent", "Event", []eventField{fld("view", 'o', nil), fld("detail", 'l', 0), fld("sourceCapabilities", 'c', nil),
+		fld("which", 'L', 0)}},
 	{"MouseEvent", "UIEvent", append([]eventField{fld("screenX", 'd', 0), fld("screenY", 'd', 0),
 		fld("clientX", 'd', 0), fld("clientY", 'd', 0), fld("button", 's', 0), fld("buttons", 'S', 0),
 		fld("relatedTarget", 'o', nil), fld("movementX", 'd', 0), fld("movementY", 'd', 0),
@@ -123,7 +128,7 @@ var eventClassDefs = []eventClassDef{
 		fld("twist", 'l', 0), fld("altitudeAngle", 'd', math.Pi/2), fld("azimuthAngle", 'd', 0),
 		fld("pointerType", 't', ""), fld("isPrimary", 'b', false), fld("persistentDeviceId", 'l', 0)}},
 	{"WheelEvent", "MouseEvent", []eventField{fld("deltaX", 'd', 0), fld("deltaY", 'd', 0), fld("deltaZ", 'd', 0),
-		fld("deltaMode", 'L', 0)}},
+		fld("deltaMode", 'L', 0), fld("wheelDeltaX", 'l', 0), fld("wheelDeltaY", 'l', 0)}},
 	{"DragEvent", "MouseEvent", []eventField{fld("dataTransfer", 'o', nil)}},
 	{"KeyboardEvent", "UIEvent", append([]eventField{fld("key", 't', ""), fld("code", 't', ""), fld("location", 'L', 0),
 		fld("repeat", 'b', false), fld("isComposing", 'b', false), fld("charCode", 'L', 0), fld("keyCode", 'L', 0)},
@@ -346,6 +351,13 @@ func (c *Context) installEventClasses() {
 				if !ok || v.IsUndefined() {
 					return js.Null, nil
 				}
+				switch {
+				case name == "sourceCapabilities" && v.IsBool():
+					// the window's capabilities, as the UA's events have them
+					return c.sharedCapabilities(v.Truthy()).Value(), nil
+				case name == "button" && !eventIsA(es.class, "PointerEvent") && toNum(v) == -1:
+					return js.Int(0), nil // a MouseEvent's "no button" is 0
+				}
 				if v.IsObject() {
 					return c.own(v), nil // view, relatedTarget: in this world
 				}
@@ -363,13 +375,38 @@ func (c *Context) installEventClasses() {
 				es := st(this)
 				switch {
 				case eventIsA(es.class, "MouseEvent"):
-					return js.Int(int64(toInt32(nilToNull(es.fields["button"])) + 1)), nil
+					return js.Int(int64(uint32(toInt32(nilToNull(es.fields["button"])) + 1))), nil
 				case eventIsA(es.class, "KeyboardEvent"):
 					return nilToNull(es.fields["keyCode"]), nil
 				}
 				return nilToNull(es.fields["which"]), nil
 			})
 		case "MouseEvent", "KeyboardEvent", "TouchEvent":
+			if d.name == "MouseEvent" {
+				// fromElement and toElement (MSIE): the node the mouse comes
+				// from and goes to
+				out := func(es *eventState) bool { return es.typ == "mouseout" || es.typ == "mouseleave" }
+				target := func(es *eventState) js.Value { return nilToNull(c.own(es.target)) }
+				related := func(this js.Value) js.Value {
+					es := st(this)
+					if es.dispatching && !es.relatedTarget.IsUndefined() {
+						return c.own(es.relatedTarget)
+					}
+					return nilToNull(c.own(es.fields["relatedTarget"]))
+				}
+				cl.getter("fromElement", func(this js.Value) (js.Value, error) {
+					if es := st(this); out(es) {
+						return target(es), nil
+					}
+					return related(this), nil
+				})
+				cl.getter("toElement", func(this js.Value) (js.Value, error) {
+					if es := st(this); !out(es) {
+						return target(es), nil
+					}
+					return related(this), nil
+				})
+			}
 			cl.method("getModifierState", func(call *js.Call) (js.Value, error) {
 				return js.Bool(c.modifierState(st(call.This()), call.String(0))), nil
 			})
@@ -386,9 +423,24 @@ func (c *Context) installEventClasses() {
 				return js.Undefined, nil
 			})
 		case "WheelEvent":
+			cl.getter("wheelDelta", func(this js.Value) (js.Value, error) {
+				es := st(this)
+				if y := nilToNull(es.fields["wheelDeltaY"]); toNum(y) != 0 {
+					return y, nil
+				}
+				return nilToNull(es.fields["wheelDeltaX"]), nil
+			})
 			for i, n := range []string{"DOM_DELTA_PIXEL", "DOM_DELTA_LINE", "DOM_DELTA_PAGE"} {
 				cl.constant(n, i)
 			}
+		case "PointerEvent":
+			cl.method("getPredictedEvents", func(call *js.Call) (js.Value, error) {
+				st(call.This())
+				return c.array(nil).Value(), nil
+			})
+			cl.method("getCoalescedEvents", func(call *js.Call) (js.Value, error) {
+				return c.coalescedEvents(st(call.This())), nil
+			})
 		case "BeforeUnloadEvent":
 			cl.accessor("returnValue", func(this js.Value) (js.Value, error) {
 				v := st(this).fields["returnValue"]
@@ -404,7 +456,12 @@ func (c *Context) installEventClasses() {
 		}
 	}
 	c.installLegacyEventInits()
-	c.installEventExtras() // events_ui.go
+	c.classes["UIEvent"].getter("pseudoTarget", func(this js.Value) (js.Value, error) {
+		st(this)
+		return js.Null, nil
+	})
+	c.installEventExtras()             // events_ui.go
+	c.installInputDeviceCapabilities() // input_mouse.go
 }
 
 func isMouseCoord(name string) bool {
@@ -633,6 +690,14 @@ func (c *Context) convertEventMember(class string, f eventField, v js.Value) js.
 			return js.Null
 		}
 		return js.Str(toStr(v))
+	case 'c':
+		if v.IsNull() {
+			return js.Null
+		}
+		if o, ok := asObj(v); !ok || c.evr == nil || !c.isCapabilities(o) {
+			c.throwType("Failed to construct '%s': Failed to read the '%s' property from 'UIEventInit': Failed to convert value to 'InputDeviceCapabilities'.", class, f.name)
+		}
+		return v
 	case 'o':
 		if v.IsNull() {
 			return js.Null
@@ -769,11 +834,13 @@ func (c *Context) addEventListener(target *js.Object, typv, fn, options js.Value
 	typ := toStr(typv)
 	l := &listener{typ: typ, fn: fn}
 	var signal *js.Object
+	passiveSet := false
 	switch o := options.Object(); {
 	case o != nil:
 		get := func(k string) bool { v := jsGet(o, k); return !v.IsUndefined() && v.Truthy() }
 		l.capture = get("capture")
 		l.once = get("once")
+		passiveSet = !jsGet(o, "passive").IsUndefined()
 		l.passive = get("passive")
 		if sv := jsGet(o, "signal"); !sv.IsUndefined() {
 			s, ok := asObj(sv)
@@ -786,6 +853,9 @@ func (c *Context) addEventListener(target *js.Object, typv, fn, options js.Value
 		if !options.IsUndefined() {
 			l.capture = options.Truthy()
 		}
+	}
+	if !passiveSet && c.passiveByDefault(target, typ) {
+		l.passive = true
 	}
 	if isNullish(fn) {
 		return
@@ -842,6 +912,23 @@ func (c *Context) removeListener(target *js.Object, l *listener) {
 			return
 		}
 	}
+}
+
+// passiveByDefault reports whether a listener for typ on target is passive
+// unless it says otherwise: Chrome's intervention for scroll blocking
+// listeners (touchstart, touchmove, wheel, mousewheel) on the window, the
+// document, its root and its body.
+func (c *Context) passiveByDefault(target *js.Object, typ string) bool {
+	switch typ {
+	case "touchstart", "touchmove", "wheel", "mousewheel":
+	default:
+		return false
+	}
+	if target == c.window {
+		return true
+	}
+	n := c.nodeOfObj(target)
+	return n != nil && c.doc != nil && (n == c.doc || n == documentElement(c.doc) || n == docBody(c.doc))
 }
 
 // HasListeners reports whether a target has listeners for typ.
@@ -1060,7 +1147,10 @@ func (c *Context) dispatchOverride(target *js.Object, ev *js.Object, override *j
 				return
 			}
 			if !es.defaultPrevented {
+				prev := c.clickEvent
+				c.clickEvent = es
 				c.runActivation(activationTarget, c.nodeOfObj(origTarget), checkedChanged)
+				c.clickEvent = prev
 			} else if restore != nil {
 				restore()
 			}

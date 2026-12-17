@@ -182,6 +182,10 @@ type docState struct {
 	clicking                map[*html.Node]bool
 	dirty                   map[*html.Node]bool
 	hovered, pressed        *html.Node
+	mouse                   mouseState  // input_mouse.go
+	focusSource             bool        // focus moves by mouse or keyboard (FocusEvent.sourceCapabilities)
+	clickEvent              *eventState // the click whose activation behavior runs
+	spaceTarget             *html.Node  // the control Space went down on
 	target                  *html.Node
 	scrollRestoration       string
 	cloneDepth              int

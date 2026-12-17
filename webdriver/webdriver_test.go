@@ -292,6 +292,14 @@ func TestInteraction(t *testing.T) {
 	}}})
 	eq(t, "events", d.exec(`return evs`), []any{"mousedown1", "mouseup1", "click1", "mousedown2", "mouseup2", "click2", "dblclick2"})
 
+	// a wheel action is a trusted wheel event, which scrolls
+	d.exec(`window.wh = []; document.body.style.height = '5000px'; addEventListener('wheel', e => wh.push([e.isTrusted, e.deltaY, e.wheelDeltaY].join()))`)
+	d.ok("POST", d.s("/actions"), map[string]any{"actions": []any{map[string]any{
+		"type": "wheel", "id": "wheel",
+		"actions": []any{map[string]any{"type": "scroll", "x": 10, "y": 10, "deltaX": 0, "deltaY": 40}},
+	}}})
+	eq(t, "wheel", d.exec(`return [wh.join(' '), scrollY]`), []any{"true,40,-120", float64(40)})
+
 	d.ok("POST", d.s("/element/"+name+"/click"), map[string]any{})
 	key := func(typ, v string) map[string]any { return map[string]any{"type": typ, "value": v} }
 	d.ok("POST", d.s("/actions"), map[string]any{"actions": []any{map[string]any{

@@ -9,7 +9,6 @@ import (
 	"unicode/utf8"
 
 	"panda/browser"
-	"panda/js"
 )
 
 // inputState holds the session's input sources (Perform Actions).
@@ -352,15 +351,8 @@ func (ss *Session) dispatch(c *browser.Context, in *inputState, src *source, a a
 		if err != nil {
 			return err
 		}
-		target := c.HitTest(x, y)
-		this := js.Undefined
-		if target != nil {
-			this = c.Wrap(target)
-		}
-		if _, err := c.CallFunction(wheelJS, this, js.Number(x), js.Number(y), js.Number(a.deltaX), js.Number(a.deltaY),
-			js.Number(float64(in.modifiers()))); err != nil {
-			return asError(err)
-		}
+		c.MouseEvent("mouseWheel", browser.MouseInit{X: x, Y: y, DeltaX: a.deltaX, DeltaY: a.deltaY,
+			Buttons: src.buttonsMask(), Modifiers: in.modifiers()})
 	}
 	return nil
 }
@@ -400,26 +392,6 @@ func viewportSize(c *browser.Context) (float64, float64) {
 	o := c.Page().Browser().Options()
 	return float64(o.ViewportWidth), float64(o.ViewportHeight)
 }
-
-// wheelJS dispatches a wheel event at this (the element at the point) and,
-// unless canceled, scrolls the nearest scrollable ancestor or the window.
-const wheelJS = `function (x, y, dx, dy, mods) {
-	const t = this || document.scrollingElement || document.documentElement;
-	const init = {bubbles: true, cancelable: true, composed: true, view: window, clientX: x, clientY: y,
-		screenX: x, screenY: y, deltaX: dx, deltaY: dy, deltaZ: 0, deltaMode: 0,
-		altKey: !!(mods & 1), ctrlKey: !!(mods & 2), metaKey: !!(mods & 4), shiftKey: !!(mods & 8)};
-	let ev;
-	try { ev = new WheelEvent('wheel', init); } catch (e) { ev = new Event('wheel', init); }
-	if (t && !t.dispatchEvent(ev)) return;
-	for (let el = t; el && el.nodeType === 1; el = el.parentElement) {
-		if (el === document.scrollingElement || el === document.body || el === document.documentElement) break;
-		const cs = getComputedStyle(el);
-		const sy = dy && el.scrollHeight > el.clientHeight && /(auto|scroll|overlay)/.test(cs.overflowY);
-		const sx = dx && el.scrollWidth > el.clientWidth && /(auto|scroll|overlay)/.test(cs.overflowX);
-		if (sx || sy) { el.scrollBy(dx, dy); return; }
-	}
-	window.scrollBy(dx, dy);
-}`
 
 func releaseActions(_ *Server, ss *Session, _ *request) (any, error) {
 	err := ss.release(ss.input, ss.inContext)

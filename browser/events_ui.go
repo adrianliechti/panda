@@ -1,6 +1,8 @@
 package browser
 
 import (
+	"math"
+
 	"golang.org/x/net/html"
 	"panda/js"
 )
@@ -258,6 +260,16 @@ func (c *Context) constructEventExtras(class string, es *eventState, init *js.Ob
 	switch {
 	case eventIsA(class, "MouseEvent"):
 		c.deriveMouseCoords(es)
+		if class == "WheelEvent" {
+			// Chrome's legacy wheelDeltaX/Y default to the deltas,
+			// truncated
+			for _, a := range []string{"X", "Y"} {
+				if toNum(es.fields["wheelDelta"+a]) == 0 {
+					d := math.Trunc(toNum(es.fields["delta"+a]))
+					es.fields["wheelDelta"+a] = js.Int(int64(toInt32(js.Number(d))))
+				}
+			}
+		}
 	case class == "PromiseRejectionEvent":
 		p := get("promise")
 		if p.IsUndefined() {
