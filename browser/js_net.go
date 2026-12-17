@@ -219,6 +219,14 @@ func (c *Context) installNetwork() {
 	}))
 	// proxyKind is undefined for an object that is not a Proxy, else "array"
 	// or "object" by its innermost target, found without running traps.
+	// callbackInterface(name) is the interface object of a callback
+	// interface that has constants (NodeFilter): a function, but no
+	// constructor, that throws when called.
+	_ = n.Set("callbackInterface", newFn(vm, "callbackInterface", func(call *js.Call) (js.Value, error) {
+		return newFn(vm, call.String(0), func(*js.Call) (js.Value, error) {
+			return js.Undefined, js.TypeError("Illegal constructor")
+		}), nil
+	}))
 	// indexedList(proto, length, item, set) is a collection with indexed
 	// properties, which the polyfill's functions provide (the SVG lists).
 	_ = n.Set("indexedList", newFn(vm, "indexedList", func(call *js.Call) (js.Value, error) {

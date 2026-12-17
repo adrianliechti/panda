@@ -7,12 +7,15 @@
   const tag = (cls, name) =>
     Object.defineProperty(cls.prototype, Symbol.toStringTag, { value: name, configurable: true });
   // ---------------------------------------------------------------- traversal
-  const NodeFilter = {
+  // NodeFilter is a callback interface's interface object: a function that
+  // holds the constants, read-only.
+  const NodeFilter = N.callbackInterface('NodeFilter');
+  for (const [k, v] of Object.entries({
     FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3,
     SHOW_ALL: 0xFFFFFFFF, SHOW_ELEMENT: 0x1, SHOW_ATTRIBUTE: 0x2, SHOW_TEXT: 0x4, SHOW_CDATA_SECTION: 0x8,
     SHOW_ENTITY_REFERENCE: 0x10, SHOW_ENTITY: 0x20, SHOW_PROCESSING_INSTRUCTION: 0x40, SHOW_COMMENT: 0x80,
     SHOW_DOCUMENT: 0x100, SHOW_DOCUMENT_TYPE: 0x200, SHOW_DOCUMENT_FRAGMENT: 0x400, SHOW_NOTATION: 0x800,
-  };
+  })) Object.defineProperty(NodeFilter, k, { value: v, enumerable: true });
   defineGlobal('NodeFilter', NodeFilter);
   // TreeWalker and NodeIterator keep their state in a record (#s) that
   // filtering shares: root, whatToShow, filter and the active flag.

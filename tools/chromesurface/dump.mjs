@@ -213,5 +213,6 @@ try {
   const exited = (p) => p && p.exitCode === null && p.signalCode === null ? new Promise((r) => { p.on('exit', r); p.kill(); }) : null;
   await Promise.all([exited(chrome && chrome.proc), exited(panda)]);
   server.close();
-  rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  // Chrome's helper processes can still be writing the profile.
+  try { rmSync(tmp, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 }); } catch (e) { console.warn(`could not remove ${tmp}: ${e.message}`); }
 }

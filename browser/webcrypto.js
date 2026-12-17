@@ -870,5 +870,5 @@
   defineGlobal('Crypto', Crypto);
   defineGlobal('SubtleCrypto', SubtleCrypto);
   defineGlobal('CryptoKey', CryptoKey);
-  defineGlobal('crypto', crypto);
+  Object.defineProperty(G, 'crypto', { get() { return crypto; }, enumerable: true, configurable: true }); // a readonly attribute
 })

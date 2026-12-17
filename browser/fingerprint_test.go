@@ -65,7 +65,9 @@ func TestFingerprintDesktop(t *testing.T) {
 		{`navigator.pdfViewerEnabled`, "true"},
 		// window.chrome.
 		{`typeof chrome + ',' + typeof chrome.app + ',' + typeof chrome.loadTimes + ',' + typeof chrome.csi`, "object,object,function,function"},
-		{`JSON.stringify(Object.getOwnPropertyDescriptor(window, 'chrome').configurable)`, "false"},
+		// configurable, as Chrome's ordinary Set makes it (stealth plugins
+		// define it non-configurable)
+		{`JSON.stringify(Object.getOwnPropertyDescriptor(window, 'chrome').configurable)`, "true"},
 		// Navigator methods are data properties with V8's natives.
 		{`typeof Object.getOwnPropertyDescriptor(Navigator.prototype, 'getGamepads').value`, "function"},
 		{`navigator.getGamepads().length`, "4"},

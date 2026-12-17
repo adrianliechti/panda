@@ -1318,19 +1318,202 @@
     Object.defineProperty(intl, Symbol.toStringTag, { value: 'Intl', configurable: true });
     defineGlobal('Intl', intl);
     const nf = new NumberFormat();
+    // toLocaleString and friends format with Intl. A receiver of the wrong
+    // type gets the engine's own method's error; the methods take no named
+    // parameters (their length is 0, as in V8).
     const origNum = Number.prototype.toLocaleString;
-    define(Number.prototype, 'toLocaleString', function (l, o) { try { return new NumberFormat(l, o).format(this); } catch (e) { return origNum.call(this); } });
-    define(Date.prototype, 'toLocaleDateString', function (l, o) { return new DateTimeFormat(l, Object.assign({ year: 'numeric', month: 'numeric', day: 'numeric' }, o)).format(this); });
-    define(Date.prototype, 'toLocaleTimeString', function (l, o) { return new DateTimeFormat(l, Object.assign({ hour: 'numeric', minute: 'numeric', second: 'numeric' }, o)).format(this); });
-    define(Date.prototype, 'toLocaleString', function (l, o) { return new DateTimeFormat(l, Object.assign({ year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric' }, o)).format(this); });
+    const numValue = Number.prototype.valueOf;
+    define(Number.prototype, 'toLocaleString', { toLocaleString() {
+      let x;
+      try { x = numValue.call(this); } catch (e) { origNum.call(this); throw e; }
+      try { return new NumberFormat(arguments[0], arguments[1]).format(x); } catch (e) { return origNum.call(x); }
+    } }.toLocaleString);
+    // Dates as ECMA-402's CreateDateTimeFormat has them: the default
+    // fields only when the options ask for none (nor a style), each option
+    // read once, "Invalid Date" for a date that is not one.
+    const getTime = Date.prototype.getTime;
+    const OPTION_KEYS = ['localeMatcher', 'calendar', 'numberingSystem', 'hour12', 'hourCycle', 'timeZone', 'weekday', 'era',
+      'year', 'month', 'day', 'dayPeriod', 'hour', 'minute', 'second', 'fractionalSecondDigits', 'timeZoneName',
+      'formatMatcher', 'dateStyle', 'timeStyle'];
+    const DATE_FIELDS = ['weekday', 'year', 'month', 'day'];
+    const TIME_FIELDS = ['dayPeriod', 'hour', 'minute', 'second', 'fractionalSecondDigits'];
+    const dateLocale = (name, required, defaults) => {
+      const orig = Date.prototype[name];
+      define(Date.prototype, name, { [name]() {
+        let t;
+        try { t = getTime.call(this); } catch (e) { orig.call(this); throw e; }
+        if (t !== t) return 'Invalid Date';
+        const src = arguments[1];
+        if (src === null) throw new TypeError(`Date.prototype.${name} called on null or undefined`);
+        const o = {};
+        if (src !== undefined) {
+          const s = Object(src);
+          for (const k of OPTION_KEYS) { const v = s[k]; if (v !== undefined) o[k] = v; }
+        }
+        if (required === 'date' && o.timeStyle !== undefined) throw new TypeError('Invalid option : timeStyle');
+        if (required === 'time' && o.dateStyle !== undefined) throw new TypeError('Invalid option : dateStyle');
+        let need = o.dateStyle === undefined && o.timeStyle === undefined;
+        if (need && required !== 'time') need = !DATE_FIELDS.some((k) => k in o);
+        if (need && required !== 'date') need = !TIME_FIELDS.some((k) => k in o);
+        if (need) for (const k of defaults) o[k] = 'numeric';
+        return new DateTimeFormat(arguments[0], o).format(t);
+      } }[name]);
+    };
+    dateLocale('toLocaleString', 'any', ['year', 'month', 'day', 'hour', 'minute', 'second']);
+    dateLocale('toLocaleDateString', 'date', ['year', 'month', 'day']);
+    dateLocale('toLocaleTimeString', 'time', ['hour', 'minute', 'second']);
     void nf;
   }
 
   // ---------------------------------------------------------------- misc globals
-  defineGlobal('visualViewport', { width: innerWidth, height: innerHeight, scale: 1, offsetLeft: 0, offsetTop: 0, pageLeft: 0, pageTop: 0, addEventListener() {}, removeEventListener() {} });
+  // The visual viewport: the layout viewport (no pinch zoom), less its
+  // scrollbars. It fires resize with the window.
+  if (!N.isWorker && typeof EventTarget === 'function') {
+    const VV = N.hiddenSymbol('visualViewport');
+    const prop = (o, k) => { const d = Object.getOwnPropertyDescriptor(o, k); return d && d.get; };
+    const scrollX = prop(G, 'scrollX'), scrollY = prop(G, 'scrollY'), innerW = prop(G, 'innerWidth'), innerH = prop(G, 'innerHeight');
+    const docEl = prop(Document.prototype, 'documentElement'), clientW = prop(Element.prototype, 'clientWidth'), clientH = prop(Element.prototype, 'clientHeight');
+    const size = (inner, client) => { const e = docEl && docEl.call(document); return e && client ? client.call(e) : inner ? inner.call(G) : 0; };
+    class VisualViewport extends EventTarget {
+      #v;
+      constructor(token) { if (token !== VV) throw new TypeError('Illegal constructor'); super(); this.#v = true; }
+      static #check(o) { if (!(o !== null && typeof o === 'object' && #v in o)) throw new TypeError('Illegal invocation'); }
+      get offsetLeft() { VisualViewport.#check(this); return 0; }
+      get offsetTop() { VisualViewport.#check(this); return 0; }
+      get pageLeft() { VisualViewport.#check(this); return scrollX ? scrollX.call(G) : 0; }
+      get pageTop() { VisualViewport.#check(this); return scrollY ? scrollY.call(G) : 0; }
+      get width() { VisualViewport.#check(this); return size(innerW, clientW); }
+      get height() { VisualViewport.#check(this); return size(innerH, clientH); }
+      get scale() { VisualViewport.#check(this); return 1; }
+    }
+    if (N.defineEventHandler) for (const t of ['resize', 'scroll', 'scrollend']) N.defineEventHandler(VisualViewport.prototype, t);
+    tag(VisualViewport, 'VisualViewport');
+    defineGlobal('VisualViewport', VisualViewport);
+    const vv = new VisualViewport(VV);
+    const { addEventListener: listen, dispatchEvent: dispatch } = EventTarget.prototype, Ev = Event;
+    if (listen && dispatch) listen.call(G, 'resize', () => { dispatch.call(vv, new Ev('resize')); });
+    Object.defineProperty(G, 'visualViewport', { // [Replaceable]
+      get() { return vv; },
+      set(v) { Object.defineProperty(G, 'visualViewport', { value: v, writable: true, enumerable: true, configurable: true }); },
+      enumerable: true, configurable: true,
+    });
+  }
+
+  // Trusted Types: policies make TrustedHTML, TrustedScript and
+  // TrustedScriptURL values; no CSP here requires them, so sinks take
+  // strings too.
+  {
+    const TT = N.hiddenSymbol('trustedTypes');
+    const values = new WeakMap(); // Trusted* -> string
+    const illegal = (t) => { if (t !== TT) throw new TypeError('Illegal constructor'); };
+    const trusted = (name) => {
+      const C = { [name]: class { constructor(t) { illegal(t); } } }[name];
+      const str = (o) => { const v = values.get(o); if (v === undefined || !(o instanceof C)) throw new TypeError('Illegal invocation'); return v; };
+      Object.defineProperties(C.prototype, Object.getOwnPropertyDescriptors({
+        toJSON() { return str(this); },
+        toString() { return str(this); },
+      }));
+      tag(C, name);
+      defineGlobal(name, C);
+      return C;
+    };
+    const TrustedHTML = trusted('TrustedHTML'), TrustedScript = trusted('TrustedScript'), TrustedScriptURL = trusted('TrustedScriptURL');
+    const make = (C, s) => { const o = new C(TT); values.set(o, s); return o; };
+    const is = (C, v) => v instanceof C && values.has(v);
+    const policies = new WeakMap(); // TrustedTypePolicy -> { name, options }
+    const policyOf = (o) => { const p = policies.get(o); if (!p) throw new TypeError('Illegal invocation'); return p; };
+    const create = (method, C, member) => function (input) {
+      const p = policyOf(this);
+      if (arguments.length < 1) throw new TypeError(`Failed to execute '${method}' on 'TrustedTypePolicy': 1 argument required, but only 0 present.`);
+      const fn = p.options[member];
+      if (typeof fn !== 'function') {
+        throw new TypeError(`Failed to execute '${method}' on 'TrustedTypePolicy': Policy ${p.name}'s TrustedTypePolicyOptions did not specify a '${member}' member.`);
+      }
+      const v = fn(String(input), ...Array.prototype.slice.call(arguments, 1));
+      return make(C, v === null || v === undefined ? '' : String(v));
+    };
+    class TrustedTypePolicy {
+      constructor(t) { illegal(t); }
+      get name() { return policyOf(this).name; }
+    }
+    for (const [k, C] of [['createHTML', TrustedHTML], ['createScript', TrustedScript], ['createScriptURL', TrustedScriptURL]]) {
+      const f = create(k, C, k);
+      Object.defineProperty(f, 'name', { value: k });
+      Object.defineProperty(TrustedTypePolicy.prototype, k, { value: f, writable: true, enumerable: true, configurable: true });
+    }
+    tag(TrustedTypePolicy, 'TrustedTypePolicy');
+    defineGlobal('TrustedTypePolicy', TrustedTypePolicy);
+    // The sinks of HTML's and DOM's IDL: what getAttributeType and
+    // getPropertyType answer.
+    const HTML = 'TrustedHTML', SCRIPT = 'TrustedScript', URL_ = 'TrustedScriptURL';
+    const ATTRS = { iframe: { srcdoc: HTML }, script: { src: URL_ }, embed: { src: URL_ }, object: { data: URL_, codebase: URL_ } };
+    const PROPS = {
+      '*': { innerHTML: HTML, outerHTML: HTML },
+      iframe: { srcdoc: HTML },
+      script: { src: URL_, text: SCRIPT, innerText: SCRIPT, textContent: SCRIPT },
+      embed: { src: URL_ },
+      object: { data: URL_, codeBase: URL_ },
+    };
+    const lower = (v) => String(v).toLowerCase();
+    let defaultPolicy = null, factory;
+    class TrustedTypePolicyFactory {
+      constructor(t) { illegal(t); }
+      createPolicy(policyName) {
+        if (this !== factory) throw new TypeError('Illegal invocation');
+        if (arguments.length < 1) throw new TypeError("Failed to execute 'createPolicy' on 'TrustedTypePolicyFactory': 1 argument required, but only 0 present.");
+        const name = String(policyName);
+        const opts = arguments[1];
+        if (opts !== undefined && opts !== null && typeof opts !== 'object' && typeof opts !== 'function') {
+          throw new TypeError("Failed to execute 'createPolicy' on 'TrustedTypePolicyFactory': The provided value is not of type 'TrustedTypePolicyOptions'.");
+        }
+        const options = {};
+        for (const k of ['createHTML', 'createScript', 'createScriptURL']) {
+          const v = opts === undefined || opts === null ? undefined : opts[k];
+          if (v !== undefined && typeof v !== 'function') {
+            throw new TypeError(`Failed to execute 'createPolicy' on 'TrustedTypePolicyFactory': Failed to read the '${k}' property from 'TrustedTypePolicyOptions': The given value is not a function.`);
+          }
+          options[k] = v;
+        }
+        if (name === 'default' && defaultPolicy) {
+          throw new TypeError(`Failed to execute 'createPolicy' on 'TrustedTypePolicyFactory': Policy with name "default" already exists.`);
+        }
+        const p = new TrustedTypePolicy(TT);
+        policies.set(p, { name, options });
+        if (name === 'default') defaultPolicy = p;
+        return p;
+      }
+      isHTML(v) { return is(TrustedHTML, v); }
+      isScript(v) { return is(TrustedScript, v); }
+      isScriptURL(v) { return is(TrustedScriptURL, v); }
+      getAttributeType(tagName, attribute) {
+        const a = lower(attribute), ns = arguments[2], attrNs = arguments[3];
+        if (attrNs !== undefined && attrNs !== null && attrNs !== '') return null;
+        if (ns !== undefined && ns !== null && ns !== '' && ns !== 'http://www.w3.org/1999/xhtml') return null;
+        if (a.startsWith('on')) return SCRIPT;
+        const t = ATTRS[lower(tagName)];
+        return (t && t[a]) || null;
+      }
+      getPropertyType(tagName, property) {
+        const p = String(property), t = PROPS[lower(tagName)];
+        return (t && t[p]) || PROPS['*'][p] || null;
+      }
+      getTypeMapping() {
+        const m = { '*': { attributes: {}, properties: { innerHTML: HTML, outerHTML: HTML } } };
+        for (const t of Object.keys(ATTRS)) m[t] = { attributes: Object.assign({}, ATTRS[t]), properties: Object.assign({}, PROPS[t]) };
+        return m;
+      }
+      get emptyHTML() { return EMPTY_HTML; }
+      get emptyScript() { return EMPTY_SCRIPT; }
+      get defaultPolicy() { return defaultPolicy; }
+    }
+    const EMPTY_HTML = make(TrustedHTML, ''), EMPTY_SCRIPT = make(TrustedScript, '');
+    tag(TrustedTypePolicyFactory, 'TrustedTypePolicyFactory');
+    defineGlobal('TrustedTypePolicyFactory', TrustedTypePolicyFactory);
+    factory = new TrustedTypePolicyFactory(TT);
+    Object.defineProperty(G, 'trustedTypes', { get() { return factory; }, enumerable: true, configurable: true });
+  }
   defineGlobal('caches', undefined);
   delete G.caches;
-  defineGlobal('trustedTypes', { createPolicy: (n, r) => ({ name: n, createHTML: (s) => (r && r.createHTML ? r.createHTML(s) : s), createScript: (s) => (r && r.createScript ? r.createScript(s) : s), createScriptURL: (s) => (r && r.createScriptURL ? r.createScriptURL(s) : s) }), isHTML: () => false, isScript: () => false, isScriptURL: () => false, emptyHTML: '', emptyScript: '', defaultPolicy: null });
   if (!G.Audio) defineGlobal('Audio', function Audio(src) { const a = document.createElement('audio'); if (src !== undefined) a.src = src; return a; });
   defineGlobal('FontFace', class FontFace { constructor(f, s) { this.family = f; this.source = s; this.status = 'loaded'; } load() { return Promise.resolve(this); } });
   if (!G.Touch) defineGlobal('Touch', class Touch { constructor(i = {}) { Object.assign(this, i); } });

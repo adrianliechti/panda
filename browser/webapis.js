@@ -653,9 +653,7 @@
 
   // TaskSignal objects are AbortSignals (made by an internal AbortController)
   // re-prototyped, so they keep AbortSignal's internal state.
-  function TaskSignal() { illegal(); }
-  TaskSignal.prototype = Object.create(AbortSignal.prototype, { constructor: { value: TaskSignal, writable: true, configurable: true } });
-  Object.setPrototypeOf(TaskSignal, AbortSignal);
+  class TaskSignal extends AbortSignal { constructor() { illegal(); } }
   tag(TaskSignal, 'TaskSignal');
   getter(TaskSignal.prototype, 'priority', function () {
     if (!signalPriority.has(this)) throw new TypeError('Illegal invocation');
@@ -802,7 +800,10 @@
   }
   tag(Scheduler, 'Scheduler');
   const theScheduler = new Scheduler(KEY);
-  getter(G, 'scheduler', () => theScheduler);
+  // [Replaceable]: assigning replaces the accessor with a data property
+  getter(G, 'scheduler', () => theScheduler, function (v) {
+    Object.defineProperty(G, 'scheduler', { value: v, writable: true, enumerable: true, configurable: true });
+  });
   for (const [n, c] of [['Scheduler', Scheduler], ['TaskController', TaskController], ['TaskSignal', TaskSignal], ['TaskPriorityChangeEvent', TaskPriorityChangeEvent]]) defineGlobal(n, c);
 
   // ---------------------------------------------------------------- Web Locks

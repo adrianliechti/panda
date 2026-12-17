@@ -171,7 +171,19 @@ the browser the User-Agent claims, Chrome by default. After the polyfills,
   Chrome's order, Chrome's enumerable attributes (operations and
   attributes are, `constructor` is not) and Chrome's method lengths. The
   engine gives its builtins V8's order the same way (`js/v8order.txt`).
-  `tools/chromesurface` regenerates both tables from Chrome.
+  The table also records Chrome's shared functions (`@@iterator` is
+  `entries`, `values` or `Array.prototype.values`), which conformSurface
+  applies, defining the members panda lacked. `tools/chromesurface`
+  regenerates both tables from Chrome.
+- The window's attributes follow WebIDL: `[LegacyUnforgeable]` ones
+  (window, top, document, location) are not configurable, and assigning a
+  `[Replaceable]` one replaces it with a data property
+  (`Context.defineReplaceable`).
+- Errors read as Chrome's: an "Illegal constructor" TypeError thrown by the
+  polyfills is renamed by the engine to "Failed to construct 'X': ..." for
+  the built-in class constructed, host classes say the same, and the
+  engine's own messages follow V8's ("Method Date.prototype.x called on
+  incompatible receiver #<Foo>", rendered without running page code).
 - The polyfills' internals stay out of sight: their hooks on platform
   prototypes (structured clone, transfer) are keyed by hidden symbols
   (`Realm.NewHiddenSymbol`), which no key list shows and no proxy trap

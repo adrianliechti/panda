@@ -1463,7 +1463,6 @@ func (c *Context) installElement(elem *class) {
 	elem.method("webkitMatchesSelector", matchesFn)
 	c.selSetLength(elem.proto, "matches", 1)
 	c.selSetLength(elem.proto, "webkitMatchesSelector", 1)
-	_ = elem.proto.Set("msMatchesSelector", jsGet(elem.proto, "matches"))
 	elem.method("closest", func(call *js.Call) (js.Value, error) {
 		n := c.thisElement(call.This())
 		sel := call.String(0)

@@ -195,7 +195,7 @@
         npnNegotiatedProtocol: proto === 'h2' ? 'h2' : 'unknown', wasAlternateProtocolAvailable: false, connectionInfo: proto,
       };
     };
-    Object.defineProperty(G, 'chrome', { value: obj, writable: true, enumerable: true, configurable: false });
+    Object.defineProperty(G, 'chrome', { value: obj, writable: true, enumerable: true, configurable: true });
   }
   if ('getBattery' in NP) delete NP.getBattery;
 

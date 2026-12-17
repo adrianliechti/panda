@@ -439,11 +439,11 @@ func (c *Context) htmlConstruct(iface string, call *js.Call, this *js.Object) (*
 		}
 	}
 	if def == nil {
-		throwErr(js.TypeError("Illegal constructor"))
+		throwErr(js.TypeError("Failed to construct '" + iface + "': Illegal constructor"))
 	}
 	if def.autonomous() {
 		if iface != "HTMLElement" {
-			throwErr(js.TypeError("Illegal constructor"))
+			throwErr(js.TypeError("Failed to construct '" + iface + "': Illegal constructor"))
 		}
 	} else {
 		want := "HTMLUnknownElement"
@@ -455,7 +455,7 @@ func (c *Context) htmlConstruct(iface string, call *js.Call, this *js.Object) (*
 		// HTMLElement itself is accepted as the base of any customized
 		// built-in (Lightpanda's behavior; the spec wants the exact interface).
 		if want != iface && iface != "HTMLElement" {
-			throwErr(js.TypeError("Illegal constructor"))
+			throwErr(js.TypeError("Failed to construct '" + iface + "': Illegal constructor"))
 		}
 	}
 	if len(def.constructionStack) == 0 {

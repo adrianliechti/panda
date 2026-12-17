@@ -988,21 +988,14 @@ func (c *Context) installFrameWindow() {
 	get := func(name string, fn func() js.Value) {
 		_ = defineAccessorProp(w, name, newFn(vm, "", func(*js.Call) (js.Value, error) { return fn(), nil }), js.Undefined, true, true)
 	}
-	replaceable := func(name string, fn func() js.Value) {
-		var override js.Value
-		_ = defineAccessorProp(w, name, newFn(vm, "", func(*js.Call) (js.Value, error) {
-			if !override.IsUndefined() {
-				return override, nil
-			}
-			return fn(), nil
-		}), newFn(vm, "", func(call *js.Call) (js.Value, error) { override = call.Arg(0); return js.Undefined, nil }), true, true)
-	}
-	get("top", func() js.Value {
+	replaceable := func(name string, fn func() js.Value) { c.defineReplaceable(w, name, fn) }
+	// top is [LegacyUnforgeable]
+	_ = defineAccessorProp(w, "top", newFn(vm, "", func(*js.Call) (js.Value, error) {
 		if f := c.bctx(); f != nil {
-			return c.windowFor(f.top())
+			return c.windowFor(f.top()), nil
 		}
-		return w.Value()
-	})
+		return w.Value(), nil
+	}), js.Undefined, false, true)
 	replaceable("parent", func() js.Value { // [Replaceable]
 		if f := c.bctx(); f != nil && f.parent != nil {
 			return c.windowFor(f.parent)

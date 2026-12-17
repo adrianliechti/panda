@@ -37,34 +37,22 @@ func (c *Context) installWindow() {
 		_ = defineData(o, "PERSISTENT", js.Int(1), false, false, true)
 	}
 
-	self := func(name string) {
-		_ = defineAccessorProp(w, name, newFn(vm, "", func(*js.Call) (js.Value, error) { return w.Value(), nil }), js.Undefined, true, true)
+	// [LegacyUnforgeable] attributes are not configurable (top, location:
+	// installFrameWindow, below).
+	unforgeable := func(name string, get func() js.Value) {
+		_ = defineAccessorProp(w, name, newFn(vm, "", func(*js.Call) (js.Value, error) { return get(), nil }), js.Undefined, false, true)
 	}
-	for _, name := range []string{"window", "top"} {
-		self(name)
-	}
+	unforgeable("window", func() js.Value { return w.Value() })
 	ro := func(name string, get func() js.Value) {
 		_ = defineAccessorProp(w, name, newFn(vm, "", func(*js.Call) (js.Value, error) { return get(), nil }), js.Undefined, true, true)
 	}
-	rw := func(name string, get func() js.Value) {
-		// Replaceable attribute: reading uses get until a script assigns.
-		var override js.Value
-		_ = defineAccessorProp(w, name, newFn(vm, "", func(*js.Call) (js.Value, error) {
-			if !override.IsUndefined() {
-				return override, nil
-			}
-			return get(), nil
-		}), newFn(vm, "", func(call *js.Call) (js.Value, error) { override = call.Arg(0); return js.Undefined, nil }), true, true)
-	}
-	for _, name := range []string{"self", "parent", "frames"} { // [Replaceable]
+	rw := func(name string, get func() js.Value) { c.defineReplaceable(w, name, get) }
+	for _, name := range []string{"self", "frames"} {
 		rw(name, func() js.Value { return w.Value() })
 	}
-	ro("document", func() js.Value { return c.wrap(c.doc) })
-	ro("frameElement", func() js.Value { return js.Null })
-	rw("opener", func() js.Value { return js.Null })
-	ro("closed", func() js.Value { return js.Bool(false) })
-	rw("length", func() js.Value { return js.Int(0) })
-	ro("origin", func() js.Value { return js.Str(c.origin()) })
+	unforgeable("document", func() js.Value { return c.wrap(c.doc) })
+	// parent, frameElement, opener, closed, length and name: installFrameWindow
+	rw("origin", func() js.Value { return js.Str(c.origin()) })
 	ro("isSecureContext", func() js.Value {
 		return js.Bool(c.url.Scheme == "https" || c.url.Hostname() == "localhost" || c.url.Hostname() == "127.0.0.1" || c.url.Scheme == "file")
 	})
@@ -80,8 +68,6 @@ func (c *Context) installWindow() {
 		rw(name, func() js.Value { return js.Number(v) })
 	}
 	rw("devicePixelRatio", func() js.Value { return js.Number(c.page.profile().DevicePixelRatio) })
-	nameVal := ""
-	_ = defineAccessorProp(w, "name", newFn(vm, "", func(*js.Call) (js.Value, error) { return js.Str(nameVal), nil }), newFn(vm, "", func(call *js.Call) (js.Value, error) { nameVal = call.String(0); return js.Undefined, nil }), true, true)
 	status := ""
 	_ = defineAccessorProp(w, "status", newFn(vm, "", func(*js.Call) (js.Value, error) { return js.Str(status), nil }), newFn(vm, "", func(call *js.Call) (js.Value, error) { status = call.String(0); return js.Undefined, nil }), true, true)
 
@@ -94,7 +80,7 @@ func (c *Context) installWindow() {
 	ro("history", func() js.Value { return c.history.Value() })
 	nav := c.installNavigator()
 	ro("navigator", func() js.Value { return nav.Value() })
-	ro("clientInformation", func() js.Value { return nav.Value() })
+	rw("clientInformation", func() js.Value { return nav.Value() })
 	screen := c.installScreen()
 	rw("screen", func() js.Value { return screen.Value() })
 	ro("customElements", func() js.Value { return c.customRegistry.Value() })
@@ -333,6 +319,17 @@ func (c *Context) installWindow() {
 	c.installConsole()
 	c.installPerformance()
 	c.installFrameWindow()
+}
+
+// defineReplaceable defines the global object w's [Replaceable] readonly
+// attribute name: get answers until a script assigns it, and assigning
+// replaces the accessor with a data property (WebIDL).
+func (c *Context) defineReplaceable(w *js.Object, name string, get func() js.Value) {
+	vm := c.realm
+	_ = defineAccessorProp(w, name, newFn(vm, "", func(*js.Call) (js.Value, error) { return get(), nil }),
+		newFn(vm, "", func(call *js.Call) (js.Value, error) {
+			return js.Undefined, defineData(w, name, call.Arg(0), true, true, true)
+		}), true, true)
 }
 
 // ---------------------------------------------------------------------------
@@ -738,14 +735,15 @@ func (c *Context) installConsole() {
 		}
 		return js.Undefined, nil
 	}))
-	_ = console.Set("group", newFn(vm, "group", func(call *js.Call) (js.Value, error) {
-		if call.Len() > 0 {
-			emit("startGroup", call.Args())
-		}
-		group++
-		return js.Undefined, nil
-	}))
-	_ = console.Set("groupCollapsed", jsGet(console, "group"))
+	for _, name := range []string{"group", "groupCollapsed"} {
+		_ = console.Set(name, newFn(vm, name, func(call *js.Call) (js.Value, error) {
+			if call.Len() > 0 {
+				emit("startGroup", call.Args())
+			}
+			group++
+			return js.Undefined, nil
+		}))
+	}
 	_ = console.Set("groupEnd", newFn(vm, "groupEnd", func(call *js.Call) (js.Value, error) {
 		if group > 0 {
 			group--
@@ -968,7 +966,7 @@ func (c *Context) installPerformance() {
 		_ = o.Set("timeOrigin", js.Number(origin))
 		return o.Value(), nil
 	})
-	_ = defineData(c.window, "performance", perf.Value(), true, true, false)
+	c.defineReplaceable(c.window, "performance", func() js.Value { return perf.Value() })
 	c.performance = perf
 }
 
