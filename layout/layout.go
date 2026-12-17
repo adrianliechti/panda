@@ -211,19 +211,73 @@ type lctx struct {
 	vw, vh   float64
 	scroller Scroller
 	fm       map[*Style]*fmetrics
+	layouts  int // boxes laid out, not from the cache
 }
 
-// cons are the constraints a box is laid out under.
+// cons are the constraints a box is laid out under: besides its subtree,
+// all its layout depends on, so they key the layout cache.
 type cons struct {
 	cbW, cbH float64 // containing block content size (cbH < 0: indefinite)
 	w, h     float64 // forced border-box size (< 0: none)
 	shrink   bool    // auto width shrinks to fit
 	// the available width for shrink-to-fit (defaults to cbW)
 	availW float64
-	// definite stretched heights (flex/grid) allow percentages
-	defH bool
 	// ignoreH: lay out as if height were auto (content-based sizes)
 	ignoreH bool
+}
+
+// normalize clears what of c b's layout does not read, so that the
+// constraints of equal layouts are equal: a forced width makes the
+// shrink-to-fit inputs moot, a forced or auto height ignoreH, and the
+// containing block's height matters only to percentages in b's own
+// height properties (its children's resolve against b's height).
+func (c cons) normalize(b *Box) cons {
+	if c.availW == 0 && !c.shrink {
+		c.availW = c.cbW
+	}
+	if noCache {
+		return c
+	}
+	if c.w >= 0 {
+		c.shrink, c.availW = false, 0
+	}
+	st := b.Style
+	if c.h >= 0 || st.Height.IsAuto() && st.AspectRatio <= 0 {
+		c.ignoreH = false
+	}
+	if !st.Height.HasPct() && !st.MinHeight.HasPct() && !st.MaxHeight.HasPct() {
+		c.cbH = -1
+	}
+	return c
+}
+
+// result is what a layout under c made of a box itself, its subtree
+// aside.
+type result struct {
+	c                       cons
+	w, h                    float64
+	margin, padding         [4]float64
+	baseline, firstBL       float64
+	hasBaseline, hasFirstBL bool
+}
+
+func (b *Box) result(c cons) result {
+	return result{c: c, w: b.W, h: b.H, margin: b.Margin, padding: b.Padding,
+		baseline: b.baseline, firstBL: b.firstBL, hasBaseline: b.hasBaseline, hasFirstBL: b.hasFirstBL}
+}
+
+// apply gives b its own values from r, as laying it out under r.c does.
+func (r *result) apply(b *Box) {
+	b.W, b.H, b.Margin, b.Padding = r.w, r.h, r.margin, r.padding
+	b.baseline, b.firstBL, b.hasBaseline, b.hasFirstBL = r.baseline, r.firstBL, r.hasBaseline, r.hasFirstBL
+}
+
+// itemBaseline is the baseline a flex or grid item aligns by.
+func (r *result) itemBaseline() (float64, bool) {
+	if r.hasFirstBL {
+		return r.firstBL, true
+	}
+	return r.baseline, r.hasBaseline
 }
 
 type staticPos struct {
@@ -324,17 +378,39 @@ func (b *Box) specH(cbH float64) (float64, bool) {
 	return b.toBorderH(v), true
 }
 
+// Layout results are cached per box, as in other engines (Blink's layout
+// and measure result caches, Gecko's cached flex and grid measurements,
+// Taffy's per-node cache): a box laid out again under the constraints of
+// its current layout keeps it, and the measuring passes of flex and grid
+// containers (an item's content height, its row contribution) read the
+// size an earlier layout under the same constraints gave, without laying
+// the subtree out again. Without that, nested flex and grid containers
+// lay out their contents a number of times exponential in their depth.
+// A box's layout depends on nothing but its subtree and its constraints
+// (the float context aside: boxes in one are not cached), and every
+// layout builds a new box tree, so nothing needs invalidating.
+
+// maxEarlier is how many results of layouts before the current one a box
+// keeps: flex items are measured under up to three constraints.
+const maxEarlier = 6
+
+// noCache turns the layout cache and the normalization of constraints off:
+// tests compare layouts with them and without them.
+var noCache bool
+
 // layout lays out b under c and sets its size and margins; the caller
 // positions it. f is the float context of the block formatting context b is
 // in, (fx, fy) the BFC position of b's containing block's content left edge
 // and of b's border-box top.
 func (lc *lctx) layout(b *Box, c cons, f *floats, fx, fy float64) {
-	if b.bfcRoot && b.lastValid && b.lastCons == c {
+	c = c.normalize(b)
+	if b.bfcRoot && b.laidOut && b.cur.c == c && !noCache {
+		// a measure since may have given b other values, and the parent
+		// other edges (flexBase, layoutGrid)
+		b.cur.apply(b)
 		return
 	}
-	if c.availW == 0 && !c.shrink {
-		c.availW = c.cbW
-	}
+	lc.layouts++
 	b.edges(c.cbW)
 	switch b.kind {
 	case kFlex:
@@ -349,8 +425,58 @@ func (lc *lctx) layout(b *Box, c cons, f *floats, fx, fy float64) {
 		lc.layoutFlow(b, c, f, fx, fy)
 	}
 	if b.bfcRoot {
-		b.lastCons, b.lastValid = c, true
+		if b.laidOut {
+			b.keep(b.cur)
+		}
+		b.cur, b.laidOut = b.result(c), true
 	}
+}
+
+// altered records that b's parent changed b's layout after laying it out
+// (a table cell stretched to its row): b is no longer in the layout of its
+// constraints, and is laid out anew under them.
+func (b *Box) altered() {
+	if b.laidOut {
+		b.keep(b.cur)
+		b.laidOut = false
+	}
+}
+
+// keep remembers the result of a layout b is no longer in.
+func (b *Box) keep(r result) {
+	for i := range b.earlier {
+		if b.earlier[i].c == r.c {
+			b.earlier[i] = r
+			return
+		}
+	}
+	if len(b.earlier) == maxEarlier {
+		copy(b.earlier, b.earlier[1:])
+		b.earlier = b.earlier[:maxEarlier-1]
+	}
+	b.earlier = append(b.earlier, r)
+}
+
+// measure lays b out under c for its size, as layout does, but from the
+// cache when a layout under c is cached: b itself then gets the values
+// of that layout while its subtree stays in its current one, so a caller
+// lays b out under its final constraints after.
+func (lc *lctx) measure(b *Box, c cons) result {
+	c = c.normalize(b)
+	if b.bfcRoot && b.laidOut && !noCache {
+		if b.cur.c == c {
+			b.cur.apply(b)
+			return b.cur
+		}
+		for _, r := range b.earlier {
+			if r.c == c {
+				r.apply(b)
+				return r
+			}
+		}
+	}
+	lc.layout(b, c, nil, 0, 0)
+	return b.result(c)
 }
 
 // resolveWidth returns b's border-box width as a block-level box in normal

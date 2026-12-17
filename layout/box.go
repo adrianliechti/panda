@@ -122,9 +122,11 @@ type Box struct {
 	// marker of a list item (outside), painted, not laid out
 	Marker *Marker
 
-	// layout cache
-	lastCons   cons
-	lastValid  bool
+	// layout cache (lctx.layout): the result of the layout the box and
+	// its subtree are in, and of earlier ones under other constraints
+	cur        result
+	laidOut    bool
+	earlier    []result
 	intrValid  bool
 	minC, maxC float64
 	static     staticPos
