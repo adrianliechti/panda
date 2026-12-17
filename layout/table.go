@@ -184,6 +184,9 @@ func (lc *lctx) tableIntrinsic(b *Box) (float64, float64) {
 		mn += mins[i]
 		mx += maxs[i]
 	}
+	if pct, _ := tablePercents(g, len(mins)); pct != nil {
+		mx = math.Max(mx, tablePercentMax(maxs, pct)+sp)
+	}
 	for _, cap := range g.caption {
 		cmn, _ := lc.intrinsic(cap)
 		mn = math.Max(mn, cmn)
@@ -206,6 +209,11 @@ func (lc *lctx) layoutTable(b *Box, c cons) {
 		sumMin += mins[i]
 		sumMax += maxs[i]
 	}
+	pct, fixed := tablePercents(g, g.ncols)
+	prefMax := sumMax // the max-content width, widened by percent columns
+	if pct != nil {
+		prefMax = math.Max(sumMax, tablePercentMax(maxs, pct)+sp)
+	}
 	bp := b.bpH()
 	var W float64
 	if c.w >= 0 {
@@ -218,7 +226,7 @@ func (lc *lctx) layoutTable(b *Box, c cons) {
 			avail = c.cbW
 		}
 		avail -= b.mH()
-		W = math.Max(sumMin+bp, math.Min(avail, sumMax+bp))
+		W = math.Max(sumMin+bp, math.Min(avail, prefMax+bp))
 	}
 	W = b.clampW(W, c.cbW)
 	b.W = W
@@ -238,6 +246,8 @@ func (lc *lctx) layoutTable(b *Box, c cons) {
 	avail := W - bp - sp
 	cols := make([]float64, g.ncols)
 	switch {
+	case pct != nil && avail >= sumMin-sp:
+		tablePercentLayout(cols, mins, maxs, pct, fixed, avail)
 	case avail >= sumMax-sp && lc.tableDistribute(g, cols, mins, maxs, avail):
 	case avail >= sumMax-sp:
 		extra := avail - (sumMax - sp)
@@ -436,6 +446,143 @@ func shiftContent(b *Box, d float64) {
 	}
 	b.baseline += d
 	b.firstBL += d
+}
+
+// tablePercents returns the percentage width of each column (from its
+// single-column cells) and whether it has a fixed width; nil when no
+// column has a percentage.
+func tablePercents(g *tgrid, n int) (pct []float64, fixed []bool) {
+	for _, c := range g.cells {
+		if c.cspan != 1 || c.col >= n {
+			continue
+		}
+		w := c.b.Style.Width
+		if w.Kind != LengthFixed || w.Calc != nil {
+			continue
+		}
+		if pct == nil {
+			pct, fixed = make([]float64, n), make([]bool, n)
+		}
+		if w.Pct > 0 {
+			pct[c.col] = math.Max(pct[c.col], w.Pct)
+		} else {
+			fixed[c.col] = true
+		}
+	}
+	for _, p := range pct {
+		if p > 0 {
+			return pct, fixed
+		}
+	}
+	return nil, nil
+}
+
+// tablePercentMax is the max-content width of an auto-layout table's
+// columns with percentages (Blink's TableLayoutAlgorithmAuto): each
+// percent column needs its max width to be its share, and the others
+// fill what the percentages leave.
+func tablePercentMax(maxs, pct []float64) float64 {
+	maxPct, maxNon, remaining := 0.0, 0.0, 100.0
+	for i, m := range maxs {
+		if pct[i] > 0 {
+			w := math.Min(pct[i], remaining)
+			maxPct = math.Max(maxPct, m*100/math.Max(w, 1e-3))
+			remaining -= w
+		} else {
+			maxNon += m
+		}
+	}
+	maxNon = maxNon * 100 / math.Max(remaining, 1e-3)
+	return math.Min(math.Max(maxPct, maxNon), 1e6)
+}
+
+// tablePercentLayout sizes the columns of an auto-layout table with
+// percentage columns in avail as Chrome does (css-tables-3's guesses):
+// from all columns at their min widths, percent columns grow to their
+// share of the table (percentages capped at 100% in all), then fixed
+// columns to their widths, then auto columns to their max widths; the
+// widths interpolate linearly between the two guesses around avail. Past
+// the last guess the rest goes to auto columns (by max width), else fixed
+// ones, else percent ones (by percentage), else all.
+func tablePercentLayout(cols, mins, maxs, pct []float64, fixed []bool, avail float64) {
+	n := len(cols)
+	guesses := make([][]float64, 4)
+	for k := range guesses {
+		guesses[k] = make([]float64, n)
+	}
+	remaining := 100.0
+	capped := make([]float64, n)
+	for i := 0; i < n; i++ {
+		guesses[0][i] = mins[i]
+		w := mins[i]
+		if pct[i] > 0 {
+			capped[i] = math.Min(pct[i], remaining)
+			remaining -= capped[i]
+			w = math.Max(mins[i], capped[i]*avail/100)
+		}
+		guesses[1][i] = w
+		if pct[i] == 0 && fixed[i] {
+			w = math.Max(mins[i], maxs[i])
+		}
+		guesses[2][i] = w
+		if pct[i] == 0 && !fixed[i] {
+			w = math.Max(mins[i], maxs[i])
+		}
+		guesses[3][i] = w
+	}
+	sum := func(g []float64) float64 {
+		t := 0.0
+		for _, v := range g {
+			t += v
+		}
+		return t
+	}
+	if avail <= sum(guesses[0]) {
+		copy(cols, guesses[0])
+		return
+	}
+	for k := 0; k < 3; k++ {
+		lo, hi := sum(guesses[k]), sum(guesses[k+1])
+		if avail <= hi {
+			t := 0.0
+			if hi > lo {
+				t = (avail - lo) / (hi - lo)
+			}
+			for i := range cols {
+				cols[i] = guesses[k][i] + (guesses[k+1][i]-guesses[k][i])*t
+			}
+			return
+		}
+	}
+	copy(cols, guesses[3])
+	extra := avail - sum(guesses[3])
+	for _, group := range []func(i int) (bool, float64){
+		func(i int) (bool, float64) { return pct[i] == 0 && !fixed[i], maxs[i] },
+		func(i int) (bool, float64) { return pct[i] == 0 && fixed[i], maxs[i] },
+		func(i int) (bool, float64) { return capped[i] > 0, capped[i] },
+		func(i int) (bool, float64) { return true, 1 },
+	} {
+		tot, cnt := 0.0, 0
+		for i := range cols {
+			if in, w := group(i); in {
+				tot += w
+				cnt++
+			}
+		}
+		if cnt == 0 {
+			continue
+		}
+		for i := range cols {
+			if in, w := group(i); in {
+				if tot > 0 {
+					cols[i] += extra * w / tot
+				} else {
+					cols[i] += extra / float64(cnt)
+				}
+			}
+		}
+		return
+	}
 }
 
 // tableDistribute sizes the columns of an auto-layout table wider than

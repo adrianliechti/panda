@@ -79,6 +79,22 @@ type glyphInfo struct {
 
 const denseRunes = 0x3000
 
+// emulatedHeights are the OS/2 x height and cap height (2048 units per em)
+// of Arial, Times New Roman and Courier New, by the Liberation face that
+// replaces each.
+var emulatedHeights = map[string][2]float64{
+	"LiberationSans-Regular":     {1062, 1466},
+	"LiberationSans-Bold":        {1062, 1465},
+	"LiberationSans-Italic":      {1062, 1466},
+	"LiberationSans-BoldItalic":  {1062, 1465},
+	"LiberationSerif-Regular":    {905, 1356},
+	"LiberationSerif-Bold":       {905, 1356},
+	"LiberationSerif-Italic":     {905, 1356},
+	"LiberationSerif-BoldItalic": {905, 1356},
+	"LiberationMono-Regular":     {866, 1170},
+	"LiberationMono-Bold":        {866, 1170},
+}
+
 var faces = [3][4]*Font{ // class, [regular, bold, italic, bold italic]
 	Sans: {
 		{file: "LiberationSans-Regular", class: Sans},
@@ -257,6 +273,12 @@ func (f *Font) parse() error {
 	}
 	if f.capHeight == 0 {
 		f.capHeight = f.upem * 0.72
+	}
+	// Liberation matches its fonts' widths and line metrics, not their x and
+	// cap heights: take those of the font it stands in for (OS/2, in 2048
+	// units), as Chrome reads them for ex, cap and text-box-edge
+	if m, ok := emulatedHeights[f.file]; ok && f.upem > 0 {
+		f.xHeight, f.capHeight = m[0]*f.upem/2048, m[1]*f.upem/2048
 	}
 	var buf sfnt.Buffer
 	ppem := fixed.Int26_6(f.upem * 64)

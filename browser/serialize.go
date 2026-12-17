@@ -60,7 +60,7 @@ func (c *Context) serialize(sb *strings.Builder, n, parent *html.Node) {
 		sb.WriteString(n.Data)
 		sb.WriteByte('>')
 	case html.TextNode:
-		if parent != nil && parent.Type == html.ElementNode && parent.Namespace == "" && rawTextParents[parent.Data] {
+		if parent != nil && parent.Type == html.ElementNode && parent.Namespace == "" && rawTextParents[parent.Data] && (parent.Data != "noscript" || c.scripting) {
 			sb.WriteString(n.Data)
 			return
 		}
@@ -244,7 +244,7 @@ func (c *Context) parseFragment(markup string, ctxNode *html.Node) []*html.Node 
 		// XML and null-namespace contexts parse like a generic HTML element.
 		ctxForParse = &html.Node{Type: html.ElementNode, Data: "div", DataAtom: atom.Div}
 	}
-	nodes, err := htmlparse.ParseFragmentWithOptions(strings.NewReader(markup), ctxForParse, htmlparse.ParseOptionEnableScripting(true))
+	nodes, err := htmlparse.ParseFragmentWithOptions(strings.NewReader(markup), ctxForParse, htmlparse.ParseOptionEnableScripting(c.scripting))
 	if err != nil {
 		return nil
 	}

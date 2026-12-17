@@ -181,6 +181,20 @@ func (lc *lctx) inlineIntrinsic(b *Box) (float64, float64) {
 		runSW = a.sw
 		line += lineSW + a.w
 		lineSW = a.sw
+		if tb := d.items[a.it].box; tb != nil && !tb.Style.WhiteSpace.collapsesSpaces() {
+			// preserved spaces at a line's end count in its max-content
+			// width (pre-wrap's hang, but not out of it); with pre
+			// nothing wraps, so also in the min-content
+			line, lineSW = line+lineSW, 0
+			switch {
+			case tb.Style.WhiteSpace == WhiteSpacePre:
+				run, runSW = run+runSW, 0
+			case tb.Style.WhiteSpace == WhiteSpaceBreakSpaces && a.spaces > 0:
+				// a break after every space: a word keeps one
+				one := a.sw / float64(a.spaces)
+				run, runSW = run+one, a.sw-one
+			}
+		}
 		if a.brk || a.forced {
 			endRun()
 		}

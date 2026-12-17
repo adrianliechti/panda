@@ -137,8 +137,7 @@ const cssUASheetText = `
 html, address, blockquote, body, center, dialog, div, figure, figcaption, footer, form, header, hr, legend,
 listing, main, p, plaintext, pre, search, xmp, details, summary, article, aside, h1, h2, h3, h4, h5, h6, hgroup,
 nav, section, dir, dd, dl, dt, menu, ol, ul, fieldset, optgroup, option, frameset, frame { display: block; }
-area, base, basefont, datalist, head, link, meta, noembed, noframes, param, rp, script, style, template, title,
-noscript { display: none; }
+area, base, basefont, datalist, head, link, meta, noembed, noframes, param, rp, script, style, template, title { display: none; }
 [hidden]:not([hidden=until-found i]) { display: none; }
 [hidden=until-found i] { content-visibility: hidden; }
 input[type=hidden i] { display: none !important; }
@@ -197,6 +196,8 @@ legend { padding-inline: 2px; }
 iframe { border: 2px inset; }
 img, video, canvas, iframe, embed, object, select { overflow: clip; overflow-clip-margin: content-box; }
 input { overflow: clip; }
+select[multiple] option, select[multiple] optgroup, select[size]:not([size="0"], [size="1"]) option,
+select[size]:not([size="0"], [size="1"]) optgroup { line-height: initial !important; }
 img:is([sizes="auto" i], [sizes^="auto," i]) { contain: size; }
 dialog { position: absolute; inset-inline: 0; margin: auto; border: solid; padding: 1em; background-color: white; color: black; width: fit-content; height: fit-content; }
 q::before { content: open-quote; }
@@ -220,7 +221,7 @@ input[type=color i] { background-color: rgb(239, 239, 239); cursor: default; bor
 button, input[type=button i], input[type=submit i], input[type=reset i] { text-align: center; cursor: default; padding-block: 1px; padding-inline: 6px; border: 2px outset black; background-color: rgb(239, 239, 239); box-sizing: border-box; }
 input[type=button i], input[type=submit i], input[type=reset i] { white-space: pre; }
 textarea { background-color: white; border: 1px solid rgb(118, 118, 118); padding: 2px; resize: both; cursor: text; overflow-wrap: break-word; font-family: monospace; }
-select { box-sizing: border-box; align-items: center; border: 1px solid rgb(118, 118, 118); white-space: pre; background-color: rgb(239, 239, 239); cursor: default; }
+select { box-sizing: border-box; align-items: center; border: 1px solid rgb(118, 118, 118); white-space: pre; background-color: rgb(255, 255, 255); cursor: default; }
 select[multiple], select[size]:not([size="0"]):not([size="1"]) { background-color: white; border-radius: 2px; white-space: nowrap; vertical-align: text-bottom; }
 input:disabled, textarea:disabled { color: rgb(84, 84, 84); background-color: rgba(239, 239, 239, 0.3); border-color: rgba(118, 118, 118, 0.3); }
 button:disabled, input[type=button i]:disabled, input[type=submit i]:disabled, input[type=reset i]:disabled, input[type=color i]:disabled { color: rgba(16, 16, 16, 0.3); background-color: rgba(239, 239, 239, 0.3); border-color: rgba(118, 118, 118, 0.3); }
@@ -557,6 +558,8 @@ func (c *Context) cssUAScope() *cssScope {
 const cssSVGUA = `svg:not(:root), symbol, image, marker, pattern, foreignObject { overflow: hidden; }
 svg:not(:root) { overflow-clip-margin: content-box; }
 `
+
+var cssNoscriptBlock = sync.OnceValue(func() *cssDeclBlock { return cssParseInlineStyle("display: none !important", false) })
 
 var cssSVGUAScope struct {
 	once  sync.Once
@@ -1242,6 +1245,11 @@ func (c *Context) cssMatch(n *html.Node, pseudo string) []cssMatched {
 			}
 		}
 		st.candBuf = buf
+		if pseudo == "" && n.Data == "noscript" && c.scripting {
+			// HTML's rendering section: noscript { display: none !important }
+			// only while scripting is enabled
+			out = append(out, cssMatched{block: cssNoscriptBlock(), ua: true, spec: cssSpec(0, 0, 1), order: 1 << 29})
+		}
 		if pseudo == "" && connected {
 			if b := c.cssQuirksBlock(n); b != nil {
 				out = append(out, cssMatched{block: b, ua: true, spec: cssSpec(0, 0, 1), order: 1 << 29})

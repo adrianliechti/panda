@@ -675,6 +675,9 @@ func (c *Context) cssMFeatureValue(name string) (float64, string) {
 	case "display-mode":
 		return 0, "browser"
 	case "scripting":
+		if !c.scripting {
+			return 0, "none"
+		}
 		return 0, "enabled"
 	case "dynamic-range", "video-dynamic-range":
 		return 0, "standard"

@@ -369,8 +369,8 @@ func (c *Context) renderedSelfIn(n *html.Node, connected bool, st *cssState) boo
 		return true
 	}
 	if n.Namespace == "" {
-		if n.Data == "noscript" {
-			return false // scripting is enabled, whatever its display
+		if n.Data == "noscript" && c.scripting {
+			return false // whatever its display
 		}
 		// A connected element's display comes from the cascade, whose UA
 		// sheet hides these (hiddenByAttr, css_cascade.go).

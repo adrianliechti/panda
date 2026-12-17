@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -103,7 +104,10 @@ func (pp *pandaPage) screenshot(ctx context.Context, o options) ([]byte, error) 
 // out as text, and linked style sheets become <style> elements with the
 // rules panda loaded (their url()s made absolute), so Chrome needs none
 // of the site's files but images (bot protection may refuse it them).
-const snapshotJS = `(() => {
+// It is a function of scripted: whether the page was loaded with scripts,
+// whose <noscript> content must then not show once both browsers render
+// the copy without them.
+const snapshotJS = `((scripted) => {
   const abs = (text, base) => text.replace(/url\(\s*(["']?)(.*?)\1\s*\)/g, (m, q, u) => {
     if (/^(data:|#)/i.test(u)) return m;
     try { return 'url("' + new URL(u, base).href + '")'; } catch (e) { return m; }
@@ -137,7 +141,7 @@ const snapshotJS = `(() => {
       if (rules && s.textContent.trim().length < rules.length / 2) s.textContent = rules;
     } catch (e) {}
   }
-  for (const s of document.querySelectorAll('script, base')) s.remove();
+  for (const s of document.querySelectorAll(scripted ? 'script, base, noscript' : 'script, base')) s.remove();
   for (const el of document.querySelectorAll('*')) {
     for (const a of [...el.attributes]) if (/^on/i.test(a.name)) el.removeAttribute(a.name);
   }
@@ -147,7 +151,7 @@ const snapshotJS = `(() => {
   head.prepend(base);
   const dt = document.doctype ? '<!DOCTYPE ' + document.doctype.name + '>' : '';
   return dt + document.documentElement.outerHTML;
-})()`
+})`
 
 // snapshot loads url in panda (scripts per o.noJS) and returns static HTML.
 func snapshot(ctx context.Context, o options, url string) (string, error) {
@@ -159,5 +163,5 @@ func snapshot(ctx context.Context, o options, url string) (string, error) {
 	if !o.noJS {
 		pp.p.SetScriptsEnabled(false)
 	}
-	return pp.eval(snapshotJS)
+	return pp.eval(snapshotJS + "(" + strconv.FormatBool(!o.noJS) + ")")
 }

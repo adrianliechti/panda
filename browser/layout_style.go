@@ -226,7 +226,7 @@ var lyDisplays = map[string]layout.Display{
 	"block flex": layout.DisplayFlex, "inline flex": layout.DisplayInlineFlex, "block grid": layout.DisplayGrid,
 	"inline grid": layout.DisplayInlineGrid, "block flow": layout.DisplayBlock, "inline flow": layout.DisplayInline,
 	"block list-item": layout.DisplayListItem, "list-item block": layout.DisplayListItem, "block table": layout.DisplayTable,
-	"inline table": layout.DisplayInlineTable, "-webkit-box": layout.DisplayBlock, "-webkit-inline-box": layout.DisplayInlineBlock,
+	"inline table": layout.DisplayInlineTable, "-webkit-box": layout.DisplayFlex, "-webkit-inline-box": layout.DisplayInlineFlex,
 	"ruby": layout.DisplayInline, "ruby-text": layout.DisplayInline, "math": layout.DisplayInline, "block math": layout.DisplayBlock,
 	"inline-list-item": layout.DisplayInline, "inline list-item": layout.DisplayInline,
 }
@@ -592,6 +592,56 @@ func (s *lyStyler) compute(es *cssElemStyle, n *html.Node, pseudo string) *layou
 	st.JustifyContent = lyAlign(get("justify-content"), layout.AlignNormal)
 	st.AlignItems = lyAlign(get("align-items"), layout.AlignNormal)
 	st.AlignSelf = lyAlign(get("align-self"), layout.AlignAuto)
+	switch get("text-box-trim") {
+	case "trim-start":
+		st.TextBoxTrim = layout.TrimStart
+	case "trim-end":
+		st.TextBoxTrim = layout.TrimEnd
+	case "trim-both":
+		st.TextBoxTrim = layout.TrimStart | layout.TrimEnd
+	}
+	if st.TextBoxTrim != 0 {
+		edges := map[string]layout.TextEdge{"cap": layout.EdgeCap, "ex": layout.EdgeEx, "alphabetic": layout.EdgeAlphabetic}
+		e := strings.Fields(get("text-box-edge"))
+		if len(e) > 0 {
+			st.TextBoxOver = edges[e[0]]
+			if len(e) > 1 {
+				st.TextBoxUnder = edges[e[1]]
+			}
+		}
+	}
+	if v, err := strconv.ParseFloat(get("-webkit-box-flex"), 64); err == nil && v > 0 {
+		st.BoxFlex = v
+	}
+	if v, err := strconv.Atoi(get("-webkit-box-ordinal-group")); err == nil && v > 1 {
+		st.BoxOrdinal = v - 1
+	}
+	if d := get("display"); d == "-webkit-box" || d == "-webkit-inline-box" {
+		// Chrome lays out the legacy box as a flex container whose
+		// direction, packing and alignment come from -webkit-box-*
+		st.LegacyBox = true
+		vertical := get("-webkit-box-orient") == "vertical" || get("-webkit-box-orient") == "block-axis"
+		reverse := get("-webkit-box-direction") == "reverse"
+		switch {
+		case vertical && reverse:
+			st.FlexDirection = layout.FlexColumnReverse
+		case vertical:
+			st.FlexDirection = layout.FlexColumn
+		case reverse:
+			st.FlexDirection = layout.FlexRowReverse
+		default:
+			st.FlexDirection = layout.FlexRow
+		}
+		st.FlexWrap = layout.FlexNoWrap
+		st.JustifyContent = map[string]layout.Align{"end": layout.AlignEnd, "center": layout.AlignCenter, "justify": layout.AlignSpaceBetween}[get("-webkit-box-pack")]
+		if st.JustifyContent == layout.AlignNormal {
+			st.JustifyContent = layout.AlignStart
+		}
+		st.AlignItems = map[string]layout.Align{"start": layout.AlignStart, "end": layout.AlignEnd, "center": layout.AlignCenter, "baseline": layout.AlignBaseline}[get("-webkit-box-align")]
+		if st.AlignItems == layout.AlignNormal {
+			st.AlignItems = layout.AlignStretch
+		}
+	}
 	st.AlignContent = lyAlign(get("align-content"), layout.AlignNormal)
 	st.JustifyItems = lyAlign(get("justify-items"), layout.AlignNormal)
 	st.JustifySelf = lyAlign(get("justify-self"), layout.AlignAuto)
@@ -663,6 +713,7 @@ func (s *lyStyler) compute(es *cssElemStyle, n *html.Node, pseudo string) *layou
 		if n.Namespace == "" {
 			s.replaced(st, n)
 			st.NativeAppearance = s.nativeAppearance(es, n, get)
+			st.MenuList = s.c.cssMenuList(es)
 		}
 	}
 	return st

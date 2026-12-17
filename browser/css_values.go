@@ -813,6 +813,12 @@ func cssNormalizeAny(name string, vals []cssValue) (string, bool) {
 			schemes = append(schemes, "only") // Chrome serializes it last
 		}
 		return strings.Join(schemes, " "), true
+	case "text-box":
+		exp, ok := cssExpandWhole(name, vals, nil)
+		if !ok {
+			return "", false
+		}
+		return cssTextBoxText(exp[0][1], exp[1][1]), true
 	case "text-decoration-line":
 		for _, p := range vals {
 			if p.isWS() {
@@ -980,6 +986,19 @@ func cssNormalizeSpecial(name string, vals []cssValue) (string, bool, bool) {
 		return s, ok, true
 	case "aspect-ratio":
 		s, ok := cssNormalizeAspectRatio(vals)
+		return s, ok, true
+	case "text-box-edge":
+		var kw []string
+		for _, p := range cssSplitSpaces(vals) {
+			if len(p) != 1 || !p[0].isToken(tkIdent) {
+				return "", false, true
+			}
+			kw = append(kw, strings.ToLower(p[0].tok.value))
+		}
+		if len(kw) == 0 || len(kw) > 2 {
+			return "", false, true
+		}
+		s, ok := cssTextBoxEdge(kw)
 		return s, ok, true
 	}
 	return "", false, false

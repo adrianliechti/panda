@@ -266,6 +266,24 @@ func (w WhiteSpace) preservesNewlines() bool {
 
 func (w WhiteSpace) wraps() bool { return w != WhiteSpaceNowrap && w != WhiteSpacePre }
 
+// text-box-trim sides
+const (
+	TrimStart uint8 = 1 << iota
+	TrimEnd
+)
+
+// TextEdge is a metric of text-box-edge: the over or under edge of the
+// text (ascent, descent), the cap height, the x-height or the alphabetic
+// baseline.
+type TextEdge uint8
+
+const (
+	EdgeText TextEdge = iota
+	EdgeCap
+	EdgeEx
+	EdgeAlphabetic
+)
+
 // TextAlign is the text-align property.
 type TextAlign uint8
 
@@ -597,7 +615,19 @@ type Style struct {
 	// LineClamp is the -webkit-line-clamp of a legacy -webkit-box that
 	// clamps (Chrome lays it out as a block container): its content ends
 	// after that many lines (0: no clamp).
-	LineClamp     int
+	LineClamp int
+	// LegacyBox marks a -webkit-box (or -webkit-inline-box) flex
+	// container: its items take their flexibility and order from
+	// BoxFlex and BoxOrdinal, and its alignment ignores their align-self.
+	LegacyBox bool
+	// TextBoxTrim trims a block container's first line above the over
+	// edge (TrimStart) and its last line below the under edge (TrimEnd),
+	// with the edges of text-box-edge.
+	TextBoxTrim   uint8
+	TextBoxOver   TextEdge
+	TextBoxUnder  TextEdge
+	BoxFlex       float64 // -webkit-box-flex
+	BoxOrdinal    int     // -webkit-box-ordinal-group - 1
 	Color         color.NRGBA
 	Decoration    uint8 // DecoUnderline | ...
 	DecoColor     color.NRGBA
@@ -680,6 +710,9 @@ type Style struct {
 	// (appearance: auto, and no author background, border or radius),
 	// or an iframe with the UA's border.
 	NativeAppearance bool
+	// MenuList: a drop-down <select> with a (native or author-styled)
+	// menu list appearance, not appearance: none
+	MenuList bool
 }
 
 // WebkitAlign is a text-align of -webkit-left, -webkit-center or

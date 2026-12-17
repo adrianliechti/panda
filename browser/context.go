@@ -102,10 +102,13 @@ type docState struct {
 	worldState // world.go
 	doc        *html.Node
 	url        *url.URL
-	cqEval     *[2]float64 // the container size a container query reads (css_container.go)
-	loaderID   string
-	mimeType   string
-	disposed   bool
+	// scripting is whether scripting was enabled when the document was
+	// created: it decides how <noscript> parses, renders and serializes
+	scripting bool
+	cqEval    *[2]float64 // the container size a container query reads (css_container.go)
+	loaderID  string
+	mimeType  string
+	disposed  bool
 
 	// inFrameViewport: laying out for a child frame's viewport (frames.go)
 	inFrameViewport bool
@@ -249,7 +252,8 @@ type jsHelpers struct {
 }
 
 func newContext(p *Page, u *url.URL, body []byte, mimeType, loaderID string) *Context {
-	doc, err := htmlparse.ParseWithOptions(bytes.NewReader(body), htmlparse.ParseOptionEnableScripting(true))
+	scripting := p == nil || !p.js.disabled.Load()
+	doc, err := htmlparse.ParseWithOptions(bytes.NewReader(body), htmlparse.ParseOptionEnableScripting(scripting))
 	if err != nil || doc == nil {
 		doc, _ = html.Parse(strings.NewReader("<html><head></head><body></body></html>"))
 	}
@@ -269,6 +273,7 @@ func newContext(p *Page, u *url.URL, body []byte, mimeType, loaderID string) *Co
 		docCollections:  map[*html.Node]map[string]js.Value{},
 		otherTokenLists: map[attrKey]*js.Object{},
 		docState: &docState{
+			scripting:         scripting,
 			doc:               doc,
 			url:               u,
 			loaderID:          loaderID,

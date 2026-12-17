@@ -12,6 +12,7 @@ import (
 	"golang.org/x/net/html"
 
 	"panda/layout"
+	"panda/layout/font"
 )
 
 // cssPx formats a pixel length like Chrome (6 significant digits).
@@ -254,6 +255,8 @@ func (c *Context) cssComputedShorthand(es *cssElemStyle, name string) string {
 			get("background-size") + " " + get("background-origin") + " " + get("background-clip")
 	case "border-radius":
 		return get("border-top-left-radius")
+	case "text-box":
+		return cssTextBoxText(get("text-box-trim"), get("text-box-edge"))
 	case "white-space":
 		col, wrap := get("white-space-collapse"), get("text-wrap-mode")
 		switch col + " " + wrap {
@@ -692,6 +695,24 @@ func (c *Context) cssParentFontSize(es *cssElemStyle) float64 {
 	return 16
 }
 
+// cssFontMetric returns the x height (ex), cap height (cap) or the
+// advance of "0" (ch) of es's font at size, the font layout uses.
+func (c *Context) cssFontMetric(es *cssElemStyle, unit string, size float64) float64 {
+	weight := 400
+	if w, err := strconv.Atoi(c.cssGet(es, "font-weight")); err == nil {
+		weight = w
+	}
+	fst := c.cssGet(es, "font-style")
+	f, _ := font.Lookup(lyFamilies(c.cssGet(es, "font-family")), weight, fst == "italic" || strings.HasPrefix(fst, "oblique"))
+	switch unit {
+	case "ex":
+		return f.Metrics(size).XHeight
+	case "cap":
+		return f.Metrics(size).CapHeight
+	}
+	return f.Advance('0', size)
+}
+
 // cssLengthPx converts an absolute or font/viewport-relative length to px.
 // pctBase < 0 leaves percentages unresolved.
 func (c *Context) cssLengthPx(es *cssElemStyle, v *cssValue, fontSize float64, pctBase float64) (float64, bool) {
@@ -710,12 +731,14 @@ func (c *Context) cssLengthPx(es *cssElemStyle, v *cssValue, fontSize float64, p
 				rs = fontSize
 			}
 			return n * rs, true
-		case "ex", "rex":
-			return n * fontSize * 0.5, true
-		case "ch", "rch":
-			return n * fontSize * 0.5, true
-		case "cap", "rcap":
-			return n * fontSize * 0.7, true
+		case "ex", "cap", "ch":
+			return n * c.cssFontMetric(es, strings.ToLower(u), fontSize), true
+		case "rex", "rcap", "rch":
+			fe, fs := es, fontSize
+			if r := c.cssRootStyle(es); r != nil {
+				fe, fs = r, c.cssFontSize(r)
+			}
+			return n * c.cssFontMetric(fe, strings.ToLower(u[1:]), fs), true
 		case "ic", "ric":
 			return n * fontSize, true
 		case "lh", "rlh":
@@ -818,6 +841,11 @@ func (c *Context) cssCompute(es *cssElemStyle, prop string) string {
 	case "font-weight":
 		return c.cssComputeFontWeight(es, spec)
 	case "line-height":
+		if c.cssMenuList(es) {
+			// Chrome locks a drop-down select's line height
+			// (LayoutTheme::AdjustMenuListStyle)
+			return "normal"
+		}
 		return c.cssComputeLineHeight(es, spec)
 	case "color":
 		if strings.EqualFold(spec, "currentcolor") {
@@ -1648,11 +1676,25 @@ func (c *Context) cssComputeDisplay(es *cssElemStyle, spec string) string {
 	// flex and grid items
 	if p := c.cssLayoutParent(n); p != nil {
 		pd := c.cssGet(c.cssStyleOf(p, ""), "display")
-		if strings.Contains(pd, "flex") || strings.Contains(pd, "grid") || pd == "-webkit-box" || pd == "-webkit-inline-box" {
+		if strings.Contains(pd, "flex") || strings.Contains(pd, "grid") {
 			return cssBlockify(spec)
 		}
 	}
 	return spec
+}
+
+// cssMenuList reports whether es is a drop-down <select> (not a list box)
+// with a native appearance.
+func (c *Context) cssMenuList(es *cssElemStyle) bool {
+	n := es.n
+	if es.pseudo != "" || n == nil || n.Namespace != "" || n.Data != "select" || hasAttr(n, "multiple") {
+		return false
+	}
+	if sz, err := strconv.Atoi(strings.TrimSpace(attr(n, "size"))); err == nil && sz > 1 {
+		return false
+	}
+	a := c.cssGet(es, "appearance")
+	return a != "none" && a != "base-select"
 }
 
 // viewportOverflowElement returns the element whose overflow applies to

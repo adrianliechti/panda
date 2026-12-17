@@ -810,6 +810,7 @@ var cssWholeShorthands = map[string][]string{
 	"font-variant": {"font-variant-caps", "font-variant-ligatures", "font-variant-numeric", "font-variant-east-asian",
 		"font-variant-alternates", "font-variant-position", "font-variant-emoji"},
 	"text-wrap": {"text-wrap-mode", "text-wrap-style"},
+	"text-box":  {"text-box-trim", "text-box-edge"},
 }
 
 func cssShorthandLonghands(name string) []string { return cssWholeShorthands[name] }

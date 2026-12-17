@@ -122,12 +122,19 @@ func (lc *lctx) natural(b *Box, cbW float64) (w, h float64, hasW, hasH bool, rat
 			size = 4
 		}
 		if size > 1 {
-			return wmax + 4, float64(size) * (m.lh + 2), true, true, 0
+			// Chrome's list box options: line-height normal, at least
+			// 1.2em (in 1/64 px), and 1px of padding below
+			row := math.Max(m.f.Metrics(m.size).LineHeight, math.Floor(1.2*m.size*64)/64) + 1
+			return wmax + 4, float64(size) * row, true, true, 0
 		}
-		// Chrome's menu list: 4px before the text, 16px after it for the
-		// arrow, and a line of the font's ascent and descent with 1px
-		// above and below
-		return math.Ceil(wmax) + 20, m.asc + m.desc + 2, true, true, 0
+		if !st.MenuList {
+			// appearance: none: the text on a line box, no arrow
+			return math.Ceil(wmax), m.lh, true, true, 0
+		}
+		// Chrome's menu list (Mac): 16px beside the text for the arrow
+		// and padding, and a line of the font's ascent and descent with
+		// 1px above and below
+		return math.Ceil(wmax) + 16, m.asc + m.desc + 2, true, true, 0
 	case "input":
 		return lc.inputSize(b)
 	}

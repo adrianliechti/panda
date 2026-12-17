@@ -24,7 +24,7 @@ func TestDefaultFormControls(t *testing.T) {
 	rects := map[string]string{
 		"t":   "185x21",
 		"b":   "67x21",
-		"s":   "88x19",
+		"s":   "84x19", // Mac Chrome's menu list: 16px beside the text
 		"ta":  "182x36",
 		"cb":  "13x13",
 		"f":   "253x21",

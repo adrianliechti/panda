@@ -50,6 +50,48 @@ func init() {
 	}
 }
 
+var cssTextBoxTrims = map[string]bool{"none": true, "trim-start": true, "trim-end": true, "trim-both": true}
+
+// cssTextEdges are the keywords of text-box-edge.
+var cssTextEdges = map[string]bool{"auto": true, "text": true, "cap": true, "ex": true, "alphabetic": true}
+
+// cssTextBoxEdge validates and serializes a text-box-edge as Chrome does:
+// auto, text, or an over edge (text, cap, ex) and an under edge (text,
+// alphabetic); "text text" is "text".
+func cssTextBoxEdge(kw []string) (string, bool) {
+	switch len(kw) {
+	case 0:
+		return "auto", true
+	case 1:
+		if kw[0] == "auto" || kw[0] == "text" {
+			return kw[0], true
+		}
+		return "", false
+	}
+	over := kw[0] == "text" || kw[0] == "cap" || kw[0] == "ex"
+	under := kw[1] == "text" || kw[1] == "alphabetic"
+	if len(kw) > 2 || !over || !under {
+		return "", false
+	}
+	if kw[0] == "text" && kw[1] == "text" {
+		return "text", true
+	}
+	return kw[0] + " " + kw[1], true
+}
+
+// cssTextBoxText serializes text-box from its longhands, shortest first.
+func cssTextBoxText(trim, edge string) string {
+	switch {
+	case trim == "none" && edge == "auto":
+		return "normal"
+	case edge == "auto":
+		return trim
+	case trim == "trim-both":
+		return edge
+	}
+	return trim + " " + edge
+}
+
 var cssBorderStyles = map[string]bool{"none": true, "hidden": true, "dotted": true, "dashed": true, "solid": true,
 	"double": true, "groove": true, "ridge": true, "inset": true, "outset": true}
 
@@ -285,6 +327,34 @@ func cssExpandWhole(name string, vals []cssValue, _ any) ([][2]string, bool) {
 			wrap = "wrap"
 		}
 		return [][2]string{{"white-space-collapse", col}, {"text-wrap-mode", wrap}}, true
+	case "text-box":
+		// normal | <'text-box-trim'> || <'text-box-edge'>
+		var trim string
+		var edge []string
+		for i, p := range cssSplitSpaces(vals) {
+			if len(p) != 1 || !p[0].isToken(tkIdent) {
+				return nil, false
+			}
+			k := strings.ToLower(p[0].tok.value)
+			switch {
+			case k == "normal" && len(vals) == 1:
+				return [][2]string{{"text-box-trim", "none"}, {"text-box-edge", "auto"}}, true
+			case cssTextBoxTrims[k] && trim == "" && (i == 0 || len(edge) > 0):
+				trim = k
+			case cssTextEdges[k] && len(edge) < 2:
+				edge = append(edge, k)
+			default:
+				return nil, false
+			}
+		}
+		e, ok := cssTextBoxEdge(edge)
+		if !ok {
+			return nil, false
+		}
+		if trim == "" {
+			trim = "trim-both"
+		}
+		return [][2]string{{"text-box-trim", trim}, {"text-box-edge", e}}, true
 	case "text-wrap":
 		var mode, style string
 		for _, p := range cssSplitSpaces(vals) {

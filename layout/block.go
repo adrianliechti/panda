@@ -61,6 +61,9 @@ func (lc *lctx) layoutFlow(b *Box, c cons, f *floats, fx, fy float64) {
 			contentH = math.Max(0, bottom-oy)
 		}
 	}
+	if b.Style.TextBoxTrim != 0 && b.inlineFC && len(b.Lines) > 0 {
+		contentH = lc.trimTextBox(b, contentH)
+	}
 	if hasDefH {
 		b.H = defH
 		if lc.heightFromRatio(b, c) && b.Style.MinHeight.IsAuto() && !b.Style.clips() {
@@ -119,13 +122,52 @@ func clampLines(b *Box, n int) (bottom float64, ok bool) {
 	return bottom, true
 }
 
+// trimTextBox applies text-box-trim to a block container with inline
+// content (css-inline-3): its first line loses what lies above the over
+// edge of the root inline box's font, its last line what lies below the
+// under edge. It returns the content height.
+func (lc *lctx) trimTextBox(b *Box, contentH float64) float64 {
+	st := b.Style
+	m := lc.metrics(st)
+	fm := m.f.Metrics(m.size)
+	top, bottom := 0.0, 0.0
+	if st.TextBoxTrim&TrimStart != 0 {
+		over := m.asc
+		switch st.TextBoxOver {
+		case EdgeCap:
+			over = fm.CapHeight
+		case EdgeEx:
+			over = fm.XHeight
+		}
+		ln := b.Lines[0]
+		top = ln.rb - ln.ry - over
+	}
+	if st.TextBoxTrim&TrimEnd != 0 {
+		under := m.desc
+		if st.TextBoxUnder == EdgeAlphabetic {
+			under = 0
+		}
+		ln := b.Lines[len(b.Lines)-1]
+		bottom = ln.ry + ln.H - ln.rb - under
+	}
+	if top != 0 {
+		shiftBlockContent(b, -top)
+	}
+	return snap(math.Max(0, contentH-top-bottom))
+}
+
 // centerButton centers a button's content vertically, as browsers do.
 func (lc *lctx) centerButton(b *Box, contentH float64) {
 	free := b.H - b.bpV() - contentH
 	if free <= 0 {
 		return
 	}
-	d := free / 2
+	shiftBlockContent(b, free/2)
+}
+
+// shiftBlockContent moves the content of a block container down by d: its
+// lines, inline fragments and in-flow children.
+func shiftBlockContent(b *Box, d float64) {
 	for i := range b.Lines {
 		b.Lines[i].ry += d
 		b.Lines[i].rb += d

@@ -381,9 +381,12 @@ func (p *painter) selectBox(dst *image.RGBA, b *layout.Box, r frect) {
 		// a list box: the options, one per line
 		m := f.Metrics(size)
 		y := r.y0 + m.Ascent
+		// a row per option, as layout sizes them: line-height normal, at
+		// least 1.2em, and 1px of padding below
+		row := math.Max(m.LineHeight, 1.2*size) + p.s
 		for _, o := range options(b.Node) {
 			p.drawString(clip, o, f, obl, size, nil, r.x0+2*p.s, y, 0, p.col(st.Color))
-			y += m.LineHeight + 2*p.s
+			y += row
 			if y-m.Ascent > r.y1 {
 				break
 			}
@@ -391,16 +394,24 @@ func (p *painter) selectBox(dst *image.RGBA, b *layout.Box, r frect) {
 		return
 	}
 	y := p.centeredBaseline(f, size, r)
-	// Chrome's menu list: the text 4px in, a chevron in the 16px after it
-	textR := frect{r.x0, r.y0, r.x1 - 16*p.s, r.y1}
+	if !st.MenuList {
+		// appearance: none: just the text, from the content box's start
+		if text != "" {
+			p.drawString(clip, text, f, obl, size, st, r.x0, y, 0, p.col(st.Color))
+		}
+		return
+	}
+	// Chrome's menu list (Mac): the text 4px in, a chevron in the 12px
+	// after it
+	textR := frect{r.x0, r.y0, r.x1 - 12*p.s, r.y1}
 	if text != "" && !textR.empty() {
 		clip := dst.SubImage(textR.snap()).(*image.RGBA)
 		p.drawString(clip, text, f, obl, size, st, r.x0+4*p.s, y, 0, p.col(st.Color))
 	}
-	// the chevron: 45° arms 3.6px wide, a 2px stroke, its apex 8px
+	// the chevron: 45° arms 3.6px wide, a 2px stroke, its apex 6.5px
 	// before the content box's end and 1.3px below the middle
 	w, k := 3.6*p.s, p.s // half width, half stroke
-	cx, cy := r.x1-8*p.s, (r.y0+r.y1)/2
+	cx, cy := r.x1-6.5*p.s, (r.y0+r.y1)/2
 	ty := cy - 2.3*p.s
 	d := k / math.Sqrt2
 	var pa path

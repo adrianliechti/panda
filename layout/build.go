@@ -100,8 +100,7 @@ func (bd *builder) newBox(n *html.Node, st *Style, parent *Box) *Box {
 	}
 	b := &Box{Node: n, Style: st}
 	disp := st.Display
-	blockify := parent == nil || st.isOutOfFlow() || st.Float != FloatNone ||
-		(parent.kind == kFlex || parent.kind == kGrid)
+	blockify := parent == nil || st.isOutOfFlow() || st.Float != FloatNone || parent.blockifiesItems()
 	if blockify {
 		disp = blockified(disp)
 	}
@@ -115,7 +114,7 @@ func (bd *builder) newBox(n *html.Node, st *Style, parent *Box) *Box {
 	case isTag(n, "br"):
 		b.kind = kBreak
 		b.inlineLevel = true
-		if blockify && parent != nil && (parent.kind == kFlex || parent.kind == kGrid) {
+		if parent.blockifiesItems() {
 			b.kind = kBlock
 			b.inlineLevel = false
 		}
@@ -155,7 +154,8 @@ func (bd *builder) newBox(n *html.Node, st *Style, parent *Box) *Box {
 	}
 	b.bfcRoot = b.kind != kBlock && b.kind != kInline || b.inlineLevel || st.Float != FloatNone ||
 		st.isOutOfFlow() || st.Display == DisplayFlowRoot || st.clips() || disp == DisplayTableCaption ||
-		b.kind == kCell || (parent != nil && (parent.kind == kFlex || parent.kind == kGrid))
+		b.kind == kCell || (parent != nil && (parent.kind == kFlex || parent.kind == kGrid)) ||
+		b.kind == kBlock && isTag(n, "button") // a button lays out its content on its own
 	if b.kind == kInline {
 		b.bfcRoot = false
 	}
@@ -163,6 +163,13 @@ func (bd *builder) newBox(n *html.Node, st *Style, parent *Box) *Box {
 		bd.t.boxes[n] = b
 	}
 	return b
+}
+
+// blockifiesItems reports whether b is a flex or grid container, whose
+// children are blockified; a legacy -webkit-box keeps them as they are
+// and wraps its inline-level ones (fixupItems).
+func (b *Box) blockifiesItems() bool {
+	return b != nil && (b.kind == kGrid || b.kind == kFlex && !b.Style.LegacyBox)
 }
 
 // blockified returns the block-level equivalent of a display (css-display-3
@@ -242,7 +249,7 @@ func (bd *builder) pseudo(b *Box, n *html.Node, which string) {
 	}
 	pb := &Box{Node: n, Style: st, Pseudo: which}
 	disp := st.Display
-	if st.isOutOfFlow() || st.Float != FloatNone || b.kind == kFlex || b.kind == kGrid {
+	if st.isOutOfFlow() || st.Float != FloatNone || b.blockifiesItems() {
 		disp = blockified(disp)
 	}
 	switch disp {
@@ -657,12 +664,18 @@ func (bd *builder) fixupItems(b *Box) {
 			for _, c := range run {
 				a.add(c)
 			}
+			if b.Style.LegacyBox {
+				bd.fixupBlock(a) // its inlines may hold blocks
+			}
 			b.add(a)
 		}
 		run = run[:0]
 	}
 	for _, c := range old {
-		if c.kind == kText {
+		// A -webkit-box doesn't blockify its children: in Chrome a run of
+		// inline-level ones (and text) is one anonymous item, as in a
+		// block container.
+		if c.kind == kText || b.Style.LegacyBox && c.inlineLevel && !c.isOutOfFlow() {
 			run = append(run, c)
 			continue
 		}
@@ -678,6 +691,16 @@ func (bd *builder) fixupItems(b *Box) {
 		b.add(c)
 	}
 	flush()
+	if b.Style.LegacyBox {
+		// as Chrome lays out a -webkit-box's children: -webkit-box-flex is
+		// their grow and shrink factor, the ordinal group their order
+		for _, c := range b.Children {
+			s := *c.Style
+			s.FlexGrow, s.FlexShrink, s.Order = s.BoxFlex, s.BoxFlex, s.BoxOrdinal
+			s.AlignSelf = AlignAuto
+			c.Style = &s
+		}
+	}
 }
 
 func (bd *builder) fixupTable(b *Box) {

@@ -178,7 +178,11 @@ func (lc *lctx) layoutFlex(b *Box, c cons) {
 	}
 	containerCross := crossAvail
 	crossDefinite := (row && hasDefH) || !row
-	if len(lines) == 1 && crossDefinite && !math.IsInf(containerCross, 1) && containerCross >= 0 {
+	// a single-line (nowrap) container's line fills its definite cross
+	// size; a wrapping container with one line leaves that to
+	// align-content
+	singleLine := st.FlexWrap == FlexNoWrap && len(lines) == 1
+	if singleLine && crossDefinite && !math.IsInf(containerCross, 1) && containerCross >= 0 {
 		lines[0].cross = containerCross
 	}
 	sumCross := 0.0
@@ -192,6 +196,11 @@ func (lc *lctx) layoutFlex(b *Box, c cons) {
 		containerCross = sumCross
 		if row {
 			containerCross = b.clampH(sumCross+b.bpV(), c.cbH) - b.bpV()
+		}
+		// otherwise a single line is clamped by the container's min and
+		// max cross sizes (CSS Flexbox §9.4 step 8)
+		if singleLine {
+			lines[0].cross, sumCross = containerCross, containerCross
 		}
 	}
 	// align-content

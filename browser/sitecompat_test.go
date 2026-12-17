@@ -368,3 +368,249 @@ func TestLogicalBorders(t *testing.T) {
 		}
 	}
 }
+
+// TestFlexSingleLine: a nowrap flex container's one line fills its
+// definite cross size, or is clamped by its min and max cross sizes; a
+// wrapping one leaves that to align-content (github.com's header bar).
+// Chrome's values.
+func TestFlexSingleLine(t *testing.T) {
+	_, p := newTestPage(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := p.SetContent(ctx, `<!DOCTYPE html><style>body{margin:0}.f{display:flex;align-items:center;width:300px;background:#eee;margin-bottom:10px}.f>i{display:block;width:40px;background:red}.a{height:32px}.b{height:36px}</style>
+<div class=f id=c1 style="min-height:68px"><i class=a></i><i class=b></i></div>
+<div class=f id=c2 style="flex-wrap:wrap;height:100px;align-content:flex-start"><i class=a></i><i class=b></i></div>
+<div class=f id=c3 style="flex-wrap:wrap;min-height:100px"><i class=a></i><i class=b></i></div>
+<div class=f id=c4 style="max-height:20px"><i class=a></i><i class=b></i></div>
+<div class=f id=c5 style="flex-wrap:wrap;height:100px;align-content:center"><i class=a></i><i class=b></i></div>
+<div class=f id=c6 style="min-height:68px;align-items:stretch"><i></i><i class=b></i></div>
+<div class=f id=c7 style="flex-wrap:wrap;min-height:68px;align-content:flex-end;align-items:stretch"><i></i><i class=b></i></div>`); err != nil {
+		t.Fatal(err)
+	}
+	got := eval(t, p, `[...document.querySelectorAll(".f")].map(f => { const r = f.getBoundingClientRect();
+		return f.id + " h=" + r.height + " " + [...f.children].map(i => { const q = i.getBoundingClientRect(); return (q.y - r.y) + "/" + q.height }).join(" ") }).join("; ")`)
+	if want := "c1 h=68 18/32 16/36; c2 h=100 2/32 0/36; c3 h=100 34/32 32/36; c4 h=20 -6/32 -8/36; c5 h=100 34/32 32/36; c6 h=68 0/68 0/36; c7 h=68 32/36 32/36"; got != want {
+		t.Errorf("got  %s\nwant %s", got, want)
+	}
+}
+
+// TestLegacyWebkitBox: display: -webkit-box lays out like Chrome's: a flex
+// container whose direction, packing and alignment come from the
+// -webkit-box-* properties, its items' flexibility and order from
+// -webkit-box-flex and -webkit-box-ordinal-group, align-self ignored, and
+// inline-level children not blockified but grouped into anonymous items
+// (amazon.com's header links). Chrome's values.
+func TestLegacyWebkitBox(t *testing.T) {
+	_, p := newTestPage(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := p.SetContent(ctx, `<!DOCTYPE html><style>body{margin:0;font:14px Arial}.b{display:-webkit-box;width:300px;height:60px;background:#eee;margin-bottom:6px}.b>*{background:#fcc}</style>
+<div class=b id=c1><div>a</div><div>bb</div><div>ccc</div></div>
+<div class=b id=c2 style="-webkit-box-orient:vertical"><div>a</div><div>bb</div></div>
+<div class=b id=c3 style="-webkit-box-pack:justify;-webkit-box-align:end"><div>a</div><div>bb</div><div>c</div></div>
+<div class=b id=c4><div style="-webkit-box-flex:1">a</div><div style="-webkit-box-flex:2">bb</div><div style="flex-grow:5">c</div></div>
+<div class=b id=c5 style="-webkit-box-direction:reverse"><div>a</div><div style="-webkit-box-ordinal-group:2">first?</div><div>c</div></div>
+<div class=b id=c6><div style="-webkit-box-flex:1;width:400px">shrinks</div><div style="width:200px">stays</div></div>
+<div class=b id=c7 style="-webkit-box-orient:vertical;-webkit-box-pack:end"><div>a</div><div style="-webkit-box-flex:1">grow</div></div>
+<div class=b id=c8><div style="align-self:flex-end">a</div><div style="width:50px;flex-shrink:0">bb</div></div>
+<div class=b id=c9><span>a</span><div>block</div><span>b</span>text</div>
+<div class=b id=c10><span style="float:left">f</span><i style="position:absolute">abs</i><div style="display:inline-block;width:20px">ib</div></div>`); err != nil {
+		t.Fatal(err)
+	}
+	got := eval(t, p, `[...document.querySelectorAll("[id^=c]")].map(f => { const r = f.getBoundingClientRect();
+		return f.id + " " + r.width + "x" + r.height + ": " + [...f.children].map(i => { const q = i.getBoundingClientRect();
+			return getComputedStyle(i).display + " " + Math.round((q.x - r.x) * 10) / 10 + "," + Math.round((q.y - r.y) * 10) / 10 + " " +
+				Math.round(q.width * 10) / 10 + "x" + Math.round(q.height * 10) / 10 }).join(" | ") }).join("\n")`)
+	want := `c1 300x60: block 0,0 7.8x60 | block 7.8,0 15.6x60 | block 23.4,0 21x60
+c2 300x60: block 0,0 300x16 | block 0,16 300x16
+c3 300x60: block 0,44 7.8x16 | block 142.6,44 15.6x16 | block 293,44 7x16
+c4 300x60: block 0,0 97.7x60 | block 97.7,0 195.3x60 | block 293,0 7x60
+c5 300x60: block 292.2,0 7.8x60 | block 254.9,0 30.3x60 | block 285.2,0 7x60
+c6 300x60: block 0,0 100x60 | block 100,0 200x60
+c7 300x60: block 0,0 300x16 | block 0,16 300x44
+c8 300x60: block 0,0 7.8x60 | block 7.8,0 50x60
+c9 300x60: inline 0,0 7.8x16 | block 7.8,0 32.7x60 | inline 40.5,0 7.8x16
+c10 300x60: block 0,0 3.9x60 | block 0,0 22.6x16 | inline-block 3.9,0 20x16`
+	if got != want {
+		t.Errorf("got\n%s\nwant\n%s", got, want)
+	}
+}
+
+// TestNoscript: with scripting disabled <noscript> content parses as
+// markup and renders, its style sheets apply, and (scripting: none)
+// matches; with scripting enabled it is raw text and hidden.
+func TestNoscript(t *testing.T) {
+	const page = `<!DOCTYPE html><style>@media (scripting: none) { #m { height: 30px } } @media (scripting: enabled) { #m { height: 60px } }</style>
+<p id=m>media</p><noscript><style>#a { display: none }</style><p id=n style="height: 40px">no script</p></noscript>
+<div id=a style="height: 50px">A</div><span>in <noscript id=ns>inline</noscript> text</span>`
+	const probe = `[document.getElementById("m").offsetHeight, document.getElementById("a").offsetHeight,
+		document.getElementById("n") ? document.getElementById("n").offsetHeight : "-", getComputedStyle(ns).display,
+		document.querySelector("noscript").firstElementChild ? "elements" : "text", ns.innerHTML].join(" ")`
+	for _, tc := range []struct {
+		scripts bool
+		want    string
+	}{
+		{true, "60 50 - none text inline"},
+		{false, "30 0 40 inline elements inline"},
+	} {
+		_, p := newTestPage(t)
+		p.SetScriptsEnabled(tc.scripts)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		if err := p.SetContent(ctx, page); err != nil {
+			t.Fatal(err)
+		}
+		cancel()
+		if got := eval(t, p, probe); got != tc.want {
+			t.Errorf("scripts %v: %s, want %s", tc.scripts, got, tc.want)
+		}
+	}
+}
+
+// TestSelectSizes: Mac Chrome's drop-down and list box sizes, its locked
+// menu list line height, and appearance: none (amazon.com's search
+// scope). Chrome's values.
+func TestSelectSizes(t *testing.T) {
+	_, p := newTestPage(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := p.SetContent(ctx, `<!DOCTYPE html><style>select { font: 14px Arial }</style>
+<select id=a><option>xxxx</select><select id=b style="line-height:35px"><option>xxxx</select><select id=c style="appearance:none"><option>xxxx</select><select id=d style="appearance:none;line-height:35px"><option>xxxx</select><select id=e style="appearance:none;line-height:35px;padding:3px"><option>xxxx</select><select id=f style="border:1px solid;line-height:35px"><option>xxxx</select><select id=g multiple style="line-height:35px"><option>xxxx<option>y</select><select id=h size=3><option>xxxx</select>`); err != nil {
+		t.Fatal(err)
+	}
+	got := eval(t, p, `[..."abcdefgh"].map(i => { const e = document.getElementById(i); const r = e.getBoundingClientRect();
+		return i + " " + r.width + "x" + r.height + " " + getComputedStyle(e).lineHeight + "/" + getComputedStyle(e.options[0]).lineHeight }).join("; ")`)
+	want := "a 46x20 normal/normal; b 46x20 normal/normal; c 30x18 normal/normal; d 30x37 35px/35px; e 36x43 35px/35px; " +
+		"f 46x20 normal/normal; g 34x73.1875 35px/normal; h 34x55.390625 normal/normal"
+	if got != want {
+		t.Errorf("got  %s\nwant %s", got, want)
+	}
+	if got := eval(t, p, `getComputedStyle(a).backgroundColor`); got != "rgb(255, 255, 255)" {
+		t.Errorf("select background: %s", got)
+	}
+}
+
+// TestPreservedSpaceWidths: preserved trailing spaces count in max-content
+// widths (pre, pre-wrap, break-spaces), and in min-content ones when
+// nothing wraps (pre) or after one space each (break-spaces); collapsible
+// ones never (blick.ch's ticker items). Chrome's values.
+func TestPreservedSpaceWidths(t *testing.T) {
+	_, p := newTestPage(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := p.SetContent(ctx, `<!DOCTYPE html><style>body{font:16px Arial}div>span{display:inline-block;background:#ddd}.m{width:min-content}</style>
+<div><span id=a style="white-space:pre-wrap">abc   </span></div>
+<div><span id=b style="white-space:pre">abc   </span></div>
+<div><span id=c style="white-space:break-spaces">abc   </span></div>
+<div><span id=d style="white-space:pre-line">abc   </span></div>
+<div><span id=e>abc   </span></div>
+<div><span id=f class=m style="white-space:pre-wrap">abc   de </span></div>
+<div><span id=g class=m style="white-space:pre">abc   de </span></div>
+<div><span id=h class=m style="white-space:break-spaces">abc   de </span></div>
+<div><span id=i style="white-space:pre-wrap"><b>abc </b><i>de  </i></span></div>
+<div style="display:flex;white-space:pre-wrap"><span id=j>Breaking +++ </span><span>x </span></div>`); err != nil {
+		t.Fatal(err)
+	}
+	got := eval(t, p, `[..."abcdefghij"].map(i => i + "=" + document.getElementById(i).getBoundingClientRect().width).join(" ")`)
+	if want := "a=39.140625 b=39.140625 c=39.140625 d=25.796875 e=25.796875 f=25.796875 g=61.375 h=30.25 i=58.703125 j=100.078125"; got != want {
+		t.Errorf("got  %s\nwant %s", got, want)
+	}
+}
+
+// TestTextBoxTrim: text-box-trim and text-box-edge on block containers
+// (github.com's menus), the text-box shorthand's grammar and
+// serialization, and ex and cap units from the font's metrics. Chrome's
+// values (heights to 0.1px: Chrome rounds cap heights to 1/64px).
+func TestTextBoxTrim(t *testing.T) {
+	_, p := newTestPage(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := p.SetContent(ctx, `<!DOCTYPE html><style>body{margin:0;font:16px Arial}div{background:#cde;margin:4px 0}</style>
+<div id=a style="text-box:trim-both cap alphabetic;line-height:24px">Hello</div>
+<div id=b style="text-box:trim-both cap alphabetic">Hello</div>
+<div id=c style="text-box:trim-start cap;line-height:30px">Hello</div>
+<div id=d style="text-box:trim-end ex alphabetic;line-height:30px">Hello</div>
+<div id=e style="text-box:trim-both ex alphabetic;line-height:20px;font-size:30px">Two<br>lines</div>
+<div id=f style="text-box-trim:trim-both;line-height:40px">text edges</div>
+<div id=g style="text-box:trim-both cap alphabetic;line-height:24px;padding:5px">pad</div>
+<div style="display:flex;align-items:center;gap:4px;line-height:20px"><span id=h style="display:block;text-box:trim-both cap alphabetic">Flex item</span><i>x</i></div>
+<div id=i style="text-box:normal">n</div>
+
+<div style="font:100px Arial"><i id=a1 style="display:block;width:10ex"></i><i id=a2 style="display:block;width:10cap"></i></div>
+<div style="font:bold 100px Arial"><i id=a3 style="display:block;width:10ex"></i><i id=a4 style="display:block;width:10cap"></i></div>
+<div style="font:100px 'Times New Roman'"><i id=t1 style="display:block;width:10ex"></i><i id=t2 style="display:block;width:10cap"></i></div>
+<div style="font:100px 'Courier New'"><i id=c1 style="display:block;width:10ex"></i><i id=c2 style="display:block;width:10cap"></i></div>
+<div style="font:100px sans-serif"><i id=s1 style="display:block;width:10ex"></i><i id=s2 style="display:block;width:10cap"></i></div>
+<div style="font:100px Helvetica"><i id=h1 style="display:block;width:10ex"></i><i id=h2 style="display:block;width:10cap"></i></div>
+<div style="font:100px serif"><i id=r1 style="display:block;width:10ex"></i><i id=r2 style="display:block;width:10cap"></i></div>`); err != nil {
+		t.Fatal(err)
+	}
+	got := eval(t, p, `[..."abcdefghi"].map(i => Math.round(document.getElementById(i).getBoundingClientRect().height * 10) / 10).join(" ")`)
+	if want := "11.5 11.5 30 20 35.6 17 21.5 11.5 18"; got != want {
+		t.Errorf("heights: %s, want %s", got, want)
+	}
+	got = eval(t, p, `(() => { const d = document.createElement("div"); const out = [];
+		for (const v of ["cap", "text", "auto", "cap text", "cap alphabetic", "text text", "ideographic"])
+			out.push(CSS.supports("text-box-edge", v) ? (d.style.cssText = "text-box-edge:" + v, d.style.textBoxEdge) : "X");
+		for (const v of ["trim-start cap", "trim-both", "cap alphabetic trim-end", "trim-both text", "none", "normal", "trim-end auto", "auto"])
+			out.push(CSS.supports("text-box", v) ? (d.style.cssText = "text-box:" + v, d.style.textBox) : "X");
+		return out.join(",") })()`)
+	if want := "X,text,auto,cap text,cap alphabetic,text,X,X,trim-both,trim-end cap alphabetic,text,normal,normal,trim-end,trim-both"; got != want {
+		t.Errorf("grammar: %s\nwant      %s", got, want)
+	}
+	got = eval(t, p, `["a1", "a2", "a3", "a4", "t1", "t2", "c1", "c2"].map(i => Math.round(document.getElementById(i).getBoundingClientRect().width)).join(" ")`)
+	if want := "519 716 519 715 442 662 423 571"; got != want {
+		t.Errorf("ex and cap: %s, want %s", got, want)
+	}
+}
+
+// TestTablePercentColumns: an auto-layout table's percentage columns widen
+// its max-content width and take their share first, the other columns
+// interpolating between Chrome's guesses (amazon.com's footer).
+// Chrome's widths, rounded.
+func TestTablePercentColumns(t *testing.T) {
+	_, p := newTestPage(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := p.SetContent(ctx, `<!DOCTYPE html><style>body{margin:0;font:14px Arial}.t{display:table;margin:0 auto 8px}.t>div{display:table-cell;padding:0 10px;background:#eee}.s{width:10%}table{margin-bottom:8px}td{background:#ddd}</style>
+<div class=t id=t1 style="max-width:1000px"><div>Get to Know Us</div><div class=s></div><div>Make Money with Us and more words here</div><div class=s></div><div>Amazon Payment Products long text</div><div class=s></div><div>Let Us Help You</div></div>
+<div class=t id=t2><div>short</div><div class=s></div><div>also short</div></div>
+<table id=t3><tr><td style="width:30%">a</td><td>bb bb bb</td><td>c</td></tr></table>
+<table id=t4 style="width:600px"><tr><td style="width:50%">a</td><td style="width:100px">b</td><td>c c c</td></tr></table>
+<table id=t5 style="width:300px"><tr><td style="width:60%">a</td><td style="width:60%">b</td><td>longer text cell</td></tr></table>
+<table id=t6><tr><td style="width:25%">x</td><td style="width:25%">y</td></tr></table>
+<div style="width:400px"><table id=t7><tr><td style="width:20%">a</td><td>The quick brown fox jumps over the lazy dog again and again</td></tr></table></div>`); err != nil {
+		t.Fatal(err)
+	}
+	got := eval(t, p, `[...document.querySelectorAll("[id^=t]")].map(t => { const cells = t.tagName == "TABLE" ? [...t.rows[0].cells] : [...t.children];
+		return t.id + " " + Math.round(t.getBoundingClientRect().width) + ": " + cells.map(c => Math.round(c.getBoundingClientRect().width)).join(" ") }).join("\n")`)
+	want := `t1 1000: 110 100 256 100 224 100 111
+t2 200: 70 20 110
+t3 102: 28 57 9
+t4 600: 296 102 194
+t5 300: 150 101 41
+t6 42: 18 18
+t7 400: 79 315`
+	if got != want {
+		t.Errorf("got\n%s\nwant\n%s", got, want)
+	}
+}
+
+// TestButtonContentMargins: a block button lays out its content in its
+// own formatting context, so its children's margins stay inside it
+// (amazon.com's "Back to top"). Chrome's values.
+func TestButtonContentMargins(t *testing.T) {
+	_, p := newTestPage(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := p.SetContent(ctx, `<!DOCTYPE html><style>body{margin:0;font:14px Arial}button{border:0;padding:0;margin:0;font:inherit}</style>
+<button id=a style="display:block;width:100%"><div style="padding:15px 0;line-height:19px;margin-bottom:40px;background:#ccc">Back to top</div></button>
+<button id=b><div style="margin:10px 0">m</div></button>
+<button id=c style="display:block"><div style="margin-top:12px">x</div></button>
+<div id=d><button style="display:block"><div style="margin-top:12px">x</div></button></div>`); err != nil {
+		t.Fatal(err)
+	}
+	got := eval(t, p, `["a", "b", "c", "d"].map(i => { const r = document.getElementById(i).getBoundingClientRect(); return i + " " + r.y + " " + r.height }).join("; ")`)
+	if want := "a 0 89; b 89 36; c 125 28; d 153 28"; got != want {
+		t.Errorf("got %s, want %s", got, want)
+	}
+}
