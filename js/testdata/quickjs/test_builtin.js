@@ -158,7 +158,8 @@ function test_function()
     assert(r.x, 1);
 
     // a callable proxy stays callable after revoke, so toString works
-    var native = "function () {\n    [native code]\n}";
+    // (V8's text for a native function, as Chrome prints it)
+    var native = "function () { [native code] }";
     g = Proxy.revocable(function f() {}, {});
     g.revoke();
     assert(Function.prototype.toString.call(g.proxy), native);
