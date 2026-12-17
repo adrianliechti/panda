@@ -1,0 +1,162 @@
+package browser
+
+import (
+	"context"
+	"image/color"
+	"strings"
+	"testing"
+	"time"
+)
+
+// svgImg is the URL of an SVG image of the given root attributes.
+func svgImg(attrs string) string {
+	return `data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' ` + strings.ReplaceAll(attrs, " ", "%20") + `/%3E`
+}
+
+// checkSizes sets the page's content and compares the border-box size
+// ("WxH") of the element of each id with Chrome's.
+func checkSizes(t *testing.T, p *Page, content string, want map[string]string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := p.SetContent(ctx, content); err != nil {
+		t.Fatal(err)
+	}
+	for id, w := range want {
+		r := eval(t, p, `(() => { const r = document.getElementById("`+id+`").getBoundingClientRect(); return r.width + "x" + r.height })()`)
+		if r != w {
+			t.Errorf("#%s = %s, want %s", id, r, w)
+		}
+	}
+}
+
+// TestReplacedMinMax: min and max sizes keep a replaced element's ratio
+// (CSS 2.1 §10.4), also in the intrinsic widths of its containers, and an
+// aspect-ratio of auto && <ratio> yields to the natural ratio (digitec,
+// watson: images with max-width and max-height 100%). Chrome's values.
+func TestReplacedMinMax(t *testing.T) {
+	_, p := newTestPage(t)
+	r80x40, r400x300, sq40 := svgImg("width='80' height='40'"), svgImg("width='400' height='300'"), svgImg("width='40' height='40'")
+	checkSizes(t, p, `<!DOCTYPE html><style>body{margin:0;font:16px Arial}
+		.b{position:relative;width:60px;height:60px} .b img{max-width:100%;max-height:100%}
+		.s{width:24px;height:24px} .s img{display:block}
+		.box{position:relative;width:200px;height:266px} .box img{max-width:100%;max-height:100%;position:absolute;inset:0;margin:auto}
+		.ib{display:inline-block} .f{display:flex;width:600px}</style>
+		<div class=b><img id=abs style="position:absolute" src="`+r80x40+`"></div>
+		<div class=b><img id=blk style="display:block" src="`+r80x40+`"></div>
+		<div class=b><img id=inl src="`+r80x40+`"></div>
+		<div class=s><img id=mh10 style="max-width:100%;min-height:10px" src="`+sq40+`"></div>
+		<div class=s><img id=mh100 style="max-width:100%;min-height:100%" src="`+sq40+`"></div>
+		<div class=box><img id=centered src="`+r400x300+`"></div>
+		<div><img id=a1 src="`+r400x300+`" width=200 height=100 style="width:100px;height:auto"></div>
+		<div><img id=a2 src="`+r80x40+`" style="aspect-ratio:1/1"></div>
+		<div><img id=a3 src="`+r80x40+`" style="aspect-ratio:auto 1/1"></div>
+		<div><img id=a4 src="`+r80x40+`" style="box-sizing:border-box;padding:10px;max-width:60px"></div>
+		<div><img id=a6 src="`+r80x40+`" style="min-width:100px;max-height:45px"></div>
+		<div><img id=a7 src="`+r80x40+`" style="min-height:60px;max-width:100px"></div>
+		<div><img id=a9 src="`+r80x40+`" style="min-width:100px;min-height:30px"></div>
+		<div><span class=ib id=s1><img src="`+r80x40+`" style="max-height:20px"></span></div>
+		<div><span class=ib id=s2><img src="`+r80x40+`" style="min-height:60px"></span></div>
+		<div class=f><img id=f1 src="`+r80x40+`" style="max-height:20px"><span>x</span></div>`,
+		map[string]string{
+			"abs": "60x30", "blk": "60x30", "inl": "60x30", "mh10": "24x24", "mh100": "24x24", "centered": "200x150",
+			"a1": "100x75", "a2": "80x80", "a3": "80x40", "a4": "60x40", "a6": "100x45", "a7": "100x60", "a9": "100x50",
+			"s1": "40x24", "s2": "120x64", "f1": "40x20",
+		})
+	if got := eval(t, p, `centered.offsetTop`); got != "58" {
+		t.Errorf("centered image's top = %s, want 58", got)
+	}
+}
+
+// TestReplacedCompressible: a replaced element with a fixed width and a
+// percentage max-width has a min-content contribution of 0, so a flex
+// item holding it can shrink (spiegel.de's figures). Chrome's values.
+func TestReplacedCompressible(t *testing.T) {
+	_, p := newTestPage(t)
+	wide := svgImg("width='400' height='300'")
+	checkSizes(t, p, `<!DOCTYPE html><style>body{margin:0;font:16px Arial}
+		.f{display:flex;flex-direction:row-reverse;column-gap:24px;width:960px}
+		figure{margin:0;width:75%} img{display:block;max-width:100%}
+		.s{width:320px;flex:none} .f2{display:flex;width:300px}</style>
+		<div class=f><figure id=fig><img style="height:auto" src="`+wide+`" width=872 height=581></figure><div class=s id=side>side</div></div>
+		<div class=f2><div id=b><img id=bi src="`+wide+`" width=872 height=581></div></div>
+		<div class=f2><div><img id=ci style="height:auto" src="`+wide+`" width=872></div></div>`,
+		map[string]string{"fig": "616x462", "b": "300x581", "bi": "300x581", "ci": "300x225"})
+	if got := eval(t, p, `side.getBoundingClientRect().left`); got != "0" {
+		t.Errorf("side's left = %s, want 0", got)
+	}
+}
+
+// TestSVGImageWithoutSize: an SVG image whose root has only a viewBox has
+// no natural size, just its ratio: it fills its container's width, but
+// contributes nothing to intrinsic widths (digitec's logos). Chrome's
+// values.
+func TestSVGImageWithoutSize(t *testing.T) {
+	_, p := newTestPage(t)
+	vb := svgImg("viewBox='0 0 100 100'")
+	checkSizes(t, p, `<!DOCTYPE html><style>body{margin:0;font:16px Arial} .c{width:350px}
+		.f{display:flex;width:350px} .ib{display:inline-block}</style>
+		<div class=c><img id=inl src="`+vb+`"></div>
+		<div class=c><img id=blk style="display:block" src="`+vb+`"></div>
+		<div class=c><span class=ib><img id=shrunk src="`+vb+`"></span></div>
+		<div class=f><img id=item src="`+vb+`"></div>
+		<div class=f style="height:50px;align-items:flex-start"><img id=item50 style="max-height:100%" src="`+vb+`"></div>
+		<div class=c><img id=h50 style="height:50px" src="`+vb+`"></div>
+		<div class=c><img id=mh50 style="max-height:50px" src="`+vb+`"></div>
+		<div class=c><img id=sized src="`+svgImg("width='30' viewBox='0 0 100 50'")+`"></div>`,
+		map[string]string{"inl": "350x350", "blk": "350x350", "shrunk": "0x0", "item": "350x350", "item50": "50x50",
+			"h50": "50x50", "mh50": "50x50", "sized": "30x15"})
+}
+
+// TestPictureSourceDimensions: the width and height of the <source> a
+// <picture> selects size its img, and give its aspect-ratio (CNN's
+// teasers). Chrome's values.
+func TestPictureSourceDimensions(t *testing.T) {
+	_, p := newTestPage(t)
+	checkSizes(t, p, `<!DOCTYPE html><style>body{margin:0} img{width:171px;height:auto;display:block}</style>
+		<picture><source width="270" height="480" media="(min-width: 100px)" srcset="missing-a.webp"><img id=a src="missing-b.jpg" width="1879" height="1326" alt=""></picture>
+		<picture><source width="270" height="480" media="(max-width: 100px)" srcset="missing-a.webp"><img id=b src="missing-b.jpg" width="1710" height="1200" alt=""></picture>`,
+		map[string]string{"a": "171x304", "b": "171x120"})
+	if got := eval(t, p, `getComputedStyle(a).aspectRatio`); got != "auto 270 / 480" {
+		t.Errorf("aspect-ratio = %q, want auto 270 / 480", got)
+	}
+}
+
+// TestVideoWithoutData: a video with no data has the default object size,
+// 300x150, and no ratio (apple.com's hero videos). Chrome's values.
+func TestVideoWithoutData(t *testing.T) {
+	_, p := newTestPage(t)
+	checkSizes(t, p, `<!DOCTYPE html><style>body{margin:0} video{display:block}</style>
+		<video id=d></video><video id=h style="height:300px"></video><video id=w style="width:600px"></video>
+		<video id=m style="max-width:100px"></video>`,
+		map[string]string{"d": "300x150", "h": "300x300", "w": "600x150", "m": "100x150"})
+}
+
+// TestContentURLElement: content: url() on an element replaces its content
+// with the image (CNN's video duration icons). Chrome's values.
+func TestContentURLElement(t *testing.T) {
+	_, p := newTestPage(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	icon := `data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16'%3E%3Crect width='16' height='16' fill='red'/%3E%3C/svg%3E`
+	if err := p.SetContent(ctx, `<!DOCTYPE html><style>body{margin:0;font:16px Arial} .i{content:url("`+icon+`")}</style>
+		<p style="margin:0"><span class=i id=s></span>3:13</p><div class=i id=d style="width:40px;height:40px">text replaced</div>`); err != nil {
+		t.Fatal(err)
+	}
+	// the image loads with the screenshot
+	if _, err := p.ScreenshotImage(ctx, ScreenshotOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := eval(t, p, `[s, d].map(e => { const r = e.getBoundingClientRect(); return r.width + "x" + r.height }).join(" ")`); got != "16x16 40x40" {
+		t.Errorf("sizes = %s, want 16x16 40x40", got)
+	}
+	img, err := p.ScreenshotImage(ctx, ScreenshotOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, pt := range [][2]int{{8, 8}, {20, 40}} {
+		if c := color.RGBAModel.Convert(img.At(pt[0], pt[1])).(color.RGBA); c != (color.RGBA{255, 0, 0, 255}) {
+			t.Errorf("pixel %v = %v, want the image's red", pt, c)
+		}
+	}
+}

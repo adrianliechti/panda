@@ -1,6 +1,9 @@
 package browser
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestWhatwgURLParse(t *testing.T) {
 	cases := []struct{ in, base, want string }{
@@ -87,5 +90,19 @@ func TestWhatwgURLSetters(t *testing.T) {
 		if got := u.String(); got != tc.want {
 			t.Errorf("%q.%s = %q: got %q, want %q", tc.href, tc.comp, tc.val, got, tc.want)
 		}
+	}
+}
+
+// Long opaque paths and fragments (data: URLs of megabytes) parse in
+// linear time, with the same encoding.
+func TestURLLongOpaquePath(t *testing.T) {
+	data := strings.Repeat("ab c\x01é", 1<<18)
+	u := &wURL{}
+	if err := u.parse("data:text/plain,"+data+" #fr ag\x01", nil, 0); err != nil {
+		t.Fatal(err)
+	}
+	want := "text/plain," + strings.ReplaceAll(strings.ReplaceAll(data, "\x01", "%01"), "é", "%C3%A9") + "%20"
+	if u.opath != want || u.frag != "fr%20ag%01" {
+		t.Errorf("opaque path %q..., fragment %q", u.opath[:40], u.frag)
 	}
 }

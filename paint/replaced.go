@@ -42,11 +42,17 @@ func (p *painter) replaced(dst *image.RGBA, b *layout.Box) {
 	}
 	cb := b.ContentBox()
 	cr := p.frect(b, cb)
-	if p.opt.Image != nil {
-		if img := p.opt.Image(n); img != nil && !img.Bounds().Empty() {
-			p.drawFitted(dst, img, cr, b.Style)
-			return
-		}
+	var img image.Image
+	switch {
+	case b.Style.ContentImage != "" && p.opt.URLImage != nil:
+		// content: url() replaces the element's content
+		img = p.opt.URLImage(b.Style.ContentImage)
+	case p.opt.Image != nil:
+		img = p.opt.Image(n)
+	}
+	if img != nil && !img.Bounds().Empty() {
+		p.drawFitted(dst, img, cr, b.Style)
+		return
 	}
 	switch n.Data {
 	case "input":

@@ -130,8 +130,9 @@ func (c *Context) runPolyfill() {
 	c.installWebAPIHelpers(c.native)
 	c.installClipboardNatives(c.native)
 	c.installWorkerNatives(c.native)
-	c.installNavigationNatives(c.native) // navigation.go
-	c.installTimeZoneNatives(c.native)   // timezone.go
+	c.installNavigationNatives(c.native)  // navigation.go
+	c.installTimeZoneNatives(c.native)    // timezone.go
+	c.installCustomStateNatives(c.native) // internals.go
 	for _, f := range polyfillPrograms {
 		fn, err := c.realm.Run(f.prg)
 		if err != nil {

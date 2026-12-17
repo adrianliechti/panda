@@ -76,12 +76,6 @@ func (lc *lctx) layoutFlex(b *Box, c cons) {
 	}
 	ox, oy := b.Border[Left]+b.Padding[Left], b.Border[Top]+b.Padding[Top]
 	mainGap, crossGap := lc.flexGaps(b, cw, ch, row)
-	// abs-pos children: static position at the content box start
-	for _, x := range b.Children {
-		if x.isOutOfFlow() {
-			x.static = staticPos{x: ox, y: oy, set: true}
-		}
-	}
 	boxes := flexOrder(b)
 	availMain := cw
 	if !row {
@@ -239,7 +233,7 @@ func (lc *lctx) layoutFlex(b *Box, c cons) {
 					target = it.b.clampH(target, ch)
 					final = cons{cbW: cw, cbH: ch, w: it.main, h: target}
 				} else {
-					target = it.b.clampW(target, cw)
+					target = lc.clampContentW(it.b, target, cw, target)
 					final = cons{cbW: cw, cbH: ch, w: target, h: it.main}
 				}
 				it.cross = target
@@ -357,6 +351,23 @@ func (lc *lctx) layoutFlex(b *Box, c cons) {
 	} else {
 		b.H = b.clampH(containerMain+b.bpV(), c.cbH)
 	}
+	// abs-pos children: placed as the sole item in the content box
+	// (css-flexbox-1 §4.1)
+	for _, x := range b.Children {
+		if x.isOutOfFlow() {
+			fm, fc := alignFrac(st.JustifyContent), alignFrac(itemAlign(x, st))
+			if reverse {
+				fm = 1 - fm
+			}
+			if st.FlexWrap == FlexWrapReverse {
+				fc = 1 - fc
+			}
+			if !row {
+				fm, fc = fc, fm
+			}
+			x.static = staticPos{x: ox, y: oy, set: true, w: cw, h: b.H - b.bpV(), fx: fm, fy: fc}
+		}
+	}
 }
 
 func flexItemBaseline(b *Box) (float64, bool) {
@@ -449,6 +460,7 @@ func (lc *lctx) flexBase(ib *Box, row bool, cw, ch, availMain, crossAvail float6
 		toBorder = ib.toBorderH
 	}
 	base, ok := 0.0, false
+	ratioMain := -1.0 // the main size the cross size gives through the ratio
 	basis := st.FlexBasis
 	if basis.Kind == LengthFixed {
 		if v, ok2 := basis.Resolve(mainBase); ok2 {
@@ -464,7 +476,9 @@ func (lc *lctx) flexBase(ib *Box, row bool, cw, ch, availMain, crossAvail float6
 	}
 	contentMain := func() float64 {
 		if row {
-			if ib.kind == kReplaced && ib.Style.Height.Fixed() {
+			if ib.kind == kReplaced {
+				// sized into the available space: one with a ratio and no
+				// natural size fills it (Chrome)
 				return lc.measure(ib, cons{cbW: cw, cbH: ch, w: -1, h: -1, shrink: true, availW: cw}).w
 			}
 			_, mx := lc.intrinsic(ib)
@@ -476,10 +490,25 @@ func (lc *lctx) flexBase(ib *Box, row bool, cw, ch, availMain, crossAvail float6
 		}
 		return lc.measure(ib, cons{cbW: cw, cbH: ch, w: w, h: -1, shrink: w < 0, availW: math.Max(0, cw)}).h
 	}
-	if !ok {
-		if !row && ib.Style.AspectRatio > 0 {
-			// definite cross size and a ratio
+	if !ok && row && basis.Kind == LengthAuto {
+		// a preferred aspect ratio and a definite cross size: the base
+		// size is the cross size through the ratio (§9.2.3 B; a column's
+		// content height already follows its width's ratio)
+		h := -1.0
+		if v, ok2 := ib.specH(ch); ok2 {
+			h = ib.clampH(v, ch)
+		} else if ch >= 0 && cst.FlexWrap == FlexNoWrap && it.align == AlignStretch && st.Height.IsAuto() && !it.ac0 && !it.ac1 {
+			// stretched in a single-line container of definite height
+			// (§9.8: definite)
+			h = ib.clampH(math.Max(0, ch-it.c0-it.c1), ch)
 		}
+		if h >= 0 {
+			if w := ratioW(ib, h, cw, ch); w >= 0 {
+				base, ok, ratioMain = w, true, w
+			}
+		}
+	}
+	if !ok {
 		base = contentMain()
 	}
 	it.base = base
@@ -495,10 +524,22 @@ func (lc *lctx) flexBase(ib *Box, row bool, cw, ch, availMain, crossAvail float6
 	if !row {
 		refMain = ch
 	}
-	if v, ok := maxL.Resolve(refMain); ok {
+	// content keywords: the content's size (in the block axis, the
+	// content height, css-sizing-3 §3.1)
+	contentKW := func(l Length) float64 {
+		if row {
+			return lc.contentW(ib, l, availMain-it.m0-it.m1)
+		}
+		return lc.flexContentHeight(it, cw, ch)
+	}
+	if maxL.contentKeyword() {
+		maxM = contentKW(maxL)
+	} else if v, ok := maxL.Resolve(refMain); ok {
 		maxM = toBorder(v)
 	}
-	if v, ok := minL.Resolve(refMain); ok {
+	if minL.contentKeyword() {
+		minM = contentKW(minL)
+	} else if v, ok := minL.Resolve(refMain); ok {
 		minM = toBorder(v)
 	} else if minL.IsAuto() && !st.isScrollContainer() {
 		// the automatic minimum size: the content size, no larger than a
@@ -512,6 +553,9 @@ func (lc *lctx) flexBase(ib *Box, row bool, cw, ch, availMain, crossAvail float6
 				}
 			} else {
 				content, _ = lc.contentIntrinsic(ib)
+				// a ratio box's min-content size includes the size its
+				// cross size gives (Chrome)
+				content = math.Max(content, ratioMain)
 			}
 		} else {
 			if ok && basis.Kind != LengthAuto || ok {
@@ -666,7 +710,8 @@ func (lc *lctx) flexCross(it *flexItem, row bool, cw, ch float64) {
 	w := -1.0
 	stretch := it.align == AlignStretch && ib.Style.Width.IsAuto() && !it.ac0 && !it.ac1
 	if stretch {
-		w = ib.clampW(math.Max(0, cw-it.c0-it.c1), cw)
+		w = math.Max(0, cw-it.c0-it.c1)
+		w = lc.clampContentW(ib, w, cw, w)
 	}
 	it.measured = lc.measure(ib, cons{cbW: cw, cbH: ch, w: w, h: it.main, shrink: w < 0, availW: math.Max(0, cw-it.c0-it.c1)})
 	it.cross = it.measured.w

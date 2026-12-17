@@ -391,31 +391,45 @@ func isAVIFType(t string) bool {
 	return t == "image/avif"
 }
 
+// imgPictureSource returns the <source> of img n's <picture> that "update
+// the source set" selects: the first before n with a srcset, a matching
+// media and a type that passes typeOK; nil for none.
+func (c *Context) imgPictureSource(n *html.Node, typeOK func(string) bool) *html.Node {
+	p := n.Parent
+	if !isHTMLTag(p, "picture") {
+		return nil
+	}
+	for ch := p.FirstChild; ch != nil && ch != n; ch = ch.NextSibling {
+		if !isHTMLTag(ch, "source") || len(parseSrcset(attr(ch, "srcset"))) == 0 {
+			continue
+		}
+		if m, ok := getAttr(ch, "media"); ok && !c.cssMediaTextMatches(m) {
+			continue
+		}
+		if t, ok := getAttr(ch, "type"); ok && !typeOK(t) {
+			continue
+		}
+		return ch
+	}
+	return nil
+}
+
+// imgDimensionSource returns the element whose width and height attributes
+// size img n (HTML's dimension attribute source): the selected <source>
+// of its <picture> when that has either, else n.
+func (c *Context) imgDimensionSource(n *html.Node) *html.Node {
+	if src := c.imgPictureSource(n, supportedImageType); src != nil && (hasAttr(src, "width") || hasAttr(src, "height")) {
+		return src
+	}
+	return n
+}
+
 // imgSelectSourceOf selects the source of an img, using the <source>s of
 // a <picture> whose type passes typeOK.
 func (c *Context) imgSelectSourceOf(n *html.Node, typeOK func(string) bool) (string, bool) {
-	if p := n.Parent; isHTMLTag(p, "picture") {
-		for ch := p.FirstChild; ch != nil && ch != n; ch = ch.NextSibling {
-			if !isHTMLTag(ch, "source") {
-				continue
-			}
-			ss, ok := getAttr(ch, "srcset")
-			if !ok {
-				continue
-			}
-			set := parseSrcset(ss)
-			if len(set) == 0 {
-				continue
-			}
-			if m, ok := getAttr(ch, "media"); ok && !c.cssMediaTextMatches(m) {
-				continue
-			}
-			if t, ok := getAttr(ch, "type"); ok && !typeOK(t) {
-				continue
-			}
-			sizes, has := getAttr(ch, "sizes")
-			return pickCandidate(set, c.sourceSize(sizes, has))
-		}
+	if src := c.imgPictureSource(n, typeOK); src != nil {
+		sizes, has := getAttr(src, "sizes")
+		return pickCandidate(parseSrcset(attr(src, "srcset")), c.sourceSize(sizes, has))
 	}
 	set := parseSrcset(attr(n, "srcset"))
 	if src := attr(n, "src"); src != "" {
@@ -609,7 +623,51 @@ func (c *Context) imgSettle(n *html.Node, gen int, ok bool, w, h int) {
 	c.dispatchSimple(c.wrap(n), typ, false, false)
 }
 
-var svgSizeAttr = regexp.MustCompile(`(?i)\s(width|height)\s*=\s*["']\s*([0-9.]+)\s*(px)?\s*["']`)
+var (
+	svgSizeAttr    = regexp.MustCompile(`(?i)\s(width|height)\s*=\s*["']\s*([0-9.]+)\s*(px)?\s*["']`)
+	svgViewBoxAttr = regexp.MustCompile(`(?i)\sviewBox\s*=\s*["']([^"']*)["']`)
+)
+
+// svgNaturalSize reads the natural width and height (0: none) and aspect
+// ratio of an SVG image from the attributes of its root: its width and
+// height, else its viewBox gives the ratio alone (css-images-3 §5.2,
+// as in Chrome). ok is false for data that is no SVG.
+func svgNaturalSize(data []byte) (w, h, ratio float64, ok bool) {
+	head := data
+	if len(head) > 4096 {
+		head = head[:4096]
+	}
+	i := bytes.Index(head, []byte("<svg"))
+	if i < 0 {
+		return 0, 0, 0, false
+	}
+	tag := head[i:]
+	if j := bytes.IndexByte(tag, '>'); j >= 0 {
+		tag = tag[:j]
+	}
+	for _, m := range svgSizeAttr.FindAllSubmatch(tag, -1) {
+		if v, err := strconv.ParseFloat(string(m[2]), 64); err == nil {
+			if strings.EqualFold(string(m[1]), "width") {
+				w = v
+			} else {
+				h = v
+			}
+		}
+	}
+	if w > 0 && h > 0 {
+		return w, h, w / h, true
+	}
+	if m := svgViewBoxAttr.FindSubmatch(tag); m != nil {
+		if f := strings.Fields(strings.ReplaceAll(string(m[1]), ",", " ")); len(f) == 4 {
+			vw, _ := strconv.ParseFloat(f[2], 64)
+			vh, _ := strconv.ParseFloat(f[3], 64)
+			if vw > 0 && vh > 0 {
+				ratio = vw / vh
+			}
+		}
+	}
+	return w, h, ratio, true
+}
 
 // imageSize reads the natural size of an image from its header. It fails
 // for a body that is no image: an unknown format is accepted (with no

@@ -119,6 +119,16 @@ func (c *Context) isDefinedElement(n *html.Node) bool {
 	return s == "" || s == "custom"
 }
 
+// setCustomState sets n's custom element state; whether it is defined is
+// an element state :defined reads.
+func (c *Context) setCustomState(n *html.Node, s string) {
+	was := c.isDefinedElement(n)
+	c.customState[n] = s
+	if c.isDefinedElement(n) != was && cssUsesDefined.Load() {
+		c.elemStateVersion++
+	}
+}
+
 // inertNode reports whether n lives in a document without a browsing
 // context (template contents, DOMParser and createHTMLDocument documents).
 func (c *Context) inertNode(n *html.Node) bool {
@@ -234,7 +244,7 @@ func (c *Context) upgradeElement(n *html.Node, def *customElementDef) error {
 	}
 	c.ceInit()
 	c.ce.defs[n] = def
-	c.customState[n] = "failed"
+	c.setCustomState(n, "failed")
 	if def.callbacks["attributeChangedCallback"] != nil {
 		for _, a := range append([]html.Attribute(nil), n.Attr...) {
 			name := qualifiedAttrName(a)
@@ -254,7 +264,7 @@ func (c *Context) upgradeElement(n *html.Node, def *customElementDef) error {
 	if def.disableShadow && c.shadowRoots[n] != nil {
 		err = c.jsError(c.domExceptionValue("NotSupportedError", "Failed to upgrade the element: the definition disables shadow roots but the element has one."))
 	} else {
-		c.customState[n] = "precustomized"
+		c.setCustomState(n, "precustomized")
 		res, err = c.guard(func() (js.Value, error) { return objValue(jsConstruct(def.ctor.Value())) })
 	}
 	def.constructionStack = def.constructionStack[:len(def.constructionStack)-1]
@@ -262,12 +272,12 @@ func (c *Context) upgradeElement(n *html.Node, def *customElementDef) error {
 		err = c.jsError(newTypeError(c.realm, "Failed to construct 'CustomElement': The result must implement HTMLElement interface").Value())
 	}
 	if err != nil {
-		c.customState[n] = "failed"
+		c.setCustomState(n, "failed")
 		delete(c.ce.defs, n)
 		delete(c.ce.reactions, n)
 		return err
 	}
-	c.customState[n] = "custom"
+	c.setCustomState(n, "custom")
 	if def.formAssociated {
 		c.formAssociate(n)
 	}
@@ -294,7 +304,7 @@ func (c *Context) createElementFor(doc *html.Node, n *html.Node, is string, sync
 	def := c.lookupCustomDef(doc, n.Namespace, n.Data, is)
 	if def == nil {
 		if is != "" || (n.Namespace == "" && validCustomElementName(n.Data)) {
-			c.customState[n] = "undefined"
+			c.setCustomState(n, "undefined")
 		}
 		if is != "" {
 			c.ceInit()
@@ -306,7 +316,7 @@ func (c *Context) createElementFor(doc *html.Node, n *html.Node, is string, sync
 	if !def.autonomous() {
 		// Customized built-in.
 		c.ce.isValues[n] = is
-		c.customState[n] = "undefined"
+		c.setCustomState(n, "undefined")
 		if sync {
 			if err := c.upgradeElement(n, def); err != nil {
 				c.reportException(err)
@@ -317,7 +327,7 @@ func (c *Context) createElementFor(doc *html.Node, n *html.Node, is string, sync
 		return n
 	}
 	if !sync {
-		c.customState[n] = "undefined"
+		c.setCustomState(n, "undefined")
 		c.ceEnqueueUpgrade(n, def)
 		return n
 	}
@@ -348,7 +358,7 @@ func (c *Context) createElementFor(doc *html.Node, n *html.Node, is string, sync
 	}
 	if err != nil {
 		c.reportException(err)
-		c.customState[n] = "failed"
+		c.setCustomState(n, "failed")
 		c.ce.unknown[n] = true
 		return n
 	}
@@ -367,7 +377,7 @@ func (c *Context) parserCreateElement(n *html.Node) *html.Node {
 	def := c.lookupCustomDef(c.doc, "", n.Data, is)
 	if def == nil {
 		if validCustomElementName(n.Data) || is != "" {
-			c.customState[n] = "undefined"
+			c.setCustomState(n, "undefined")
 			if is != "" {
 				c.ceInit()
 				c.ce.isValues[n] = is
@@ -387,7 +397,7 @@ func (c *Context) parserCreateElement(n *html.Node) *html.Node {
 			result = c.createElementFor(c.doc, n, "", true)
 		} else {
 			c.ce.isValues[n] = is
-			c.customState[n] = "undefined"
+			c.setCustomState(n, "undefined")
 			if err := c.upgradeElement(n, def); err != nil {
 				c.reportException(err)
 			}
@@ -416,7 +426,7 @@ func (c *Context) elementsCreatedAsync(nodes []*html.Node) {
 		}
 		if c.inertNode(n) {
 			if validCustomElementName(n.Data) && n.Namespace == "" {
-				c.customState[n] = "undefined"
+				c.setCustomState(n, "undefined")
 			}
 			continue
 		}
@@ -463,7 +473,7 @@ func (c *Context) htmlConstruct(iface string, call *js.Call, this *js.Object) (*
 		n := newElement(def.localName, "")
 		c.setWrapper(n, this)
 		this.SetHost(n)
-		c.customState[n] = "custom"
+		c.setCustomState(n, "custom")
 		c.ce.defs[n] = def
 		if !def.autonomous() {
 			c.ce.isValues[n] = def.name

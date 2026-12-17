@@ -13,6 +13,7 @@ package browser
 // (cssStandIn).
 
 import (
+	"cmp"
 	"strings"
 
 	"golang.org/x/net/html"
@@ -31,7 +32,6 @@ const (
 	cssFeatAttrAllNext                         // '~', nth-child(of S): all following siblings
 	cssFeatAttrAllPrev                         // nth-last-child(of S): all preceding siblings
 	cssFeatEmpty                               // :empty: the parent's children
-	cssFeatHas                                 // :has() whose anchor has no tag, id or class: anything
 	cssFeatForm                                // :valid/:invalid/:default of forms: descendants
 	cssFeatDir                                 // :dir(): text (dir=auto)
 	cssFeatFormState                           // :checked, :placeholder-shown...: form state
@@ -99,10 +99,6 @@ func cssSelFeatures(l *selectorList) cssFeatures {
 					}
 				case pcEmpty:
 					f |= cssFeatEmpty
-				case pcHas:
-					if !cssHasKeyed(comp) {
-						f |= cssFeatHas
-					}
 				case pcValid, pcInvalid, pcUserValid, pcUserInvalid:
 					if typ == "" || typ == "form" || typ == "fieldset" {
 						f |= cssFeatForm
@@ -212,9 +208,7 @@ func (inv *cssInvalidator) record(rec *mutationRecord) {
 	}
 	if !inv.scanOnly {
 		inv.feat = c.cssFeaturesInUse(inv.st)
-		if inv.feat&cssFeatHas != 0 {
-			inv.all = true
-		} else if !inv.all {
+		if !inv.all {
 			defer inv.hasAnchors(rec)
 		}
 	}
@@ -237,8 +231,16 @@ func (inv *cssInvalidator) record(rec *mutationRecord) {
 			inv.all = true // the root element, slot assignment
 			return
 		}
-		if inv.feat&cssFeatForm != 0 {
-			inv.all = true
+		if inv.feat&(cssFeatForm|cssFeatFormState) != 0 {
+			// the value of a textarea or option, the options of a select
+			if own := isTag(t, "textarea", "option", "select", "datalist", "optgroup"); inv.formTrees(rec) || own {
+				if own {
+					inv.elementChanged(t)
+				}
+				inv.formChanged(t)
+			}
+		}
+		if inv.all {
 			return
 		}
 		// the siblings around the inserted or removed nodes
@@ -271,8 +273,7 @@ func (inv *cssInvalidator) record(rec *mutationRecord) {
 		if inv.scanOnly || inv.all {
 			return
 		}
-		if rec.attrName == "slot" || isTag(t, "slot") || inv.feat&cssFeatForm != 0 ||
-			inv.feat&cssFeatFormState != 0 && isTag(t, "input", "select", "option", "textarea", "button", "form", "fieldset") {
+		if rec.attrName == "slot" || isTag(t, "slot") {
 			inv.all = true
 			return
 		}
@@ -280,6 +281,17 @@ func (inv *cssInvalidator) record(rec *mutationRecord) {
 			// only the element's own declarations change
 			inv.ownDecls = true
 			inv.dropInherited(t)
+			return
+		}
+		if inv.feat&(cssFeatForm|cssFeatFormState) != 0 && inv.formy(t) {
+			// any attribute may change the element's validity or state
+			if isTag(t, "input") && (rec.attrName == "type" || rec.attrName == "name" || inputType(t) == "radio") ||
+				rec.attrName == "form" || rec.attrName == "id" && isTag(t, "form") {
+				inv.all = true // radio groups, form owners
+				return
+			}
+			inv.elementChanged(t)
+			inv.formChanged(t)
 			return
 		}
 		if !inv.attrMatters(t, rec) {
@@ -314,8 +326,62 @@ func (inv *cssInvalidator) record(rec *mutationRecord) {
 			inv.inert = false
 			inv.elementChanged(p)
 		}
+		if isTag(p, "textarea", "option") && inv.feat&(cssFeatForm|cssFeatFormState) != 0 {
+			inv.formChanged(p)
+		}
 	default:
 		inv.all = true
+	}
+}
+
+// formy reports whether an element's validity or form state may depend on
+// its attributes, or those of a form or fieldset on it.
+func (inv *cssInvalidator) formy(e *html.Node) bool {
+	return e.Type == html.ElementNode && e.Namespace == "" && (isTag(e, "input", "select", "option", "optgroup", "textarea",
+		"button", "form", "fieldset", "output", "object", "datalist") || inv.c.isFACE(e))
+}
+
+// formTrees reports whether the trees a childList record inserted or
+// removed have form-associated elements, and drops the styles of the forms
+// those name by their form attribute.
+func (inv *cssInvalidator) formTrees(rec *mutationRecord) bool {
+	found := false
+	var walk func(n *html.Node)
+	walk = func(n *html.Node) {
+		if inv.formy(n) {
+			found = true
+			if id, ok := getAttr(n, "form"); ok && rec.target != nil {
+				if f := findFirst(rootOf(rec.target), func(x *html.Node) bool { return isTag(x, "form") && attr(x, "id") == id }); f != nil {
+					inv.elementChanged(f)
+				}
+			}
+		}
+		for ch := n.FirstChild; ch != nil; ch = ch.NextSibling {
+			walk(ch)
+		}
+	}
+	for _, list := range [2][]*html.Node{rec.added, rec.removed} {
+		for _, n := range list {
+			walk(n)
+		}
+	}
+	return found
+}
+
+// formChanged drops the styles that the validity or state of a form
+// control (or of the controls below e) may change: those of the select or
+// datalist it is in, its form and fieldset ancestors (whose :valid,
+// :invalid and :default read their controls) and its form owner.
+func (inv *cssInvalidator) formChanged(e *html.Node) {
+	for p := e; p != nil && p.Type == html.ElementNode; p = p.Parent {
+		if p != e && isTag(p, "select", "datalist") || inv.feat&cssFeatForm != 0 && isTag(p, "form", "fieldset") {
+			inv.elementChanged(p)
+		}
+	}
+	if inv.feat&cssFeatForm != 0 {
+		if f := inv.c.formOwner(e); f != nil {
+			inv.elementChanged(f)
+		}
 	}
 }
 
@@ -499,69 +565,114 @@ func cssHasToken(v, tok string) bool {
 	return found
 }
 
-// cssHasAnchor is a compound with :has(): the tag, id and classes an
-// element needs to be its anchor (ASCII-lowercased).
+// cssHasAnchor is a compound with :has(): the tag, id, classes and
+// attribute names an element needs to be its anchor (ASCII-lowercased),
+// and how far its relative selectors reach from it.
 type cssHasAnchor struct {
 	tag, id string
 	classes []string
+	attrs   []string
 	// how far a relative selector reaches along the following siblings
 	// (+ + is 2): 0 none, -1 all (~)
 	reach int
+	// how many levels down a relative selector reaches (> > is 2): -1 any
+	// (a descendant combinator, a nested :has())
+	depth int
+	// next: a sibling combinator follows the compound (the styles of the
+	// anchor's following siblings depend on its :has()); up: an argument
+	// reads what an insertion changes one level up (:empty, the state of a
+	// select or textarea)
+	next, up bool
+	args     *cssHasArgs // what its :has() arguments read
 }
 
-// cssHasKeyed reports whether a compound with :has() names a tag, an id or
-// a class, which find its anchors.
-func cssHasKeyed(comp *compoundSel) bool {
-	for i := range comp.simples {
-		switch s := &comp.simples[i]; s.kind {
-		case skID, skClass:
-			return true
-		case skType:
-			if s.lname != "" && s.lname != "*" {
-				return true
-			}
-		}
-	}
-	return false
+// cssHasArgs is what the arguments of a :has() read: the classes, ids,
+// attribute names and tags they name, and whether a compound names none of
+// them (any element may match it), reads other attributes through
+// pseudo-classes, or depends on where elements are (sibling combinators,
+// :empty, :nth-child()...). A mutation that touches none of these leaves
+// the :has() as it was (Blink's :has() invalidation sets).
+type cssHasArgs struct {
+	classes, ids, attrs, tags      map[string]bool
+	anyElem, attrState, structural bool
+	text                           bool // :dir(), which dir=auto reads from text
+	// :valid, :checked, :placeholder-shown...: form state, which the text
+	// of a textarea or option and the options of a select change too
+	form bool
 }
 
-// cssCollectHas adds the anchors of the :has() of a selector list.
-func cssCollectHas(l *selectorList, out []cssHasAnchor) []cssHasAnchor {
+// collectHas adds the anchors of the :has() of a selector list to the
+// scope.
+func (sc *cssScope) collectHas(l *selectorList) {
+	sc.hasAnchors = cssCollectHas(l, &cssHasAnchor{}, sc.hasAnchors)
+}
+
+// cssCollectHas adds the anchors of the :has() of a selector list. outer
+// is what is known of the element the list's subjects are: for the list of
+// an :is(), :where() or :not(), the keys of its compound (the anchor of a
+// :has() in a subject compound has them too) and whether a sibling
+// combinator follows it; for a :has() or :nth-child(of) argument, nothing
+// but that following siblings may count.
+func cssCollectHas(l *selectorList, outer *cssHasAnchor, out []cssHasAnchor) []cssHasAnchor {
 	if l == nil {
 		return out
 	}
+	other := &cssHasAnchor{next: true}
 	for _, cs := range l.sels {
-		for _, comp := range cs.comps {
+		for ci, comp := range cs.comps {
+			keys := cssHasKeys(comp)
+			if ci < len(cs.comps)-1 {
+				keys.next = cs.combs[ci] == '+' || cs.combs[ci] == '~'
+			} else {
+				keys.tag = cmp.Or(keys.tag, outer.tag)
+				keys.id = cmp.Or(keys.id, outer.id)
+				keys.classes = append(keys.classes, outer.classes...)
+				keys.attrs = append(keys.attrs, outer.attrs...)
+				keys.next = outer.next
+			}
 			var a *cssHasAnchor
 			for i := range comp.simples {
 				s := &comp.simples[i]
-				if s.kind == skPseudo && s.pc == pcHas && cssHasKeyed(comp) {
-					if a == nil {
-						a = &cssHasAnchor{}
-						for j := range comp.simples {
-							switch k := &comp.simples[j]; k.kind {
-							case skType:
-								if k.lname != "*" {
-									a.tag = k.lname
-								}
-							case skID:
-								a.id = strings.ToLower(k.name)
-							case skClass:
-								a.classes = append(a.classes, strings.ToLower(k.name))
-							}
-						}
-					}
-					if s.list != nil {
-						for _, rel := range s.list.sels {
-							if r := cssSiblingReach(rel); r < 0 || a.reach < 0 {
-								a.reach = -1
-							} else if r > a.reach {
-								a.reach = r
-							}
-						}
-					}
+				if s.kind != skPseudo || s.list == nil {
+					continue
 				}
-				out = cssCollectHas(s.list, out)
+				switch s.pc {
+				case pcHas:
+					if a == nil {
+						a = &cssHasAnchor{tag: keys.tag, id: keys.id, classes: keys.classes, attrs: keys.attrs, next: keys.next,
+							args: &cssHasArgs{classes: map[string]bool{}, ids: map[string]bool{}, attrs: map[string]bool{}, tags: map[string]bool{}}}
+					}
+					for _, rel := range s.list.sels {
+						reach, depth := cssSiblingReach(rel), rel.maxDepth
+						if cssSelReads(rel, pcHas) || cssSelReads(rel, pcDir) || cssSelReads(rel, pcValid) ||
+							cssSelReads(rel, pcInvalid) || cssSelReads(rel, pcUserValid) || cssSelReads(rel, pcUserInvalid) ||
+							cssSelReads(rel, pcDefault) {
+							// a nested :has() reaches further; dir=auto reads text
+							// below the element, a form's validity its controls
+							reach, depth = -1, -1
+						}
+						if reach < 0 || a.reach < 0 {
+							a.reach = -1
+						} else if reach > a.reach {
+							a.reach = reach
+						}
+						if depth < 0 || a.depth < 0 {
+							a.depth = -1
+						} else if depth > a.depth {
+							a.depth = depth
+						}
+						// the :empty of the parent of inserted nodes changes, and the
+						// state of a select, textarea or option whose contents do
+						a.up = a.up || cssSelReads(rel, pcEmpty) || cssSelReads(rel, pcChecked) ||
+							cssSelReads(rel, pcPlaceholderShown) || cssSelReads(rel, pcIndeterminate)
+					}
+					a.args.add(s.list)
+					out = cssCollectHas(s.list, other, out)
+				case pcIs, pcWhere, pcNot:
+					out = cssCollectHas(s.list, &keys, out)
+				default:
+					out = cssCollectHas(s.list, other, out)
+				}
 			}
 			if a != nil {
 				out = append(out, *a)
@@ -569,6 +680,197 @@ func cssCollectHas(l *selectorList, out []cssHasAnchor) []cssHasAnchor {
 		}
 	}
 	return out
+}
+
+// cssSelReads reports whether a selector has the pseudo-class pc, in its
+// arguments too.
+func cssSelReads(cs *complexSel, pc pcKind) bool {
+	for _, comp := range cs.comps {
+		for i := range comp.simples {
+			s := &comp.simples[i]
+			if s.kind != skPseudo {
+				continue
+			}
+			if s.pc == pc {
+				return true
+			}
+			if s.list != nil {
+				for _, inner := range s.list.sels {
+					if cssSelReads(inner, pc) {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+// cssHasKeys returns the tag, id, classes and attribute names a compound
+// requires (lowercased).
+func cssHasKeys(comp *compoundSel) cssHasAnchor {
+	var k cssHasAnchor
+	for i := range comp.simples {
+		switch s := &comp.simples[i]; s.kind {
+		case skType:
+			if s.lname != "*" {
+				k.tag = s.lname
+			}
+		case skID:
+			k.id = strings.ToLower(s.name)
+		case skClass:
+			k.classes = append(k.classes, strings.ToLower(s.name))
+		case skAttr:
+			k.attrs = append(k.attrs, strings.ToLower(s.name))
+		}
+	}
+	return k
+}
+
+// add collects what the relative selectors of a :has() read.
+func (h *cssHasArgs) add(l *selectorList) {
+	for _, cs := range l.sels {
+		for _, c := range append([]byte{cs.rel}, cs.combs...) {
+			if c == '+' || c == '~' {
+				h.structural = true
+			}
+		}
+		for _, comp := range cs.comps {
+			keyed := false
+			for i := range comp.simples {
+				switch s := &comp.simples[i]; s.kind {
+				case skType:
+					if s.lname != "*" {
+						h.tags[s.lname], keyed = true, true
+					}
+				case skID:
+					h.ids[strings.ToLower(s.name)], keyed = true, true
+				case skClass:
+					h.classes[strings.ToLower(s.name)], keyed = true, true
+				case skAttr:
+					h.attrs[strings.ToLower(s.name)], keyed = true, true
+				case skPseudo:
+					switch s.pc {
+					case pcEmpty, pcFirstChild, pcLastChild, pcOnlyChild, pcFirstOfType, pcLastOfType, pcOnlyOfType,
+						pcNthChild, pcNthLastChild, pcNthOfType, pcNthLastOfType:
+						h.structural = true
+					case pcDir:
+						h.attrState, h.text = true, true
+					case pcValid, pcInvalid, pcUserValid, pcUserInvalid, pcDefault, pcChecked, pcPlaceholderShown,
+						pcIndeterminate:
+						h.attrState, h.form = true, true
+					case pcIs, pcWhere, pcNot, pcHas, pcNever, pcRoot, pcScope, pcHover, pcActive, pcFocus, pcFocusVisible,
+						pcFocusWithin, pcHost, pcHostFn, pcHostContext:
+						// their arguments count; hover and focus are state changes
+						// that restyle everything
+					default:
+						h.attrState = true // :disabled, :checked, :lang(), :open...: attributes
+					}
+					if s.list != nil {
+						h.add(s.list)
+					}
+				}
+			}
+			if !keyed {
+				h.anyElem = true
+			}
+		}
+	}
+}
+
+// cssMutation is what a mutation touched, for the arguments of :has():
+// the attribute and the class tokens and ids that changed, or the tags,
+// classes, ids and attribute names of the inserted and removed trees.
+type cssMutation struct {
+	typ                       string
+	elems                     bool // childList: elements were inserted or removed
+	attr                      string
+	tags, classes, ids, attrs map[string]bool
+}
+
+func newCSSMutation(rec *mutationRecord) *cssMutation {
+	m := &cssMutation{typ: rec.typ, tags: map[string]bool{}, classes: map[string]bool{}, ids: map[string]bool{}, attrs: map[string]bool{}}
+	switch rec.typ {
+	case "attributes":
+		m.attr = strings.ToLower(rec.attrName)
+		old := ""
+		if rec.oldValue != nil {
+			old = *rec.oldValue
+		}
+		cur := attr(rec.target, rec.attrName)
+		switch m.attr {
+		case "class":
+			for _, v := range [2][2]string{{old, cur}, {cur, old}} {
+				cssEachToken(v[0], func(tok string) {
+					if !cssHasToken(v[1], tok) {
+						m.classes[strings.ToLower(tok)] = true
+					}
+				})
+			}
+		case "id":
+			m.ids[strings.ToLower(old)], m.ids[strings.ToLower(cur)] = true, true
+		}
+	case "childList":
+		var walk func(n *html.Node)
+		walk = func(n *html.Node) {
+			if n.Type == html.ElementNode {
+				m.elems = true
+				m.tags[strings.ToLower(selLocalName(n))] = true
+				for _, a := range n.Attr {
+					name := strings.ToLower(a.Key)
+					m.attrs[name] = true
+					switch name {
+					case "id":
+						m.ids[strings.ToLower(a.Val)] = true
+					case "class":
+						cssEachToken(a.Val, func(tok string) { m.classes[strings.ToLower(tok)] = true })
+					}
+				}
+			}
+			for ch := n.FirstChild; ch != nil; ch = ch.NextSibling {
+				walk(ch)
+			}
+		}
+		for _, list := range [2][]*html.Node{rec.added, rec.removed} {
+			for _, n := range list {
+				walk(n)
+			}
+		}
+	}
+	return m
+}
+
+// relevant reports whether a mutation may change what an argument of a
+// :has() matches.
+func (h *cssHasArgs) relevant(m *cssMutation) bool {
+	switch m.typ {
+	case "attributes":
+		if h.attrState || h.attrs[m.attr] {
+			return true
+		}
+		return cssMapsMeet(h.classes, m.classes) || cssMapsMeet(h.ids, m.ids)
+	case "childList":
+		if h.structural || h.text || h.form || h.anyElem && m.elems {
+			return true
+		}
+		return cssMapsMeet(h.tags, m.tags) || cssMapsMeet(h.classes, m.classes) || cssMapsMeet(h.ids, m.ids) ||
+			cssMapsMeet(h.attrs, m.attrs)
+	case "characterData":
+		return h.structural || h.text || h.form // text only matters to :empty, :dir() and form controls
+	}
+	return true
+}
+
+func cssMapsMeet(a, b map[string]bool) bool {
+	if len(b) < len(a) {
+		a, b = b, a
+	}
+	for k := range a {
+		if b[k] {
+			return true
+		}
+	}
+	return false
 }
 
 // cssSiblingReach returns how far a relative selector reaches along the
@@ -609,20 +911,50 @@ func (a *cssHasAnchor) matches(e *html.Node) bool {
 			}
 		}
 	}
+	for _, k := range a.attrs {
+		if !hasAttrFold(e, k) {
+			return false
+		}
+	}
 	return true
+}
+
+// hasAttrFold reports whether e has an attribute named name (lowercased),
+// in any case (SVG attributes keep theirs).
+func hasAttrFold(e *html.Node, name string) bool {
+	for _, a := range e.Attr {
+		if a.Namespace == "" && strings.EqualFold(a.Key, name) {
+			return true
+		}
+	}
+	return false
 }
 
 // hasAnchors drops the styles that :has() may change after a mutation:
 // those of the anchors whose descendants (or siblings) changed, with their
-// subtrees and following siblings.
+// subtrees and following siblings. Like Blink, it first asks whether the
+// change touches anything the arguments of :has() read, and an anchor is
+// only looked for where its relative selectors reach from the change.
 func (inv *cssInvalidator) hasAnchors(rec *mutationRecord) {
 	if inv.all || inv.scanOnly || inv.inert || inv.ownDecls {
 		return
 	}
-	var anchors []cssHasAnchor
-	anchors = append(anchors, inv.c.cssUAScope().hasAnchors...)
+	// the anchors whose arguments the mutation touches
+	var anchors []*cssHasAnchor
+	var m *cssMutation
+	add := func(as []cssHasAnchor) {
+		for i := range as {
+			if m == nil {
+				m = newCSSMutation(rec)
+			}
+			if as[i].args.relevant(m) {
+				anchors = append(anchors, &as[i])
+			}
+		}
+	}
+	add(inv.c.cssUAScope().hasAnchors)
 	for _, sc := range inv.st.scopes {
-		anchors = append(anchors, sc.hasAnchors...)
+		add(sc.hasAnchors)
 	}
 	if len(anchors) == 0 {
 		return
@@ -632,16 +964,31 @@ func (inv *cssInvalidator) hasAnchors(rec *mutationRecord) {
 		sibling = sibling || anchors[i].reach != 0
 	}
 	// check drops e when it may be an anchor whose :has() changed: e an
-	// ancestor of the change (dist 0), or a previous sibling of the
-	// change or of one of its ancestors, dist elements before it
-	check := func(e *html.Node, dist int) {
-		for i := range anchors {
-			a := &anchors[i]
+	// ancestor of the change, level levels above it (dist 0), or a previous
+	// sibling of the change or of one of its ancestors, dist elements
+	// before it. An insertion or removal changes the :empty of its parent,
+	// one level above the inserted or removed nodes.
+	slack := 0
+	if rec.typ != "attributes" {
+		slack = 1
+	}
+	check := func(e *html.Node, level, dist int) {
+		dropped := false
+		for _, a := range anchors {
 			if dist > 0 && (a.reach == 0 || a.reach > 0 && dist > a.reach) {
 				continue
 			}
-			if a.matches(e) {
+			if a.depth >= 0 && level > a.depth && !(a.up && level <= a.depth+slack) {
+				continue
+			}
+			if !a.matches(e) {
+				continue
+			}
+			if !dropped {
 				inv.dropTree(e)
+				dropped = true
+			}
+			if a.next {
 				for s := e.NextSibling; s != nil; s = s.NextSibling {
 					if s.Type == html.ElementNode {
 						inv.dropTree(s)
@@ -651,45 +998,46 @@ func (inv *cssInvalidator) hasAnchors(rec *mutationRecord) {
 			}
 		}
 	}
-	checkPrev := func(s *html.Node) {
+	checkPrev := func(s *html.Node, level int) {
 		for dist := 1; s != nil; s = s.PrevSibling {
 			if s.Type == html.ElementNode {
-				check(s, dist)
+				check(s, level, dist)
 				dist++
 			}
 		}
 	}
-	// the changed node: the parent of inserted or removed nodes, the
-	// element whose attributes or text changed
+	// the changed node, level 0: the inserted or removed nodes, the element
+	// whose attributes changed, the changed text
 	t := rec.target
-	var first *html.Node // the node whose ancestors (and their previous siblings) may anchor
+	var first *html.Node // the lowest ancestor whose ancestors (and their previous siblings) may anchor
+	level := 0           // first's
 	switch rec.typ {
 	case "childList":
 		if t.Type == html.ElementNode {
-			check(t, 0)
+			check(t, 1, 0)
 		}
 		if sibling {
 			prev := rec.prev
 			if len(rec.added) > 0 {
 				prev = rec.added[0].PrevSibling
 			}
-			checkPrev(prev)
+			checkPrev(prev, 0)
 		}
-		first = t
+		first, level = t, 1
 	case "attributes":
 		first = t
 	default:
-		first = t.Parent
+		first, level = t.Parent, 1
 		if first != nil && first.Type == html.ElementNode {
-			check(first, 0)
+			check(first, 1, 0)
 		}
 	}
-	for x := first; x != nil && x.Type == html.ElementNode; x = x.Parent {
+	for x := first; x != nil && x.Type == html.ElementNode; x, level = x.Parent, level+1 {
 		if x != first {
-			check(x, 0)
+			check(x, level, 0)
 		}
 		if sibling {
-			checkPrev(x.PrevSibling)
+			checkPrev(x.PrevSibling, level)
 		}
 	}
 }

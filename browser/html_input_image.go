@@ -1,11 +1,8 @@
 package browser
 
 import (
-	"bytes"
 	"math"
-	"regexp"
 	"strconv"
-	"strings"
 
 	"golang.org/x/net/html"
 	"panda/js"
@@ -35,8 +32,6 @@ func (c *Context) updateInputImage(n *html.Node) {
 	}
 }
 
-var svgViewBoxAttr = regexp.MustCompile(`(?i)\sviewBox\s*=\s*["']([^"']*)["']`)
-
 // inputImageSize is the size of an image button's image, by the default
 // sizing algorithm with a default object size of 300x150 for an SVG
 // without both natural dimensions; ok is false while there is no image.
@@ -45,46 +40,20 @@ func (c *Context) inputImageSize(n *html.Node) (w, h float64, ok bool) {
 	if st == nil || st.pending || st.broken {
 		return 0, 0, false
 	}
-	w, h = float64(st.natW), float64(st.natH)
-	head := st.encoded
-	if len(head) > 4096 {
-		head = head[:4096]
-	}
-	i := bytes.Index(head, []byte("<svg"))
-	if i < 0 {
+	w, h, ratio, isSVG := svgNaturalSize(st.encoded)
+	if !isSVG {
+		w, h = float64(st.natW), float64(st.natH)
 		return w, h, w > 0 && h > 0
 	}
-	tag := head[i:]
-	if j := bytes.IndexByte(tag, '>'); j >= 0 {
-		tag = tag[:j]
-	}
-	var hasW, hasH bool
-	for _, m := range svgSizeAttr.FindAllSubmatch(tag, -1) {
-		if strings.EqualFold(string(m[1]), "width") {
-			hasW = true
-		} else {
-			hasH = true
-		}
-	}
-	ratio := 0.0
-	if m := svgViewBoxAttr.FindSubmatch(tag); m != nil {
-		if f := strings.Fields(strings.ReplaceAll(string(m[1]), ",", " ")); len(f) == 4 {
-			vw, _ := strconv.ParseFloat(f[2], 64)
-			vh, _ := strconv.ParseFloat(f[3], 64)
-			if vw > 0 && vh > 0 {
-				ratio = vw / vh
-			}
-		}
-	}
 	switch {
-	case hasW && hasH:
-	case hasW && ratio > 0:
+	case w > 0 && h > 0:
+	case w > 0 && ratio > 0:
 		h = w / ratio
-	case hasH && ratio > 0:
+	case h > 0 && ratio > 0:
 		w = h * ratio
-	case hasW:
+	case w > 0:
 		h = 150
-	case hasH:
+	case h > 0:
 		w = 300
 	case ratio > 0:
 		// contain the ratio in the default object size

@@ -227,12 +227,7 @@ func (lc *lctx) layoutInline(b *Box, cw, cbH float64, f *floats, cx, cy float64)
 				}
 				continue
 			case iAbs:
-				ab := d.items[a.it].box
-				ab.static = staticPos{x: ox + left + x, y: oy + y, set: true}
-				if !ab.Style.Display.IsInlineLevel() && content {
-					ab.static = staticPos{x: ox, y: oy + y + lineH, set: true}
-				}
-				continue
+				continue // its static position: finishLine
 			case iBreak:
 				end = j + 1
 				content = true
@@ -492,26 +487,10 @@ func (lc *lctx) finishLine(d *ifcData, b *Box, atoms []atom, stack *[]int, left,
 		used += indent
 	}
 	free := availW - used
-	shift := 0.0
+	shift := alignShift(st, free)
 	gap := 0.0
-	align := st.TextAlign
-	if align == TextAlignStart && st.RTL || align == TextAlignEnd && !st.RTL {
-		align = TextAlignRight
-	}
-	switch align {
-	case TextAlignRight:
-		shift = free
-	case TextAlignCenter:
-		shift = free / 2
-	case TextAlignJustify:
-		if !last && spaces > 0 && free > 0 {
-			gap = free / float64(spaces)
-		}
-	}
-	if free < 0 && align != TextAlignJustify {
-		if align == TextAlignCenter || align == TextAlignRight {
-			shift = 0 // overflowing lines start at the start edge
-		}
+	if st.TextAlign == TextAlignJustify && !last && spaces > 0 && free > 0 {
+		gap = free / float64(spaces)
 	}
 	x := left + shift
 	if first {
@@ -577,13 +556,14 @@ func (lc *lctx) finishLine(d *ifcData, b *Box, atoms []atom, stack *[]int, left,
 			if gap > 0 {
 				w += gap * float64(a.spaces)
 			}
+			if isTrailing(atoms[i+1:]) {
+				// spaces at the line end hang: neither the text nor the
+				// inline boxes ending after them include them
+				w = a.w
+			}
 			x += w
 			if i+1 == len(atoms) || atoms[i+1].kind != iText || atoms[i+1].it != a.it {
-				endX := ox + x
-				if i >= len(atoms)-1 || isTrailing(atoms[i+1:]) {
-					endX -= a.sw
-				}
-				flushText(endX, a)
+				flushText(ox+x, a)
 			}
 			continue
 		case iOpen:
@@ -625,6 +605,20 @@ func (lc *lctx) finishLine(d *ifcData, b *Box, atoms []atom, stack *[]int, left,
 			}
 			ab.x = cx + ab.Margin[Left]
 			x += a.w
+		case iAbs:
+			// the static position: where an inline-level box would be on
+			// the aligned line; a block-level one starts the line, or the
+			// next one after content
+			flushText(cx, a)
+			ab := d.items[a.it].box
+			switch {
+			case ab.Style.Display.IsInlineLevel():
+				ab.static = staticPos{x: cx, y: oy + y, set: true}
+			case lineHasContent(d, atoms[:i]):
+				ab.static = staticPos{x: ox, y: oy + y + h, set: true}
+			default:
+				ab.static = staticPos{x: ox + left, y: oy + y, set: true}
+			}
 		case iBreak:
 			flushText(cx, a)
 			it := &d.items[a.it]
@@ -646,9 +640,6 @@ func (lc *lctx) finishLine(d *ifcData, b *Box, atoms []atom, stack *[]int, left,
 	}
 	// boxes continuing on the next line
 	lineEnd := ox + x
-	if hang > 0 {
-		lineEnd -= hang
-	}
 	var next []int
 	for _, oi := range active {
 		if sx, ok := opens[oi]; ok {
@@ -660,6 +651,25 @@ func (lc *lctx) finishLine(d *ifcData, b *Box, atoms []atom, stack *[]int, left,
 	}
 	*stack = next
 	return h, baseline
+}
+
+// alignShift returns the offset text-align gives a line's content with
+// free space left over (justification aside).
+func alignShift(st *Style, free float64) float64 {
+	if free < 0 {
+		return 0 // overflowing lines start at the start edge
+	}
+	align := st.TextAlign
+	if align == TextAlignStart && st.RTL || align == TextAlignEnd && !st.RTL {
+		align = TextAlignRight
+	}
+	switch align {
+	case TextAlignRight:
+		return free
+	case TextAlignCenter:
+		return free / 2
+	}
+	return 0
 }
 
 func boolInt(b bool) int {

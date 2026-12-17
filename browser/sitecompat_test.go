@@ -301,6 +301,40 @@ func TestContainerQueries(t *testing.T) {
 	}
 }
 
+// A container's size change restyles what queries it: slotted elements
+// of a container in a shadow tree, siblings sharing values with cq units.
+func TestContainerQueriesResize(t *testing.T) {
+	_, p := newTestPage(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := p.SetContent(ctx, `<!DOCTYPE html><style>body{margin:0}
+		.q{color:red} @container (min-width: 300px) { .q{color:green} }
+		.s span{display:block;width:10cqw;height:1px}
+		.f{display:flex;width:400px} .sib{width:100px} .sib.w{width:300px} .fc{flex:1;container-type:inline-size}
+		.fc span{display:block;width:10cqw;height:1px}</style>
+		<div id=host><span class=q id=sl>slotted</span></div>
+		<div id=outer style="container-type:inline-size;width:400px"><div class=s><span id=s1></span><span id=s2></span></div></div>
+		<div class=f><div class=sib id=sib></div><div class=fc><span id=f1></span><span id=f2></span></div></div>
+		<script>host.attachShadow({mode: 'open'}).innerHTML = '<style>div{container-type:inline-size;width:400px}</style><div id=in><slot></slot></div>'</script>`); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct{ src, want string }{
+		{`getComputedStyle(sl).color + " " + s1.offsetWidth + " " + s2.offsetWidth`, "rgb(0, 128, 0) 40 40"},
+		{`host.shadowRoot.getElementById('in').style.width = '200px'; outer.style.width = '200px';
+			getComputedStyle(sl).color + " " + s1.offsetWidth + " " + s2.offsetWidth`, "rgb(255, 0, 0) 20 20"},
+		{`host.shadowRoot.getElementById('in').style.width = '';
+			getComputedStyle(sl).color + " " + s1.offsetWidth`, "rgb(0, 128, 0) 20"},
+		// the container's own values stay: a flex sibling grows
+		{`f1.offsetWidth + " " + f2.offsetWidth`, "30 30"},
+		{`sib.className = 'sib w'; f1.offsetWidth + " " + f2.offsetWidth`, "10 10"},
+	}
+	for _, tc := range cases {
+		if got := eval(t, p, tc.src); got != tc.want {
+			t.Errorf("%s:\n got %q\nwant %q", tc.src, got, tc.want)
+		}
+	}
+}
+
 // TestIntrinsicSizes: an image with a percentage height in a fixed-height
 // box is as wide as its ratio makes it (watson.ch's logo, a flex item);
 // spaces before the end of an inline box still hang at the end of an
