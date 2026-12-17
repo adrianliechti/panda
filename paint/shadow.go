@@ -1,0 +1,279 @@
+package paint
+
+import (
+	"image"
+	"image/color"
+	"image/draw"
+	"math"
+
+	"panda/layout"
+)
+
+// Shadows (CSS Backgrounds 3 §7.1): an outer box-shadow is the border box
+// grown by the spread, offset and blurred, drawn below the background and
+// outside the border box only; an inset one darkens the padding box
+// outside the padding box shrunk by the spread and offset. The blur is a
+// Gaussian with a standard deviation of half the blur radius, as in
+// Chrome, approximated by three box blurs.
+
+// boxShadows paints a box's outer (inset false) or inset shadows, the
+// bottom one first; o is its border box in device pixels.
+func (p *painter) boxShadows(dst *image.RGBA, b *layout.Box, o frect, rad radii, bw [4]float64, inset bool) {
+	sh := b.Style.BoxShadow
+	for i := len(sh) - 1; i >= 0; i-- {
+		s := sh[i]
+		if s.Inset != inset || s.Color.A == 0 {
+			continue
+		}
+		c := p.col(s.Color)
+		spread, sigma := s.Spread*p.s, s.Blur*p.s/2
+		dx, dy := s.X*p.s, s.Y*p.s
+		margin := int(math.Ceil(3*sigma)) + 1
+		if !inset {
+			shape := frect{o.x0 - spread + dx, o.y0 - spread + dy, o.x1 + spread + dx, o.y1 + spread + dy}
+			if shape.empty() {
+				continue
+			}
+			area := shape.snap().Inset(-margin)
+			draw := area.Intersect(dst.Bounds())
+			if draw.Empty() {
+				continue
+			}
+			// rasterize a little beyond what is drawn so that the blur
+			// sees the shape's edges
+			area = area.Intersect(dst.Bounds().Inset(-margin))
+			m := p.roundedMask(area, shape, spreadRadii(rad, spread))
+			blurAlpha(m, sigma)
+			// clipped out by the border box
+			subMask(m, p.roundedMask(area, o, rad))
+			p.drawMasked(dst, draw, m, c)
+			continue
+		}
+		pb := o.inset(bw[0], bw[1], bw[2], bw[3])
+		prad := rad.shrink(bw[0], bw[1], bw[2], bw[3])
+		if pb.empty() {
+			continue
+		}
+		draw := pb.snap().Intersect(dst.Bounds())
+		if draw.Empty() {
+			continue
+		}
+		area := draw.Inset(-margin)
+		hole := frect{pb.x0 + spread + dx, pb.y0 + spread + dy, pb.x1 - spread + dx, pb.y1 - spread + dy}
+		m := image.NewAlpha(area)
+		if !hole.empty() {
+			m = p.roundedMask(area, hole, spreadRadii(prad, -spread))
+		}
+		for i := range m.Pix {
+			m.Pix[i] = 255 - m.Pix[i]
+		}
+		blurAlpha(m, sigma)
+		mulMask(m, p.roundedMask(area, pb, prad))
+		p.drawMasked(dst, draw, m, c)
+	}
+}
+
+// spreadRadii returns the radii of a shadow shape grown by spread (shrunk
+// when negative): a radius smaller than the spread grows by less, so that
+// sharp corners stay sharp.
+func spreadRadii(r radii, spread float64) radii {
+	if spread == 0 || r.zero() {
+		return r
+	}
+	var out radii
+	for i, c := range r {
+		for j, v := range c {
+			if v <= 0 {
+				continue
+			}
+			if spread < 0 {
+				out[i][j] = math.Max(0, v+spread)
+				continue
+			}
+			f := 1.0
+			if v < spread {
+				q := v/spread - 1
+				f = 1 + q*q*q
+			}
+			out[i][j] = v + spread*f
+		}
+	}
+	return out
+}
+
+// drawMasked fills r with c through a mask.
+func (p *painter) drawMasked(dst *image.RGBA, r image.Rectangle, m *image.Alpha, c color.NRGBA) {
+	r = r.Intersect(dst.Bounds()).Intersect(m.Bounds())
+	if r.Empty() {
+		return
+	}
+	draw.DrawMask(dst, r, image.NewUniform(c), image.Point{}, m, r.Min, draw.Over)
+}
+
+// textShadows paints the shadows of a text run, the bottom one first;
+// paint draws the run (and its decorations) in a color at an offset.
+func (p *painter) textShadows(dst *image.RGBA, st *layout.Style, ext image.Rectangle, paint func(dst *image.RGBA, dx, dy float64, c color.NRGBA)) {
+	sh := st.TextShadow
+	for i := len(sh) - 1; i >= 0; i-- {
+		s := sh[i]
+		if s.Color.A == 0 {
+			continue
+		}
+		c := p.col(s.Color)
+		sigma := s.Blur * p.s / 2
+		dx, dy := s.X*p.s, s.Y*p.s
+		margin := int(math.Ceil(3*sigma)) + 1
+		area := ext.Add(image.Pt(int(math.Floor(dx)), int(math.Floor(dy)))).Inset(-margin - 1)
+		draw := area.Intersect(dst.Bounds())
+		if draw.Empty() {
+			continue
+		}
+		area = area.Intersect(dst.Bounds().Inset(-margin))
+		if sigma < 0.1 {
+			paint(dst.SubImage(draw).(*image.RGBA), dx, dy, c)
+			continue
+		}
+		tmp := image.NewRGBA(area)
+		paint(tmp, dx, dy, color.NRGBA{0, 0, 0, 255})
+		m := image.NewAlpha(area)
+		for y := 0; y < area.Dy(); y++ {
+			for x := 0; x < area.Dx(); x++ {
+				m.Pix[y*m.Stride+x] = tmp.Pix[y*tmp.Stride+4*x+3]
+			}
+		}
+		blurAlpha(m, sigma)
+		p.drawMasked(dst, draw, m, c)
+	}
+}
+
+// blurAlpha blurs a mask in place with a Gaussian of standard deviation
+// sigma (pixels), approximated by three box blurs in each direction.
+func blurAlpha(m *image.Alpha, sigma float64) {
+	if sigma < 0.3 {
+		return
+	}
+	w, h := m.Rect.Dx(), m.Rect.Dy()
+	if w == 0 || h == 0 {
+		return
+	}
+	// box sizes whose three passes approximate the Gaussian
+	n := 3.0
+	wIdeal := math.Sqrt(12*sigma*sigma/n + 1)
+	wl := int(math.Floor(wIdeal))
+	if wl%2 == 0 {
+		wl--
+	}
+	wu := wl + 2
+	mIdeal := (12*sigma*sigma - n*float64(wl*wl) - 4*n*float64(wl) - 3*n) / (-4*float64(wl) - 4)
+	mm := int(math.Round(mIdeal))
+	buf := make([]float64, max(w, h))
+	out := make([]float64, max(w, h))
+	src := make([]float64, w*h)
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			src[y*w+x] = float64(m.Pix[y*m.Stride+x])
+		}
+	}
+	for pass := 0; pass < 3; pass++ {
+		size := wu
+		if pass < mm {
+			size = wl
+		}
+		r := (size - 1) / 2
+		if r <= 0 {
+			continue
+		}
+		// horizontal
+		for y := 0; y < h; y++ {
+			row := src[y*w : (y+1)*w]
+			copy(buf[:w], row)
+			boxBlur1D(buf[:w], out[:w], r)
+			copy(row, out[:w])
+		}
+		// vertical
+		for x := 0; x < w; x++ {
+			for y := 0; y < h; y++ {
+				buf[y] = src[y*w+x]
+			}
+			boxBlur1D(buf[:h], out[:h], r)
+			for y := 0; y < h; y++ {
+				src[y*w+x] = out[y]
+			}
+		}
+	}
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			m.Pix[y*m.Stride+x] = uint8(math.Max(0, math.Min(255, math.Round(src[y*w+x]))))
+		}
+	}
+}
+
+// boxBlur1D averages in over a window of 2r+1 samples (zero outside).
+func boxBlur1D(in, out []float64, r int) {
+	n := len(in)
+	inv := 1 / float64(2*r+1)
+	acc := 0.0
+	for i := 0; i <= r && i < n; i++ {
+		acc += in[i]
+	}
+	for i := 0; i < n; i++ {
+		out[i] = acc * inv
+		if j := i + r + 1; j < n {
+			acc += in[j]
+		}
+		if j := i - r; j >= 0 {
+			acc -= in[j]
+		}
+	}
+}
+
+// outline paints a box's outline outside its border box, following its
+// border radii.
+func (p *painter) outline(dst *image.RGBA, b *layout.Box, o frect, rad radii) {
+	ol := b.Style.Outline
+	if ol.Style <= layout.BorderHidden || ol.Width <= 0 || ol.Color.A == 0 {
+		return
+	}
+	w := math.Max(1, math.Floor(ol.Width*p.s))
+	off := ol.Offset * p.s
+	inner := frect{o.x0 - off, o.y0 - off, o.x1 + off, o.y1 + off}
+	outer := frect{inner.x0 - w, inner.y0 - w, inner.x1 + w, inner.y1 + w}
+	if outer.empty() {
+		return
+	}
+	irad := spreadRadii(rad, off)
+	orad := spreadRadii(rad, off+w)
+	c := p.col(ol.Color)
+	ring := func(out, in frect, ro, ri radii) {
+		var pa path
+		pa.roundRect(out, ro, false)
+		if !in.empty() {
+			pa.roundRect(in, ri, true)
+		}
+		p.fillPath(dst, &pa, c)
+	}
+	switch ol.Style {
+	case layout.BorderDouble:
+		t := math.Max(1, math.Round(w/3))
+		ring(outer, frect{outer.x0 + t, outer.y0 + t, outer.x1 - t, outer.y1 - t}, orad, spreadRadii(rad, off+w-t))
+		ring(frect{inner.x0 + t, inner.y0 + t, inner.x1 - t, inner.y1 - t}, inner, spreadRadii(rad, off+t), irad)
+	case layout.BorderDotted, layout.BorderDashed:
+		area := outer.snap().Inset(-1).Intersect(dst.Bounds())
+		if area.Empty() {
+			return
+		}
+		m := image.NewAlpha(area)
+		for side := 0; side < 4; side++ {
+			var sp path
+			sidePoly(&sp, outer, inner, side)
+			sm := p.maskPath(area, &sp)
+			dashMask(sm, outer, w, side, ol.Style == layout.BorderDotted)
+			for i, v := range sm.Pix {
+				m.Pix[i] = max(m.Pix[i], v)
+			}
+		}
+		p.drawMasked(dst, area, m, c)
+	default:
+		ring(outer, inner, orad, irad)
+	}
+}

@@ -50,6 +50,7 @@
   }
   tag(DOMStringList, 'DOMStringList');
   const stringList = (names) => new DOMStringList(KEY, names);
+  N.stringList = stringList; // location.ancestorOrigins
 
   // ------------------------------------------------------------ events
   // Event handler attributes, registered as listeners when first set.

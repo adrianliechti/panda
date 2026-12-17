@@ -1,0 +1,111 @@
+package browser
+
+import (
+	"context"
+	"testing"
+	"time"
+)
+
+// Effect values: paused animations and negative delays sample one time, the
+// expected values are Chrome's.
+func TestCSSAnimationValues(t *testing.T) {
+	_, p := newTestPage(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	src := `<!DOCTYPE html><style>
+@keyframes fadein { from { opacity: 0 } to { opacity: 1 } }
+.fade { opacity: 0; animation: fadein 1s ease-out forwards paused }
+@keyframes spin { to { transform: rotate(360deg) } }
+.spin { animation: spin 1s linear infinite paused }
+@keyframes grow { 0% { width: 0px; animation-timing-function: steps(4, end) } 50% { width: 100px } 100% { width: 300px } }
+.grow { animation: grow 2s linear paused }
+@keyframes col { from { background-color: red } to { background-color: rgba(0, 0, 255, 0.5) } }
+.col { animation: col 1s linear paused }
+@keyframes alt { from { margin-left: 0px } to { margin-left: 100px } }
+.alt { animation: alt 1s linear 3 alternate both paused }
+@keyframes shd { from { box-shadow: 0 0 0 red } to { box-shadow: 10px 20px 30px blue } }
+.shd { animation: shd 1s linear paused }
+.w { width: 100px; transition: width 1s ease-in-out }
+.c { color: rgb(255, 0, 0); transition: color 1s linear }
+</style><body><script>
+const mk = (cls, style) => { const d = document.createElement('div'); d.className = cls; d.setAttribute('style', style || ''); document.body.appendChild(d); return d; };
+window.cs = (el, prop) => getComputedStyle(el).getPropertyValue(prop);
+window.anim = (cls, delay, prop) => cs(mk(cls, 'animation-delay: -' + delay + 's'), prop);
+window.trans = (cls, delay, prop, value) => { const d = mk(cls, 'transition-delay: -' + delay + 's'); cs(d, prop); d.style.setProperty(prop, value); return cs(d, prop); };
+window.mk = mk;
+</script>`
+	if err := p.SetContent(ctx, src); err != nil {
+		t.Fatal(err)
+	}
+	cases := map[string]string{
+		`anim('fade', 0, 'opacity')`:    "0",
+		`anim('fade', 0.25, 'opacity')`: "0.378138",
+		`anim('fade', 0.75, 'opacity')`: "0.906535",
+		`cs(mk('fade', 'animation-delay: -2s; animation-play-state: running'), 'opacity')`: "1",
+		`anim('spin', 0.125, 'transform')`:                                                 "matrix(0.707107, 0.707107, -0.707107, 0.707107, 0, 0)",
+		`anim('spin', 2.25, 'transform')`:                                                  "matrix(0, 1, -1, 0, 0, 0)",
+		`anim('grow', 0.3, 'width')`:                                                       "25px",
+		`anim('grow', 1.5, 'width')`:                                                       "200px",
+		`anim('col', 0.5, 'background-color')`:                                             "rgba(170, 0, 85, 0.753)",
+		`anim('alt', 1.25, 'margin-left')`:                                                 "75px",
+		`anim('alt', 5, 'margin-left')`:                                                    "100px",
+		`anim('shd', 0.5, 'box-shadow')`:                                                   "rgb(128, 0, 128) 5px 10px 15px 0px",
+		`trans('w', 0.5, 'width', '300px')`:                                                "200px",
+		`trans('c', 0.5, 'color', 'rgb(0, 0, 255)')`:                                       "rgb(128, 0, 128)",
+		`(() => { const d = mk('w', 'transition-delay: 0.5s'); cs(d, 'width'); d.style.width = '300px'; return cs(d, 'width') })()`: "100px",
+		// Web Animations
+		`(() => { const d = mk('', ''); const a = d.animate({ opacity: [0, 1], transform: ['translateY(10px)', 'none'] }, { duration: 1000, fill: 'forwards' }); a.pause(); a.currentTime = 400; const v = cs(d, 'opacity') + ' ' + cs(d, 'transform'); a.finish(); return v + ' | ' + cs(d, 'opacity') })()`: "0.4 matrix(1, 0, 0, 1, 0, 6) | 1",
+		`(() => { const d = mk('', ''); const a = d.animate([{ marginTop: '0px', easing: 'steps(2)' }, { marginTop: '100px' }], 1000); a.pause(); a.currentTime = 600; const v = cs(d, 'margin-top'); a.cancel(); return v + ' ' + cs(d, 'margin-top') })()`:                                                  "50px 0px",
+		`(() => { const d = mk('', 'opacity: 0.3'); const a = d.animate([{ opacity: 1 }], 1000); a.pause(); a.currentTime = 500; const v = cs(d, 'opacity'); a.finish(); a.commitStyles(); a.cancel(); return v + ' ' + d.style.opacity })()`:                                                                 "0.65 1",
+		`(() => { const d = mk('', ''); const a = d.animate([{ width: '10px' }, { width: '20px' }], { duration: 1000, iterations: Infinity }); a.pause(); a.currentTime = 2500; return cs(d, 'width') + ' ' + d.getAnimations().length + ' ' + a.effect.getComputedTiming().progress })()`:                    "15px 1 0.5",
+		`(() => { const d = mk('', ''); const a = d.animate([{ width: '0px' }, { width: '100px' }], { duration: 1000, easing: 'ease-in' }); a.pause(); a.currentTime = 500; return a.effect.getComputedTiming().progress.toFixed(4) })()`:                                                                     "0.3154",
+		`(() => { try { document.body.animate([], { easing: 'bogus' }); return 'no throw' } catch (e) { return e.name } })()`:                                                                                                                                                                                 "TypeError",
+	}
+	for src, want := range cases {
+		if got := eval(t, p, src); got != want {
+			t.Errorf("%s = %q, want %q", src, got, want)
+		}
+	}
+}
+
+// Transitions run without anything reading styles, fire their events once,
+// and an infinite animation does not keep the page busy.
+func TestCSSTransitionEvents(t *testing.T) {
+	_, p := newTestPage(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	src := `<!DOCTYPE html><style>
+.panel { opacity: 0; transition: opacity .1s }
+.panel.open { opacity: 1 }
+@keyframes spin { to { transform: rotate(360deg) } }
+.spin { animation: spin 1s linear infinite }
+</style><div class=panel id=p>panel</div><div class=spin></div><script>
+window.log = [];
+const p = document.getElementById('p');
+for (const t of ['transitionrun', 'transitionstart', 'transitionend', 'transitioncancel']) p.addEventListener(t, (e) => log.push(t + ':' + e.propertyName));
+setTimeout(() => p.classList.add('open'), 30);
+</script>`
+	if err := p.SetContent(ctx, src); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for eval(t, p, `log.length`) != "3" && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if got, want := eval(t, p, `log.join()`), "transitionrun:opacity,transitionstart:opacity,transitionend:opacity"; got != want {
+		t.Fatalf("events = %q, want %q", got, want)
+	}
+	// a completed transition does not start again
+	if got := eval(t, p, `getComputedStyle(p).opacity`); got != "1" {
+		t.Fatalf("opacity after the transition = %q", got)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if got := eval(t, p, `log.length`); got != "3" {
+		t.Fatalf("events after the end = %s: %s", got, eval(t, p, `log.join()`))
+	}
+	idle, cancelIdle := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancelIdle()
+	if err := p.WaitIdle(idle, 100*time.Millisecond); err != nil {
+		t.Fatalf("an infinite animation keeps the page busy: %v", err)
+	}
+}

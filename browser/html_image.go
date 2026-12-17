@@ -293,25 +293,23 @@ func (c *Context) sizesLength(v *cssValue) (float64, bool) {
 		}
 		return unit(v.tok.value, v.tok.num)
 	case v.fn:
+		// calc(), min(100vw, 600px)...: percentages are invalid here
 		cl, ok := cssParseCalc(v)
-		if !ok || cl.opaque != "" {
+		if !ok {
 			return 0, false
 		}
-		total := 0.0
-		for u, x := range cl.terms {
-			if u == "" || u == "%" {
-				if x != 0 || u == "%" {
-					return 0, false
-				}
-				continue
-			}
-			px, ok := unit(u, x)
-			if !ok {
-				return 0, false
-			}
-			total += px
+		switch cl.kind() {
+		case "length":
+		case "number": // calc(0)
+			return 0, cl.node == nil && cl.terms[""] == 0
+		default:
+			return 0, false
 		}
-		return math.Max(0, total), true
+		total, ok := cl.eval(func(x float64, u string) (float64, bool) { return unit(u, x) })
+		if !ok {
+			return 0, false
+		}
+		return math.Max(0, cssClampCalcPx(total)), true
 	}
 	return 0, false
 }
@@ -481,7 +479,7 @@ func (c *Context) imgFetch(n *html.Node, gen int, u *url.URL) {
 	}
 	delayed := c.delayLoad()
 	p.requestStarted()
-	referrer, loaderID, initiator := c.url.String(), c.loaderID, c.url
+	referrer, loaderID, docURL := c.url.String(), c.loaderID, c.url
 	timeout := p.b.opts.NavigationTimeout
 	if timeout <= 0 {
 		timeout = 30 * time.Second
@@ -512,8 +510,7 @@ func (c *Context) imgFetch(n *html.Node, gen int, u *url.URL) {
 			}
 		}()
 		res, err := p.doRequest(ctx, resourceRequest{url: u, typ: "Image", loaderID: loaderID, referrer: referrer,
-			headers: http.Header{"Accept": {"image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"}},
-			dest:    "image", mode: "no-cors", initiator: initiator})
+			dest: "image", mode: "no-cors", initiator: docURL, headers: http.Header{"Accept": {"image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"}}})
 		if err != nil || res.status == 0 || res.status >= 400 {
 			return
 		}

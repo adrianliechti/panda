@@ -1,6 +1,10 @@
 package browser
 
-import "golang.org/x/net/html"
+import (
+	"strings"
+
+	"golang.org/x/net/html"
+)
 
 // Read-only node helpers for automation front-ends (CDP DOM domain, MCP).
 // Call them on the page's event loop.
@@ -54,3 +58,41 @@ func (c *Context) ShadowHost(root *html.Node) *html.Node { return c.shadowHosts[
 
 // Origin returns the serialized origin of the document ("null" if opaque).
 func (c *Context) Origin() string { return c.origin() }
+
+// NodeInfo is what an automation protocol shows of a node (WebDriver BiDi
+// node serialization), read from the DOM without running page script.
+type NodeInfo struct {
+	Type         int
+	LocalName    string      // elements
+	NamespaceURI string      // elements; "" is null
+	Attrs        [][2]string // elements: qualified name and value, in order
+	Value        string      // nodeValue, when HasValue
+	HasValue     bool
+	Children     []*html.Node
+	ShadowRoot   *html.Node // elements: the attached shadow root
+	Host         *html.Node // shadow roots: their host
+	Mode         string     // shadow roots: "open" or "closed"
+}
+
+// NodeInfo describes n.
+func (c *Context) NodeInfo(n *html.Node) NodeInfo {
+	in := NodeInfo{Type: c.nodeType(n), Children: childNodes(n)}
+	switch n.Type {
+	case html.ElementNode:
+		in.LocalName = n.Data
+		if i := strings.IndexByte(n.Data, ':'); i > 0 && n.Namespace != "" {
+			in.LocalName = n.Data[i+1:]
+		}
+		in.NamespaceURI = elementNamespace(n)
+		for _, a := range n.Attr {
+			in.Attrs = append(in.Attrs, [2]string{qualifiedAttrName(a), a.Val})
+		}
+		in.ShadowRoot = c.shadowRoots[n]
+	case html.TextNode, html.CommentNode, html.RawNode:
+		in.Value, in.HasValue = n.Data, true
+	}
+	if h := c.shadowHosts[n]; h != nil {
+		in.Host, in.Mode = h, c.shadowModes[n]
+	}
+	return in
+}

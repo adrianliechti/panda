@@ -755,13 +755,13 @@ func (r *Runtime) toBigInt(v Value) *big.Int {
 	case KindString:
 		b, ok := stringToBigInt(p.str())
 		if !ok {
-			panic(r.newSyntaxError("cannot convert %s to a BigInt", p.str().String()))
+			panic(r.newSyntaxError("Cannot convert %s to a BigInt", p.str().String()))
 		}
 		return b
 	case KindNumber:
-		panic(r.newTypeError("cannot convert number to a BigInt"))
+		panic(r.newTypeError("Cannot convert %s to a BigInt", r.noSideEffectsToString(p)))
 	}
-	panic(r.newTypeError("cannot convert %s to a BigInt", r.typeofString(p)))
+	panic(r.newTypeError("Cannot convert %s to a BigInt", r.noSideEffectsToString(p)))
 }
 
 func (r *Runtime) initBigInt() {
@@ -771,7 +771,7 @@ func (r *Runtime) initBigInt() {
 		v := r.toPrimitive(arg(args, 0), hintNumber)
 		if v.k == KindNumber {
 			if !isIntegralNumber(v.n) {
-				panic(r.newRangeError("cannot convert non-integer number to BigInt"))
+				panic(r.newRangeError("The number %s cannot be converted to a BigInt because it is not an integer", r.noSideEffectsToString(v)))
 			}
 			bf := new(big.Float).SetFloat64(v.n)
 			bi, _ := bf.Int(nil)

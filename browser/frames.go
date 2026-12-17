@@ -126,6 +126,7 @@ func (p *Page) runAllTimers() {
 	if c := p.ctx; c != nil && !c.disposed {
 		cs = append([]*Context{c}, cs...)
 	}
+	cs = append(cs, p.worldContexts(cs)...)
 	if len(cs) > 1 {
 		sort.SliceStable(cs, func(i, j int) bool {
 			a, b := cs[i].timers, cs[j].timers
@@ -157,10 +158,11 @@ func (p *Page) nextTimerDelay() (time.Duration, bool) {
 			best, found = d, true
 		}
 	}
+	cs := p.frameContexts()
 	if p.ctx != nil {
-		check(p.ctx)
+		cs = append(cs, p.ctx)
 	}
-	for _, c := range p.frameContexts() {
+	for _, c := range append(cs, p.worldContexts(cs)...) {
 		check(c)
 	}
 	return best, found
@@ -231,6 +233,7 @@ func (f *frame) newDocument(u *url.URL, body []byte, mimeType string, creator *C
 		loaderID = newLoaderID()
 	}
 	nc := newContext(f.page, u, body, mimeType, loaderID)
+	nc.isolated, f.page.nextIsolated = f.page.nextIsolated, false
 	r := nc.fx()
 	r.frame = f
 	if creator != nil && u.Scheme == "about" {
@@ -359,27 +362,26 @@ func (f *frame) navigate(req *navRequest, initiator *Context) {
 	if f.owner != nil {
 		frameLoadOwners.Store(loaderID, f.owner) // an iframe resource of its container (perf_nav.go)
 	}
-	// The fetch destination and the initiating document (the container's
-	// for a child frame's own navigations).
-	dest := "document"
+	f.fetching++
+	// The fetch destination (a popup's is a document) and the initiating
+	// document (the container's for a child frame's own navigations).
+	req.nested = f.parent != nil
 	if f.element != nil {
 		switch f.element.Data {
-		case "iframe", "frame", "object", "embed":
-			dest = f.element.Data
+		case "frame", "object", "embed":
+			req.frameDest = f.element.Data
 		}
 	}
-	var initURL *url.URL
 	switch {
-	case initiator != nil && !req.browserUI:
-		initURL = initiator.url
-	case req.initiator != nil && !req.browserUI:
-		initURL = req.initiator.url
+	case initiator != nil:
+		req.initiatorURL = initiator.url
+	case req.initiator != nil:
+		req.initiatorURL = req.initiator.url
 	case f.owner != nil:
-		initURL = f.owner.url
+		req.initiatorURL = f.owner.url
 	}
-	f.fetching++
 	go func() {
-		res, err := p.fetchDocument(req, loaderID, dest, initURL)
+		res, err := p.fetchDocument(req, loaderID)
 		p.post(func() {
 			f.fetching--
 			frameLoadOwners.Delete(loaderID)
@@ -403,6 +405,8 @@ func (f *frame) commit(res *fetchedDocument, initiator *Context) {
 	f.inheritEncoding(res) // encoding.go
 	// perf_nav.go: the fetch timing goes to the new document's context.
 	f.page.nextNavTiming = res.timing
+	// An isolated document's frames stay isolated when they embed likewise.
+	f.page.nextIsolated = res.coep && f.parent != nil && f.parent.ctx != nil && f.parent.ctx.isolated
 	nc := f.newDocument(res.url, res.body, res.contentType, initiator, res.loaderID)
 	f.page.nextNavTiming = nil
 	nc.charset = res.encoding
@@ -847,7 +851,7 @@ const windowProxyFactory = `'use strict'; (function (get, set, has, del, keys, t
 func (c *Context) newWindowProxy(w *windowProxy) *js.Object {
 	r := c.fx()
 	if r.proxyFactory == nil {
-		v, err := c.realm.RunScript("panda:windowproxy", windowProxyFactory)
+		v, err := c.realm.RunBuiltin("panda:windowproxy", windowProxyFactory)
 		if err != nil {
 			panic(err)
 		}
@@ -1006,21 +1010,14 @@ func (c *Context) installFrameWindow() {
 	get := func(name string, fn func() js.Value) {
 		_ = defineAccessorProp(w, name, newFn(vm, "", func(*js.Call) (js.Value, error) { return fn(), nil }), js.Undefined, true, true)
 	}
-	replaceable := func(name string, fn func() js.Value) {
-		var override js.Value
-		_ = defineAccessorProp(w, name, newFn(vm, "", func(*js.Call) (js.Value, error) {
-			if !override.IsUndefined() {
-				return override, nil
-			}
-			return fn(), nil
-		}), newFn(vm, "", func(call *js.Call) (js.Value, error) { override = call.Arg(0); return js.Undefined, nil }), true, true)
-	}
-	get("top", func() js.Value {
+	replaceable := func(name string, fn func() js.Value) { c.defineReplaceable(w, name, fn) }
+	// top is [LegacyUnforgeable]
+	_ = defineAccessorProp(w, "top", newFn(vm, "", func(*js.Call) (js.Value, error) {
 		if f := c.bctx(); f != nil {
-			return c.windowFor(f.top())
+			return c.windowFor(f.top()), nil
 		}
-		return w.Value()
-	})
+		return w.Value(), nil
+	}), js.Undefined, c.worker != nil, true)
 	replaceable("parent", func() js.Value { // [Replaceable]
 		if f := c.bctx(); f != nil && f.parent != nil {
 			return c.windowFor(f.parent)
@@ -1508,7 +1505,7 @@ func (c *Context) crossOriginLocation(f *frame) js.Value {
 		f.requestNavigation(&navRequest{url: u, method: http.MethodGet, referrer: entry.url.String(), replace: replace, histIndex: -1}, entry)
 	}
 	for _, name := range []string{"hash", "host", "hostname", "origin", "pathname", "port", "protocol", "search",
-		"username", "password", "ancestorOrigins", "assign", "reload", "toString", "valueOf"} {
+		"ancestorOrigins", "assign", "reload", "toString", "valueOf"} {
 		name := name
 		_ = defineAccessorProp(l, name, newFn(vm, "", func(*js.Call) (js.Value, error) {
 			deny("read a named property '" + name + "' from")

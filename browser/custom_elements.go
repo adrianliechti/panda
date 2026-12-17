@@ -277,7 +277,7 @@ func (c *Context) upgradeElement(n *html.Node, def *customElementDef) error {
 // jsError turns a value into the error a JavaScript throw of it gives.
 func (c *Context) jsError(v js.Value) error {
 	if c.thrower == nil {
-		fn, _ := c.realm.RunScript("", "(function (e) { throw e; })")
+		fn, _ := c.realm.RunBuiltin("", "(function (e) { throw e; })")
 		c.thrower, _ = assertFunction(fn)
 	}
 	_, err := c.thrower(js.Undefined, v)
@@ -439,11 +439,11 @@ func (c *Context) htmlConstruct(iface string, call *js.Call, this *js.Object) (*
 		}
 	}
 	if def == nil {
-		throwErr(js.TypeError("Illegal constructor"))
+		throwErr(js.TypeError("Failed to construct '" + iface + "': Illegal constructor"))
 	}
 	if def.autonomous() {
 		if iface != "HTMLElement" {
-			throwErr(js.TypeError("Illegal constructor"))
+			throwErr(js.TypeError("Failed to construct '" + iface + "': Illegal constructor"))
 		}
 	} else {
 		want := "HTMLUnknownElement"
@@ -455,7 +455,7 @@ func (c *Context) htmlConstruct(iface string, call *js.Call, this *js.Object) (*
 		// HTMLElement itself is accepted as the base of any customized
 		// built-in (Lightpanda's behavior; the spec wants the exact interface).
 		if want != iface && iface != "HTMLElement" {
-			throwErr(js.TypeError("Illegal constructor"))
+			throwErr(js.TypeError("Failed to construct '" + iface + "': Illegal constructor"))
 		}
 	}
 	if len(def.constructionStack) == 0 {
@@ -657,7 +657,7 @@ func (c *Context) toStringSeq(v js.Value) []string {
 		return nil
 	}
 	if c.ce.toStrings == nil {
-		fn, err := c.realm.RunScript("", "(function (v) { if (Object(v) !== v) throw new TypeError('The provided value cannot be converted to a sequence.'); return Array.from(v, String); })")
+		fn, err := c.realm.RunBuiltin("", "(function (v) { if (Object(v) !== v) throw new TypeError('The provided value cannot be converted to a sequence.'); return Array.from(v, String); })")
 		if err != nil {
 			return nil
 		}

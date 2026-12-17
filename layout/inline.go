@@ -738,4 +738,5 @@ func (lc *lctx) placeInline(b *Box, ox, oy float64, fixed bool) {
 		}
 	}
 	walk(b, 0, 0)
+	lc.ellipsis(b, ox)
 }

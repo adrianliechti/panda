@@ -165,10 +165,10 @@ func (s *cvSurface) display() *image.RGBA {
 	if !s.allocated() {
 		return nil
 	}
-	if !s.float && sameSpace(s.cs, csSRGB) {
+	if !s.float && sameSpace(s.cs, spSRGB) {
 		return s.img
 	}
-	p := s.pix().in(csSRGB, false)
+	p := s.pix().in(spSRGB, false)
 	if p.f != nil {
 		return floatTo8(p.f, s.w, s.h)
 	}

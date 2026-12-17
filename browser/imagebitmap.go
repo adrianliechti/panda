@@ -80,7 +80,7 @@ func (c *Context) installImageBitmap(n *js.Object) {
 		}
 		p := im.cvPix
 		if p.cs != nil && p.cs.name == "" { // an image profile
-			p = p.in(csSRGB, true)
+			p = p.in(spSRGB, true)
 		}
 		var buf []byte
 		if p.f != nil {

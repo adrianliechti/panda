@@ -218,6 +218,9 @@ func TestBiDiWithClassicSession(t *testing.T) {
 	if len(nodes) != 2 {
 		t.Fatalf("locateNodes: %d nodes", len(nodes))
 	}
+	// the private world the locator ran in is no realm of the client's
+	realms := c.call("script.getRealms", map[string]any{"context": handle})["realms"].([]any)
+	eq(t, "realms after locateNodes", len(realms), 1)
 	sid := str(nodes[0].(map[string]any)["sharedId"])
 	eq(t, "sharedId = element id", sid, d.find("css selector", ".para"))
 	if !strings.HasPrefix(sid, "f."+handle+".d.") || !strings.Contains(sid, ".e.") {

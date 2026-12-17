@@ -134,7 +134,11 @@ func (c *Context) importValue(src *Context, v js.Value) js.Value {
 // windowFrame returns the browsing context whose Window is o (a realm's
 // global object or any realm's WindowProxy), or nil.
 func (p *Page) windowFrame(o *js.Object) *frame {
-	for _, d := range append([]*Context{p.ctx}, p.frameContexts()...) {
+	cs := append([]*Context{p.ctx}, p.frameContexts()...)
+	if p.ctx != nil {
+		cs = append(cs, p.worldContexts(cs)...)
+	}
+	for _, d := range cs {
 		if d == nil || d.fr == nil {
 			continue
 		}

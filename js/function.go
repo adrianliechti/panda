@@ -33,6 +33,25 @@ type nativeFunc struct {
 	host  Func   // [[Call]]
 	hctor Func   // [[Construct]]
 	hcls  *Class // class constructed by hctor
+	// frame says whether V8 shows the builtin's frame in stack traces
+	frame nativeFrame
+	comb  *combElem // a Promise.all element function
+}
+
+// nativeFrame says when a builtin's frame appears in stack traces.
+type nativeFrame uint8
+
+const (
+	frameShown       nativeFrame = iota
+	frameHidden                  // a trampoline: call, apply, Reflect.apply
+	frameUnderNative             // hidden when a builtin calls it (RegExp's @@replace from String's replace)
+)
+
+// hideFrame sets when the frame of builtin f shows in stack traces.
+func hideFrame(f *Object, how nativeFrame) {
+	if nf, ok := f.internal.(*nativeFunc); ok {
+		nf.frame = how
+	}
 }
 
 // boundFunc is the internal data of a bound function exotic object (§10.4.1).
@@ -223,7 +242,7 @@ func (r *Runtime) initFunction() {
 	fp := r.functionProto
 	r.addProp(fp, atomLength, Number(0), propConfigurable)
 	r.addProp(fp, atomName, StringValue(""), propConfigurable)
-	r.defineFunc(fp, "call", 1, func(r *Runtime, this Value, args []Value) Value {
+	hideFrame(r.defineFunc(fp, "call", 1, func(r *Runtime, this Value, args []Value) Value {
 		if !this.isCallable() {
 			panic(r.newTypeError("not a function"))
 		}
@@ -232,8 +251,8 @@ func (r *Runtime) initFunction() {
 			rest = args[1:]
 		}
 		return r.callObj(this.obj(), arg(args, 0), rest)
-	})
-	r.defineFunc(fp, "apply", 2, func(r *Runtime, this Value, args []Value) Value {
+	}), frameHidden)
+	hideFrame(r.defineFunc(fp, "apply", 2, func(r *Runtime, this Value, args []Value) Value {
 		if !this.isCallable() {
 			panic(r.newTypeError("not a function"))
 		}
@@ -242,7 +261,7 @@ func (r *Runtime) initFunction() {
 			return r.callObj(this.obj(), arg(args, 0), nil)
 		}
 		return r.callObj(this.obj(), arg(args, 0), r.createListFromArrayLike(a))
-	})
+	}), frameHidden)
 	r.defineFunc(fp, "bind", 1, func(r *Runtime, this Value, args []Value) Value {
 		if !this.isCallable() {
 			panic(r.newTypeError("bind: not a function"))
@@ -256,7 +275,7 @@ func (r *Runtime) initFunction() {
 	})
 	r.defineFunc(fp, "toString", 0, func(r *Runtime, this Value, args []Value) Value {
 		if !this.isCallable() {
-			panic(r.newTypeError("Function.prototype.toString: not a function"))
+			panic(r.newTypeError("Function.prototype.toString requires that 'this' be a Function"))
 		}
 		return StringValue(r.functionToString(this.obj()))
 	})
@@ -274,35 +293,20 @@ func (r *Runtime) initFunction() {
 	r.addProp(tte, atomLength, Number(0), 0)
 	r.addProp(tte, atomName, StringValue(""), 0)
 	r.throwTypeErrorFn = tte
-	r.setOwnAccessor(fp, atomCaller, tte, tte, propConfigurable)
-	r.setOwnAccessor(fp, atomArguments, tte, tte, propConfigurable)
-	// QuickJS extensions: source positions
-	r.defineGetter(fp, r.atoms.internGo("lineNumber"), "lineNumber", func(r *Runtime, this Value, args []Value) Value {
-		if this.k == KindObject {
-			if c, ok := this.obj().internal.(*closure); ok {
-				l, _ := c.code.source.position(c.code.funcPos)
-				return Int(int64(l))
+	// caller and arguments: V8's accessors, which answer for sloppy
+	// functions (a permitted extension, §17.1) and throw for the others.
+	for _, key := range []Atom{atomCaller, atomArguments} {
+		key := key
+		name := r.atoms.goString(key)
+		get := r.newNativeFunc("get "+name, 0, func(r *Runtime, this Value, args []Value) Value {
+			if v, ok := r.sloppyFuncProp(this, key); ok {
+				return v
 			}
-		}
-		return Undefined
-	}, nil)
-	r.defineGetter(fp, r.atoms.internGo("columnNumber"), "columnNumber", func(r *Runtime, this Value, args []Value) Value {
-		if this.k == KindObject {
-			if c, ok := this.obj().internal.(*closure); ok {
-				_, col := c.code.source.position(c.code.funcPos)
-				return Int(int64(col))
-			}
-		}
-		return Undefined
-	}, nil)
-	r.defineGetter(fp, r.atoms.internGo("fileName"), "fileName", func(r *Runtime, this Value, args []Value) Value {
-		if this.k == KindObject {
-			if c, ok := this.obj().internal.(*closure); ok {
-				return StringValue(c.code.source.file)
-			}
-		}
-		return Undefined
-	}, nil)
+			panic(r.newTypeError("'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them"))
+		})
+		set := r.newNativeFunc("set "+name, 1, func(r *Runtime, this Value, args []Value) Value { return Undefined })
+		r.setOwnAccessor(fp, key, get, set, propConfigurable)
+	}
 
 	r.functionCtor = r.newNativeCtor("Function", 1, func(r *Runtime, this Value, args []Value) Value {
 		return r.createDynamicFunction(args, "normal", nil)
@@ -342,17 +346,29 @@ func (r *Runtime) boundFunctionCreate(target *Object, this Value, args []Value) 
 	return o
 }
 
+// functionToString implements Function.prototype.toString. Built-in
+// functions use V8's NativeFunction form, "function name() { [native code] }",
+// on one line: pages compare it against that string. Functions of the
+// embedder's JavaScript (CompileBuiltin) read the same, named as their
+// "name" property says ("get x" for a getter).
 func (r *Runtime) functionToString(f *Object) string {
 	switch fi := f.internal.(type) {
 	case *closure:
+		if fi.code.source != nil && fi.code.source.builtin {
+			return nativeFunctionString(r.functionNameOf(f))
+		}
 		if s := fi.code.sourceText(); s != "" {
 			return s
 		}
-		return "function " + fi.code.name + "() {\n    [native code]\n}"
+		return nativeFunctionString(fi.code.name)
 	case *nativeFunc:
-		return "function " + fi.name + "() {\n    [native code]\n}"
+		return nativeFunctionString(fi.name)
 	}
-	return "function () {\n    [native code]\n}"
+	return nativeFunctionString("")
+}
+
+func nativeFunctionString(name string) string {
+	return "function " + name + "() { [native code] }"
 }
 
 // createListFromArrayLike implements §7.3.19.
@@ -395,15 +411,15 @@ func (r *Runtime) createDynamicFunction(args []Value, kind string, newTarget *Ob
 		body = r.toString(args[len(args)-1]).WTF8()
 	}
 	p := strings.Join(params, ",")
-	_, src, err := parser.ParseFunctionParts(p, body, kind, "<input>")
+	_, src, err := parser.ParseFunctionParts(p, body, kind, "")
 	if err != nil {
 		panic(r.syntaxErrorFrom(err))
 	}
-	prog, err := parser.Parse(src, parser.Options{File: "<input>"})
+	prog, err := parser.Parse(src, parser.Options{})
 	if err != nil {
 		panic(r.syntaxErrorFrom(err))
 	}
-	fc, err := r.compile(prog, &sourceInfo{file: "<input>", src: src}, progEval, nil)
+	fc, err := r.compile(prog, r.evalSource(src, prog, r.scriptFrame(), true), progEval, nil)
 	if err != nil {
 		panic(r.syntaxErrorFrom(err))
 	}
@@ -427,18 +443,25 @@ func (r *Runtime) createDynamicFunction(args []Value, kind string, newTarget *Ob
 }
 
 // syntaxErrorFrom converts a parser error to a SyntaxError exception.
-func (r *Runtime) syntaxErrorFrom(err error) *Exception {
+func (r *Runtime) syntaxErrorFrom(err error) *Exception { return r.syntaxError(err, false) }
+
+// syntaxLocation is where the SyntaxError of code that did not compile is.
+// The error keeps it internally (V8's errors have no such properties): the
+// embedder reads it with Exception.SyntaxLocation, and the stack, as in V8,
+// holds just the frames that compiled the code.
+type syntaxLocation struct {
+	file      string
+	line, col int
+}
+
+// syntaxError converts a parse or compile error into a SyntaxError
+// exception. It records where the error is for a named resource, or for
+// any script when script is set (a script's error event reports it).
+func (r *Runtime) syntaxError(err error, script bool) *Exception {
 	if se, ok := err.(*parser.SyntaxError); ok {
 		o := r.newError(errSyntax, se.Msg)
-		if se.File != "" {
-			r.setOwn(o, atomFileName, StringValue(se.File), propHidden)
-			r.setOwn(o, atomLineNumber, Int(int64(se.Line)), propHidden)
-			r.setOwn(o, atomColumnNumber, Int(int64(se.Column)), propHidden)
-			st := "    at " + se.File + ":" + itoa(se.Line) + ":" + itoa(se.Column) + "\n"
-			if i := o.shape.find(atomStack); i >= 0 && o.slots[i].k == KindString {
-				st += o.slots[i].str().String()
-			}
-			r.setOwn(o, atomStack, StringValue(st), propHidden)
+		if (se.File != "" || script) && se.Line > 0 {
+			o.internal = &syntaxLocation{se.File, se.Line, se.Column}
 		}
 		return r.exception(objVal(o))
 	}
@@ -446,4 +469,37 @@ func (r *Runtime) syntaxErrorFrom(err error) *Exception {
 		return e
 	}
 	return r.newSyntaxError("%s", err.Error())
+}
+
+// addSourcePositions gives Function.prototype QuickJS's lineNumber,
+// columnNumber and fileName getters (its test suite reads them; V8 has
+// none).
+func (r *Runtime) addSourcePositions() {
+	fp := r.functionProto
+	r.defineGetter(fp, r.atoms.internGo("lineNumber"), "lineNumber", func(r *Runtime, this Value, args []Value) Value {
+		if this.k == KindObject {
+			if c, ok := this.obj().internal.(*closure); ok {
+				l, _ := c.code.source.position(c.code.funcPos)
+				return Int(int64(l))
+			}
+		}
+		return Undefined
+	}, nil)
+	r.defineGetter(fp, r.atoms.internGo("columnNumber"), "columnNumber", func(r *Runtime, this Value, args []Value) Value {
+		if this.k == KindObject {
+			if c, ok := this.obj().internal.(*closure); ok {
+				_, col := c.code.source.position(c.code.funcPos)
+				return Int(int64(col))
+			}
+		}
+		return Undefined
+	}, nil)
+	r.defineGetter(fp, r.atoms.internGo("fileName"), "fileName", func(r *Runtime, this Value, args []Value) Value {
+		if this.k == KindObject {
+			if c, ok := this.obj().internal.(*closure); ok {
+				return StringValue(c.code.source.file)
+			}
+		}
+		return Undefined
+	}, nil)
 }

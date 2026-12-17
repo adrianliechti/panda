@@ -1214,27 +1214,7 @@ func (c *Context) installElement(elem *class) {
 	elem.accessor("outerHTML", func(this js.Value) (js.Value, error) {
 		return js.Str(c.OuterHTML(c.thisElement(this))), nil
 	}, func(this js.Value, v js.Value) error {
-		n := c.thisElement(this)
-		parent := n.Parent
-		if parent == nil {
-			return nil
-		}
-		if c.isDocument(parent) {
-			return js.DOMException("NoModificationAllowedError", "Failed to set the 'outerHTML' property on 'Element': This element's parent is of type '#document'.")
-		}
-		ctxNode := parent
-		if c.isFragment(parent) {
-			ctxNode = newElement("body", "")
-		}
-		nodes := c.parseFragment(htmlString(v), ctxNode)
-		f := c.newFragment()
-		for _, x := range nodes {
-			f.AppendChild(x)
-		}
-		next := n.NextSibling
-		c.removeNode(n)
-		c.insertBefore(parent, f, next)
-		return nil
+		return c.setOuterHTML(c.thisElement(this), htmlString(v))
 	})
 	elem.method("getHTML", func(call *js.Call) (js.Value, error) {
 		return js.Str(c.getHTML(c.thisElement(call.This()), call.Arg(0))), nil
@@ -1471,7 +1451,6 @@ func (c *Context) installElement(elem *class) {
 	elem.method("webkitMatchesSelector", matchesFn)
 	c.selSetLength(elem.proto, "matches", 1)
 	c.selSetLength(elem.proto, "webkitMatchesSelector", 1)
-	_ = elem.proto.Set("msMatchesSelector", jsGet(elem.proto, "matches"))
 	elem.method("closest", func(call *js.Call) (js.Value, error) {
 		n := c.thisElement(call.This())
 		sel := call.String(0)
@@ -2064,8 +2043,10 @@ func (c *Context) installDocument(document *class) {
 	})
 	document.getter("visibilityState", func(this js.Value) (js.Value, error) { return js.Str("visible"), nil })
 	document.getter("hidden", func(this js.Value) (js.Value, error) { return js.Bool(false), nil })
-	document.getter("fullscreenElement", func(this js.Value) (js.Value, error) { return js.Null, nil })
-	document.getter("fullscreenEnabled", func(this js.Value) (js.Value, error) { return js.Bool(false), nil })
+	// [LegacyLenientSetter]: assigning them does nothing
+	lenient := func(this js.Value, v js.Value) error { return nil }
+	document.accessor("fullscreenElement", func(this js.Value) (js.Value, error) { return js.Null, nil }, lenient)
+	document.accessor("fullscreenEnabled", func(this js.Value) (js.Value, error) { return js.Bool(true), nil }, lenient)
 	document.getter("pointerLockElement", func(this js.Value) (js.Value, error) { return js.Null, nil })
 	document.getter("scrollingElement", func(this js.Value) (js.Value, error) { return c.wrap(documentElement(docOf(this))), nil })
 	document.getter("currentScript", func(this js.Value) (js.Value, error) {
@@ -2137,7 +2118,7 @@ func (c *Context) installDocument(document *class) {
 	})
 	document.getter("fonts", func(this js.Value) (js.Value, error) {
 		if c.fonts.IsUndefined() {
-			v, _ := vm.RunScript("", `({ready: Promise.resolve(), status: "loaded", check(){return true}, load(){return Promise.resolve([])}, add(){}, delete(){}, has(){return false}, forEach(){}, addEventListener(){}, removeEventListener(){}, size: 0})`)
+			v, _ := vm.RunBuiltin("", `({ready: Promise.resolve(), status: "loaded", check(){return true}, load(){return Promise.resolve([])}, add(){}, delete(){}, has(){return false}, forEach(){}, addEventListener(){}, removeEventListener(){}, size: 0})`)
 			c.fonts = v
 		}
 		return c.fonts, nil
@@ -2357,7 +2338,7 @@ func (c *Context) installDocument(document *class) {
 		if fn, ok := assertFunction(call.Arg(0)); ok {
 			_, _ = fn(js.Undefined)
 		}
-		v, _ := vm.RunScript("", `({finished: Promise.resolve(), ready: Promise.resolve(), updateCallbackDone: Promise.resolve(), skipTransition(){}})`)
+		v, _ := vm.RunBuiltin("", `({finished: Promise.resolve(), ready: Promise.resolve(), updateCallbackDone: Promise.resolve(), skipTransition(){}})`)
 		return v, nil
 	})
 }
@@ -2480,7 +2461,7 @@ func (c *Context) installPutForwards() {
 	if a := c.classes["SVGAElement"]; a != nil {
 		a.getter("relList", func(this js.Value) (js.Value, error) { return c.tokenList(c.thisElement(this), "rel"), nil })
 	}
-	_, err := c.realm.RunScript("", `(() => {
+	_, err := c.realm.RunBuiltin("", `(() => {
   const list = [['Element', 'classList'], ['Element', 'part'], ['HTMLLinkElement', 'relList'],
     ['HTMLLinkElement', 'sizes'], ['HTMLLinkElement', 'blocking'], ['HTMLScriptElement', 'blocking'],
     ['HTMLStyleElement', 'blocking'], ['HTMLAnchorElement', 'relList'], ['HTMLAreaElement', 'relList'],

@@ -284,3 +284,53 @@ c</div>`)
 	d.eq("nowrap", d.find("nowrap").H, 18)
 	d.eq("pre-line", d.find("pl").H, 36)
 }
+
+// TestCalcLengths covers Length.Calc: percentage-dependent math expressions
+// that only layout can resolve against the right basis.
+func TestCalcLengths(t *testing.T) {
+	d := lay(t, sans+`<div style="width:800px">
+		<div id=w style="width:min(50%,300px);height:10px"></div>
+		<div id=w2 style="width:max(50%,300px);height:10px"></div>
+		<div id=m style="margin-left:min(10%,50px);padding-left:max(5%,10px);width:100px;height:10px"></div>
+		<div style="display:flex;width:400px"><div id=fb style="flex-basis:min(25%,300px);height:5px"></div><div id=fb2 style="height:5px;width:10px"></div></div>
+		<div style="display:grid;grid-template-columns:min(25%,300px) 1fr;column-gap:max(1%,10px);width:400px"><div id=g1 style="height:5px"></div><div id=g2 style="height:5px"></div></div>
+		<div style="position:relative;width:400px;height:100px"><div id=abs style="position:absolute;left:min(50%,100px);top:max(10%,4px);width:10px;height:10px"></div></div>
+		<div id=auto style="height:min(50%,40px)">x</div>
+	</div>`)
+	d.eq("min width", d.find("w").W, 300)
+	d.eq("max width", d.find("w2").W, 400)
+	m := d.box("m")
+	d.eq("margin", m.Margin[3], 50)
+	d.eq("padding", m.Padding[3], 40)
+	d.eq("flex-basis", d.find("fb").W, 100)
+	d.eq("grid track", d.find("g1").W, 100)
+	d.eq("grid gap", d.find("g2").X, 110)
+	d.eq("grid fr", d.find("g2").W, 290)
+	abs := d.find("abs")
+	d.eq("abs left", abs.X, 100)
+	d.eq("abs top", abs.Y-d.find("g1").Y-5, 10)
+	// A percentage height against an auto-height parent behaves as auto.
+	if h := d.find("auto").H; h <= 0 || h == 40 {
+		t.Errorf("calc height against auto basis = %v, want auto", h)
+	}
+}
+
+func TestCalcResolve(t *testing.T) {
+	l := layout.Length{Calc: &layout.Calc{Eval: func(b float64) float64 { return math.Min(b/2, 30) }}}
+	if !l.HasPct() {
+		t.Error("calc length should depend on the basis")
+	}
+	if v, ok := l.Resolve(40); !ok || v != 20 {
+		t.Errorf("Resolve(40) = %v %v", v, ok)
+	}
+	if v, ok := l.Resolve(100); !ok || v != 30 {
+		t.Errorf("Resolve(100) = %v %v", v, ok)
+	}
+	if _, ok := l.Resolve(-1); ok {
+		t.Error("Resolve against an unknown basis should fail")
+	}
+	nan := layout.Length{Calc: &layout.Calc{Eval: func(float64) float64 { return math.NaN() }}}
+	if v, ok := nan.Resolve(10); !ok || v != 0 {
+		t.Errorf("NaN resolves to %v %v, want 0", v, ok)
+	}
+}

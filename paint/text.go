@@ -185,25 +185,56 @@ func outline(dst *image.RGBA, r image.Rectangle, c color.NRGBA) {
 	fillRect(dst, image.Rect(r.Max.X-1, r.Min.Y, r.Max.X, r.Max.Y), c)
 }
 
-// text paints a text fragment with its decorations.
+// text paints a text fragment with its shadows and decorations, cut by
+// text-overflow.
 func (p *painter) text(dst *image.RGBA, b *layout.Box, fr *layout.Frag) {
 	st := b.Style
-	if fr.Text == "" || st.FontSize <= 0 || st.IconFont {
+	if st.FontSize <= 0 {
+		return
+	}
+	if e := fr.Ellipsis; e != nil {
+		defer p.ellipsis(dst, b, fr, e)
+	}
+	if fr.Text == "" || st.IconFont {
 		return // icon fonts: panda has no glyphs for their ligatures
+	}
+	text, w := fr.Text, fr.W
+	if fr.Trunc {
+		text, w = fr.Text[:fr.TruncN], fr.TruncW
+	}
+	if text == "" {
+		return
 	}
 	f, obl := st.Font()
 	size := st.FontSize * p.s
-	c := p.col(st.Color)
 	x := p.fx(b, fr.X)
 	y := p.fy(b, fr.Baseline)
-	p.drawString(dst, fr.Text, f, obl, size, st, x, y, fr.WordGap*p.s, c)
-	if st.Decoration != 0 {
-		dc := st.DecoColor
-		if dc.A == 0 {
-			dc = st.Color
-		}
-		p.decorate(dst, st.Decoration, f, size, x, y, fr.W*p.s, p.col(dc))
+	dc := st.DecoColor
+	if dc.A == 0 {
+		dc = st.Color
 	}
+	run := func(dst *image.RGBA, dx, dy float64, c, deco color.NRGBA) {
+		p.drawString(dst, text, f, obl, size, st, x+dx, y+dy, fr.WordGap*p.s, c)
+		if st.Decoration != 0 {
+			p.decorate(dst, st.Decoration, f, size, x+dx, y+dy, w*p.s, deco)
+		}
+	}
+	if len(st.TextShadow) > 0 {
+		ext := p.boxRect(b, layout.Rect{X: fr.X, Y: fr.Y, W: w, H: fr.H}).Inset(-int(math.Ceil(size / 2)))
+		p.textShadows(dst, st, ext, func(dst *image.RGBA, dx, dy float64, c color.NRGBA) { run(dst, dx, dy, c, c) })
+	}
+	run(dst, 0, 0, p.col(st.Color), p.col(dc))
+}
+
+// ellipsis draws the text-overflow marker of a line in its block
+// container's style.
+func (p *painter) ellipsis(dst *image.RGBA, b *layout.Box, fr *layout.Frag, e *layout.Ellipsis) {
+	st := e.Style
+	if st == nil || st.FontSize <= 0 || st.Visibility != layout.Visible {
+		return
+	}
+	f, obl := st.Font()
+	p.drawString(dst, e.Text, f, obl, st.FontSize*p.s, st, p.fx(b, e.X), p.fy(b, fr.Baseline), 0, p.col(st.Color))
 }
 
 // decorate draws underline, overline and line-through lines.

@@ -57,6 +57,10 @@ const (
 	objClassCtor      // class constructor: [[Call]] throws
 	objIsHTMLDDA
 	objIsProto // on a cached prototype chain (see protoChanged)
+	// a Web IDL interface object: [[Call]] throws Blink's TypeError, for
+	// an interface with a constructor or without one (SetInterfaceCall)
+	objWebCtor
+	objIllegalCtor
 )
 
 // Object is a JavaScript object.
@@ -953,11 +957,6 @@ func (r *Runtime) get(o *Object, key Atom, receiver Value) Value {
 				if g == nil {
 					return Undefined
 				}
-				if g == r.throwTypeErrorFn {
-					if v, ok := r.sloppyFuncProp(receiver, key); ok {
-						return v
-					}
-				}
 				return r.call(objVal(g), receiver)
 			}
 			return v
@@ -1260,7 +1259,7 @@ func (r *Runtime) ordinaryOwnPropertyKeys(o *Object) []Atom {
 		if e.key.isIndex() {
 			continue
 		}
-		if s := r.atoms.entry(e.key).sym; s != nil && !s.private {
+		if s := r.atoms.entry(e.key).sym; s != nil && !s.private && !s.hidden {
 			keys = append(keys, e.key)
 		}
 	}

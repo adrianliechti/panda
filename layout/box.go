@@ -160,8 +160,22 @@ type Frag struct {
 	WordGap float64
 	// Inline boxes: whether the fragment has the box's start and end edges.
 	First, Last bool
+	// Text cut by text-overflow: only Text[:TruncN] (TruncW px wide) is
+	// painted when Trunc; Ellipsis is the marker drawn after it.
+	Trunc    bool
+	TruncN   int
+	TruncW   float64
+	Ellipsis *Ellipsis
 	// positions relative to the container's border box, set by layout
 	rx, ry, rb float64
+}
+
+// Ellipsis is the text-overflow marker of a line, drawn in the block
+// container's style after the line's last visible character.
+type Ellipsis struct {
+	X     float64 // document x of its start
+	Text  string
+	Style *Style
 }
 
 // Kind names, for debugging.

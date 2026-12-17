@@ -171,7 +171,6 @@ func parseHTMLInt(s string) (int64, bool) {
 // ---------------------------------------------------------------------------
 
 func (c *Context) installHTMLClasses() {
-	vm := c.realm
 	c.installTokenList()
 	c.installStyleDecl()
 	elem := c.classes["Element"]
@@ -213,7 +212,7 @@ func (c *Context) installHTMLClasses() {
 				c.setAttribute(c.thisElement(this), "nonce", toStr(v))
 				return nil
 			})
-		cl.getter("autofocus", func(this js.Value) (js.Value, error) { return js.Bool(hasAttr(c.thisElement(this), "autofocus")), nil })
+		c.reflectBool(cl, "autofocus", "autofocus")
 	}
 	c.defineHandlerProps(he.proto, globalEventHandlers)
 	c.reflectString(he, "title", "title")
@@ -439,11 +438,7 @@ func (c *Context) installHTMLClasses() {
 	gfx.method("getBBox", func(call *js.Call) (js.Value, error) { return c.domRect(c.box(c.thisElement(call.This()))), nil })
 	gfx.method("getCTM", func(call *js.Call) (js.Value, error) { return js.Null, nil })
 	gfx.method("getScreenCTM", func(call *js.Call) (js.Value, error) { return js.Null, nil })
-	svgsvg := c.defineClass("SVGSVGElement", gfx, nil)
-	svgsvg.method("createSVGPoint", func(call *js.Call) (js.Value, error) {
-		v, _ := vm.RunScript("", `({x:0, y:0, matrixTransform(){ return this }})`)
-		return v, nil
-	})
+	c.defineClass("SVGSVGElement", gfx, nil)
 	c.installSVGClasses(svg, gfx) // svg.go
 	c.defineHandlerProps(c.classes["Document"].proto, append(globalEventHandlers, "readystatechange", "visibilitychange", "fullscreenchange", "fullscreenerror", "pointerlockchange", "pointerlockerror"))
 
@@ -671,7 +666,7 @@ func (c *Context) installMiscElements(sub func(string) *class) {
 			c.setTextContent(c.thisElement(this), toStr(v))
 			return nil
 		})
-	script.static("supports", func(call *js.Call) (js.Value, error) {
+	script.staticMethod("supports", 1, func(call *js.Call) (js.Value, error) {
 		t := call.String(0)
 		return js.Bool(t == "classic" || t == "module" || t == "importmap"), nil
 	})
@@ -1435,6 +1430,9 @@ func (c *Context) fireFocusEvent(n *html.Node, typ string, bubbles bool, related
 	c.setEventField(ev, "view", c.window)
 	if related != nil {
 		c.setEventField(ev, "relatedTarget", c.wrap(related))
+	}
+	if c.focusSource {
+		c.setEventField(ev, "sourceCapabilities", false) // moved by the mouse or keyboard
 	}
 	c.dispatch(c.wrap(n).Object(), ev)
 }

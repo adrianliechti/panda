@@ -1068,6 +1068,9 @@ func cssBlockPut(b *cssDeclBlock, d cssDecl, parsing bool) {
 		b.rule != nil && b.rule.sheet != nil && b.rule.sheet.c != nil {
 		b.rule.sheet.c.cssState().animRules = true // css_anim.go
 	}
+	if strings.HasPrefix(d.name, "transition") && b.rule != nil && b.rule.sheet != nil && b.rule.sheet.c != nil {
+		b.rule.sheet.c.cssState().transRules = true // css_anim.go
+	}
 	if i := b.find(d.name); i >= 0 {
 		if parsing && b.decls[i].important && !d.important {
 			return

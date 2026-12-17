@@ -60,7 +60,7 @@ func elementScreenshot(_ *Server, ss *Session, r *request) (any, error) {
 			return nil
 		}
 		// an element of a frame: its box in the top-level document
-		v, err := c.CallFunction(`function () { const r = this.getBoundingClientRect(); return [r.left, r.top, r.width, r.height]; }`, c.Wrap(n))
+		v, _, err := helperCall(c, `function () { const r = this.getBoundingClientRect(); return [r.left, r.top, r.width, r.height]; }`, n)
 		if err != nil {
 			return asError(err)
 		}
@@ -76,7 +76,7 @@ func elementScreenshot(_ *Server, ss *Session, r *request) (any, error) {
 			if pc == nil || el == nil {
 				return errorf(errUnableToCaptureScreen, "unable to capture screen: the frame is gone")
 			}
-			off, err := pc.CallFunction(frameOffsetJS, pc.Wrap(el))
+			off, _, err := helperCall(pc, frameOffsetJS, el)
 			if err != nil {
 				return asError(err)
 			}
@@ -87,7 +87,7 @@ func elementScreenshot(_ *Server, ss *Session, r *request) (any, error) {
 			f = f.Parent()
 		}
 		if tc := f.Context(); tc != nil {
-			if s, err := tc.Evaluate("[window.scrollX, window.scrollY]"); err == nil {
+			if s, _, err := helperEval(tc, "[window.scrollX, window.scrollY]"); err == nil {
 				if d := numbers(s); len(d) == 2 {
 					x, y = x+d[0], y+d[1]
 				}

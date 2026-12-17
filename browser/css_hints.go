@@ -13,13 +13,19 @@ import (
 // in the author origin with zero specificity, before all author rules.
 // Quirks-mode documents also get the quirks UA rules for tables and forms.
 
-// cssHintBlock returns the presentational hints of an HTML element as a
-// declaration block (nil if it has none).
+// cssHintBlock returns the presentational hints of an HTML element, or the
+// presentation attributes of an SVG element, as a declaration block (nil
+// if it has none).
 func (c *Context) cssHintBlock(n *html.Node) *cssDeclBlock {
-	if n.Namespace != "" || len(n.Attr) == 0 && !cssHintsFromTable(n.Data) {
+	var text string
+	switch {
+	case n.Namespace == "svg" && len(n.Attr) > 0:
+		text = cssSVGHintText(n)
+	case n.Namespace != "" || len(n.Attr) == 0 && !cssHintsFromTable(n.Data):
 		return nil
+	default:
+		text = c.cssHintText(n)
 	}
-	text := c.cssHintText(n)
 	if text == "" {
 		return nil
 	}
@@ -42,6 +48,98 @@ func (c *Context) cssHintBlock(n *html.Node) *cssDeclBlock {
 	}
 	st.hints[n] = &cssInlineCache{text: text, block: b}
 	return b
+}
+
+// svgPresentationAttrs are the SVG presentation attributes the cascade
+// takes, each setting the property of its name (SVG 2 §6.6), and whether
+// a number alone is a length in px there. The geometry properties (x, r,
+// d...), transform, display and overflow are left to the SVG renderer.
+var svgPresentationAttrs = map[string]bool{
+	"alignment-baseline": false, "baseline-shift": true, "clip-path": false, "clip-rule": false,
+	"color": false, "color-interpolation": false, "color-interpolation-filters": false, "color-rendering": false,
+	"cursor": false, "direction": false, "dominant-baseline": false, "fill": false, "fill-opacity": false,
+	"fill-rule": false, "filter": false, "flood-color": false, "flood-opacity": false, "font-family": false,
+	"font-size": true, "font-size-adjust": false, "font-stretch": false, "font-style": false, "font-variant": false,
+	"font-weight": false, "image-rendering": false, "letter-spacing": true, "lighting-color": false,
+	"marker-end": false, "marker-mid": false, "marker-start": false, "mask": false, "mask-type": false,
+	"opacity": false, "paint-order": false, "pointer-events": false, "shape-rendering": false,
+	"stop-color": false, "stop-opacity": false, "stroke": false, "stroke-dasharray": false,
+	"stroke-dashoffset": true, "stroke-linecap": false, "stroke-linejoin": false, "stroke-miterlimit": false,
+	"stroke-opacity": false, "stroke-width": true, "text-anchor": false, "text-decoration": false,
+	"text-rendering": false, "unicode-bidi": false, "vector-effect": false, "visibility": false,
+	"word-spacing": true, "writing-mode": false,
+}
+
+// svgGeometryAttrs are the geometry properties an SVG element's attributes
+// set. Like Blink, an attribute is an SVG length there: an invalid value is
+// 0, and so is a negative size. The <svg> element's width and height size
+// its box (layout.go) instead.
+var svgGeometryAttrs = map[string]map[string]bool{
+	"rect":          {"x": true, "y": true, "width": true, "height": true, "rx": true, "ry": true},
+	"circle":        {"cx": true, "cy": true, "r": true},
+	"ellipse":       {"cx": true, "cy": true, "rx": true, "ry": true},
+	"image":         {"x": true, "y": true, "width": true, "height": true},
+	"foreignObject": {"x": true, "y": true, "width": true, "height": true},
+	"svg":           {"x": true, "y": true},
+	"use":           {"x": true, "y": true},
+}
+
+// svgLengthUnits are the units of an SVG length attribute.
+var svgLengthUnits = []string{"px", "em", "ex", "rem", "ch", "vw", "vh", "vmin", "vmax", "cm", "mm", "q", "in", "pt", "pc", "%"}
+
+// cssSVGLength is the CSS value of an SVG length attribute of property prop:
+// a number in px, a number with a unit, else 0.
+func cssSVGLength(prop, v string) string {
+	num, unit := v, ""
+	lower := strings.ToLower(v)
+	for _, u := range svgLengthUnits {
+		if strings.HasSuffix(lower, u) {
+			num, unit = v[:len(v)-len(u)], u
+			break
+		}
+	}
+	f, err := strconv.ParseFloat(num, 64)
+	if err != nil || f-f != 0 || num == "" || strings.ContainsAny(num, " \t\n_xXpP") || f < 0 && prop != "x" && prop != "y" && prop != "cx" && prop != "cy" {
+		return "0px"
+	}
+	if unit == "" {
+		unit = "px"
+	}
+	return strconv.FormatFloat(f, 'f', -1, 64) + unit
+}
+
+// cssSVGHintText builds the declarations of an SVG element's presentation
+// attributes: each a value of its property alone, else ignored.
+func cssSVGHintText(n *html.Node) string {
+	var sb strings.Builder
+	geometry := svgGeometryAttrs[n.Data]
+	for _, a := range n.Attr {
+		if a.Namespace != "" {
+			continue
+		}
+		v := strings.TrimSpace(a.Val)
+		px, ok := svgPresentationAttrs[a.Key]
+		if !ok && geometry[a.Key] {
+			v, ok = cssSVGLength(a.Key, v), true
+		}
+		if !ok {
+			continue
+		}
+		if px {
+			if f, err := strconv.ParseFloat(v, 64); err == nil && f == f {
+				v += "px"
+			}
+		}
+		ds := cssParseDeclList(a.Key + ":" + v)
+		if v == "" || len(ds) != 1 || ds[0].name != a.Key || ds[0].important {
+			continue
+		}
+		sb.WriteString(a.Key)
+		sb.WriteString(": ")
+		sb.WriteString(v)
+		sb.WriteString("; ")
+	}
+	return sb.String()
 }
 
 // cssHintsFromTable reports whether an element can get hints from its

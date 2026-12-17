@@ -341,8 +341,7 @@ func (c *Context) installWorkerNatives(n *js.Object) {
 		u, err := url.Parse(raw)
 		if err == nil {
 			res, err2 := c.page.doRequest(context.Background(), resourceRequest{url: u, typ: "Script", loaderID: c.loaderID,
-				referrer: c.url.String(), headers: http.Header{"Accept": {"*/*"}},
-				dest: "script", mode: "no-cors", initiator: c.url})
+				referrer: c.url.String(), dest: "script", mode: "no-cors", initiator: c.url, headers: http.Header{"Accept": {"*/*"}}})
 			if err2 == nil && res.status < 400 {
 				return js.Str(string(res.body)), nil
 			}
@@ -433,7 +432,7 @@ func (ws *workerState) dropOwner(c *Context) {
 func (ws *workerState) fetch() {
 	p := ws.page
 	p.requestStarted()
-	referrer := ws.owner.url.String()
+	referrer, docURL := ws.owner.url.String(), ws.owner.url
 	u := ws.url
 	go func() {
 		defer p.post(p.requestFinished)
@@ -442,7 +441,7 @@ func (ws *workerState) fetch() {
 			dest = "sharedworker"
 		}
 		res, err := p.doRequest(context.Background(), resourceRequest{url: u, typ: "Script", loaderID: ws.loaderID, referrer: referrer,
-			headers: http.Header{"Accept": {"*/*"}}, dest: dest, mode: "same-origin", initiator: ws.owner.url})
+			dest: dest, mode: "same-origin", initiator: docURL, headers: http.Header{"Accept": {"*/*"}}})
 		p.post(func() {
 			if err != nil || res.status < 200 || res.status >= 300 {
 				ws.loadFailed()
@@ -477,6 +476,7 @@ func (ws *workerState) start(src string, u *url.URL) {
 	}
 	c := newContext(ws.page, u, []byte("<!DOCTYPE html><html><head></head><body></body></html>"), "text/html", ws.loaderID)
 	c.worker = ws
+	c.isolated = ws.owner.isolated // a worker shares its owner's agent cluster
 	ws.ctx = c
 	if u.Scheme == "blob" { // a blob URL worker has its creator's origin
 		c.fx().origin = ws.owner.origin()

@@ -408,9 +408,9 @@ func encodeCanvas(src cvPix, q int) []byte {
 	var buf bytes.Buffer
 	if q > 0 {
 		if cs.trc[0].kind == 2 && cs.name != "" {
-			nl := csSRGB
-			if cs == csP3Linear {
-				nl = csP3
+			nl := spSRGB
+			if cs == spP3Linear {
+				nl = spP3
 			}
 			src, cs = src.in(nl, false), nl
 		}
@@ -428,7 +428,7 @@ func encodeCanvas(src cvPix, q int) []byte {
 		if jpeg.Encode(&buf, out, &jpeg.Options{Quality: q}) != nil {
 			return nil
 		}
-		if cs != csSRGB {
+		if cs != spSRGB {
 			return jpegWithICC(buf.Bytes(), cs)
 		}
 		return buf.Bytes()
@@ -461,7 +461,7 @@ func encodeCanvas(src cvPix, q int) []byte {
 	if enc.Encode(&buf, out) != nil {
 		return nil
 	}
-	if cs != csSRGB {
+	if cs != spSRGB {
 		return pngWithICC(buf.Bytes(), cs)
 	}
 	return buf.Bytes()

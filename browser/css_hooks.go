@@ -223,6 +223,15 @@ func (c *Context) cssInserted(n *html.Node) {
 			c.cssState().animRules = true
 		}
 	}
+	if !c.cssState().transRules {
+		style := n
+		if n.Type == html.TextNode {
+			style = n.Parent
+		}
+		if style != nil && isTag(style, "style") && strings.Contains(cssChildText(style), "transition") {
+			c.cssState().transRules = true
+		}
+	}
 	c.cssAnimSchedule()
 	visit := func(e *html.Node) {
 		if e.Type != html.ElementNode || e.Namespace != "" {
@@ -260,8 +269,14 @@ func (c *Context) cssInserted(n *html.Node) {
 
 // cssAttrChanged runs after an attribute of n changed.
 func (c *Context) cssAttrChanged(n *html.Node, name string) {
-	if name == "style" && strings.Contains(strings.ToLower(attr(n, "style")), "animation") {
-		c.cssState().animRules = true
+	if name == "style" {
+		s := strings.ToLower(attr(n, "style"))
+		if strings.Contains(s, "animation") {
+			c.cssState().animRules = true
+		}
+		if strings.Contains(s, "transition") {
+			c.cssState().transRules = true
+		}
 	}
 	c.cssAnimSchedule()
 	if n.Type != html.ElementNode || n.Namespace != "" {

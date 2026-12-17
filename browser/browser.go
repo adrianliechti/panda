@@ -45,6 +45,9 @@ type Options struct {
 	// SkipStylesheets disables fetching <link rel=stylesheet> and @import
 	// sheets: links fire load without a sheet (Lightpanda's default).
 	SkipStylesheets bool
+	// TimeZone is the IANA time zone pages see (Date, Intl), e.g.
+	// "Europe/Zurich"; empty means the host's. See Page.SetTimeZone.
+	TimeZone string
 	// LoadImages fetches <img> sources, so that load/error reflect the
 	// response and naturalWidth/Height the image's header. By default
 	// images are not fetched: they fire load with no natural size

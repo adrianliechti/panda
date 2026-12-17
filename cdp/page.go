@@ -11,8 +11,6 @@ import (
 	"syscall"
 	"time"
 
-	"panda/js"
-
 	"panda/browser"
 )
 
@@ -101,7 +99,7 @@ func init() {
 		}
 		var ferr error
 		err := r.s.target.page.Do(func(c *browser.Context) {
-			_, ferr = c.CallFunction(`function (h) { document.open(); document.write(h); document.close(); }`, js.Undefined, js.Str(p.HTML))
+			ferr = c.SetDocumentContent(p.HTML)
 		})
 		if err == nil {
 			err = ferr
@@ -167,6 +165,18 @@ func init() {
 		return nil, nil
 	}
 	handlers["Emulation.canEmulate"] = func(r *request) (any, error) { return map[string]any{"result": true}, nil }
+	handlers["Emulation.setTimezoneOverride"] = func(r *request) (any, error) {
+		var p struct {
+			TimezoneID string `json:"timezoneId"`
+		}
+		if err := r.decode(&p); err != nil {
+			return nil, err
+		}
+		if err := r.s.target.page.SetTimeZone(p.TimezoneID); err != nil {
+			return nil, serverError("Invalid timezone ID")
+		}
+		return nil, nil
+	}
 
 	// Performance
 	handlers["Performance.getMetrics"] = func(r *request) (any, error) {
@@ -252,12 +262,18 @@ func pageAddScript(r *request) (any, error) {
 		return nil, err
 	}
 	t := r.s.target
-	id := t.page.AddInitScript(p.Source)
-	if p.WorldName != "" {
-		t.addWorld(p.WorldName)
-	}
+	// A script with a world name runs in that isolated world, which every
+	// new document gets for it.
+	id := t.page.AddWorldInitScript(p.WorldName, p.Source)
 	if p.RunImmediately && strings.TrimSpace(p.Source) != "" {
-		_ = t.page.Do(func(c *browser.Context) { _, _ = c.Evaluate(p.Source) })
+		_ = t.page.Do(func(c *browser.Context) {
+			if p.WorldName != "" {
+				c = c.IsolatedWorld(p.WorldName)
+			}
+			if c != nil {
+				_, _ = c.Evaluate(p.Source)
+			}
+		})
 	}
 	return map[string]any{"identifier": id}, nil
 }
@@ -274,22 +290,18 @@ func pageCreateIsolatedWorld(r *request) (any, error) {
 	if p.FrameID != "" && p.FrameID != t.id {
 		return nil, serverError("No frame for given id found")
 	}
-	t.addWorld(p.WorldName)
+	t.page.AddWorld(p.WorldName)
 	var id int64
 	err := t.page.Do(func(c *browser.Context) {
-		t.mu.Lock()
-		for _, ec := range t.byCtx[c] {
-			if ec.world == p.WorldName {
+		if w := c.IsolatedWorld(p.WorldName); w != nil {
+			if ec := t.execOf(w); ec != nil {
 				id = ec.id
 			}
 		}
-		t.mu.Unlock()
-		if id == 0 {
-			ec := t.newExec(c, p.WorldName)
-			id = ec.id
-			t.announceExec(ec)
-		}
 	})
+	if err == nil && id == 0 {
+		return nil, serverError("Cannot create isolated world")
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -326,24 +338,12 @@ func pageLayoutMetrics(r *request) (any, error) {
 }
 
 func viewportOf(t *target) (int, int) {
-	var w, h float64
-	_ = t.page.Do(func(c *browser.Context) {
-		if c == nil {
-			return
-		}
-		v, err := c.Evaluate("[innerWidth, innerHeight]")
-		if err == nil {
-			if o, ok := asObj(v); ok {
-				w = toNum(jsGet(o, "0"))
-				h = toNum(jsGet(o, "1"))
-			}
-		}
-	})
-	if w <= 0 || h <= 0 {
-		o := t.srv.b.Options()
-		return o.ViewportWidth, o.ViewportHeight
+	// native: reading innerWidth/innerHeight would run getters page code can hook
+	if w, h := t.page.Viewport(); w > 0 && h > 0 {
+		return w, h
 	}
-	return int(w), int(h)
+	o := t.srv.b.Options()
+	return o.ViewportWidth, o.ViewportHeight
 }
 
 // pageScreenshot renders the page (panda/paint).

@@ -151,7 +151,14 @@ func (c *Context) installHTMLMedia(media, audio, video *class) {
 		}
 		return js.Str(""), nil
 	})
-	media.getter("srcObject", func(this js.Value) (js.Value, error) { return js.Null, nil })
+	// srcObject takes a MediaStream or MediaSourceHandle, which panda has
+	// neither of: it stays null.
+	media.accessor("srcObject", func(this js.Value) (js.Value, error) { return js.Null, nil }, func(this js.Value, v js.Value) error {
+		if isNullish(v) {
+			return nil
+		}
+		return js.TypeError("Failed to set the 'srcObject' property on 'HTMLMediaElement': The provided value is not of type '(MediaSourceHandle or MediaStream)'.")
+	})
 	media.getter("error", func(this js.Value) (js.Value, error) { return js.Null, nil })
 	media.getter("paused", func(this js.Value) (js.Value, error) { return js.Bool(c.media(c.thisElement(this)).paused), nil })
 	media.getter("ended", func(this js.Value) (js.Value, error) { return js.Bool(false), nil })

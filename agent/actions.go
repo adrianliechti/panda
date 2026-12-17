@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"regexp"
 	"strings"
 	"time"
@@ -122,25 +123,18 @@ func (s *Session) Type(ctx context.Context, id int, text string, submit bool) (R
 		c.Focus(n)
 		switch kind {
 		case "value":
-			_, err := c.CallFunction(`function (v) {
-				this.value = v;
-				this.dispatchEvent(new Event('input', {bubbles: true}));
-				this.dispatchEvent(new Event('change', {bubbles: true}));
-			}`, c.Wrap(n), js.Str(text))
-			if err != nil {
+			// as a pick from the control's picker: trusted input and change
+			if err := c.CommitValue(n, text); err != nil {
 				return err
 			}
 		case "editable":
-			if _, err := c.CallFunction(`function () {
-				this.textContent = '';
-				this.dispatchEvent(new InputEvent('input', {bubbles: true, inputType: 'deleteContentBackward'}));
-			}`, c.Wrap(n)); err != nil {
+			if err := c.ClearEditable(n); err != nil {
 				return err
 			}
 			c.InsertText(text)
 		default:
 			// Select everything so the insertion replaces it.
-			if _, err := c.CallFunction(`function () { if (typeof this.select === 'function') this.select(); }`, c.Wrap(n)); err != nil {
+			if _, err := helperCall(c, `function () { if (typeof this.select === 'function') this.select(); }`, n); err != nil {
 				return err
 			}
 			if text == "" {
@@ -236,11 +230,7 @@ const selectJS = `function (want) {
 		|| opts.find(o => label(o).toLowerCase().includes(lw));
 	if (!pick) return {ok: false, options: opts.slice(0, 30).map(label), total: opts.length};
 	if (pick.disabled) return {ok: false, disabled: label(pick)};
-	this.focus && this.focus();
-	pick.selected = true;
-	this.dispatchEvent(new Event('input', {bubbles: true}));
-	this.dispatchEvent(new Event('change', {bubbles: true}));
-	return {ok: true, label: label(pick)};
+	return {ok: true, label: label(pick), option: pick};
 }`
 
 func (s *Session) selectOption(ctx context.Context, t *Tab, id int, option, what string) (Result, error) {
@@ -251,14 +241,17 @@ func (s *Session) selectOption(ctx context.Context, t *Tab, id int, option, what
 		if err != nil {
 			return err
 		}
-		v, err := c.CallFunction(selectJS, c.Wrap(n), js.Str(option))
+		// the option is looked up in the private world, then picked natively
+		w := c.PrivateWorld()
+		v, err := w.CallFunction(selectJS, w.Wrap(n), js.Str(option))
 		if err != nil {
 			return err
 		}
 		o := toObj(v)
 		if jsGet(o, "ok").Truthy() {
 			chosen = toStr(jsGet(o, "label"))
-			return nil
+			c.Focus(n)
+			return c.PickOption(w.NodeOf(jsGet(o, "option")))
 		}
 		if d := jsGet(o, "disabled"); !d.IsUndefined() {
 			fail = fmt.Errorf("option %q of %s is disabled", toStr(d), what)
@@ -393,7 +386,7 @@ func (s *Session) Press(ctx context.Context, keys string) (Result, error) {
 		for _, k := range seq {
 			if k.Modifiers&2 != 0 && strings.EqualFold(k.Key, "a") {
 				// Select all in the focused field, as Chrome's editing command does.
-				_, _ = c.Evaluate(`(() => { const e = document.activeElement; if (e && typeof e.select === 'function') e.select(); })()`)
+				_, _ = c.PrivateWorld().Evaluate(`(() => { const e = document.activeElement; if (e && typeof e.select === 'function') e.select(); })()`)
 			}
 			c.KeyDown(k)
 			if c.Disposed() {
@@ -416,26 +409,22 @@ func (s *Session) Scroll(ctx context.Context, id int, down bool, pages float64) 
 	t := s.Active()
 	what := "page"
 	return s.act(ctx, t, fmt.Sprintf("scroll %s %+.1f pages", what, pages), func(c *browser.Context) error {
+		// a trusted wheel turn, which scrolls what a user's would
+		_, vh := c.ViewportSize()
 		if id == 0 {
-			_, err := c.CallFunction(`function (p) {
-				const y = Math.round(innerHeight * p);
-				window.scrollBy(0, y);
-				window.dispatchEvent(new WheelEvent('wheel', {deltaY: y, bubbles: true}));
-				document.dispatchEvent(new Event('scroll', {bubbles: true}));
-			}`, js.Undefined, js.Number(pages))
-			return err
+			c.Wheel(nil, 0, math.Round(vh*pages))
+			return nil
 		}
 		n, err := t.node(c, id)
 		if err != nil {
 			return err
 		}
-		_, err = c.CallFunction(`function (p) {
-			const y = Math.round((this.clientHeight || innerHeight) * p);
-			if (typeof this.scrollBy === 'function') this.scrollBy(0, y); else this.scrollTop += y;
-			this.dispatchEvent(new WheelEvent('wheel', {deltaY: y, bubbles: true}));
-			this.dispatchEvent(new Event('scroll'));
-		}`, c.Wrap(n), js.Number(pages))
-		return err
+		h := vh
+		if v, err := helperCall(c, `function () { return this.clientHeight; }`, n); err == nil && v.Truthy() {
+			h = toNum(v)
+		}
+		c.Wheel(n, 0, math.Round(h*pages))
+		return nil
 	})
 }
 

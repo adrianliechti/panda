@@ -3,6 +3,7 @@ package js
 import (
 	"math"
 	"strconv"
+	"unicode/utf16"
 )
 
 // JSON object (§25.5).
@@ -18,7 +19,7 @@ func (r *Runtime) initJSON() {
 		v := p.parseValue()
 		p.skipWS()
 		if p.i < len(p.s) {
-			p.fail()
+			p.failWhere("Unexpected non-whitespace character after JSON")
 		}
 		reviver := arg(args, 1)
 		if reviver.isCallable() {
@@ -40,18 +41,20 @@ func (r *Runtime) initJSON() {
 		return Bool(v.k == KindObject && v.obj().internal == rawJSONTag)
 	})
 	r.defineFunc(j, "rawJSON", 1, func(r *Runtime, this Value, args []Value) Value {
+		// V8's JsonParser::ParseRawJson: one primitive, no whitespace
 		s := r.toString(arg(args, 0))
 		if s.Len() == 0 {
-			panic(r.newSyntaxError("invalid raw JSON text"))
-		}
-		c0, c1 := s.At(0), s.At(s.Len()-1)
-		if c0 == 9 || c0 == 10 || c0 == 13 || c0 == 32 || c1 == 9 || c1 == 10 || c1 == 13 || c1 == 32 {
-			panic(r.newSyntaxError("invalid raw JSON text"))
+			panic(r.newSyntaxError("Invalid value for JSON.rawJSON"))
 		}
 		p := &jsonParser{r: r, s: s.U16()}
-		v := p.parseValue()
-		if p.i < len(p.s) || v.k == KindObject {
-			panic(r.newSyntaxError("invalid raw JSON text"))
+		switch c := p.s[0]; {
+		case c == '"', c == '-', c >= '0' && c <= '9', c == 't', c == 'f', c == 'n':
+			p.parseValue()
+		default:
+			p.fail()
+		}
+		if p.i < len(p.s) {
+			panic(r.newSyntaxError("Invalid value for JSON.rawJSON"))
 		}
 		o := r.newObjectProto(nil, classObject)
 		o.internal = rawJSONTag
@@ -72,20 +75,60 @@ type jsonParser struct {
 	depth int
 }
 
+// The parser's errors are V8's (JsonParser::ReportUnexpectedToken): fail
+// reports the character at p.i as an unexpected token, failAt gives a
+// specific message with the position, line and column.
+
 func (p *jsonParser) fail() {
 	if p.i >= len(p.s) {
 		panic(p.r.newSyntaxError("Unexpected end of JSON input"))
 	}
 	c := p.s[p.i]
-	tok := string(rune(c))
 	if c == '"' {
-		panic(p.r.newSyntaxError("Unexpected string in JSON at position %d", p.i))
+		p.failAt("Unexpected string")
 	}
 	if c >= '0' && c <= '9' || c == '-' {
-		panic(p.r.newSyntaxError("Unexpected number in JSON at position %d", p.i))
+		p.failAt("Unexpected number")
 	}
-	panic(p.r.newSyntaxError("Unexpected token %s in JSON at position %d", tok, p.i))
+	src := string(utf16.Decode(p.s))
+	switch src {
+	case "[object Object]", "undefined", "Infinity", "NaN":
+		panic(p.r.newSyntaxError("\"%s\" is not valid JSON", src))
+	}
+	// the source, or the ten characters on either side of the token
+	const context = 10
+	tok := string(rune(c))
+	n := len(p.s)
+	switch {
+	case n <= 2*context+1:
+		panic(p.r.newSyntaxError("Unexpected token '%s', \"%s\" is not valid JSON", tok, src))
+	case p.i < context:
+		panic(p.r.newSyntaxError("Unexpected token '%s', \"%s\"... is not valid JSON", tok, string(utf16.Decode(p.s[:p.i+context]))))
+	case p.i < n-context:
+		panic(p.r.newSyntaxError("Unexpected token '%s', ...\"%s\"... is not valid JSON", tok, string(utf16.Decode(p.s[p.i-context:p.i+context]))))
+	}
+	panic(p.r.newSyntaxError("Unexpected token '%s', ...\"%s\" is not valid JSON", tok, string(utf16.Decode(p.s[p.i-context:]))))
 }
+
+func (p *jsonParser) failAt(msg string) { p.failWhere(msg + " in JSON") }
+
+func (p *jsonParser) failWhere(msg string) {
+	line, lineStart := 1, 0
+	for j := 0; j < p.i; j++ {
+		c := p.s[j]
+		if c == '\r' && j < p.i-1 && p.s[j+1] == '\n' {
+			j++
+			c = '\n'
+		}
+		if c == '\r' || c == '\n' {
+			line++
+			lineStart = j + 1
+		}
+	}
+	panic(p.r.newSyntaxError("%s at position %d (line %d column %d)", msg, p.i, line, p.i-lineStart+1))
+}
+
+func (p *jsonParser) peekIs(c uint16) bool { return p.i < len(p.s) && p.s[p.i] == c }
 
 func (p *jsonParser) skipWS() {
 	for p.i < len(p.s) {
@@ -111,44 +154,39 @@ func (p *jsonParser) parseValue() Value {
 		p.i++
 		o := p.r.NewObject()
 		p.skipWS()
-		if p.i < len(p.s) && p.s[p.i] == '}' {
+		if p.peekIs('}') {
 			p.i++
 			p.depth--
 			return objVal(o)
 		}
+		if !p.peekIs('"') {
+			p.failAt("Expected property name or '}'")
+		}
 		for {
-			p.skipWS()
-			if p.i >= len(p.s) || p.s[p.i] != '"' {
-				p.fail()
-			}
 			k := p.parseString()
 			p.skipWS()
-			if p.i >= len(p.s) || p.s[p.i] != ':' {
-				p.fail()
+			if !p.peekIs(':') {
+				p.failAt("Expected ':' after property name")
 			}
 			p.i++
 			p.skipWS()
 			v := p.parseValue()
-			key := p.r.atoms.intern(k)
-			if key == atomProto {
-				p.r.createDataProperty(o, key, v)
-			} else {
-				p.r.createDataProperty(o, key, v)
-			}
+			p.r.createDataProperty(o, p.r.atoms.intern(k), v)
 			p.skipWS()
-			if p.i >= len(p.s) {
-				p.fail()
-			}
-			if p.s[p.i] == ',' {
+			if p.peekIs(',') {
 				p.i++
+				p.skipWS()
+				if !p.peekIs('"') {
+					p.failAt("Expected double-quoted property name")
+				}
 				continue
 			}
-			if p.s[p.i] == '}' {
+			if p.peekIs('}') {
 				p.i++
 				p.depth--
 				return objVal(o)
 			}
-			p.fail()
+			p.failAt("Expected ',' or '}' after property value")
 		}
 	case c == '[':
 		p.depth++
@@ -158,7 +196,7 @@ func (p *jsonParser) parseValue() Value {
 		p.i++
 		var vals []Value
 		p.skipWS()
-		if p.i < len(p.s) && p.s[p.i] == ']' {
+		if p.peekIs(']') {
 			p.i++
 			p.depth--
 			return objVal(p.r.newArrayFrom([]Value{}))
@@ -167,52 +205,44 @@ func (p *jsonParser) parseValue() Value {
 			p.skipWS()
 			vals = append(vals, p.parseValue())
 			p.skipWS()
-			if p.i >= len(p.s) {
-				p.fail()
-			}
-			if p.s[p.i] == ',' {
+			if p.peekIs(',') {
 				p.i++
 				continue
 			}
-			if p.s[p.i] == ']' {
+			if p.peekIs(']') {
 				p.i++
 				p.depth--
 				return objVal(p.r.newArrayFrom(vals))
 			}
-			p.fail()
+			p.failAt("Expected ',' or ']' after array element")
 		}
 	case c == '"':
 		return strVal(p.parseString())
 	case c == '-' || (c >= '0' && c <= '9'):
 		return p.parseNumber()
 	case c == 't':
-		if p.match("true") {
-			return True
-		}
+		p.literal("true")
+		return True
 	case c == 'f':
-		if p.match("false") {
-			return False
-		}
+		p.literal("false")
+		return False
 	case c == 'n':
-		if p.match("null") {
-			return Null
-		}
+		p.literal("null")
+		return Null
 	}
 	p.fail()
 	return Undefined
 }
 
-func (p *jsonParser) match(w string) bool {
-	if p.i+len(w) > len(p.s) {
-		return false
-	}
-	for j := 0; j < len(w); j++ {
-		if p.s[p.i+j] != uint16(w[j]) {
-			return false
+// literal consumes w or reports the first character that differs.
+func (p *jsonParser) literal(w string) {
+	for j := 1; j < len(w); j++ {
+		if p.i+j >= len(p.s) || p.s[p.i+j] != uint16(w[j]) {
+			p.i += j
+			p.fail()
 		}
 	}
 	p.i += len(w)
-	return true
 }
 
 func (p *jsonParser) parseNumber() Value {
@@ -228,24 +258,27 @@ func (p *jsonParser) parseNumber() Value {
 		}
 		return n
 	}
-	if p.i < len(p.s) && p.s[p.i] == '0' {
+	if p.peekIs('0') {
 		p.i++
+		if p.i < len(p.s) && p.s[p.i] >= '0' && p.s[p.i] <= '9' {
+			p.failAt("Unexpected number")
+		}
 	} else if digits() == 0 {
-		p.fail()
+		p.failAt("No number after minus sign")
 	}
-	if p.i < len(p.s) && p.s[p.i] == '.' {
+	if p.peekIs('.') {
 		p.i++
 		if digits() == 0 {
-			p.fail()
+			p.failAt("Unterminated fractional number")
 		}
 	}
-	if p.i < len(p.s) && (p.s[p.i] == 'e' || p.s[p.i] == 'E') {
+	if p.peekIs('e') || p.peekIs('E') {
 		p.i++
-		if p.i < len(p.s) && (p.s[p.i] == '+' || p.s[p.i] == '-') {
+		if p.peekIs('+') || p.peekIs('-') {
 			p.i++
 		}
 		if digits() == 0 {
-			p.fail()
+			p.failAt("Exponent part is missing a number")
 		}
 	}
 	b := make([]byte, p.i-start)
@@ -280,7 +313,7 @@ func (p *jsonParser) parseString() *String {
 	u := append([]uint16(nil), p.s[start:p.i]...)
 	for {
 		if p.i >= len(p.s) {
-			panic(p.r.newSyntaxError("Unterminated string in JSON at position %d", p.i))
+			p.failAt("Unterminated string")
 		}
 		c := p.s[p.i]
 		switch {
@@ -288,11 +321,11 @@ func (p *jsonParser) parseString() *String {
 			p.i++
 			return newStringU16(u)
 		case c < 0x20:
-			panic(p.r.newSyntaxError("Bad control character in string literal in JSON at position %d", p.i))
+			p.failAt("Bad control character in string literal")
 		case c == '\\':
 			p.i++
-			if p.i >= len(p.s) {
-				p.fail()
+			if p.i >= len(p.s) || p.s[p.i] > 0xff {
+				p.fail() // V8 reports these as tokens
 			}
 			e := p.s[p.i]
 			p.i++
@@ -310,19 +343,15 @@ func (p *jsonParser) parseString() *String {
 			case 't':
 				u = append(u, 9)
 			case 'u':
-				if p.i+4 > len(p.s) {
-					p.fail()
-				}
 				var v uint16
 				for j := 0; j < 4; j++ {
-					c := p.s[p.i+j]
 					d := 99
-					if c < 128 {
-						d = digitVal(byte(c))
+					if p.i+j < len(p.s) && p.s[p.i+j] < 128 {
+						d = digitVal(byte(p.s[p.i+j]))
 					}
 					if d >= 16 {
 						p.i += j
-						panic(p.r.newSyntaxError("Bad Unicode escape in JSON at position %d", p.i))
+						p.failAt("Bad Unicode escape")
 					}
 					v = v<<4 | uint16(d)
 				}
@@ -330,7 +359,7 @@ func (p *jsonParser) parseString() *String {
 				u = append(u, v)
 			default:
 				p.i--
-				panic(p.r.newSyntaxError("Bad escaped character in JSON at position %d", p.i))
+				p.failAt("Bad escaped character")
 			}
 		default:
 			u = append(u, c)

@@ -16,18 +16,17 @@ type bidiState struct {
 	subs  []*subscription
 
 	// guarded by Session.mu
-	ctxs     map[string]*bctx      // browsing contexts by id
-	realms   map[string]*realm     // by realm id
-	byDoc    map[realmKey]*realm   // by document and sandbox
-	users    map[string]*userCtx   // user contexts by id
-	preloads []*preloadScript      // script.addPreloadScript
-	loaders  map[string]string     // navigation (loader) id -> browsing context id
-	navWait  map[*navWaiter]bool   // browsingContext.navigate and friends
-	requests map[string]*netReq    // network requests in flight or kept for network.getData
-	reqOrder []string              // requests, oldest first
-	reqBytes int                   // body bytes kept
-	collect  map[string]*collector // network.addDataCollector
-	helpers  map[*browser.Context]*jsHelpers
+	ctxs     map[string]*bctx       // browsing contexts by id
+	realms   map[string]*realm      // by realm id
+	byDoc    map[realmKey]*realm    // by document and sandbox
+	users    map[string]*userCtx    // user contexts by id
+	preloads []*preloadScript       // script.addPreloadScript
+	loaders  map[string]string      // navigation (loader) id -> browsing context id
+	navWait  map[*navWaiter]bool    // browsingContext.navigate and friends
+	requests map[string]*netReq     // network requests in flight or kept for network.getData
+	reqOrder []string               // requests, oldest first
+	reqBytes int                    // body bytes kept
+	collect  map[string]*collector  // network.addDataCollector
 	inputs   map[string]*inputState // input state by top-level browsing context
 }
 
@@ -63,11 +62,13 @@ type realmKey struct {
 	sandbox string
 }
 
-// realm is a script realm: a document's global, or a sandbox of it (panda
-// runs sandboxes in the document's realm, like CDP isolated worlds).
+// realm is a script realm: a document's global, or a sandbox of it: an
+// isolated world of the document (browser.Context.IsolatedWorld), as in
+// Chrome, where a sandbox is the CDP isolated world of that name.
 type realm struct {
 	id      string
-	c       *browser.Context
+	c       *browser.Context // the document (its main world)
+	w       *browser.Context // the world scripts run in (c for no sandbox)
 	sandbox string
 	ctx     *bctx
 	handles map[string]js.Value
@@ -84,7 +85,6 @@ func newBidiState() *bidiState {
 		navWait:  map[*navWaiter]bool{},
 		requests: map[string]*netReq{},
 		collect:  map[string]*collector{},
-		helpers:  map[*browser.Context]*jsHelpers{},
 		inputs:   map[string]*inputState{},
 	}
 }
@@ -227,6 +227,9 @@ func (ss *Session) realmForLocked(c *browser.Context, sandbox string, b *bctx) (
 		return r, false
 	}
 	r = &realm{id: newID(), c: c, sandbox: sandbox, ctx: b, handles: map[string]js.Value{}}
+	if sandbox == "" {
+		r.w = c
+	}
 	ss.bidi.byDoc[k] = r
 	ss.bidi.realms[r.id] = r
 	return r, true
@@ -248,7 +251,6 @@ func (ss *Session) dropRealmsLocked(b *bctx, keep *browser.Context) []string {
 		if r.ctx == b && k.c != keep {
 			delete(ss.bidi.byDoc, k)
 			delete(ss.bidi.realms, r.id)
-			delete(ss.bidi.helpers, k.c)
 			ids = append(ids, r.id)
 		}
 	}

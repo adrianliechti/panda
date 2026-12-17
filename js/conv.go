@@ -705,14 +705,14 @@ func jsPow(x, y float64) float64 {
 // instanceofOperator implements §13.10.2 InstanceofOperator.
 func (r *Runtime) instanceofOperator(v, target Value) bool {
 	if target.k != KindObject {
-		panic(r.newTypeError("invalid 'instanceof' right operand"))
+		panic(r.newTypeError("Right-hand side of 'instanceof' is not an object"))
 	}
 	h := r.getMethod(target, symHasInstance)
 	if h.k != KindUndefined {
 		return toBoolean(r.call(h, target, v))
 	}
 	if !target.isCallable() {
-		panic(r.newTypeError("invalid 'instanceof' right operand"))
+		panic(r.newTypeError("Right-hand side of 'instanceof' is not callable"))
 	}
 	return r.ordinaryHasInstance(target, v)
 }
@@ -730,7 +730,13 @@ func (r *Runtime) ordinaryHasInstance(c, o Value) bool {
 	}
 	p := r.get(c.obj(), atomPrototype, c)
 	if p.k != KindObject {
-		panic(r.newTypeError("invalid 'instanceof' right operand: prototype is not an object"))
+		shown := ""
+		if p.k == KindSymbol {
+			shown = r.symbolDescriptiveString(p.sym())
+		} else {
+			shown = r.toString(p).String()
+		}
+		panic(r.newTypeError("Function has non-object prototype '%s' in instanceof check", shown))
 	}
 	proto := p.obj()
 	for ob := r.getPrototypeOf(o.obj()); ob != nil; ob = r.getPrototypeOf(ob) {

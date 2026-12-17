@@ -1,0 +1,901 @@
+package browser
+
+import (
+	"math"
+	"strings"
+
+	"golang.org/x/net/html"
+	"panda/js"
+	"panda/layout"
+)
+
+// Trusted mouse input. A mouse at a viewport point produces Chrome's
+// sequence of pointer and compatibility mouse events (Pointer Events,
+// UI Events), with Chrome's attribute values: screen coordinates include
+// the window's place on the screen, offsetX/Y are relative to the
+// target's padding edge, the "no button" value is -1 (0 for MouseEvent
+// .button, 0 for which), boundary events carry their relatedTarget, enter
+// and leave events go only where someone listens for them, and pointer
+// capture retargets the pointer.
+
+// MouseInit carries pointer details for synthesized mouse events.
+type MouseInit struct {
+	X, Y float64
+	// Button is the button pressed or released: 0 left, 1 middle, 2 right,
+	// 3 back, 4 forward.
+	Button int
+	// Buttons are the buttons held down once the event happened, as
+	// MouseEvent.buttons has them (left 1, right 2, middle 4, back 8,
+	// forward 16).
+	Buttons int
+	// ClickCount is the detail of mousedown, mouseup and click; a release
+	// without one clicks nothing, as in Chrome.
+	ClickCount int
+	Modifiers  int // CDP bit field: Alt=1, Ctrl=2, Meta=4, Shift=8
+	// Force is the pressure while a button is down (CDP's force); NaN for
+	// a mouse that reports none, whose pressure is 0.5.
+	Force float64
+	// DeltaX and DeltaY are the scroll amounts of mouseWheel, in pixels.
+	DeltaX, DeltaY float64
+}
+
+// ButtonBit returns the MouseEvent.buttons bit of a button.
+func ButtonBit(button int) int {
+	switch button {
+	case 0:
+		return 1
+	case 1:
+		return 4
+	case 2:
+		return 2
+	case 3:
+		return 8
+	case 4:
+		return 16
+	}
+	return 0
+}
+
+// mouseState is what the page knows of the mouse.
+type mouseState struct {
+	known   bool    // it has been over the page
+	x, y    float64 // its last viewport position (movementX/Y)
+	buttons int     // the buttons held down
+	// noCompat is the PREVENT MOUSE EVENT flag: pointerdown was canceled,
+	// so no mousedown, mousemove or mouseup until the buttons are up.
+	noCompat bool
+	capture  *html.Node // the element with pointer capture
+}
+
+// mouseEv describes one trusted mouse or pointer event.
+type mouseEv struct {
+	typ     string
+	target  *html.Node
+	related *html.Node
+	button  int // the button that changed; -1 for none
+	detail  int
+	move    bool // movementX/Y are the distance from the last position
+}
+
+func isPointerEventType(typ string) bool {
+	return strings.HasPrefix(typ, "pointer") || typ == "gotpointercapture" || typ == "lostpointercapture"
+}
+
+// newMouseEvent creates a trusted event of the mouse at m.
+func (c *Context) newMouseEvent(e mouseEv, m MouseInit) *js.Object {
+	typ := e.typ
+	pointer := isPointerEventType(typ)
+	clickLike := typ == "click" || typ == "auxclick" || typ == "contextmenu"
+	drag := strings.HasPrefix(typ, "drag") || typ == "drop"
+	enterLeave := !drag && (strings.HasSuffix(typ, "enter") || strings.HasSuffix(typ, "leave"))
+	class := "MouseEvent"
+	cancelable := !enterLeave && typ != "pointerrawupdate" && typ != "gotpointercapture" && typ != "lostpointercapture"
+	switch {
+	case pointer, clickLike:
+		class = "PointerEvent"
+	case drag:
+		class = "DragEvent"
+		cancelable = typ != "dragleave" && typ != "dragend"
+	case typ == "wheel":
+		class = "WheelEvent"
+		cancelable = c.wheelBlocking()
+	}
+	ev := c.newEventObject(class, typ, !enterLeave, cancelable)
+	es := c.events[ev]
+	es.composed = !enterLeave
+	es.trusted = true
+	x, y := m.X, m.Y
+	if clickLike {
+		// click is made from the compatibility mouse event: whole pixels
+		x, y = math.Floor(x), math.Floor(y)
+	}
+	c.setMouseCoords(es, e.target, x, y, clickLike)
+	f := es.fields
+	f["view"] = c.window.Value()
+	f["button"] = js.Int(int64(e.button))
+	f["buttons"] = js.Int(int64(m.Buttons))
+	f["detail"] = js.Int(int64(e.detail))
+	f["altKey"] = js.Bool(m.Modifiers&1 != 0)
+	f["ctrlKey"] = js.Bool(m.Modifiers&2 != 0)
+	f["metaKey"] = js.Bool(m.Modifiers&4 != 0)
+	f["shiftKey"] = js.Bool(m.Modifiers&8 != 0)
+	if e.move && c.mouse.known {
+		f["movementX"] = js.Number(x - c.mouse.x)
+		f["movementY"] = js.Number(y - c.mouse.y)
+	}
+	if e.related != nil {
+		f["relatedTarget"] = c.wrap(e.related)
+	}
+	if pointer || clickLike {
+		f["pointerId"] = js.Int(1)
+		f["pointerType"] = js.Str("mouse")
+	}
+	if pointer {
+		f["isPrimary"] = js.Bool(true)
+		f["persistentDeviceId"] = js.Int(1)
+		if m.Buttons != 0 {
+			p := m.Force
+			if math.IsNaN(p) {
+				p = 0.5
+			}
+			f["pressure"] = js.Number(float64(float32(p)))
+		}
+	} else if typ != "wheel" {
+		f["sourceCapabilities"] = js.Bool(false) // the window's capabilities object
+	}
+	if typ == "wheel" {
+		f["deltaX"], f["deltaY"] = js.Number(m.DeltaX), js.Number(m.DeltaY)
+		tick := func(d float64) int64 {
+			switch {
+			case d > 0:
+				return -120
+			case d < 0:
+				return 120
+			}
+			return 0
+		}
+		f["wheelDeltaX"], f["wheelDeltaY"] = js.Int(tick(m.DeltaX)), js.Int(tick(m.DeltaY))
+	}
+	return ev
+}
+
+// fireMouse dispatches a trusted mouse or pointer event; false if canceled.
+func (c *Context) fireMouse(e mouseEv, m MouseInit) bool {
+	if e.target == nil || c.disposed {
+		return true
+	}
+	return c.dispatch(c.wrap(e.target).Object(), c.newMouseEvent(e, m))
+}
+
+// screenOrigin is the screen position of the viewport's top left corner:
+// the window's position plus its frame (the tab strip and toolbar above).
+func (c *Context) screenOrigin() (float64, float64) {
+	prof := c.page.profile()
+	o := c.page.b.opts
+	left := math.Max(0, float64(prof.OuterWidth-o.ViewportWidth)/2)
+	top := math.Max(0, float64(prof.OuterHeight-o.ViewportHeight)-left)
+	return left, float64(prof.AvailTop) + top
+}
+
+// setMouseCoords sets the coordinates of a mouse event at the viewport
+// point (x, y) whose target is n; whole floors them to pixels, as a
+// click's are.
+func (c *Context) setMouseCoords(es *eventState, n *html.Node, x, y float64, whole bool) {
+	ox, oy := c.screenOrigin()
+	sx, sy := c.windowScroll()
+	px, py := c.paddingOrigin(n)
+	lx, ly := c.layerOrigin(n)
+	num := func(v float64) js.Value {
+		if whole {
+			v = math.Floor(v)
+		}
+		return js.Number(v)
+	}
+	f := es.fields
+	f["clientX"], f["x"] = num(x), num(x)
+	f["clientY"], f["y"] = num(y), num(y)
+	f["screenX"], f["screenY"] = num(x+ox), num(y+oy)
+	f["pageX"], f["pageY"] = num(x+sx), num(y+sy)
+	f["offsetX"], f["offsetY"] = num(x-px), num(y-py)
+	f["layerX"], f["layerY"] = num(x+sx-lx), num(y+sy-ly)
+}
+
+// paddingOrigin is the viewport position of n's padding edge, which
+// offsetX and offsetY are relative to.
+func (c *Context) paddingOrigin(n *html.Node) (float64, float64) {
+	if n == nil || n.Type != html.ElementNode {
+		return 0, 0
+	}
+	b := c.box(n)
+	if lb := c.lyBox(n); lb != nil {
+		return b.x + lb.Border[layout.Left], b.y + lb.Border[layout.Top]
+	}
+	return b.x, b.y
+}
+
+// layerOrigin is the page position of the layer n paints in (its nearest
+// positioned, transformed, translucent or scrolling ancestor), which
+// layerX and layerY are relative to; the document for most elements.
+func (c *Context) layerOrigin(n *html.Node) (float64, float64) {
+	root := documentElement(c.doc)
+	for p := n; p != nil && p != root && p.Type == html.ElementNode; p = c.cssInheritParent(p) {
+		b := c.lyBox(p)
+		if b == nil || b.Style == nil {
+			continue
+		}
+		st := b.Style
+		if st.Position != layout.PositionStatic || st.Transform != nil || st.Opacity < 1 || b.IsScrollContainer() {
+			r := c.box(p)
+			sx, sy := c.windowScroll()
+			return r.x + sx, r.y + sy
+		}
+	}
+	return 0, 0
+}
+
+// MouseEvent handles a CDP-style mouse event (mouseMoved, mousePressed,
+// mouseReleased, mouseWheel) at a point of the synthetic layout. While an
+// HTML drag is in progress the input goes to the drag-and-drop processing
+// model instead (dnd.go).
+func (c *Context) MouseEvent(kind string, m MouseInit) {
+	if c.dragInput(kind, m) {
+		return
+	}
+	c.mouseInput(kind, m, inputRoute{root: c})
+	if kind == "mouseMoved" {
+		c.dragMoved(m)
+	}
+}
+
+// inputRoute is the document pointer input entered (root) and the origin
+// of the document it was routed to in root's viewport.
+type inputRoute struct {
+	root   *Context
+	ox, oy float64
+}
+
+// frameDoc returns the document of a frame element whose content is under
+// the pointer, and the origin of its viewport in c's.
+func (c *Context) frameDoc(n *html.Node) (*Context, float64, float64) {
+	if n == nil || !isFrameElement(n) {
+		return nil, 0, 0
+	}
+	f := c.frameOf(n)
+	if f == nil || f.ctx == nil || f.ctx.disposed || f.ctx.realm == nil || f.ctx.doc == nil {
+		return nil, 0, 0
+	}
+	ox, oy := c.paddingOrigin(n)
+	if lb := c.lyBox(n); lb != nil {
+		ox += lb.Padding[layout.Left]
+		oy += lb.Padding[layout.Top]
+	}
+	return f.ctx, ox, oy
+}
+
+// mouseInput delivers pointer input at a point of c's viewport to the
+// innermost document under it: over a frame, the frame's document gets the
+// input (and the frame element only the boundary events), unless an
+// element of c's has pointer capture. A release goes to the document that
+// got the press.
+func (c *Context) mouseInput(kind string, m MouseInit, in inputRoute) {
+	if kind == "mouseReleased" && c.pressFrame != nil {
+		fe := c.pressFrame
+		c.pressFrame = nil
+		if ch, ox, oy := c.frameDoc(fe); ch != nil && ch == c.pressDoc {
+			m.X, m.Y = m.X-ox, m.Y-oy
+			ch.mouseInput(kind, m, inputRoute{in.root, in.ox + ox, in.oy + oy})
+			return
+		}
+	}
+	hit := c.hitTest(m.X, m.Y)
+	if hit == nil {
+		if kind == "mouseMoved" && c.hoverDoc != nil {
+			c.hoverDoc.pointerLeft(m)
+			c.hoverDoc = nil
+		}
+		return
+	}
+	var child *Context
+	var ox, oy float64
+	if t := c.mouse.capture; t == nil || !c.isConnected(t) {
+		child, ox, oy = c.frameDoc(hit)
+	}
+	cm := m
+	cm.X, cm.Y = m.X-ox, m.Y-oy
+	cin := inputRoute{in.root, in.ox + ox, in.oy + oy}
+	if kind == "mouseMoved" && c.hoverDoc != nil && c.hoverDoc != child {
+		c.hoverDoc.pointerLeft(m)
+		c.hoverDoc = nil
+	}
+	if child != nil {
+		c.setHover(hit, m, -1, moveButton(m.Buttons))
+		c.mouse.known, c.mouse.x, c.mouse.y = true, m.X, m.Y
+	}
+	switch kind {
+	case "mouseMoved":
+		if child != nil {
+			c.hoverDoc = child
+			child.mouseInput(kind, cm, cin)
+			return
+		}
+		c.mouseMove(hit, m)
+	case "mousePressed":
+		if child != nil {
+			c.hoverDoc = child
+			c.pressFrame, c.pressDoc = hit, child
+			child.mouseInput(kind, cm, cin)
+			// The frame's browsing context got the focus: its container is
+			// this document's focused area.
+			if m.Button == 0 && !c.disposed && c.focused != hit && c.isFocusable(hit) {
+				c.focus(hit)
+			}
+			return
+		}
+		c.mousePress(hit, m, in)
+	case "mouseReleased":
+		c.mouseRelease(hit, m, in)
+	case "mouseWheel":
+		if child != nil {
+			child.mouseInput(kind, cm, cin)
+			return
+		}
+		c.mouseWheel(hit, m)
+	}
+}
+
+// pointerLeft fires the boundary events of the pointer leaving c's
+// document (into its parent's).
+func (c *Context) pointerLeft(m MouseInit) {
+	if c.disposed || c.realm == nil {
+		return
+	}
+	if c.hoverDoc != nil {
+		c.hoverDoc.pointerLeft(m)
+		c.hoverDoc = nil
+	}
+	c.setHover(nil, m, -1, moveButton(m.Buttons))
+	c.mouse.known = false
+}
+
+// pointerTarget is the target of the mouse's pointer events: the element
+// with pointer capture, else the element under it.
+func (c *Context) pointerTarget(hit *html.Node) *html.Node {
+	if t := c.mouse.capture; t != nil && c.isConnected(t) {
+		return t
+	}
+	return hit
+}
+
+// moveButton is the button of a move: none, or the first one held down
+// (MouseEvent.which is 1 while dragging with the left button).
+func moveButton(buttons int) int {
+	for _, b := range []int{0, 1, 2, 3, 4} {
+		if buttons&ButtonBit(b) != 0 {
+			return b
+		}
+	}
+	return -1
+}
+
+// mouseMove moves the mouse over hit, the element under it.
+func (c *Context) mouseMove(hit *html.Node, m MouseInit) {
+	c.processPendingCapture(m, -1)
+	target := c.pointerTarget(hit)
+	if c.wantsRawUpdate() {
+		c.fireMouse(mouseEv{typ: "pointerrawupdate", target: target, button: -1, move: true}, m)
+	}
+	c.setHover(target, m, -1, moveButton(m.Buttons))
+	c.fireMouse(mouseEv{typ: "pointermove", target: target, button: -1, move: true}, m)
+	if !c.mouse.noCompat || m.Buttons == 0 {
+		c.fireMouse(mouseEv{typ: "mousemove", target: target, button: moveButton(m.Buttons), move: true}, m)
+	}
+	c.mouse.known, c.mouse.x, c.mouse.y = true, m.X, m.Y
+}
+
+// mousePress presses m.Button over hit; a press of the primary button
+// whose mousedown is not canceled may start a drag (dnd.go).
+func (c *Context) mousePress(hit *html.Node, m MouseInit, in inputRoute) {
+	c.processPendingCapture(m, -1)
+	target := c.pointerTarget(hit)
+	c.setHover(target, m, -1, moveButton(c.mouse.buttons))
+	m.Buttons |= ButtonBit(m.Button)
+	chorded := c.mouse.buttons != 0
+	c.mouse.buttons = m.Buttons
+	c.mouse.known, c.mouse.x, c.mouse.y = true, m.X, m.Y
+	if chorded {
+		// another button of a pressed mouse: a pointermove
+		c.fireMouse(mouseEv{typ: "pointermove", target: target, button: m.Button}, m)
+		if !c.mouse.noCompat {
+			c.fireMouse(mouseEv{typ: "mousedown", target: target, button: m.Button, detail: m.ClickCount}, m)
+		}
+		return
+	}
+	c.pressed = target
+	*in.root.dragSlot() = nil
+	ok := c.fireMouse(mouseEv{typ: "pointerdown", target: target, button: m.Button}, m)
+	if !ok {
+		c.mouse.noCompat = true
+	} else {
+		ok = c.fireMouse(mouseEv{typ: "mousedown", target: target, button: m.Button, detail: m.ClickCount}, m)
+	}
+	if ok && !c.disposed && c.isConnected(target) {
+		c.dragPress(target, m, in)
+		c.mouseDownDefault(target)
+	}
+	if m.Button == 2 && !c.contextMenuOnMouseUp() && !c.disposed {
+		c.fireMouse(mouseEv{typ: "contextmenu", target: target, button: 2}, m)
+	}
+}
+
+// mouseDownDefault runs mousedown's default actions: focus moves to the
+// nearest focusable ancestor (or away), and a press on content starts a
+// selection (selectstart).
+func (c *Context) mouseDownDefault(target *html.Node) {
+	c.focusSource = true
+	focused := false
+	for p := target; p != nil && p.Type == html.ElementNode; p = c.cssInheritParent(p) {
+		if c.isFocusable(p) {
+			if c.focused != p {
+				c.focus(p)
+			}
+			focused = true
+			break
+		}
+	}
+	if !focused && c.focused != nil {
+		c.blur()
+	}
+	c.focusSource = false
+	if c.disposed || !c.isConnected(target) {
+		return
+	}
+	for p := target; p != nil && p.Type == html.ElementNode; p = c.cssInheritParent(p) {
+		if isFormControl(p) || isTag(p, "button", "select", "option", "textarea") {
+			return
+		}
+	}
+	if c.cssProp(target, "user-select") == "none" {
+		return
+	}
+	c.dispatchSimple(c.wrap(target), "selectstart", true, true)
+}
+
+// contextMenuOnMouseUp reports whether the context menu opens when the
+// right button goes up (Windows) rather than down.
+func (c *Context) contextMenuOnMouseUp() bool {
+	return c.page.profile().UAPlatform == "Windows"
+}
+
+// mouseRelease releases m.Button over hit; hover returns there when
+// pointer capture ends.
+func (c *Context) mouseRelease(hit *html.Node, m MouseInit, in inputRoute) {
+	c.processPendingCapture(m, -1)
+	target := c.pointerTarget(hit)
+	c.setHover(target, m, -1, moveButton(c.mouse.buttons))
+	m.Buttons &^= ButtonBit(m.Button)
+	c.mouse.buttons = m.Buttons
+	c.mouse.known, c.mouse.x, c.mouse.y = true, m.X, m.Y
+	if m.Buttons != 0 {
+		c.fireMouse(mouseEv{typ: "pointermove", target: target, button: m.Button}, m)
+		if !c.mouse.noCompat {
+			c.fireMouse(mouseEv{typ: "mouseup", target: target, button: m.Button, detail: m.ClickCount}, m)
+		}
+		return
+	}
+	*in.root.dragSlot() = nil
+	c.fireMouse(mouseEv{typ: "pointerup", target: target, button: m.Button}, m)
+	if !c.mouse.noCompat {
+		c.fireMouse(mouseEv{typ: "mouseup", target: target, button: m.Button, detail: m.ClickCount}, m)
+	}
+	c.mouse.noCompat = false
+	// implicit release of pointer capture after pointerup
+	captured := c.mouse.capture != nil
+	if c.evr != nil {
+		c.evr.pointerCapture = nil
+	}
+	c.processPendingCapture(m, m.Button)
+	pressed := c.pressed
+	c.pressed = nil
+	if m.Button == 2 && c.contextMenuOnMouseUp() {
+		c.fireMouse(mouseEv{typ: "contextmenu", target: target, button: 2}, m)
+	}
+	if pressed != nil && m.ClickCount > 0 && !c.disposed {
+		c.clickAfterRelease(pressed, target, m)
+	}
+	if captured && !c.disposed && c.isConnected(hit) {
+		c.setHover(hit, m, m.Button, m.Button) // hover returns to the element under the mouse
+	}
+}
+
+// clickAfterRelease fires click (auxclick for other buttons, and dblclick
+// for a second click) at the common ancestor of the press and release
+// targets.
+func (c *Context) clickAfterRelease(pressed, target *html.Node, m MouseInit) {
+	t := target
+	for t != nil && !containsNode(t, pressed) {
+		t = t.Parent
+	}
+	if t == nil || t.Type != html.ElementNode {
+		return
+	}
+	if isFormControl(t) && c.isDisabled(t) {
+		return
+	}
+	if m.Button != 0 {
+		c.fireMouse(mouseEv{typ: "auxclick", target: t, button: m.Button, detail: m.ClickCount}, m)
+		return
+	}
+	if c.clicking[t] {
+		return
+	}
+	c.clicking[t] = true
+	c.fireMouse(mouseEv{typ: "click", target: t, button: 0, detail: m.ClickCount}, m)
+	delete(c.clicking, t)
+	if m.ClickCount == 2 && !c.disposed {
+		c.fireMouse(mouseEv{typ: "dblclick", target: t, button: 0, detail: 2}, m)
+	}
+}
+
+// mouseWheel fires wheel at the element under the mouse and, unless a
+// listener canceled it, scrolls.
+func (c *Context) mouseWheel(target *html.Node, m MouseInit) {
+	ok := c.fireMouse(mouseEv{typ: "wheel", target: target, button: -1}, m)
+	if ok && !c.disposed {
+		c.wheelScroll(target, m.DeltaX, m.DeltaY)
+	}
+}
+
+// wheelScroll scrolls the nearest ancestor of n that can scroll in the
+// wheel's direction, else the viewport.
+func (c *Context) wheelScroll(n *html.Node, dx, dy float64) {
+	root := documentElement(c.doc)
+	for p := n; p != nil && p.Type == html.ElementNode; p = c.cssInheritParent(p) {
+		if p == root || isTag(p, "body") {
+			break
+		}
+		b := c.lyBox(p)
+		if b == nil || b.Style == nil || !b.IsScrollContainer() {
+			continue
+		}
+		if !(dx != 0 && userScrolls(b.Style.OverflowX) || dy != 0 && userScrolls(b.Style.OverflowY)) {
+			continue
+		}
+		mx, my, ok := c.maxScroll(p)
+		if !ok {
+			continue
+		}
+		x, y := c.elementScroll(p)
+		nx, ny := math.Min(math.Max(x+dx, 0), mx), math.Min(math.Max(y+dy, 0), my)
+		if nx != x || ny != y {
+			c.setElementScroll(p, nx, ny)
+			return
+		}
+	}
+	sx, sy := c.windowScroll()
+	c.scrollViewportTo(sx+dx, sy+dy)
+}
+
+func userScrolls(o layout.Overflow) bool {
+	return o == layout.OverflowAuto || o == layout.OverflowScroll
+}
+
+// setHover moves the mouse's hover to nw, firing the pointer boundary
+// events, then the mouse ones. pbtn and mbtn are their button values.
+func (c *Context) setHover(nw *html.Node, m MouseInit, pbtn, mbtn int) {
+	old := c.hovered
+	if old == nw {
+		return
+	}
+	if old != nil && !c.isConnected(old) {
+		old = nil
+	}
+	c.hovered = nw
+	c.boundaryEvents(old, nw, m, "pointer", pbtn)
+	if !c.disposed {
+		c.boundaryEvents(old, nw, m, "mouse", mbtn)
+	}
+}
+
+// boundaryEvents fires out at old, leave at the ancestors it left (child
+// first), over at nw and enter at the ancestors it entered (parent
+// first). Like Chrome, enter and leave go only to nodes listening for
+// them, unless an ancestor has a capturing listener.
+func (c *Context) boundaryEvents(old, nw *html.Node, m MouseInit, prefix string, btn int) {
+	if old != nil {
+		c.fireMouse(mouseEv{typ: prefix + "out", target: old, related: nw, button: btn}, m)
+	}
+	oldChain, newChain := c.boundaryChain(old), c.boundaryChain(nw)
+	i, j := len(oldChain), len(newChain)
+	for i > 0 && j > 0 && oldChain[i-1] == newChain[j-1] {
+		i--
+		j--
+	}
+	leave, enter := prefix+"leave", prefix+"enter"
+	all := c.anyCapturing(oldChain, leave)
+	for k := 0; k < i && !c.disposed; k++ {
+		if all || c.nodeListens(oldChain[k], leave) {
+			c.fireMouse(mouseEv{typ: leave, target: oldChain[k], related: nw, button: btn}, m)
+		}
+	}
+	if nw != nil && !c.disposed {
+		c.fireMouse(mouseEv{typ: prefix + "over", target: nw, related: old, button: btn}, m)
+	}
+	all = c.anyCapturing(newChain, enter)
+	for k := j - 1; k >= 0 && !c.disposed; k-- {
+		if all || c.nodeListens(newChain[k], enter) {
+			c.fireMouse(mouseEv{typ: enter, target: newChain[k], related: old, button: btn}, m)
+		}
+	}
+}
+
+// boundaryChain is n and its flat tree ancestors, the document last.
+func (c *Context) boundaryChain(n *html.Node) []*html.Node {
+	if n == nil || !c.isConnected(n) {
+		return nil
+	}
+	var out []*html.Node
+	for p := n; p != nil && p.Type == html.ElementNode; p = c.cssInheritParent(p) {
+		out = append(out, p)
+	}
+	return append(out, c.doc)
+}
+
+// targetsOf returns n's event target objects in every world that has one.
+func (c *Context) targetsOf(n *html.Node) []struct {
+	w *Context
+	o *js.Object
+} {
+	var out []struct {
+		w *Context
+		o *js.Object
+	}
+	for _, w := range c.allWorlds() {
+		if o := w.wrappers[n]; o != nil {
+			out = append(out, struct {
+				w *Context
+				o *js.Object
+			}{w, o})
+		}
+	}
+	return out
+}
+
+// nodeListens reports whether n has a listener (or event handler) for typ.
+func (c *Context) nodeListens(n *html.Node, typ string) bool {
+	if n.Type == html.ElementNode && hasAttr(n, "on"+typ) {
+		return true
+	}
+	for _, t := range c.targetsOf(n) {
+		for _, l := range t.w.listeners[t.o] {
+			if !l.removed && l.typ == typ {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// anyCapturing reports whether a node of chain has a capturing listener
+// for typ.
+func (c *Context) anyCapturing(chain []*html.Node, typ string) bool {
+	for _, n := range chain {
+		for _, t := range c.targetsOf(n) {
+			for _, l := range t.w.listeners[t.o] {
+				if !l.removed && l.capture && l.typ == typ {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// anyListener reports whether something in the document (or the window)
+// listens for one of types; blocking limits it to listeners that may
+// cancel (not passive).
+func (c *Context) anyListener(blocking bool, types ...string) bool {
+	top := func(w *Context, o *js.Object) bool {
+		if o == w.window {
+			return true
+		}
+		n := w.nodeOfObj(o)
+		return n != nil && (n == c.doc || n == documentElement(c.doc) || n == docBody(c.doc))
+	}
+	for _, w := range c.allWorlds() {
+		for o, ls := range w.listeners {
+			for _, l := range ls {
+				if l.removed || !containsStr(types, l.typ) {
+					continue
+				}
+				if !blocking {
+					return true
+				}
+				// handlers of the window, document and body are passive
+				if !l.passive && !(l.handler && top(w, o)) {
+					return true
+				}
+			}
+		}
+	}
+	found := false
+	walkDescendants(c.doc, func(n *html.Node) bool {
+		if n.Type == html.ElementNode && (!blocking || !isTag(n, "body")) {
+			for _, t := range types {
+				if hasAttr(n, "on"+t) {
+					found = true
+				}
+			}
+		}
+		return !found
+	})
+	return found
+}
+
+// wheelBlocking reports whether wheel events are cancelable: some
+// listener for them is not passive (Chrome dispatches them non-blocking
+// otherwise).
+func (c *Context) wheelBlocking() bool {
+	return c.anyListener(true, "wheel", "mousewheel")
+}
+
+// wantsRawUpdate reports whether pointerrawupdate is dispatched: in a
+// secure context, when something listens for it.
+func (c *Context) wantsRawUpdate() bool {
+	return c.isSecureContext() && c.anyListener(false, "pointerrawupdate")
+}
+
+func (c *Context) isSecureContext() bool {
+	return c.url.Scheme == "https" || c.url.Hostname() == "localhost" || c.url.Hostname() == "127.0.0.1" || c.url.Scheme == "file"
+}
+
+// processPendingCapture moves pointer capture to the pending target
+// (setPointerCapture, releasePointerCapture), firing lostpointercapture
+// and gotpointercapture like the pointer event that follows.
+func (c *Context) processPendingCapture(m MouseInit, btn int) {
+	if c.evr == nil {
+		return
+	}
+	pending := c.evr.pointerCapture
+	if pending != nil && !c.isConnected(pending) {
+		pending, c.evr.pointerCapture = nil, nil
+	}
+	active := c.mouse.capture
+	if pending == active {
+		return
+	}
+	c.mouse.capture = pending
+	if active != nil && c.isConnected(active) {
+		c.fireMouse(mouseEv{typ: "lostpointercapture", target: active, button: btn}, m)
+	}
+	if pending != nil && !c.disposed {
+		c.fireMouse(mouseEv{typ: "gotpointercapture", target: pending, button: btn}, m)
+	}
+}
+
+// Click performs a trusted mouse click on n, as a user would: the mouse
+// moves to its center, then presses and releases the left button.
+func (c *Context) Click(n *html.Node) {
+	if n == nil || n.Type != html.ElementNode {
+		return
+	}
+	b := c.box(n)
+	m := MouseInit{X: b.x + b.w/2, Y: b.y + b.h/2, ClickCount: 1, Force: math.NaN()}
+	c.mouseMove(n, m)
+	m.Buttons = 1
+	c.mousePress(n, m, inputRoute{root: c})
+	m.Buttons = 0
+	if !c.disposed {
+		c.mouseRelease(n, m, inputRoute{root: c})
+	}
+}
+
+// simulatedClick fires the click of an activation that is not a press of
+// the mouse: HTMLElement.click() (under nil, untrusted), a keyboard
+// activation (under nil, trusted), or a label forwarding its click (under
+// the label's click). Its pointer is unknown (pointerId -1) and it has no
+// position, unless the click it forwards had them.
+func (c *Context) simulatedClick(n *html.Node, under *eventState, trusted bool) {
+	if c.clicking[n] {
+		return
+	}
+	c.clicking[n] = true
+	defer delete(c.clicking, n)
+	ev := c.newEventObject("PointerEvent", "click", true, true)
+	es := c.events[ev]
+	es.composed = true
+	es.trusted = trusted
+	f := es.fields
+	f["view"] = c.window.Value()
+	f["pointerId"] = js.Int(-1)
+	if under != nil && eventIsA(under.class, "MouseEvent") {
+		u := under.fields
+		x, y := toNum(nilToNull(u["clientX"])), toNum(nilToNull(u["clientY"]))
+		c.setMouseCoords(es, n, x, y, true)
+		f["screenX"], f["screenY"] = u["screenX"], u["screenY"]
+		for _, k := range []string{"detail", "button", "buttons", "altKey", "ctrlKey", "metaKey", "shiftKey"} {
+			if v, ok := u[k]; ok {
+				f[k] = v
+			}
+		}
+		if eventIsA(under.class, "PointerEvent") {
+			f["pointerId"], f["pointerType"] = nilToNull(u["pointerId"]), nilToNull(u["pointerType"])
+		}
+		f["sourceCapabilities"] = js.Bool(false)
+	}
+	c.dispatch(c.wrap(n).Object(), ev)
+}
+
+// keyboardClick is the click of a button or link activated with Enter or
+// Space: trusted, with no pointer and no position.
+func (c *Context) keyboardClick(n *html.Node) {
+	if isFormControl(n) && !isTag(n, "fieldset") && c.isDisabled(n) {
+		return
+	}
+	c.simulatedClick(n, nil, true)
+}
+
+// coalescedEvents returns PointerEvent.getCoalescedEvents(): a trusted
+// pointermove or pointerrawupdate coalesces itself.
+func (c *Context) coalescedEvents(es *eventState) js.Value {
+	if !es.trusted || (es.typ != "pointermove" && es.typ != "pointerrawupdate") {
+		return c.array(nil).Value()
+	}
+	ev := c.newEventObject("PointerEvent", es.typ, false, false)
+	ces := c.events[ev]
+	ces.composed = true
+	for k, v := range es.fields {
+		ces.fields[k] = v
+	}
+	ces.target = es.target
+	return c.array([]js.Value{ev.Value()}).Value()
+}
+
+// installInputDeviceCapabilities defines InputDeviceCapabilities, the
+// UIEvent.sourceCapabilities of events that come from an input device.
+func (c *Context) installInputDeviceCapabilities() {
+	c.evr.idc = map[*js.Object]bool{}
+	cl := c.defineClass("InputDeviceCapabilities", nil, func(call *js.Call, this *js.Object) (*js.Object, error) {
+		fires := false
+		if v := call.Arg(0); !isNullish(v) {
+			o, ok := asObj(v)
+			if !ok {
+				return nil, js.TypeError("Failed to construct 'InputDeviceCapabilities': The provided value is not of type 'InputDeviceCapabilitiesInit'.")
+			}
+			if f := jsGet(o, "firesTouchEvents"); !f.IsUndefined() {
+				fires = f.Truthy()
+			}
+		}
+		c.evr.idc[this] = fires
+		return nil, nil
+	})
+	cl.getter("firesTouchEvents", func(this js.Value) (js.Value, error) {
+		o, _ := asObj(this)
+		fires, ok := c.evr.idc[o]
+		if !ok {
+			return js.Undefined, js.TypeError("Illegal invocation")
+		}
+		return js.Bool(fires), nil
+	})
+}
+
+// isCapabilities reports whether o is an InputDeviceCapabilities object.
+func (c *Context) isCapabilities(o *js.Object) bool {
+	_, ok := c.evr.idc[o]
+	return ok
+}
+
+// sharedCapabilities returns the window's InputDeviceCapabilities object
+// for devices that fire touch events or not.
+func (c *Context) sharedCapabilities(firesTouch bool) *js.Object {
+	i := 0
+	if firesTouch {
+		i = 1
+	}
+	if o := c.evr.idcShared[i]; o != nil {
+		return o
+	}
+	o := c.classes["InputDeviceCapabilities"].instance()
+	c.evr.idc[o] = firesTouch
+	c.evr.idcShared[i] = o
+	return o
+}

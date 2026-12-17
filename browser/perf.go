@@ -158,7 +158,7 @@ func (c *Context) installPerfNatives(n *js.Object) {
 		if t.IsZero() {
 			return 0
 		}
-		d := float64(t.Sub(c.timeOrigin).Microseconds()) / 1000
+		d := float64(t.Sub(c.timeOrigin).Microseconds()/100) / 10 // coarsened like now()
 		if d < 0 {
 			return 0
 		}

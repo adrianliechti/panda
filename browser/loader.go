@@ -24,7 +24,11 @@ type fetchedDocument struct {
 	body        []byte
 	contentType string
 	timing      *navTiming // fetch timing for the navigation entry (perf.go)
-	loaderID    string     // the navigation, for documents of child frames and popups
+	// coop and coep report a Cross-Origin-Opener-Policy of same-origin and
+	// a Cross-Origin-Embedder-Policy that enables cross-origin isolation
+	// (window_surface.go).
+	coop, coep bool
+	loaderID   string // the navigation, for documents of child frames and popups
 	// Character encoding (encoding.go): the canonical name, whether the
 	// document declared none, and then its non-ASCII original bytes.
 	encoding   string
@@ -45,14 +49,13 @@ type resourceRequest struct {
 	// onRedirect, if set, adjusts each redirected request (netreq.go:
 	// per-hop Referer and Sec-Fetch-Site).
 	onRedirect func(req *http.Request, via []*http.Request)
-	// The fetch metadata of a subresource or navigation request (netreq.go
-	// sets fetch()'s itself): its destination (image, script, style,
-	// worker, document, iframe...), mode, initiating document's URL (nil
-	// for a navigation the user started) and whether a user started it.
-	dest      string
-	mode      string
-	initiator *url.URL
-	user      bool
+	// Fetch metadata (fetch_metadata.go): the request's destination
+	// (document, iframe, script, style, image, worker; "" sends none), its
+	// mode, the URL of the document that made it (nil: the user) and
+	// whether it is a navigation the user started.
+	dest, mode string
+	initiator  *url.URL
+	userNav    bool
 }
 
 type resourceResponse struct {
@@ -70,13 +73,14 @@ var requestSeq atomic.Int64
 // fetchDocument fetches a navigation's document; dest is its fetch
 // destination (document, iframe, frame...) and initiator the URL of the
 // document that started it (nil for the user).
-func (p *Page) fetchDocument(req *navRequest, loaderID, dest string, initiator *url.URL) (*fetchedDocument, error) {
+func (p *Page) fetchDocument(req *navRequest, loaderID string) (*fetchedDocument, error) {
 	method := req.method
 	if method == "" {
 		method = http.MethodGet
 	}
 	h := http.Header{}
-	h.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+	h.Set("Accept", p.profile().navigationAccept())
+	h.Set("Upgrade-Insecure-Requests", "1")
 	if req.contentType != "" {
 		h.Set("Content-Type", req.contentType)
 	}
@@ -92,7 +96,7 @@ func (p *Page) fetchDocument(req *navRequest, loaderID, dest string, initiator *
 	res, err := p.doRequest(ctx, resourceRequest{
 		url: req.url, method: method, headers: h, body: req.body,
 		typ: "Document", loaderID: loaderID, referrer: req.referrer,
-		dest: dest, mode: "navigate", initiator: initiator, user: initiator == nil && dest == "document",
+		dest: req.dest(), mode: "navigate", initiator: req.initiatorURL, userNav: req.userNav(),
 		onRedirect: func(*http.Request, []*http.Request) {
 			timing.redirects++
 			timing.redirectEnd = time.Now()
@@ -130,8 +134,9 @@ func (p *Page) fetchDocument(req *navRequest, loaderID, dest string, initiator *
 	if mediaType == "" {
 		mediaType = "text/html"
 	}
+	coop, coep := isolationHeaders(res.headers)
 	return &fetchedDocument{url: res.url, status: res.status, body: body, contentType: mediaType, timing: timing,
-		encoding: dec.encoding, undeclared: dec.undeclared, raw: dec.raw}, nil
+		encoding: dec.encoding, undeclared: dec.undeclared, raw: dec.raw, coop: coop, coep: coep}, nil
 }
 
 // doRequest performs a request on behalf of the page and reports it through
@@ -150,9 +155,7 @@ func (p *Page) doRequest(ctx context.Context, r resourceRequest) (*resourceRespo
 		headers[k] = vs
 	}
 	p.identify(r.url, headers)
-	if r.dest != "" && headers.Get("Sec-Fetch-Dest") == "" {
-		r.onRedirect = fetchMetadata(r, headers)
-	}
+	setFetchMetadata(&r, headers)
 	if r.referrer != "" && headers.Get("Referer") == "" {
 		headers.Set("Referer", r.referrer)
 	}

@@ -186,61 +186,61 @@ var (
 	srgbToXYZ = rgbToXYZ(0.64, 0.33, 0.30, 0.60, 0.15, 0.06, whiteD65)
 	p3ToXYZ   = rgbToXYZ(0.680, 0.320, 0.265, 0.690, 0.150, 0.060, whiteD65)
 
-	csSRGB       = newColorSpace("srgb", trcSRGB, srgbToXYZ)
-	csSRGBLinear = newColorSpace("srgb-linear", trcLinear, srgbToXYZ)
-	csP3         = newColorSpace("display-p3", trcSRGB, p3ToXYZ)
-	csP3Linear   = newColorSpace("display-p3-linear", trcLinear, p3ToXYZ)
+	spSRGB       = newColorSpace("srgb", trcSRGB, srgbToXYZ)
+	spSRGBLinear = newColorSpace("srgb-linear", trcLinear, srgbToXYZ)
+	spP3         = newColorSpace("display-p3", trcSRGB, p3ToXYZ)
+	spP3Linear   = newColorSpace("display-p3-linear", trcLinear, p3ToXYZ)
 
 	// Further spaces CSS colors can be written in.
-	csA98     = newColorSpace("a98-rgb", trc{g: 563.0 / 256, a: 1}, rgbToXYZ(0.64, 0.33, 0.21, 0.71, 0.15, 0.06, whiteD65))
-	csRec2020 = newColorSpace("rec2020", trc{g: 1 / 0.45, a: 1 / 1.09929682680944, b: 0.09929682680944 / 1.09929682680944,
+	spA98     = newColorSpace("a98-rgb", trc{g: 563.0 / 256, a: 1}, rgbToXYZ(0.64, 0.33, 0.21, 0.71, 0.15, 0.06, whiteD65))
+	spRec2020 = newColorSpace("rec2020", trc{g: 1 / 0.45, a: 1 / 1.09929682680944, b: 0.09929682680944 / 1.09929682680944,
 		c: 1 / 4.5, d: 0.018053968510807 * 4.5}, rgbToXYZ(0.708, 0.292, 0.170, 0.797, 0.131, 0.046, whiteD65))
-	csProPhoto = newColorSpace("prophoto-rgb", trc{g: 1.8, a: 1, c: 1.0 / 16, d: 16.0 / 512},
+	spProPhoto = newColorSpace("prophoto-rgb", trc{g: 1.8, a: 1, c: 1.0 / 16, d: 16.0 / 512},
 		d50ToD65.mul(rgbToXYZ(0.734699, 0.265301, 0.159597, 0.840403, 0.036598, 0.000105, whiteD50)))
-	csXYZD65 = newColorSpace("xyz-d65", trcLinear, mat3{1, 0, 0, 0, 1, 0, 0, 0, 1})
-	csXYZD50 = newColorSpace("xyz-d50", trcLinear, d50ToD65)
+	spXYZD65 = newColorSpace("xyz-d65", trcLinear, mat3{1, 0, 0, 0, 1, 0, 0, 0, 1})
+	spXYZD50 = newColorSpace("xyz-d50", trcLinear, d50ToD65)
 )
 
 // predefinedColorSpace returns a canvas or ImageData color space by name.
 func predefinedColorSpace(name string) *colorSpace {
 	switch name {
 	case "srgb-linear":
-		return csSRGBLinear
+		return spSRGBLinear
 	case "display-p3":
-		return csP3
+		return spP3
 	case "display-p3-linear":
-		return csP3Linear
+		return spP3Linear
 	}
-	return csSRGB
+	return spSRGB
 }
 
 func cssColorSpaceNamed(name string) *colorSpace {
 	switch name {
 	case "srgb":
-		return csSRGB
+		return spSRGB
 	case "srgb-linear":
-		return csSRGBLinear
+		return spSRGBLinear
 	case "display-p3":
-		return csP3
+		return spP3
 	case "display-p3-linear":
-		return csP3Linear
+		return spP3Linear
 	case "a98-rgb":
-		return csA98
+		return spA98
 	case "rec2020":
-		return csRec2020
+		return spRec2020
 	case "prophoto-rgb":
-		return csProPhoto
+		return spProPhoto
 	case "xyz", "xyz-d65":
-		return csXYZD65
+		return spXYZD65
 	case "xyz-d50":
-		return csXYZD50
+		return spXYZD50
 	}
 	return nil
 }
 
 func (cs *colorSpace) orSRGB() *colorSpace {
 	if cs == nil {
-		return csSRGB
+		return spSRGB
 	}
 	return cs
 }
@@ -323,7 +323,7 @@ func cssColorComponents(v *cssValue) (cs *colorSpace, c [3]float64, a float64, o
 	if !ok || kw == "opaque" {
 		return nil, c, 0, false
 	}
-	return csSRGB, [3]float64{rgba.r / 255, rgba.g / 255, rgba.b / 255}, rgba.a, true
+	return spSRGB, [3]float64{rgba.r / 255, rgba.g / 255, rgba.b / 255}, rgba.a, true
 }
 
 func cssParseColorFn(children []cssValue) (*colorSpace, [3]float64, float64, bool) {
@@ -469,7 +469,7 @@ func oklabToXYZ(lab [3]float64) [3]float64 {
 // ICC profiles
 
 // parseICC reads an RGB matrix/TRC profile; nil for other profiles, and
-// csSRGB for profiles that are sRGB in all but name.
+// spSRGB for profiles that are sRGB in all but name.
 func parseICC(p []byte) *colorSpace {
 	if len(p) < 132 || string(p[16:20]) != "RGB " || string(p[20:24]) != "XYZ " {
 		return nil
@@ -552,8 +552,8 @@ func parseICC(p []byte) *colorSpace {
 	}
 	m := d50ToD65.mul(mat3{r[0], g[0], b[0], r[1], g[1], b[1], r[2], g[2], b[2]})
 	cs := &colorSpace{trc: [3]trc{tr, tg, tb}, toXYZ: m, fromXYZ: m.inv()}
-	if cs.near(csSRGB) {
-		return csSRGB
+	if cs.near(spSRGB) {
+		return spSRGB
 	}
 	return cs
 }
@@ -601,7 +601,7 @@ func imageColorSpace(b []byte) *colorSpace {
 		return cs
 	}
 	cs := parseICC(prof)
-	if cs == csSRGB {
+	if cs == spSRGB {
 		cs = nil
 	}
 	if len(iccCache.m) < 64 {

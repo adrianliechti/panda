@@ -101,6 +101,53 @@ func (re *Realm) RunScript(name, src string) (v Value, err error) {
 	return v, err
 }
 
+// RunScriptAt is RunScript for a script that starts at line and col
+// (1-based) of the resource named name, such as an inline script of a
+// document: positions in stack traces count from the resource, unless a
+// //# sourceURL= comment names the script.
+func (re *Realm) RunScriptAt(name, src string, line, col int) (v Value, err error) {
+	r := re.rt
+	var fc *funcCode
+	r.inRealm(re.in(), func() { fc, err = r.compileScriptAt(name, src, max(line-1, 0), max(col-1, 0), false) })
+	if err != nil {
+		return Undefined, err
+	}
+	err = r.enter(re.in(), func() { v = r.runProgramCode(fc, r.globalThis()) })
+	return v, err
+}
+
+// CompileHandler creates the function of an event handler content
+// attribute, "function fnName(params) {\nbody\n}", whose body starts at
+// line and col (1-based) of the resource named name (line 0: unknown).
+func (re *Realm) CompileHandler(name, fnName, params, body string, line, col int) (v Value, err error) {
+	r := re.rt
+	si := &sourceInfo{file: name, src: "(function " + fnName + "(" + params + ") {\n" + body + "\n})"}
+	if line > 0 {
+		si.lineOff, si.colOff, si.colLine = line-2, max(col-1, 0), 2
+	}
+	var fc *funcCode
+	r.inRealm(re.in(), func() { fc, err = r.compileSource(si, false) })
+	if err != nil {
+		return Undefined, err
+	}
+	err = r.enter(re.in(), func() { v = r.runProgramCode(fc, r.globalThis()) })
+	return v, err
+}
+
+// RunBuiltin is RunScript for the embedder's own platform code: the
+// functions it creates behave as built-ins (see CompileBuiltin).
+func (re *Realm) RunBuiltin(name, src string) (v Value, err error) {
+	r := re.rt
+	var fc *funcCode
+	r.inRealm(re.in(), func() { fc, err = r.compileScript(name, src, false) })
+	if err != nil {
+		return Undefined, err
+	}
+	fc.source.builtin = true
+	err = r.enter(re.in(), func() { v = r.runProgramCode(fc, r.globalThis()) })
+	return v, err
+}
+
 // inRealm runs fn with re as the current realm (no checkpoint, no error
 // handling: for code that cannot throw JavaScript exceptions).
 func (r *Runtime) inRealm(re *realm, fn func()) {
@@ -183,6 +230,19 @@ func (re *Realm) NewError(kind ErrorKind, msg string) *Object {
 // NewSymbol creates a new unique symbol.
 func (re *Realm) NewSymbol(desc string) Value {
 	return symVal(re.rt.atoms.newSymbol(NewString(desc)))
+}
+
+// NewHiddenSymbol creates a symbol for the host's own properties, like
+// V8's private symbols: properties keyed by it are found on an object and
+// its prototype chain as usual, but no [[OwnPropertyKeys]] lists them
+// (Reflect.ownKeys, Object.getOwnPropertySymbols) and a proxy reached by
+// a lookup with it answers that it has no such property without calling
+// its handler, so script can neither see the symbol nor learn that it was
+// used.
+func (re *Realm) NewHiddenSymbol(desc string) Value {
+	s := re.rt.atoms.newSymbol(NewString(desc))
+	s.hidden = true
+	return symVal(s)
 }
 
 // NewPromise creates a pending promise and its resolving functions. Calling
@@ -473,11 +533,24 @@ type Script struct {
 
 // Compile parses and compiles a classic script.
 func Compile(name, src string) (s *Script, err error) {
+	return compileShared(name, src, false)
+}
+
+// CompileBuiltin compiles a classic script that implements part of the
+// platform, such as a Web API written in JavaScript. Its functions behave
+// like the engine's own: Function.prototype.toString gives
+// "function name() { [native code] }" instead of their source, and their
+// frames are left out of stack traces, as embedder frames are.
+func CompileBuiltin(name, src string) (s *Script, err error) {
+	return compileShared(name, src, true)
+}
+
+func compileShared(name, src string, builtin bool) (s *Script, err error) {
 	prog, err := parser.Parse(src, parser.Options{File: name})
 	if err != nil {
 		return nil, err
 	}
-	c := newCompiler(nil, prog, &sourceInfo{file: name, src: src})
+	c := newCompiler(nil, prog, &sourceInfo{file: name, src: src, builtin: builtin, sourceURL: prog.SourceURL})
 	fc, err := c.compileProgram(progScript, nil)
 	if err != nil {
 		if ce, ok := err.(*parser.SyntaxError); ok {
@@ -520,6 +593,7 @@ func (r *Runtime) scriptInst(s *Script) (*scriptInstance, error) {
 			if err != nil {
 				return nil, err
 			}
+			fc.source.builtin = s.fc.source.builtin
 			si.fc = fc
 			break
 		}

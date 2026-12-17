@@ -84,7 +84,7 @@ var polyfillPrograms = func() []polyfillFile {
 		{"worker.js", workerSource},         // reshapes a worker realm's global
 		{"idl.js", idlFixupSource},          // last: WebIDL shape of the interfaces above
 	} {
-		p, err := js.Compile("panda:"+f.name, f.src)
+		p, err := js.CompileBuiltin("panda:"+f.name, f.src)
 		if err != nil {
 			panic(fmt.Sprintf("%s: %v", f.name, err))
 		}
@@ -131,6 +131,7 @@ func (c *Context) runPolyfill() {
 	c.installClipboardNatives(c.native)
 	c.installWorkerNatives(c.native)
 	c.installNavigationNatives(c.native) // navigation.go
+	c.installTimeZoneNatives(c.native)   // timezone.go
 	for _, f := range polyfillPrograms {
 		fn, err := c.realm.Run(f.prg)
 		if err != nil {

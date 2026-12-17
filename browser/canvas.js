@@ -1212,7 +1212,7 @@
     'WebGLRenderbuffer', 'WebGLShader', 'WebGLTexture', 'WebGLUniformLocation', 'WebGLActiveInfo', 'WebGLShaderPrecisionFormat',
     'WebGLQuery', 'WebGLSampler', 'WebGLSync', 'WebGLTransformFeedback', 'WebGLVertexArrayObject']) {
     if (name in G) continue;
-    const cls = { [name]: function () { illegal(); } }[name];
+    const cls = { [name]: class { constructor() { illegal(); } } }[name];
     tag(cls, name);
     defineGlobal(name, cls);
   }

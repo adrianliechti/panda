@@ -638,12 +638,12 @@ o.m().stack`)
 		t.Fatal(err)
 	}
 	stack := sv.String()
-	want := "TypeError: boom\n    at f (stack.js:2:23)\n    at Object.m (stack.js:3:26)\n    at stack.js:4:1"
+	want := "TypeError: boom\n    at f (stack.js:2:23)\n    at Object.m (stack.js:3:26)\n    at stack.js:4:3"
 	if stack != want {
 		t.Errorf("stack:\n%s\nwant:\n%s", stack, want)
 	}
 	_, err = re.RunScript("e.js", "function z() { null.q }\nz()")
-	if got := err.Error(); got != "TypeError: Cannot read properties of null (reading 'q')\n    at z (e.js:1:16)\n    at e.js:2:1" {
+	if got := err.Error(); got != "TypeError: Cannot read properties of null (reading 'q')\n    at z (e.js:1:21)\n    at e.js:2:1" {
 		t.Errorf("Exception.Error: %q", got)
 	}
 }

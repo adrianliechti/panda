@@ -18,7 +18,7 @@ import (
 var xpathSource string
 
 var xpathProgram = func() *js.Script {
-	p, err := js.Compile("panda:xpath.js", xpathSource)
+	p, err := js.CompileBuiltin("panda:xpath.js", xpathSource)
 	if err != nil {
 		panic(fmt.Sprintf("xpath.js: %v", err))
 	}

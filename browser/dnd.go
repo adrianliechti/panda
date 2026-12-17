@@ -175,11 +175,14 @@ func (c *Context) startDrag(m MouseInit) bool {
 	sm := m
 	sm.X, sm.Y = m.X-d.ox, m.Y-d.oy
 	if t := sc.hovered; t != nil && sc.isConnected(t) {
-		sc.dispatch(sc.wrap(t).Object(), sc.mouseEvent("PointerEvent", "pointercancel", t, sm, true))
-		sc.dispatch(sc.wrap(t).Object(), sc.mouseEvent("PointerEvent", "pointerout", t, sm, true))
-		sc.dispatch(sc.wrap(t).Object(), sc.mouseEvent("PointerEvent", "pointerleave", t, sm, true))
+		sc.fireMouse(mouseEv{typ: "pointercancel", target: t, button: -1}, sm)
+		sc.boundaryEvents(t, nil, sm, "pointer", -1)
 	}
 	sc.hovered, sc.pressed = nil, nil
+	sc.mouse.buttons, sc.mouse.noCompat, sc.mouse.capture = 0, false, nil
+	if sc.evr != nil {
+		sc.evr.pointerCapture = nil
+	}
 	for p := c; p != nil && p != sc; p = p.hoverDoc {
 		p.pressFrame, p.pressDoc = nil, nil
 	}
@@ -447,13 +450,9 @@ func (d *dragState) fire(sp dragSpot, typ string, related *html.Node, mode, drop
 		return false, dropEffect
 	}
 	m.X, m.Y = sp.x, sp.y
-	ev := c.mouseEvent("DragEvent", typ, sp.n, m, true)
+	ev := c.newMouseEvent(mouseEv{typ: typ, target: sp.n, related: related, button: m.Button}, m)
 	es := c.events[ev]
-	es.cancelable = typ != "dragleave" && typ != "dragend"
 	es.fields["dataTransfer"] = dt
-	if related != nil {
-		es.fields["relatedTarget"] = c.wrap(related)
-	}
 	notCanceled := c.dispatch(c.wrap(sp.n).Object(), ev)
 	eff := dropEffect
 	if out, err := done(js.Undefined, dt); err == nil {

@@ -603,6 +603,12 @@ func (c *Context) cssMFeatureValue(name string) (float64, string) {
 	case "device-aspect-ratio":
 		return sw / sh, ""
 	case "resolution", "-webkit-device-pixel-ratio":
+		// window.devicePixelRatio, in dppx
+		if c.page != nil {
+			if dpr := c.page.profile().DevicePixelRatio; dpr > 0 {
+				return dpr, ""
+			}
+		}
 		return 1, ""
 	case "color":
 		return 8, ""
@@ -622,8 +628,25 @@ func (c *Context) cssMFeatureValue(name string) (float64, string) {
 	case "overflow-block", "overflow-inline":
 		return 0, "scroll"
 	case "color-gamut":
+		// Macs with a built-in (Retina) display report a P3 gamut.
+		if c.page != nil {
+			if prof := c.page.profile(); prof.UAPlatform == "macOS" && prof.DevicePixelRatio >= 2 {
+				return 0, "p3"
+			}
+		}
 		return 0, "srgb"
-	case "pointer", "any-pointer", "hover", "any-hover", "forced-colors", "inverted-colors":
+	case "pointer", "any-pointer":
+		// a mouse on desktops, a finger on phones and tablets
+		if c.page != nil && c.page.profile().Mobile {
+			return 0, "coarse"
+		}
+		return 0, "fine"
+	case "hover", "any-hover":
+		if c.page != nil && c.page.profile().Mobile {
+			return 0, "none"
+		}
+		return 0, "hover"
+	case "forced-colors", "inverted-colors":
 		return 0, "none"
 	case "prefers-color-scheme":
 		return 0, "light"
@@ -697,6 +720,16 @@ func (c *Context) cssEvalMFeature(f *cssMFeature) bool {
 			}
 		}
 		return true
+	}
+	if f.name == "color-gamut" && len(f.value) == 1 {
+		// a gamut matches every gamut it contains
+		order := map[string]int{"srgb": 1, "p3": 2, "rec2020": 3}
+		for g, n := range order {
+			if f.value[0].isIdent(g) {
+				return n <= order[kw]
+			}
+		}
+		return false
 	}
 	if kw != "" {
 		return len(f.value) == 1 && f.value[0].isIdent(kw)

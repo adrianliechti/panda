@@ -2,6 +2,7 @@ package js
 
 import (
 	"math"
+	"slices"
 	"sync"
 
 	"panda/js/parser"
@@ -10,18 +11,76 @@ import (
 // sourceInfo is shared by all functions compiled from one source text.
 type sourceInfo struct {
 	mu    sync.Mutex // guards lines (shared compiled code)
-	file  string
+	file  string     // the script's name: its URL, "" for unnamed scripts and eval code
 	src   string
 	lines []int
-	// lineOffset/colOffset adjust positions (e.g. for Function constructor)
-	lineOffset int
+	// builtin marks the embedder's own platform code (CompileBuiltin): its
+	// functions read as native and its frames stay out of stack traces.
+	builtin bool
+	// sourceURL is the name a //# sourceURL= comment gives the script; it
+	// stands for file in stack traces.
+	sourceURL string
+	// lineOff and colOff place the text in its resource, such as an
+	// inline script in its document: line l of the text is line l+lineOff
+	// there, and line colLine (1-based; 0 for none) also starts colOff
+	// columns in. With a sourceURL, positions are the text's own (as in V8).
+	lineOff, colOff, colLine int
+	// eval is set for code from eval and the Function constructor (dynFn):
+	// origin is V8's "eval at f (url:1:2)" note of where it came from, and
+	// referrer the calling script's name, for import().
+	eval     bool
+	dynFn    bool
+	origin   string
+	referrer string
 }
 
+// position is the line and column of off as stack traces give them.
 func (si *sourceInfo) position(off int) (int, int) {
+	l, c := si.ownPosition(off)
+	if si.sourceURL != "" {
+		return l, c
+	}
+	return si.inResource(l, c)
+}
+
+// inResource converts a position in the text into one in its resource.
+func (si *sourceInfo) inResource(l, c int) (int, int) {
+	if l == si.colLine {
+		c += si.colOff
+	}
+	return l + si.lineOff, c
+}
+
+// ownPosition is the position of off in the text itself (V8's "no offset"
+// positions, as eval origins give them).
+func (si *sourceInfo) ownPosition(off int) (int, int) {
 	si.mu.Lock()
-	l, c := parserPosition(si.src, &si.lines, off)
-	si.mu.Unlock()
-	return l + si.lineOffset, c
+	defer si.mu.Unlock()
+	return parserPosition(si.src, &si.lines, off)
+}
+
+// name is what stack traces call the script: its sourceURL, else its name.
+func (si *sourceInfo) name() string {
+	if si.sourceURL != "" {
+		return si.sourceURL
+	}
+	return si.file
+}
+
+// evalOrigin describes the code for the eval origins of code it evals.
+func (si *sourceInfo) evalOrigin() string {
+	if si.sourceURL != "" {
+		return si.sourceURL
+	}
+	return si.origin
+}
+
+// importReferrer is the name import() resolves against.
+func (si *sourceInfo) importReferrer() string {
+	if si.eval {
+		return si.referrer
+	}
+	return si.file
 }
 
 // capture describes how a closure obtains one captured cell from the frame
@@ -69,6 +128,7 @@ type globalDecl struct {
 // funcCode is a compiled function template (QuickJS "function bytecode").
 type funcCode struct {
 	name        string
+	inferred    string // the name V8 would infer for an anonymous function
 	code        []instr
 	pos         []int32
 	consts      []Value
@@ -144,6 +204,17 @@ func (fc *funcCode) sourceText() string {
 		return ""
 	}
 	return fc.source.src[fc.start:fc.end]
+}
+
+// offset returns the source offset for a pc.
+func (fc *funcCode) offset(pc int) int {
+	if pc >= len(fc.pos) {
+		pc = len(fc.pos) - 1
+	}
+	if pc < 0 {
+		return fc.funcPos
+	}
+	return int(fc.pos[pc])
 }
 
 // position returns the line and column for a pc.
@@ -274,6 +345,25 @@ func newCompiler(r *Runtime, prog *parser.Program, src *sourceInfo) *compiler {
 		classInit:  map[*parser.ClassDef][2]*parser.Func{},
 		defCtors:   map[*parser.ClassDef]*parser.Func{},
 	}
+}
+
+// dotBefore is the offset of the '.' (or '?.') before the property name
+// at off, or off.
+func (c *compiler) dotBefore(off int) int {
+	src := c.src.src
+	for i := off - 1; i >= 0; i-- {
+		switch src[i] {
+		case ' ', '\t', '\n', '\r':
+			continue
+		case '.':
+			if i > 0 && src[i-1] == '?' {
+				return i - 1
+			}
+			return i
+		}
+		break
+	}
+	return off
 }
 
 func (c *compiler) syntaxErrorAt(off int, msg string) {
@@ -592,7 +682,15 @@ func (fs *funcState) newCache() int32 {
 }
 
 func (fs *funcState) setPos(n parser.Node) {
-	if n != nil {
+	switch x := n.(type) {
+	case nil:
+	case *parser.CallExpr:
+		fs.curPos = x.At // where V8 places calls and accesses
+	case *parser.MemberExpr:
+		fs.curPos = x.At
+	case *parser.TaggedTemplate:
+		fs.curPos = x.Quasi.Pos()
+	default:
 		fs.curPos = n.Pos()
 	}
 }
@@ -840,6 +938,55 @@ const (
 )
 
 // compileProgram compiles a script, eval code or module body.
+// checkRedeclarations reports a name a script, eval code or function body
+// declares lexically and declares again (§16.1.1, §15.2.1), at the later
+// declaration as V8 does, before declaration instantiation can create any
+// binding.
+func (c *compiler) checkRedeclarations(body []parser.Stmt) {
+	type decl struct {
+		pos  int
+		name string
+		lex  bool
+	}
+	var ds []decl
+	collectVarNames(body, func(id *parser.Identifier) { ds = append(ds, decl{id.Pos(), id.Name, false}) }, nil)
+	for _, st := range body {
+		for {
+			ls, ok := st.(*parser.LabeledStmt)
+			if !ok {
+				break
+			}
+			st = ls.Body
+		}
+		switch n := st.(type) {
+		case *parser.FuncDecl:
+			ds = append(ds, decl{n.Pos(), n.F.Name.Name, false})
+		case *parser.VarDecl:
+			if n.Kind != parser.DeclVar {
+				for _, d := range n.List {
+					parser.WalkPatternNames(d.Target, func(id *parser.Identifier) { ds = append(ds, decl{id.Pos(), id.Name, true}) })
+				}
+			}
+		case *parser.ClassDecl:
+			if n.C.Name != nil {
+				ds = append(ds, decl{n.C.Name.Pos(), n.C.Name.Name, true})
+			}
+		}
+	}
+	slices.SortStableFunc(ds, func(a, b decl) int { return a.pos - b.pos })
+	lex, vars := map[string]bool{}, map[string]bool{}
+	for _, d := range ds {
+		if lex[d.name] || d.lex && vars[d.name] {
+			c.syntaxErrorAt(d.pos, "Identifier '"+d.name+"' has already been declared")
+		}
+		if d.lex {
+			lex[d.name] = true
+		} else {
+			vars[d.name] = true
+		}
+	}
+}
+
 func (c *compiler) compileProgram(kind int, ev *evalContext) (fc *funcCode, err error) {
 	defer func() {
 		if rec := recover(); rec != nil {
@@ -885,6 +1032,9 @@ func (c *compiler) compileProgram(kind int, ev *evalContext) (fc *funcCode, err 
 			}
 		}
 		rs.declareLexical(prog.Body, top, true)
+	}
+	if !fs.module {
+		c.checkRedeclarations(prog.Body)
 	}
 	switch {
 	case fs.module:
@@ -1000,6 +1150,7 @@ func (fs *funcState) newCode() *funcCode {
 		if fs.f.Name != nil {
 			fc.name = fs.f.Name.Name
 		}
+		fc.inferred = fs.f.InferredName
 		fc.isClassCtor = fs.kind == parser.FuncClassConstructor || fs.kind == parser.FuncDerivedConstructor
 		fc.isDerived = fs.kind == parser.FuncDerivedConstructor
 	}
@@ -1822,6 +1973,12 @@ func (fs *funcState) emitForOf(n *parser.ForOfStmt, sc *scope, labels []string) 
 		fs.freshLoopCells(inner)
 	}
 	if n.Await {
+		// V8 places the await at the loop's binding
+		if d, ok := n.Left.(*parser.VarDecl); ok && len(d.List) > 0 && d.List[0].Target != nil {
+			fs.setPos(d.List[0].Target)
+		} else {
+			fs.setPos(n.Left)
+		}
 		fs.emit(OpIterNextR, int32(iter), 0)
 		fs.op(OpAwait)
 		i := fs.emit(OpIterResult, int32(iter), 0)
@@ -2060,4 +2217,12 @@ func (fs *funcState) emitTry(n *parser.TryStmt, sc *scope) {
 // parserPosition computes line/column from a byte offset.
 func parserPosition(src string, lines *[]int, off int) (int, int) {
 	return parser.ComputePosition(src, lines, off)
+}
+
+// debugName is the function's name, else the name inferred for it.
+func (fc *funcCode) debugName() string {
+	if fc.name != "" {
+		return fc.name
+	}
+	return fc.inferred
 }

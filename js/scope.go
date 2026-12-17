@@ -354,7 +354,7 @@ func (rs *resolver) declareLexicalStmt(s parser.Stmt, sc *scope, topLevel bool) 
 		for _, d := range n.List {
 			parser.WalkPatternNames(d.Target, func(id *parser.Identifier) {
 				if old, ok := sc.vars[id.Name]; ok && old.kind != vkHidden {
-					rs.c.syntaxErrorAt(id.Pos(), "redeclaration of '"+id.Name+"'")
+					rs.c.syntaxErrorAt(id.Pos(), "Identifier '"+id.Name+"' has already been declared")
 				}
 				sc.declare(id.Name, kind)
 			})
@@ -362,16 +362,16 @@ func (rs *resolver) declareLexicalStmt(s parser.Stmt, sc *scope, topLevel bool) 
 	case *parser.ClassDecl:
 		if n.C.Name != nil {
 			if old, ok := sc.vars[n.C.Name.Name]; ok && old.kind != vkHidden {
-				rs.c.syntaxErrorAt(n.Pos(), "redeclaration of '"+n.C.Name.Name+"'")
+				rs.c.syntaxErrorAt(n.Pos(), "Identifier '"+n.C.Name.Name+"' has already been declared")
 			}
 			sc.declare(n.C.Name.Name, vkClass)
 		}
 	case *parser.FuncDecl:
 		if !topLevel {
 			if old, ok := sc.vars[n.F.Name.Name]; ok && old.kind != vkFunc {
-				rs.c.syntaxErrorAt(n.Pos(), "redeclaration of '"+n.F.Name.Name+"'")
+				rs.c.syntaxErrorAt(n.Pos(), "Identifier '"+n.F.Name.Name+"' has already been declared")
 			} else if ok && (sc.fn.strict || n.F.IsAsync || n.F.IsGenerator) {
-				rs.c.syntaxErrorAt(n.Pos(), "redeclaration of '"+n.F.Name.Name+"'")
+				rs.c.syntaxErrorAt(n.Pos(), "Identifier '"+n.F.Name.Name+"' has already been declared")
 			}
 			v := sc.declare(n.F.Name.Name, vkFunc)
 			v.kind = vkFunc
@@ -437,7 +437,7 @@ func (rs *resolver) checkVarConflicts(stmts any, sc *scope) {
 	}
 	collectVarNames(list, func(id *parser.Identifier) {
 		if _, ok := sc.vars[id.Name]; ok {
-			rs.c.syntaxErrorAt(id.Pos(), "redeclaration of '"+id.Name+"'")
+			rs.c.syntaxErrorAt(id.Pos(), "Identifier '"+id.Name+"' has already been declared")
 		}
 	}, nil)
 }
@@ -661,9 +661,12 @@ func (rs *resolver) walkExpr(e parser.Expr, sc *scope) {
 		if n.CoverInit {
 			for _, p := range n.Props {
 				if p.CoverInit != nil {
-					rs.c.syntaxErrorAt(p.Pos(), "invalid shorthand property initializer")
+					rs.c.syntaxErrorAt(p.Pos(), "Invalid shorthand property initializer")
 				}
 			}
+		}
+		if n.DupProto > 0 {
+			rs.c.syntaxErrorAt(n.DupProto-1, "Duplicate __proto__ fields are not allowed in object literals")
 		}
 		for _, p := range n.Props {
 			if p.Computed {
@@ -715,7 +718,7 @@ func (rs *resolver) walkExpr(e parser.Expr, sc *scope) {
 			rs.walkExpr(n.Prop, sc)
 		}
 		if n.Private {
-			rs.addPrivateRef(n.Name, sc, n.Pos())
+			rs.addPrivateRef(n.Name, sc, rs.c.dotBefore(n.At)) // where V8 reports it
 		}
 	case *parser.OptionalChain:
 		rs.walkExpr(n.X, sc)
@@ -780,6 +783,7 @@ func (rs *resolver) walkFunc(f *parser.Func, outer *scope) *funcState {
 			}
 		}
 	}
+	rs.c.checkRedeclarations(f.Body)
 	// var declarations
 	collectVarNames(f.Body, func(id *parser.Identifier) {
 		if v, ok := sc.vars[id.Name]; ok {
@@ -827,7 +831,7 @@ func (rs *resolver) walkFunc(f *parser.Func, outer *scope) *funcState {
 				for _, d := range n.List {
 					parser.WalkPatternNames(d.Target, func(id *parser.Identifier) {
 						if old, ok := sc.vars[id.Name]; ok && old.kind != vkHidden && old.kind != vkArguments {
-							rs.c.syntaxErrorAt(id.Pos(), "redeclaration of '"+id.Name+"'")
+							rs.c.syntaxErrorAt(id.Pos(), "Identifier '"+id.Name+"' has already been declared")
 						}
 					})
 				}
@@ -835,7 +839,7 @@ func (rs *resolver) walkFunc(f *parser.Func, outer *scope) *funcState {
 		case *parser.ClassDecl:
 			if n.C.Name != nil {
 				if old, ok := sc.vars[n.C.Name.Name]; ok && old.kind != vkHidden && old.kind != vkArguments {
-					rs.c.syntaxErrorAt(n.Pos(), "redeclaration of '"+n.C.Name.Name+"'")
+					rs.c.syntaxErrorAt(n.Pos(), "Identifier '"+n.C.Name.Name+"' has already been declared")
 				}
 			}
 		}
@@ -963,7 +967,7 @@ func (rs *resolver) walkFuncNode(f *parser.Func, outer *scope) *parser.Func {
 func (rs *resolver) resolve() {
 	for _, r := range rs.refs {
 		if r.name[0] == '#' && !rs.privateVisible(r) {
-			rs.c.syntaxErrorAt(r.pos, "reference to undeclared private field or method "+r.name)
+			rs.c.syntaxErrorAt(r.pos, "Private field '"+r.name+"' must be declared in an enclosing class")
 		}
 		rs.resolveRef(r.name, r.sc)
 	}

@@ -207,7 +207,7 @@ func hasLineContent(b *Box) bool {
 	return false
 }
 
-func zeroLen(l Length) bool { return l.Kind != LengthFixed || l.Px == 0 && l.Pct == 0 }
+func zeroLen(l Length) bool { return l.Kind != LengthFixed || l.Calc == nil && l.Px == 0 && l.Pct == 0 }
 
 // layoutBlockChildren lays out block-level children; (cx, cy) is b's
 // content box origin in BFC coordinates. It returns the content height.

@@ -897,6 +897,28 @@ func cssExpandAnimation(name string, vals []cssValue) ([][2]string, bool) {
 var cssBgRepeat = map[string]bool{"repeat-x": true, "repeat-y": true, "repeat": true, "space": true, "round": true, "no-repeat": true}
 var cssBgBox = map[string]bool{"border-box": true, "padding-box": true, "content-box": true, "text": true}
 
+// cssSplitAtSlash splits space-separated parts further at "/" delimiters,
+// which may touch their neighbors ("center/cover", "0 0/40px").
+func cssSplitAtSlash(parts [][]cssValue) [][]cssValue {
+	var out [][]cssValue
+	for _, p := range parts {
+		start := 0
+		for i := range p {
+			if p[i].isDelim("/") {
+				if i > start {
+					out = append(out, p[start:i])
+				}
+				out = append(out, p[i:i+1])
+				start = i + 1
+			}
+		}
+		if start < len(p) {
+			out = append(out, p[start:])
+		}
+	}
+	return out
+}
+
 func cssExpandBackground(vals []cssValue) ([][2]string, bool) {
 	layers := cssSplitCommas(vals)
 	var color string
@@ -907,7 +929,7 @@ func cssExpandBackground(vals []cssValue) ([][2]string, bool) {
 			return nil, false
 		}
 		img, rep, att, posX, posY, size, origin, clip := "", "", "", "", "", "", "", ""
-		parts := cssSplitSpaces(layer)
+		parts := cssSplitAtSlash(cssSplitSpaces(layer))
 		for i := 0; i < len(parts); i++ {
 			p := parts[i]
 			v := &p[0]

@@ -100,6 +100,7 @@ func (r *Runtime) realizeLazy(re *realm, g lazyGroup) {
 	defer func() { r.realm = prev; r.atoms.builtins-- }()
 	re.realizing++
 	r.initLazyGroup(g)
+	r.orderBuiltins(g) // v8order.go
 	re.realizing--
 }
 
