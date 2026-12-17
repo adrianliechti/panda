@@ -491,3 +491,28 @@ func TestCSSInvalidationCustomState(t *testing.T) {
 		{`a.i.states.delete('on'); c.i.states.clear(); getComputedStyle(a).order + getComputedStyle(b).order`, "00"},
 	})
 }
+
+// A shadow root attached, and the sheets a shadow root adopts, restyle the
+// host's subtree only (its tree, the host and the slotted children); the
+// document's adopted sheets restyle everything.
+func TestCSSInvalidationShadowSheets(t *testing.T) {
+	testCSSInvalidation(t, `<!DOCTYPE html><body>
+<div id=o>other</div><div id=h><p id=c>light</p></div><div id=h2><p id=c2>light</p></div>
+<script>
+window.s1 = new CSSStyleSheet(); s1.replaceSync(':host { order: 5 } ::slotted(p) { order: 6 } b { order: 8 }');
+window.s2 = new CSSStyleSheet(); s2.replaceSync(':host { order: 7 }');
+window.s3 = new CSSStyleSheet(); s3.replaceSync('#o { order: 9 }');
+</script></body>`, []cssDropCase{
+		{"o", `window.r2 = h2.attachShadow({mode: 'open'})`, true},
+		{"c", `window.r = h.attachShadow({mode: 'open'})`, false},
+		{"o", `r.adoptedStyleSheets = [s1]`, true},
+		{"h", `r.adoptedStyleSheets = [s2]`, false},
+		// (changed in place: seen at the next mutation)
+		{"o", `r.adoptedStyleSheets.push(s1); document.body.dataset.x = 1`, true},
+	}, []cssEvalCase{
+		{`r.innerHTML = '<slot></slot><b id=in>x</b>'; [h, c, r.getElementById('in'), o].map(e => getComputedStyle(e).order).join()`, "5,6,8,0"},
+		{`c2.getBoundingClientRect().height == 0 && c.getBoundingClientRect().height > 0`, "true"},
+		{`r2.adoptedStyleSheets = [s2]; r2.innerHTML = '<slot></slot>'; getComputedStyle(h2).order + ',' + (c2.getBoundingClientRect().height > 0)`, "7,true"},
+		{`document.adoptedStyleSheets = [s3]; getComputedStyle(o).order`, "9"},
+	})
+}

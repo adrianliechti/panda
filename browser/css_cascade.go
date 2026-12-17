@@ -97,7 +97,7 @@ type cssInlineCache struct {
 }
 
 type cssCacheKey struct {
-	css, shadows                 int
+	css                          int
 	focused, hovered, pressed, t *html.Node
 	form, elems                  uint64
 	designMode                   string
@@ -414,7 +414,7 @@ func (c *Context) cssValidateCache() *cssState {
 	c.cssSettle()
 	st := c.cssState()
 	vw, vh := c.viewport()
-	key := cssCacheKey{css: st.version, shadows: len(c.shadowRoots), focused: c.focused, hovered: c.hovered,
+	key := cssCacheKey{css: st.version, focused: c.focused, hovered: c.hovered,
 		pressed: c.pressed, t: c.target, vw: vw, vh: vh}
 	if st.scopes == nil || st.formState {
 		key.form = c.cssFormFingerprint()
@@ -424,7 +424,7 @@ func (c *Context) cssValidateCache() *cssState {
 	if st.validMut != c.mutationVersion {
 		st.validMut = c.mutationVersion
 		if !c.cssAdoptedUnchanged(st) {
-			st.version++ // adoptedStyleSheets changed in place
+			st.version++ // the document's adoptedStyleSheets changed in place
 			key.css = st.version
 		}
 	}
@@ -433,8 +433,8 @@ func (c *Context) cssValidateCache() *cssState {
 		rules := st.scopes == nil || key.css != st.cacheKey.css || key.vw != st.cacheKey.vw || key.vh != st.cacheKey.vh
 		if rules {
 			// other sheets or another viewport: other rules (a shadow
-			// root attached leaves the scopes of the others alone:
-			// cssScopeFor checks a root's sheets)
+			// root attached or adopting sheets restyles its host's
+			// subtree only: cssShadowAttached, cssAdoptedChanged)
 			st.scopes = map[*html.Node]*cssScope{}
 			st.compiled = nil
 			st.formState = c.cssFeaturesInUse(st)&cssFeatFormState != 0
@@ -442,9 +442,9 @@ func (c *Context) cssValidateCache() *cssState {
 				key.form = c.cssFormFingerprint()
 			}
 		}
-		if rules || key.shadows != st.cacheKey.shadows {
-			// other rules, another viewport, other container sizes or
-			// another flat tree: no computed value is reusable
+		if rules {
+			// other rules or another viewport: no computed value is
+			// reusable
 			st.clearStale()
 			st.cq.nearest = nil
 		} else {
@@ -468,24 +468,24 @@ func (c *Context) cssValidateCache() *cssState {
 	return st
 }
 
-// cssAdoptedUnchanged reports whether the adoptedStyleSheets of the
-// compiled scopes are the ones they were compiled with.
+// cssAdoptedUnchanged reports whether the document's adoptedStyleSheets
+// are the ones its scope was compiled with; a shadow root's changed in
+// place restyle its host's subtree (cssAdoptedChanged).
 func (c *Context) cssAdoptedUnchanged(st *cssState) bool {
+	same := true
 	for root, sc := range st.scopes {
 		if st.adoptedArr[root] == nil && len(sc.adopted) == 0 {
 			continue
 		}
-		cur := c.cssAdoptedSheets(root)
-		if len(cur) != len(sc.adopted) {
-			return false
-		}
-		for i := range cur {
-			if cur[i] != sc.adopted[i] {
-				return false
+		if !slices.Equal(c.cssAdoptedSheets(root), sc.adopted) {
+			if c.shadowHosts[root] == nil {
+				same = false
+			} else {
+				c.cssAdoptedChanged(root)
 			}
 		}
 	}
-	return true
+	return same
 }
 
 // cssUsesDefined is set once a style sheet uses :defined.
