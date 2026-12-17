@@ -7,6 +7,7 @@ package browser
 
 import (
 	"encoding/binary"
+	"fmt"
 	"net/url"
 	"reflect"
 	"slices"
@@ -41,8 +42,11 @@ type cssState struct {
 	inlineObjs map[*html.Node]*js.Object
 
 	// cascade cache
-	cacheKey     cssCacheKey
-	scopes       map[*html.Node]*cssScope
+	cacheKey cssCacheKey
+	scopes   map[*html.Node]*cssScope
+	// compiled scopes by their sheets: roots with the same sheets share
+	// one (cssScopeFor)
+	compiled     map[string]*cssScope
 	styles       map[*html.Node]*cssElemStyle            // element styles
 	blooms       map[*html.Node]*cssBloom                // ancestor filters (css_match.go)
 	pseudoStyles map[*html.Node]map[string]*cssElemStyle // by element, then pseudo-element
@@ -209,6 +213,7 @@ button { text-align: center; }
 input, textarea, select, button { margin: 0em; font: -webkit-small-control; color: black; letter-spacing: normal; word-spacing: normal; line-height: normal; text-transform: none; text-indent: 0; text-shadow: none; text-align: start; appearance: auto; }
 input { padding-block: 1px; padding-inline: 2px; background-color: white; border: 2px inset rgb(118, 118, 118); cursor: text; }
 input[type=search i] { box-sizing: border-box; }
+input::placeholder, textarea::placeholder { color: #757575; }
 input[type=date i], input[type=time i], input[type=datetime-local i], input[type=month i], input[type=week i] { font-family: monospace; padding-block: 0; padding-inline: 1px 0; cursor: default; }
 input[type=hidden i], input[type=file i], input[type=image i] { appearance: none; padding: 0; background-color: transparent; border: none; cursor: default; }
 input[type=file i] { align-items: baseline; white-space: pre; }
@@ -425,15 +430,21 @@ func (c *Context) cssValidateCache() *cssState {
 	}
 	if st.scopes == nil || key != st.cacheKey || st.dropAll || st.accounted != c.mutationVersion {
 		// scopes only depend on the tree's sheets (cssScopeFor)
-		if st.scopes == nil || key.css != st.cacheKey.css || key.vw != st.cacheKey.vw || key.vh != st.cacheKey.vh ||
-			key.shadows != st.cacheKey.shadows {
+		rules := st.scopes == nil || key.css != st.cacheKey.css || key.vw != st.cacheKey.vw || key.vh != st.cacheKey.vh
+		if rules {
+			// other sheets or another viewport: other rules (a shadow
+			// root attached leaves the scopes of the others alone:
+			// cssScopeFor checks a root's sheets)
 			st.scopes = map[*html.Node]*cssScope{}
+			st.compiled = nil
 			st.formState = c.cssFeaturesInUse(st)&cssFeatFormState != 0
 			if st.formState && key.form == 0 {
 				key.form = c.cssFormFingerprint()
 			}
-			// other rules, another viewport or other container sizes: no
-			// computed value is reusable
+		}
+		if rules || key.shadows != st.cacheKey.shadows {
+			// other rules, another viewport, other container sizes or
+			// another flat tree: no computed value is reusable
 			st.clearStale()
 			st.cq.nearest = nil
 		} else {
@@ -583,7 +594,24 @@ func (c *Context) cssScopeFor(root *html.Node) *cssScope {
 		st.clearStale()
 		st.share = nil
 	}
-	sc = cssCompileScope(c, root, sheets, false)
+	// roots with the same sheets (the shadow roots of a component's
+	// instances, which adopt the same sheets) share the compiled rules, as
+	// Blink shares a sheet's rule set: a copy gets its own root's fields
+	key := make([]byte, 0, 20*len(sheets))
+	for _, s := range sheets {
+		key = fmt.Appendf(key, "%p%t,", s, !s.disabled && c.cssMediaMatches(s.media))
+	}
+	if base := st.compiled[string(key)]; base != nil {
+		cp := *base
+		sc = &cp
+		sc.root = root
+	} else {
+		sc = cssCompileScope(c, root, sheets, false)
+		if st.compiled == nil {
+			st.compiled = map[string]*cssScope{}
+		}
+		st.compiled[string(key)] = sc
+	}
 	sc.sheets = sheets
 	sc.adopted = c.cssAdoptedSheets(root)
 	sc.active = make([]bool, len(sheets))

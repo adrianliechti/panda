@@ -110,10 +110,9 @@ func (lc *lctx) natural(b *Box) (w, h float64, hasW, hasH bool, ratio float64) {
 	case "textarea":
 		m := lc.metrics(st)
 		avg, _ := lc.charWidths(st)
-		avg = math.Round(avg)
 		cols := intAttr(n, "cols", 20)
 		rows := intAttr(n, "rows", 2)
-		return float64(cols)*avg + 16, float64(rows) * m.lh, true, true, 0
+		return math.Ceil(float64(cols)*avg) + 16, float64(rows) * m.lh, true, true, 0
 	case "select":
 		m := lc.metrics(st)
 		wmax := 0.0
@@ -190,18 +189,36 @@ func textContent(n *html.Node) string {
 
 func collapseSpace(s string) string { return strings.Join(strings.Fields(s), " ") }
 
-// charWidths returns the average and maximum character widths text
-// fields size by, as Blink takes them from the font: its OS/2 average
-// character width (the width of "0" when it has none) and its bounding
-// box width.
+// charWidths returns the character width text fields size by and the
+// maximum character width that adds to a text input's, as Blink on macOS
+// takes them (panda presents as Chrome on a Mac; SimpleFontData's
+// PlatformInit and LayoutTextControl's GetAvgCharWidth): the advance of
+// "x" and the larger of it and the ascent, both rounded. A font family
+// Blink deems to have no valid average width sizes by the width of "0"
+// and has no maximum.
 func (lc *lctx) charWidths(st *Style) (avg, max float64) {
 	m := lc.metrics(st)
-	fm := m.f.Metrics(m.size)
-	avg = fm.AvgCharWidth
-	if avg <= 0 {
-		avg = m.f.Advance('0', m.size)
+	if len(st.FontFamily) == 0 || invalidAvgCharWidth[st.FontFamily[0]] {
+		return m.f.Advance('0', m.size), 0
 	}
-	return avg, fm.MaxCharWidth
+	avg = m.f.Advance('x', m.size)
+	if avg <= 0 {
+		avg = m.xh
+	}
+	return math.Round(avg), math.Round(math.Max(avg, m.asc))
+}
+
+// invalidAvgCharWidth are the font families Blink does not size text
+// fields by the average character width of (LayoutTextControl's
+// kFontFamiliesWithInvalidCharWidth; case-sensitive, as there).
+var invalidAvgCharWidth = map[string]bool{
+	"American Typewriter": true, "Arial Hebrew": true, "Chalkboard": true, "Cochin": true,
+	"Corsiva Hebrew": true, "Courier": true, "Euphemia UCAS": true, "Geneva": true,
+	"Gill Sans": true, "Hei": true, "Helvetica": true, "Hoefler Text": true,
+	"InaiMathi": true, "Kokonor": true, "Lucida Grande": true, "Marker Felt": true,
+	"Monaco": true, "Mshtakan": true, "New Peninsula Inim": true, "Optima": true,
+	"Osaka": true, "Papyrus": true, "PCMyungjo": true, "STHeiti": true,
+	"Times": true, "Zapfino": true,
 }
 
 func (lc *lctx) inputSize(b *Box) (w, h float64, hasW, hasH bool, ratio float64) {
@@ -240,13 +257,13 @@ func (lc *lctx) inputSize(b *Box) (w, h float64, hasW, hasH bool, ratio float64)
 		return math.Ceil((lc.measureText(f, st)+2*float64(fields)+2.188*m.size+4.82)*64) / 64, math.Max(m.lh, 1.3*m.size), true, true, 0
 	}
 	avg, maxc := lc.charWidths(st)
-	avg, maxc = math.Round(avg), math.Round(maxc)
 	size := intAttr(n, "size", 20)
-	cw := math.Ceil(avg*float64(size)*64)/64 + (maxc - avg)
-	if maxc <= 0 {
-		cw = avg * float64(size)
+	cw := avg * float64(size)
+	if maxc > 0 {
+		// (Blink: "IE adds some extra width")
+		cw += maxc - avg
 	}
-	return cw, m.lh, true, true, 0
+	return math.Ceil(cw), m.lh, true, true, 0
 }
 
 // DateFieldFormat returns the placeholder Chrome shows in an empty date or

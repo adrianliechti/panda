@@ -665,6 +665,23 @@ func (lc *lctx) heightFromRatio(b *Box, c cons) bool {
 	return !ok
 }
 
+// ratioDefiniteH is definiteH for flex and grid containers: a height
+// from the aspect ratio is no less than the content's height, as
+// min-height: auto makes it (css-sizing-4 §5.2.1; layoutFlow raises a
+// block container's after laying it out, but these size their items in
+// it, so they measure their content first).
+func (lc *lctx) ratioDefiniteH(b *Box, c cons) (float64, bool) {
+	h, ok := lc.definiteH(b, c)
+	if !ok || !lc.heightFromRatio(b, c) || !b.Style.MinHeight.IsAuto() || b.Style.clips() {
+		return h, ok
+	}
+	m := c
+	m.h, m.ignoreH = -1, true
+	h = math.Max(h, lc.measure(b, m).h) // (clamped to max-height)
+	b.hDef = true                       // (the measure's definiteH cleared it)
+	return h, true
+}
+
 // absPass computes document positions: (ox, oy) is the document position
 // of the box b's x/y are relative to.
 func (lc *lctx) absPass(b *Box, ox, oy float64, fixed bool) {

@@ -1032,7 +1032,7 @@ func (lc *lctx) layoutGrid(b *Box, c cons) {
 	st := b.Style
 	b.W = lc.resolveWidth(b, c)
 	cw := math.Max(0, b.W-b.bpH())
-	defH, hasDefH := lc.definiteH(b, c)
+	defH, hasDefH := lc.ratioDefiniteH(b, c)
 	ch := -1.0
 	if hasDefH {
 		ch = math.Max(0, defH-b.bpV())

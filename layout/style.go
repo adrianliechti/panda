@@ -714,9 +714,10 @@ type Style struct {
 	// element's content with: it is a replaced element then.
 	ContentImage          string
 	ObjectFit             ObjectFit
-	ObjectPosition        [2]Length // object-position x, y
-	ControlText           string    // the text shown in a form control (its value or placeholder)
-	ControlPlaceholder    bool      // ControlText is a placeholder
+	ObjectPosition        [2]Length   // object-position x, y
+	ControlText           string      // the text shown in a form control (its value or placeholder)
+	ControlPlaceholder    bool        // ControlText is a placeholder
+	PlaceholderColor      color.NRGBA // of ::placeholder, when ControlPlaceholder
 	Transform             *Transform
 	transformOriginIgnore bool
 	// ClipKind and ClipBox are the clip property (rect(top, right,

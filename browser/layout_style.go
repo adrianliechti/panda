@@ -851,6 +851,11 @@ func lyNatural(st *layout.Style, im image.Image) {
 	}
 }
 
+// placeholderColor returns the color of control n's ::placeholder.
+func (s *lyStyler) placeholderColor(n *html.Node) color.NRGBA {
+	return lyColor(s.c.cssGet(s.c.cssStyleOf(n, "placeholder"), "color"))
+}
+
 // replaced fills in the data of replaced elements and controls.
 func (s *lyStyler) replaced(st *layout.Style, n *html.Node) {
 	c := s.c
@@ -905,6 +910,7 @@ func (s *lyStyler) replaced(st *layout.Style, n *html.Node) {
 			if v == "" {
 				if ph, ok := getAttr(n, "placeholder"); ok {
 					st.ControlText, st.ControlPlaceholder = strings.ReplaceAll(ph, "\n", ""), true
+					st.PlaceholderColor = s.placeholderColor(n)
 				}
 				return
 			}
@@ -915,6 +921,7 @@ func (s *lyStyler) replaced(st *layout.Style, n *html.Node) {
 		if v == "" {
 			if ph, ok := getAttr(n, "placeholder"); ok {
 				st.ControlText, st.ControlPlaceholder = ph, true
+				st.PlaceholderColor = s.placeholderColor(n)
 			}
 			return
 		}

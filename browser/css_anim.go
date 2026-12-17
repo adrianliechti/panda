@@ -46,7 +46,8 @@ type cssAnimState struct {
 	turnSet   bool
 	pend      []func(t float64) // effects started this turn, to start at the next (cssAnimPend)
 	updating  bool
-	candBuf   []int                                    // cssAnimCandidate
+	candBuf   []int                                    // cssAnimCandidates
+	seen      map[cssStyleKey]cssAnimSeen              // the style each animated element was last reconciled with
 	trans     map[*html.Node]map[string]*cssTransition // running transitions
 	web       map[*js.Object]*cssWebAnim               // Web Animations with an effect in effect
 	webOf     map[*html.Node][]*cssWebAnim             // web by target, in composite order
@@ -731,6 +732,13 @@ type cssAnimation struct {
 	timer   int
 }
 
+// cssAnimSeen is the computed style an element's animations were
+// reconciled with, and the version of the sheets.
+type cssAnimSeen struct {
+	es      *cssElemStyle
+	version int
+}
+
 // cssAnimSchedule queues an update of the running animations after a
 // change that may affect styles.
 func (c *Context) cssAnimSchedule() {
@@ -766,25 +774,34 @@ func (c *Context) cssAnimRunUpdate(a *cssAnimState) {
 	c.cssAnimUpdate()
 }
 
-// cssAnimCandidate reports whether a rule that sets animations may apply
-// to n or its pseudo-element (a cheap filter before the cascade).
-func (c *Context) cssAnimCandidate(k cssStyleKey, sc *cssScope, m *selMatcher) bool {
-	if b := c.cssInlineBlock(k.n); b != nil && k.pseudo == "" {
-		for _, d := range b.decls {
-			if strings.HasPrefix(d.name, "animation") {
-				return true
+// cssAnimCandidates reports for n and each of its pseudo-elements that
+// want says whether a rule that sets animations may apply (a cheap filter
+// before the cascade).
+func (c *Context) cssAnimCandidates(n *html.Node, want [len(cssAnimPseudos)]bool, sc *cssScope, m *selMatcher) (got [len(cssAnimPseudos)]bool) {
+	if want[0] {
+		if b := c.cssInlineBlock(n); b != nil {
+			for _, d := range b.decls {
+				if strings.HasPrefix(d.name, "animation") {
+					got[0] = true
+					break
+				}
 			}
 		}
 	}
+	if len(sc.animIdx) == 0 {
+		return got
+	}
 	a := c.cssAnims()
-	a.candBuf = sc.anim.candidates(k.n, a.candBuf[:0])
+	a.candBuf = sc.anim.candidates(n, a.candBuf[:0])
 	for _, i := range a.candBuf {
 		e := sc.entries[i]
-		if e.pseudo == k.pseudo && c.cssEntryMatches(m, e, k.n) {
-			return true
+		for p, ps := range cssAnimPseudos {
+			if want[p] && !got[p] && e.pseudo == ps && c.cssEntryMatches(m, e, n) {
+				got[p] = true
+			}
 		}
 	}
-	return false
+	return got
 }
 
 // cssAnimPseudos are the pseudo-elements CSS animations run on.
@@ -799,6 +816,7 @@ func (c *Context) cssAnimUpdate() {
 	var visit func(root *html.Node)
 	visit = func(root *html.Node) {
 		sc := c.cssScopeFor(root)
+		var m *selMatcher // (one for the tree: it caches only per node)
 		for n := root.FirstChild; n != nil; {
 			skip := false // the subtree: nothing in it is rendered
 			if n.Type == html.ElementNode {
@@ -811,26 +829,37 @@ func (c *Context) cssAnimUpdate() {
 					if sr := c.shadowRoots[n]; sr != nil {
 						visit(sr)
 					}
-					var m *selMatcher
-					for _, p := range cssAnimPseudos {
-						k := cssStyleKey{n, p}
-						candidate := a.anims[k] != nil
+					var cand, match [len(cssAnimPseudos)]bool
+					any := false
+					for i, p := range cssAnimPseudos {
 						kes := es
 						if p != "" {
 							kes = st.pseudoStyles[n][p]
 						}
-						if !candidate && kes != nil {
-							candidate = c.cssGet(kes, "animation-name") != "none"
-						} else if !candidate && (len(sc.animIdx) > 0 || p == "" && c.cssInlineBlock(n) != nil) {
-							if m == nil {
-								m = c.newSelMatcher(n, c.doc)
-								if h := c.shadowHosts[root]; h != nil {
-									m.host, m.hostRoot = h, root
-								}
-							}
-							candidate = c.cssAnimCandidate(k, sc, m)
+						switch {
+						case a.anims[cssStyleKey{n, p}] != nil:
+							cand[i] = true
+						case kes != nil:
+							cand[i] = c.cssGet(kes, "animation-name") != "none"
+						default:
+							match[i], any = true, true
 						}
-						if candidate {
+					}
+					if any && (len(sc.animIdx) > 0 || c.cssInlineBlock(n) != nil) {
+						if m == nil {
+							m = c.newSelMatcher(n, c.doc)
+							if h := c.shadowHosts[root]; h != nil {
+								m.host, m.hostRoot = h, root
+							}
+						}
+						got := c.cssAnimCandidates(n, match, sc, m)
+						for i := range cand {
+							cand[i] = cand[i] || got[i]
+						}
+					}
+					for i, p := range cssAnimPseudos {
+						if cand[i] {
+							k := cssStyleKey{n, p}
 							found[k] = true
 							c.cssAnimElement(k, root)
 						}
@@ -872,15 +901,28 @@ func (c *Context) cssAnimElement(k cssStyleKey, root *html.Node) {
 	// computed values, without the layout cssComputedValue runs for
 	// container queries: this runs while styles are validated (the layout
 	// that follows restyles what queries a container that changed)
-	var es *cssElemStyle
-	prop := func(name string) string {
-		if es == nil {
-			es = c.cssStyleOf(k.n, k.pseudo)
-		}
-		return c.cssGet(es, name)
+	if !c.isRendered(k.n) {
+		c.cssAnimSet(k, nil, old, true)
+		return
 	}
+	// the same computed style under the same sheets: the same animations
+	// (an update runs after every change, and walks every element)
+	es := c.cssStyleOf(k.n, k.pseudo)
+	version := c.css.version
+	if last, ok := a.seen[k]; ok && last.es == es && last.version == version {
+		return
+	}
+	defer func() {
+		if a.anims[k] != nil {
+			if a.seen == nil {
+				a.seen = map[cssStyleKey]cssAnimSeen{}
+			}
+			a.seen[k] = cssAnimSeen{es, version}
+		}
+	}()
+	prop := func(name string) string { return c.cssGet(es, name) }
 	// a pseudo-element animates when it is generated
-	if !c.isRendered(k.n) || k.pseudo != "" && (prop("display") == "none" || prop("content") == "none" || prop("content") == "normal") {
+	if k.pseudo != "" && (prop("display") == "none" || prop("content") == "none" || prop("content") == "normal") {
 		c.cssAnimSet(k, nil, old, true)
 		return
 	}
@@ -902,7 +944,6 @@ func (c *Context) cssAnimElement(k cssStyleKey, root *html.Node) {
 		}
 		return list[i%len(list)]
 	}
-	version := c.css.version
 	var next []*cssAnimation
 	seen := map[string]int{}
 	changed := false
@@ -1112,6 +1153,7 @@ func (c *Context) cssAnimSet(k cssStyleKey, next, old []*cssAnimation, events bo
 	}
 	if len(next) == 0 {
 		delete(a.anims, k)
+		delete(a.seen, k)
 	} else {
 		a.anims[k] = next
 	}

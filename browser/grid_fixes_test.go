@@ -141,3 +141,21 @@ func TestFlexAspectRatioBase(t *testing.T) {
 		t.Errorf("got  %s\nwant %s", got, want)
 	}
 }
+
+// TestRatioContainerMinHeight covers flex and grid containers whose height
+// comes from their aspect ratio: min-height: auto makes their content's
+// height a minimum (css-sizing-4 §5.2.1), unless they clip, up to
+// max-height (galaxus.ch's product tiles). The values are Chrome's.
+func TestRatioContainerMinHeight(t *testing.T) {
+	got := gridCase(t, `
+		<div id=a style="width:100px;aspect-ratio:1;display:flex;flex-direction:column;justify-content:center"><div id=b style="padding:8px;margin-bottom:8px;overflow:hidden"><div style="aspect-ratio:1"></div></div></div>
+		<div id=c style="width:100px;aspect-ratio:1;display:flex"><div style="height:130px;width:20px"></div></div>
+		<div id=d style="width:100px;aspect-ratio:1;display:grid"><div style="height:140px"></div></div>
+		<div id=e style="width:100px;aspect-ratio:1;display:flex;overflow:hidden"><div style="height:150px;width:20px"></div></div>
+		<div id=f style="width:100px;aspect-ratio:1;display:grid;max-height:120px"><div style="height:150px"></div></div>
+		<div id=g style="width:100px;aspect-ratio:1;display:flex;flex-direction:column"><div id=h style="height:50px;flex:1"></div></div>`,
+		`["a","b","c","d","e","f","g","h"].map(r).join(" ")`)
+	if want := "0,0,100,108 0,0,100,100 0,108,100,130 0,238,100,140 0,378,100,100 0,478,100,120 0,598,100,100 0,598,100,100"; got != want {
+		t.Errorf("got  %s\nwant %s", got, want)
+	}
+}
