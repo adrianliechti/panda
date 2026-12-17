@@ -59,8 +59,6 @@ func (c *Context) htmlMutation(rec *mutationRecord) {
 				// Setting either attribute resets the bitmap.
 				if s := c.ly.cvSurfaces[t]; s != nil {
 					s.resize(canvasDim(t, "width", 300), canvasDim(t, "height", 150))
-				} else {
-					delete(c.ly.canvases, t)
 				}
 			}
 		case "option":

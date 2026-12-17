@@ -18,6 +18,17 @@
   const isObject = (v) => v !== null && (typeof v === 'object' || typeof v === 'function');
   const domErr = (msg, name) => new DOMException(msg, name);
   const indexSize = () => domErr('Index or size is negative or greater than the allowed amount', 'IndexSizeError');
+  // imageDataSettings reads an ImageDataSettings dictionary for a context's
+  // createImageData() or getImageData(): the color space defaults to the
+  // context's.
+  const imageDataSettings = (o, c) => {
+    if (o !== undefined && o !== null && typeof o !== 'object' && typeof o !== 'function') throw new TypeError("The provided value is not of type 'ImageDataSettings'.");
+    const colorSpace = o && o.colorSpace !== undefined ? String(o.colorSpace) : c.settings.colorSpace;
+    if (!['srgb', 'display-p3', 'srgb-linear', 'display-p3-linear'].includes(colorSpace)) throw new TypeError(`The provided value '${colorSpace}' is not a valid enum value of type PredefinedColorSpace.`);
+    const pixelFormat = o && o.pixelFormat !== undefined ? String(o.pixelFormat) : 'rgba-unorm8';
+    if (pixelFormat !== 'rgba-unorm8' && pixelFormat !== 'rgba-float16') throw new TypeError(`The provided value '${pixelFormat}' is not a valid enum value of type ImageDataPixelFormat.`);
+    return { colorSpace, pixelFormat };
+  };
   const need = (args, n, method, iface) => {
     if (args.length < n) throw new TypeError(`Failed to execute '${method}' on '${iface}': ${n} argument${n > 1 ? 's' : ''} required, but only ${args.length} present.`);
   };
@@ -619,7 +630,10 @@
       restore() { const c = ctxOf(this); if (c.stack.length) c.state = c.stack.pop(); },
       reset() { resetCtx(this, true); },
       isContextLost() { return false; },
-      getContextAttributes() { return { alpha: true, colorSpace: 'srgb', desynchronized: false, willReadFrequently: false }; },
+      getContextAttributes() {
+        const s = ctxOf(this).settings;
+        return { alpha: s.alpha, colorSpace: s.colorSpace, colorType: s.colorType, desynchronized: s.desynchronized, toneMapping: { mode: s.toneMapping.mode }, willReadFrequently: s.willReadFrequently };
+      },
       scale(x, y) {
         need(arguments, 2, 'scale', iface);
         const st = ctxOf(this).state;
@@ -807,16 +821,16 @@
         else N.cvDrawImage(c.surface, src, ...args, c.state);
       },
       createImageData(a, b, settings = undefined) {
-        ctxOf(this);
+        const c = ctxOf(this);
         need(arguments, 1, 'createImageData', iface);
         if (arguments.length === 1) {
           if (!(a instanceof G.ImageData)) throw new TypeError(`Failed to execute 'createImageData' on '${iface}': parameter 1 is not of type 'ImageData'.`);
-          return new G.ImageData(a.width, a.height);
+          return new G.ImageData(a.width, a.height, { colorSpace: a.colorSpace, pixelFormat: a.pixelFormat });
         }
         const sw = Math.trunc(Number(a)), sh = Math.trunc(Number(b));
         if (!Number.isFinite(sw) || !Number.isFinite(sh)) throw new TypeError(`Failed to execute 'createImageData' on '${iface}': The provided value is non-finite.`);
         if (sw === 0 || sh === 0) throw indexSize();
-        return settings === undefined ? new G.ImageData(Math.abs(sw), Math.abs(sh)) : new G.ImageData(Math.abs(sw), Math.abs(sh), settings);
+        return new G.ImageData(Math.abs(sw), Math.abs(sh), imageDataSettings(settings, c));
       },
       getImageData(sx, sy, sw, sh, settings = undefined) {
         need(arguments, 4, 'getImageData', iface);
@@ -826,10 +840,12 @@
         if (w === 0 || h === 0) throw indexSize();
         if (w < 0) { x += w; w = -w; }
         if (h < 0) { y += h; h = -h; }
-        const buf = N.cvGetImageData(c.surface, x, y, w, h);
+        const o = imageDataSettings(settings, c);
+        const float = o.pixelFormat === 'rgba-float16';
+        const buf = N.cvGetImageData(c.surface, x, y, w, h, o.colorSpace, float);
         if (!buf) throw new RangeError(`Failed to execute 'getImageData' on '${iface}': Out of memory at ImageData creation.`);
-        const data = new G.Uint8ClampedArray(buf);
-        return settings === undefined ? new G.ImageData(data, w, h) : new G.ImageData(data, w, h, settings);
+        const data = float ? new G.Float16Array(buf) : new G.Uint8ClampedArray(buf);
+        return new G.ImageData(data, w, h, o);
       },
       putImageData(imagedata, dx, dy, dirtyX = undefined, dirtyY = undefined, dirtyWidth = undefined, dirtyHeight = undefined) {
         const n = arguments.length;
@@ -841,10 +857,9 @@
         if (!finiteAll(...v)) throw new TypeError(`Failed to execute 'putImageData' on '${iface}': The provided double value is non-finite.`);
         let data = imagedata.data;
         if (data.buffer.detached || (data.length === 0 && imagedata.width)) throw domErr(`Failed to execute 'putImageData' on '${iface}': The source data has been detached.`, 'InvalidStateError');
-        if (!(data instanceof G.Uint8ClampedArray)) data = G.Uint8ClampedArray.from(data, (x) => x * 255);
         const iw = imagedata.width, ih = imagedata.height;
         const [x0, y0, w, h] = n >= 7 ? v.slice(2).map(Math.trunc) : [0, 0, iw, ih];
-        N.cvPutImageData(c.surface, data, iw, ih, Math.trunc(v[0]), Math.trunc(v[1]), x0, y0, w, h);
+        N.cvPutImageData(c.surface, data, iw, ih, Math.trunc(v[0]), Math.trunc(v[1]), x0, y0, w, h, imagedata.colorSpace, !(data instanceof G.Uint8ClampedArray));
       },
     });
     return { props, methods };
@@ -871,9 +886,43 @@
   installContext(OffscreenCanvasRenderingContext2D, 'OffscreenCanvasRenderingContext2D', {
     commit() {},
   });
-  const newContext = (cls, canvas, surface) => {
+  // ctxSettings converts getContext()'s options to a
+  // CanvasRenderingContext2DSettings dictionary.
+  const COLOR_SPACES = ['srgb', 'display-p3', 'srgb-linear', 'display-p3-linear'];
+  const ctxSettings = (o, where) => {
+    // getContext() takes any options: other values than objects are none.
+    const r = { alpha: true, colorSpace: 'srgb', colorType: 'unorm8', desynchronized: false, toneMapping: { mode: 'standard' }, willReadFrequently: false };
+    if (!isObject(o)) return r;
+    const enumOf = (k, type, values) => {
+      const v = o[k];
+      if (v === undefined) return;
+      const str = String(v);
+      if (!values.includes(str)) throw new TypeError(`${where}: Failed to read the '${k}' property from 'CanvasRenderingContext2DSettings': The provided value '${str}' is not a valid enum value of type ${type}.`);
+      r[k] = str;
+    };
+    const bool = (k) => { const v = o[k]; if (v !== undefined) r[k] = !!v; };
+    bool('alpha');
+    enumOf('colorSpace', 'PredefinedColorSpace', COLOR_SPACES);
+    enumOf('colorType', 'CanvasColorType', ['unorm8', 'float16']);
+    bool('desynchronized');
+    const tm = o.toneMapping;
+    if (tm !== undefined && tm !== null) {
+      if (!isObject(tm)) throw new TypeError(`${where}: Failed to read the 'toneMapping' property from 'CanvasRenderingContext2DSettings': The provided value is not of type 'CanvasToneMapping'.`);
+      const mode = tm.mode;
+      if (mode !== undefined) {
+        const str = String(mode);
+        if (!['standard', 'extended'].includes(str)) throw new TypeError(`${where}: Failed to read the 'toneMapping' property from 'CanvasRenderingContext2DSettings': Failed to read the 'mode' property from 'CanvasToneMapping': The provided value '${str}' is not a valid enum value of type CanvasToneMappingMode.`);
+        r.toneMapping = { mode: str };
+      }
+    }
+    bool('willReadFrequently');
+    return r;
+  };
+  const newContext = (cls, canvas, surface, settings) => {
     const ctx = new cls(KEY);
-    CTX.set(ctx, { canvas, surface, state: defaultState(), stack: [], path: new PathData() });
+    settings = settings || ctxSettings(undefined, '');
+    CTX.set(ctx, { canvas, surface, settings, state: defaultState(), stack: [], path: new PathData() });
+    N.cvConfig(surface, settings.colorSpace, settings.colorType === 'float16', settings.alpha);
     return ctx;
   };
   // resetCtx resets a context's state (a resized canvas, reset()), and with
@@ -909,8 +958,18 @@
       if (!OFFSCREEN_IDS.includes(id)) throw new TypeError(`Failed to execute 'getContext' on 'OffscreenCanvas': The provided value '${id}' is not a valid enum value of type OffscreenRenderingContextType.`);
       if (s.detached) throw domErr("Failed to execute 'getContext' on 'OffscreenCanvas': OffscreenCanvas object is detached.", 'InvalidStateError');
       if (id !== '2d') return null;
-      if (s.kind === null) { s.kind = '2d'; s.context = newContext(OffscreenCanvasRenderingContext2D, this, s.surface); }
+      if (s.kind === null) {
+        const settings = ctxSettings(options, "Failed to execute 'getContext' on 'OffscreenCanvas'");
+        s.kind = '2d';
+        s.context = newContext(OffscreenCanvasRenderingContext2D, this, s.surface, settings);
+      }
       return s.kind === '2d' ? s.context : null;
+    }
+    transferToImageBitmap() {
+      const s = offState(this);
+      if (s.detached) throw domErr("Failed to execute 'transferToImageBitmap' on 'OffscreenCanvas': Cannot transfer an ImageBitmap from a detached OffscreenCanvas", 'InvalidStateError');
+      if (s.kind === null) throw domErr("Failed to execute 'transferToImageBitmap' on 'OffscreenCanvas': Cannot transfer an ImageBitmap from an OffscreenCanvas with no context", 'InvalidStateError');
+      return newBitmap(N.cvTransfer(s.surface), s.width, s.height);
     }
     convertToBlob(options = undefined) {
       try {
@@ -1043,7 +1102,7 @@
       if (isImageDataObj(image)) {
         if (image.data.buffer.detached) throw bad('The source data has been detached.');
         w = image.width; h = image.height;
-        src = N.cvImageFromData(image.data, w, h);
+        src = N.cvImageFromData(image.data, w, h, image.colorSpace, image.pixelFormat === 'rgba-float16');
         if (!src) throw bad('The ImageBitmap could not be allocated.');
       } else {
         if (BITMAPS.has(image) && BITMAPS.get(image).closed) throw bad('The image source is detached.');
@@ -1104,9 +1163,10 @@
       if (s.offscreen) throw domErr("Failed to execute 'getContext' on 'HTMLCanvasElement': Cannot get context from a canvas that has transferred its control to offscreen.", 'InvalidStateError');
       if (id !== '2d') return null;
       if (s.kind === null) {
+        const settings = ctxSettings(options, "Failed to execute 'getContext' on 'HTMLCanvasElement'");
         s.kind = '2d';
         s.surface = N.cvNew(this, this.width, this.height);
-        s.context = newContext(CanvasRenderingContext2D, this, s.surface);
+        s.context = newContext(CanvasRenderingContext2D, this, s.surface, settings);
       }
       return s.kind === '2d' ? s.context : null;
     });

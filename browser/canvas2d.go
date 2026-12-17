@@ -8,12 +8,9 @@ package browser
 // them to the natives below.
 
 import (
-	"bytes"
 	"encoding/base64"
 	"image"
 	"image/draw"
-	"image/jpeg"
-	"image/png"
 	"math"
 	"sort"
 	"strconv"
@@ -30,10 +27,15 @@ var cvHandleClass = js.NewClass(js.ClassSpec{Name: "CanvasHandle", NoToStringTag
 const cvMaxPixels = 1 << 25 // larger bitmaps stay transparent
 
 type cvSurface struct {
-	w, h  int
-	img   *image.RGBA // allocated on the first drawing
-	node  *html.Node  // a canvas element's
-	owner *Context
+	w, h   int
+	img    *image.RGBA // 8-bit pixels, allocated on the first drawing (of a float surface, a copy of f)
+	f      []float32   // a float16 canvas's pixels, allocated on the first drawing
+	cs     *colorSpace // the canvas's color space (nil: srgb)
+	float  bool        // colorType float16
+	opaque bool        // alpha false: the bitmap stays opaque, over black
+	stale  bool        // img lags f
+	node   *html.Node  // a canvas element's
+	owner  *Context
 }
 
 // cvClip is a clipping region: coverage over the whole surface.
@@ -42,8 +44,38 @@ type cvClip struct {
 	a    []float32
 }
 
-// cvImage is a snapshot of pixels (a pattern's image).
-type cvImage struct{ img *image.RGBA }
+// cvImage is a snapshot of pixels (a pattern's image, an ImageBitmap, a
+// decoded image), with its conversions to the color spaces it is drawn in.
+type cvImage struct {
+	cvPix
+	conv map[cvConvKey]cvPix
+}
+
+type cvConvKey struct {
+	cs    *colorSpace
+	float bool
+}
+
+func newCvImage(p cvPix) *cvImage { return &cvImage{cvPix: p} }
+
+// in returns the image's pixels in a color space, converted once.
+func (im *cvImage) in(cs *colorSpace, float bool) cvPix {
+	if im.empty() || (sameSpace(im.cs, cs) && (im.f != nil || !float)) {
+		return im.cvPix
+	}
+	k := cvConvKey{cs.orSRGB(), float}
+	if p, ok := im.conv[k]; ok {
+		return p
+	}
+	p := im.cvPix.in(cs, float)
+	if im.conv == nil {
+		im.conv = map[cvConvKey]cvPix{}
+	}
+	if len(im.conv) < 4 {
+		im.conv[k] = p
+	}
+	return p
+}
 
 func (c *Context) cvHandle(v any) js.Value { return c.realm.NewInstance(cvHandleClass, v).Value() }
 
@@ -54,27 +86,93 @@ func cvHost(v js.Value) any {
 	return nil
 }
 
-func (s *cvSurface) bitmap() *image.RGBA {
-	if s.img == nil && s.w > 0 && s.h > 0 && s.w <= cvMaxPixels/s.h {
-		s.img = image.NewRGBA(image.Rect(0, 0, s.w, s.h))
-		if s.node != nil {
-			ly := s.owner.lyState()
-			if ly.canvases == nil {
-				ly.canvases = make(map[*html.Node]*image.RGBA)
+// alloc allocates the bitmap on the first drawing; false when there is
+// none (an empty or too large canvas).
+func (s *cvSurface) alloc() bool {
+	if s.img != nil && !s.float || s.f != nil {
+		return true
+	}
+	if s.w <= 0 || s.h <= 0 || s.w > cvMaxPixels/s.h {
+		return false
+	}
+	if s.float {
+		s.f = make([]float32, s.w*s.h*4)
+		s.stale = true
+		if s.opaque {
+			for i := 3; i < len(s.f); i += 4 {
+				s.f[i] = 1
 			}
-			ly.canvases[s.node] = s.img
 		}
+	} else {
+		s.img = image.NewRGBA(image.Rect(0, 0, s.w, s.h))
+		if s.opaque {
+			for i := 3; i < len(s.img.Pix); i += 4 {
+				s.img.Pix[i] = 255
+			}
+		}
+	}
+	return true
+}
+
+// keepOpaque makes the pixels of r opaque again after drawing (the
+// colors are premultiplied, so this is the drawing over black).
+func (s *cvSurface) keepOpaque(r image.Rectangle) {
+	if !s.opaque {
+		return
+	}
+	r = r.Intersect(s.bounds())
+	for y := r.Min.Y; y < r.Max.Y; y++ {
+		for x := r.Min.X; x < r.Max.X; x++ {
+			if s.float {
+				s.f[(y*s.w+x)*4+3] = 1
+			} else {
+				s.img.Pix[s.img.PixOffset(x, y)+3] = 255
+			}
+		}
+	}
+}
+
+func (s *cvSurface) allocated() bool { return s.f != nil || (s.img != nil && !s.float) }
+
+func (s *cvSurface) resize(w, h int) {
+	s.w, s.h, s.img, s.f, s.stale = max(w, 0), max(h, 0), nil, nil, false
+}
+
+// pix returns the surface's pixels (not copied).
+func (s *cvSurface) pix() cvPix {
+	if s.float {
+		return cvPix{w: s.w, h: s.h, f: s.f, cs: s.cs}
+	}
+	return cvPix{w: s.w, h: s.h, img: s.img, cs: s.cs}
+}
+
+// u8 returns the surface's pixels as 8-bit values in its color space.
+func (s *cvSurface) u8() *image.RGBA {
+	if !s.float {
+		return s.img
+	}
+	if s.f == nil {
+		return nil
+	}
+	if s.img == nil || s.stale {
+		s.img, s.stale = floatTo8(s.f, s.w, s.h), false
 	}
 	return s.img
 }
 
-func (s *cvSurface) resize(w, h int) {
-	s.w, s.h, s.img = max(w, 0), max(h, 0), nil
-	if s.node != nil {
-		if ly := s.owner.lyState(); ly.canvases != nil {
-			delete(ly.canvases, s.node)
-		}
+// display returns the surface's pixels as 8-bit sRGB, for painting.
+func (s *cvSurface) display() *image.RGBA {
+	if !s.allocated() {
+		return nil
 	}
+	if !s.float && sameSpace(s.cs, csSRGB) {
+		return s.img
+	}
+	p := s.pix().in(csSRGB, false)
+	if p.f != nil {
+		return floatTo8(p.f, s.w, s.h)
+	}
+	return p.img
 }
 
 // ---------------------------------------------------------------------------
@@ -91,6 +189,8 @@ type cvState struct {
 	clip       *cvClip
 	smoothing  bool
 	stroke     cvStrokeStyle
+	cs         *colorSpace // the surface's: colors convert to it
+	float      bool        // the surface keeps float values (colors aren't clamped)
 }
 
 func jsNums(v js.Value) []float64 {
@@ -132,8 +232,11 @@ var cvOps = map[string]int{
 // the source is transparent (so everywhere within the clipping region).
 func cvUnbounded(op int) bool { return op == 1 || op == 2 || op == 5 || op == 7 || op == 9 || op == 26 }
 
-func (c *Context) cvReadState(v js.Value) cvState {
+func (c *Context) cvReadState(v js.Value, s *cvSurface) cvState {
 	st := cvState{m: identity6, alpha: 1, smoothing: true, stroke: cvStrokeStyle{width: 1, cap: "butt", join: "miter", miterLimit: 10}}
+	if s != nil {
+		st.cs, st.float = s.cs, s.float
+	}
 	o, ok := asObj(v)
 	if !ok {
 		return st
@@ -144,7 +247,7 @@ func (c *Context) cvReadState(v js.Value) cvState {
 	st.shadowX = toNum(jsGet(o, "shadowOffsetX"))
 	st.shadowY = toNum(jsGet(o, "shadowOffsetY"))
 	st.shadowBlur = toNum(jsGet(o, "shadowBlur"))
-	if col, ok := c.cvColor(toStr(jsGet(o, "shadowColor"))); ok {
+	if col, ok := c.cvColor(toStr(jsGet(o, "shadowColor")), &st); ok {
 		st.shadow = col
 	}
 	st.clip, _ = cvHost(jsGet(o, "clip")).(*cvClip)
@@ -161,28 +264,35 @@ func (c *Context) cvReadState(v js.Value) cvState {
 }
 
 // cvColor parses a canvas color (as canvasColor serializes it) to
-// unpremultiplied RGBA in 0-1.
-func (c *Context) cvColor(s string) ([4]float64, bool) {
+// unpremultiplied RGBA in the surface's color space: in 0-1, or for float
+// surfaces, unclamped.
+func (c *Context) cvColor(s string, st *cvState) ([4]float64, bool) {
+	key := cvColorKey{s, st.cs.orSRGB(), st.float}
 	if c.cvColors == nil {
-		c.cvColors = map[string][4]float64{}
+		c.cvColors = map[cvColorKey][4]float64{}
 	}
-	if col, ok := c.cvColors[s]; ok {
+	if col, ok := c.cvColors[key]; ok {
 		return col, true
 	}
-	vals := cssTrimWS(cssParseComponents(s))
-	if len(vals) != 1 {
-		return [4]float64{}, false
-	}
-	rgba, _, ok := cssParseColor(&vals[0])
+	col, ok := cssColorIn(s, key.cs)
 	if !ok {
 		return [4]float64{}, false
 	}
-	cl := func(v float64) float64 { return math.Max(0, math.Min(1, v)) }
-	col := [4]float64{cl(rgba.r / 255), cl(rgba.g / 255), cl(rgba.b / 255), cl(rgba.a)}
+	if !st.float {
+		for k := 0; k < 3; k++ {
+			col[k] = math.Max(0, math.Min(1, col[k]))
+		}
+	}
 	if len(c.cvColors) < 1024 {
-		c.cvColors[s] = col
+		c.cvColors[key] = col
 	}
 	return col, true
+}
+
+type cvColorKey struct {
+	s     string
+	cs    *colorSpace
+	float bool
 }
 
 // ---------------------------------------------------------------------------
@@ -199,7 +309,7 @@ type cvPaint struct {
 	coords []float64
 	stops  []cvStop
 	inv    mat6 // device to gradient or pattern space
-	pat    *image.RGBA
+	pat    cvPix
 	repX   bool
 	repY   bool
 	smooth bool
@@ -213,7 +323,7 @@ func premul(c [4]float64) [4]float32 {
 // record {type, coords, stops} or a pattern record {image, rep, matrix}.
 func (c *Context) cvReadPaint(v js.Value, st *cvState) *cvPaint {
 	if v.IsString() {
-		col, ok := c.cvColor(toStr(v))
+		col, ok := c.cvColor(toStr(v), st)
 		if !ok {
 			return &cvPaint{kind: 5}
 		}
@@ -229,7 +339,7 @@ func (c *Context) cvReadPaint(v js.Value, st *cvState) *cvPaint {
 	}
 	if img := jsGet(o, "image"); !isNullish(img) {
 		snap, _ := cvHost(img).(*cvImage)
-		if snap == nil || snap.img == nil {
+		if snap == nil || snap.empty() {
 			return &cvPaint{kind: 5}
 		}
 		pm := jsMat(jsGet(o, "matrix"))
@@ -238,7 +348,7 @@ func (c *Context) cvReadPaint(v js.Value, st *cvState) *cvPaint {
 			return &cvPaint{kind: 5}
 		}
 		rep := toStr(jsGet(o, "rep"))
-		return &cvPaint{kind: 4, pat: snap.img, inv: pinv, smooth: st.smoothing,
+		return &cvPaint{kind: 4, pat: snap.in(st.cs, st.float), inv: pinv, smooth: st.smoothing,
 			repX: rep == "repeat" || rep == "repeat-x", repY: rep == "repeat" || rep == "repeat-y"}
 	}
 	p := &cvPaint{inv: inv, coords: jsNums(jsGet(o, "coords"))}
@@ -268,7 +378,7 @@ func (c *Context) cvReadPaint(v js.Value, st *cvState) *cvPaint {
 			if !ok {
 				continue
 			}
-			if col, ok := c.cvColor(toStr(jsGet(e, "1"))); ok {
+			if col, ok := c.cvColor(toStr(jsGet(e, "1")), st); ok {
 				p.stops = append(p.stops, cvStop{toNum(jsGet(e, "0")), col})
 			}
 		}
@@ -364,8 +474,7 @@ func (p *cvPaint) at(x, y int) [4]float32 {
 }
 
 func (p *cvPaint) patternAt(u vec) [4]float32 {
-	b := p.pat.Bounds()
-	w, h := b.Dx(), b.Dy()
+	w, h := p.pat.w, p.pat.h
 	if w == 0 || h == 0 {
 		return [4]float32{}
 	}
@@ -382,11 +491,7 @@ func (p *cvPaint) patternAt(u vec) [4]float32 {
 		}
 		return max(0, min(v, n-1))
 	}
-	px := func(x, y int) [4]float32 {
-		i := p.pat.PixOffset(wrap(x, w, p.repX), wrap(y, h, p.repY))
-		q := p.pat.Pix[i : i+4]
-		return [4]float32{float32(q[0]) / 255, float32(q[1]) / 255, float32(q[2]) / 255, float32(q[3]) / 255}
-	}
+	px := func(x, y int) [4]float32 { return p.pat.at(wrap(x, w, p.repX), wrap(y, h, p.repY)) }
 	if !p.smooth {
 		return px(int(math.Floor(u.x)), int(math.Floor(u.y)))
 	}
@@ -545,12 +650,11 @@ func (st *cvState) hasShadow() bool {
 // layer itself, each with global alpha and the composition operator,
 // within the clipping region.
 func (s *cvSurface) draw(l *cvLayer, st *cvState) {
-	dst := s.bitmap()
-	if dst == nil || l == nil {
+	if !s.alloc() || l == nil {
 		return
 	}
 	if st.hasShadow() {
-		if sh := shadowLayer(l, st, dst.Bounds()); sh != nil {
+		if sh := shadowLayer(l, st, s.bounds()); sh != nil {
 			s.composite(sh, st)
 		}
 	}
@@ -558,7 +662,20 @@ func (s *cvSurface) draw(l *cvLayer, st *cvState) {
 }
 
 func (s *cvSurface) composite(l *cvLayer, st *cvState) {
-	dst := s.bitmap()
+	if s.opaque {
+		defer func() {
+			r := l.r
+			if cvUnbounded(st.op) {
+				r = s.bounds()
+			}
+			s.keepOpaque(r)
+		}()
+	}
+	if s.float {
+		s.compositeF(l, st)
+		return
+	}
+	dst := s.img
 	unbounded := cvUnbounded(st.op)
 	r := l.r.Intersect(dst.Bounds())
 	if unbounded {
@@ -610,6 +727,55 @@ func (s *cvSurface) composite(l *cvLayer, st *cvState) {
 				}
 				d[k] = to8(v)
 			}
+		}
+	}
+}
+
+// compositeF is composite for float surfaces, whose values aren't clamped.
+func (s *cvSurface) compositeF(l *cvLayer, st *cvState) {
+	unbounded := cvUnbounded(st.op)
+	r := l.r.Intersect(s.bounds())
+	if unbounded {
+		r = s.bounds()
+	}
+	if r.Empty() {
+		return
+	}
+	s.stale = true
+	clip := st.clip
+	if clip != nil && (clip.w != s.w || clip.h != s.h) {
+		clip = nil
+	}
+	ga := float32(st.alpha)
+	lw := l.r.Dx()
+	for y := r.Min.Y; y < r.Max.Y; y++ {
+		inY := y >= l.r.Min.Y && y < l.r.Max.Y
+		for x := r.Min.X; x < r.Max.X; x++ {
+			cm := float32(1)
+			if clip != nil {
+				if cm = clip.a[y*s.w+x]; cm <= 0 {
+					continue
+				}
+			}
+			var sc [4]float32
+			if inY && x >= l.r.Min.X && x < l.r.Max.X {
+				i := ((y-l.r.Min.Y)*lw + x - l.r.Min.X) * 4
+				sc = [4]float32{l.pix[i] * ga, l.pix[i+1] * ga, l.pix[i+2] * ga, l.pix[i+3] * ga}
+			}
+			if sc[3] == 0 && sc[0] == 0 && sc[1] == 0 && sc[2] == 0 && !unbounded {
+				continue
+			}
+			d := s.f[(y*s.w+x)*4 : (y*s.w+x)*4+4]
+			dc := [4]float32{d[0], d[1], d[2], d[3]}
+			res := compositeOp(st.op, sc, dc)
+			for k := 0; k < 4; k++ {
+				v := res[k]
+				if cm < 1 {
+					v = dc[k] + (v-dc[k])*cm
+				}
+				d[k] = v
+			}
+			d[3] = max(0, min(1, d[3]))
 		}
 	}
 }
@@ -821,7 +987,7 @@ func canvasDim(n *html.Node, name string, def int) int {
 
 // fillPolys paints device-space polygons.
 func (s *cvSurface) fillPolys(polys [][]vec, evenOdd bool, p *cvPaint, st *cvState) {
-	if s.bitmap() == nil || p.kind == 5 && !cvUnbounded(st.op) {
+	if !s.alloc() || p.kind == 5 && !cvUnbounded(st.op) {
 		return
 	}
 	r := s.layerRect(polysBounds(polys), st)
@@ -876,19 +1042,19 @@ func strokePolys(subs []cvSub, toDevice mat6, st *cvState) [][]vec {
 
 // cvSource returns the pixels of an image source: a surface or snapshot
 // handle, or an img or canvas element. ok is false when it can't be read.
-func (c *Context) cvSource(v js.Value) (img *image.RGBA, w, h int, ok bool) {
+func (c *Context) cvSource(v js.Value) (src cvPix, im *cvImage, ok bool) {
 	switch x := cvHost(v).(type) {
 	case *cvSurface:
-		return x.img, x.w, x.h, true
+		return x.pix(), nil, true
 	case *cvImage:
-		if x.img == nil {
-			return nil, 0, 0, false
+		if x.empty() {
+			return cvPix{}, nil, false
 		}
-		return x.img, x.img.Bounds().Dx(), x.img.Bounds().Dy(), true
+		return x.cvPix, x, true
 	}
 	n := c.nodeArg(v)
 	if n == nil {
-		return nil, 0, 0, false
+		return cvPix{}, nil, false
 	}
 	owner := c.nodeHome(n)
 	if owner == nil {
@@ -897,44 +1063,59 @@ func (c *Context) cvSource(v js.Value) (img *image.RGBA, w, h int, ok bool) {
 	switch {
 	case isHTMLTag(n, "canvas"):
 		if sf := owner.lyState().cvSurfaces[n]; sf != nil {
-			return sf.img, sf.w, sf.h, true
+			return sf.pix(), nil, true
 		}
-		return nil, canvasDim(n, "width", 300), canvasDim(n, "height", 150), true
+		return cvPix{w: canvasDim(n, "width", 300), h: canvasDim(n, "height", 150)}, nil, true
 	case isHTMLTag(n, "img") || (n.Namespace == "svg" && n.Data == "image"):
 		st := owner.hstate().img[n]
 		if st == nil || st.broken || st.pending || len(st.encoded) == 0 {
-			return nil, 0, 0, false
+			return cvPix{}, nil, false
 		}
 		ly := owner.lyState()
 		if ly.cvDecoded == nil {
-			ly.cvDecoded = map[*byte]*image.RGBA{}
+			ly.cvDecoded = map[*byte]*cvImage{}
 		}
 		key := &st.encoded[0]
-		if im, ok := ly.cvDecoded[key]; ok {
-			if im == nil {
-				return nil, 0, 0, false
-			}
-			return im, im.Bounds().Dx(), im.Bounds().Dy(), true
+		im, ok := ly.cvDecoded[key]
+		if !ok {
+			im = decodeCvImage(st.encoded, st.mime)
+			ly.cvDecoded[key] = im
 		}
-		dec := decodeImage(st.encoded, st.mime)
-		var im *image.RGBA
-		if dec != nil {
-			b := dec.Bounds()
-			im = image.NewRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
-			draw.Draw(im, im.Bounds(), dec, b.Min, draw.Src)
-		}
-		ly.cvDecoded[key] = im
 		if im == nil {
-			return nil, 0, 0, false
+			return cvPix{}, nil, false
 		}
-		return im, im.Bounds().Dx(), im.Bounds().Dy(), true
+		return im.cvPix, im, true
 	}
-	return nil, 0, 0, false
+	return cvPix{}, nil, false
+}
+
+// decodeCvImage decodes an image for drawing, in the color space of its
+// embedded profile; nil when it can't be decoded.
+func decodeCvImage(data []byte, mime string) *cvImage {
+	dec := decodeImage(data, mime)
+	if dec == nil {
+		return nil
+	}
+	if b := dec.Bounds(); b.Dx() <= 0 || b.Dy() <= 0 {
+		return nil
+	}
+	p := decodedPix(dec)
+	p.cs = imageColorSpace(data)
+	return newCvImage(p)
+}
+
+// srcIn returns a source's pixels in a color space (cached for images).
+func srcIn(src cvPix, im *cvImage, cs *colorSpace, float bool) cvPix {
+	if im != nil {
+		return im.in(cs, float)
+	}
+	return src.in(cs, float)
 }
 
 // drawImage draws the source rectangle of img into the destination
 // rectangle (both normalized, non-empty) with the drawing model.
-func (s *cvSurface) drawImage(img *image.RGBA, iw, ih int, sx, sy, sw, sh, dx, dy, dw, dh float64, st *cvState) {
+func (s *cvSurface) drawImage(src cvPix, sx, sy, sw, sh, dx, dy, dw, dh float64, st *cvState) {
+	iw, ih := src.w, src.h
 	// Clip the source rectangle to the image, the destination in proportion.
 	kx, ky := dw/sw, dh/sh
 	if sx < 0 {
@@ -957,7 +1138,7 @@ func (s *cvSurface) drawImage(img *image.RGBA, iw, ih int, sx, sy, sw, sh, dx, d
 		sh -= over
 		dh -= over * ky
 	}
-	if !(sw > 0 && sh > 0 && dw > 0 && dh > 0) || s.bitmap() == nil {
+	if !(sw > 0 && sh > 0 && dw > 0 && dh > 0) || !s.alloc() {
 		return
 	}
 	toDevice := st.m.mul(mat6{dw / sw, 0, 0, dh / sh, dx - sx*dw/sw, dy - sy*dh/sh})
@@ -977,15 +1158,7 @@ func (s *cvSurface) drawImage(img *image.RGBA, iw, ih int, sx, sy, sw, sh, dx, d
 	// Samples stay within the source rectangle.
 	x0, y0 := int(math.Floor(sx)), int(math.Floor(sy))
 	x1, y1 := int(math.Ceil(sx+sw))-1, int(math.Ceil(sy+sh))-1
-	px := func(x, y int) [4]float32 {
-		if img == nil {
-			return [4]float32{}
-		}
-		x, y = max(x0, min(x, x1)), max(y0, min(y, y1))
-		i := img.PixOffset(x, y)
-		q := img.Pix[i : i+4]
-		return [4]float32{float32(q[0]) / 255, float32(q[1]) / 255, float32(q[2]) / 255, float32(q[3]) / 255}
-	}
+	px := func(x, y int) [4]float32 { return src.at(max(x0, min(x, x1)), max(y0, min(y, y1))) }
 	// Scaling by whole pixels at whole offsets samples exactly.
 	smooth := st.smoothing
 	l := newLayer(r)
@@ -1011,11 +1184,17 @@ func (s *cvSurface) drawImage(img *image.RGBA, iw, ih int, sx, sy, sw, sh, dx, d
 	s.draw(l, st)
 }
 
-// snapshot copies the pixels of an image source.
-func snapshot(img *image.RGBA, w, h int) *image.RGBA {
-	out := image.NewRGBA(image.Rect(0, 0, w, h))
-	if img != nil {
-		draw.Draw(out, out.Bounds(), img, image.Point{}, draw.Src)
+// copy copies pixels; transparent ones get a bitmap.
+func (p cvPix) copy() cvPix {
+	out := cvPix{w: p.w, h: p.h, cs: p.cs}
+	switch {
+	case p.f != nil:
+		out.f = append([]float32(nil), p.f[:p.w*p.h*4]...)
+	case p.img != nil:
+		out.img = image.NewRGBA(image.Rect(0, 0, p.w, p.h))
+		draw.Draw(out.img, out.img.Bounds(), p.img, p.img.Bounds().Min, draw.Src)
+	default:
+		out.img = image.NewRGBA(image.Rect(0, 0, p.w, p.h))
 	}
 	return out
 }
@@ -1057,6 +1236,28 @@ func (c *Context) installCanvas2D(n *js.Object) {
 		s.resize(w, h)
 		return c.cvHandle(s)
 	})
+	// cvConfig(surface, colorSpace, float16, alpha): a context's settings.
+	def("cvConfig", func(call *js.Call) js.Value {
+		if s := c.cvSurfaceArg(call.Arg(0)); s != nil {
+			cs, float, opaque := predefinedColorSpace(call.String(1)), call.Bool(2), !call.Bool(3)
+			if s.cs.orSRGB() != cs || s.float != float || s.opaque != opaque {
+				s.cs, s.float, s.opaque = cs, float, opaque
+				s.resize(s.w, s.h)
+			}
+		}
+		return js.Undefined
+	})
+	// cvTransfer(surface): an image of the surface's pixels, which start
+	// over (transferToImageBitmap()).
+	def("cvTransfer", func(call *js.Call) js.Value {
+		s := c.cvSurfaceArg(call.Arg(0))
+		if s == nil || !s.alloc() {
+			return js.Null
+		}
+		im := newCvImage(s.pix())
+		s.resize(s.w, s.h)
+		return c.cvHandle(im)
+	})
 	def("cvResize", func(call *js.Call) js.Value {
 		if s := c.cvSurfaceArg(call.Arg(0)); s != nil {
 			s.resize(int(toInt(call.Arg(1))), int(toInt(call.Arg(2))))
@@ -1069,7 +1270,7 @@ func (c *Context) installCanvas2D(n *js.Object) {
 		if s == nil {
 			return js.Undefined
 		}
-		st := c.cvReadState(call.Arg(4))
+		st := c.cvReadState(call.Arg(4), s)
 		polys := devicePolys(parseCvPath(bytesOf(call.Arg(1))), jsMat(call.Arg(2)))
 		s.fillPolys(polys, call.Bool(3), c.cvReadPaint(call.Arg(5), &st), &st)
 		return js.Undefined
@@ -1080,7 +1281,7 @@ func (c *Context) installCanvas2D(n *js.Object) {
 		if s == nil {
 			return js.Undefined
 		}
-		st := c.cvReadState(call.Arg(3))
+		st := c.cvReadState(call.Arg(3), s)
 		polys := strokePolys(parseCvPath(bytesOf(call.Arg(1))), jsMat(call.Arg(2)), &st)
 		s.fillPolys(polys, false, c.cvReadPaint(call.Arg(4), &st), &st)
 		return js.Undefined
@@ -1088,10 +1289,10 @@ func (c *Context) installCanvas2D(n *js.Object) {
 	// cvClearRect(surface, x, y, w, h, state)
 	def("cvClearRect", func(call *js.Call) js.Value {
 		s := c.cvSurfaceArg(call.Arg(0))
-		if s == nil || s.img == nil {
+		if s == nil || !s.allocated() {
 			return js.Undefined
 		}
-		st := c.cvReadState(call.Arg(5))
+		st := c.cvReadState(call.Arg(5), s)
 		x, y, w, h := call.Float(1), call.Float(2), call.Float(3), call.Float(4)
 		quad := [][]vec{{st.m.apply(vec{x, y}), st.m.apply(vec{x + w, y}), st.m.apply(vec{x + w, y + h}), st.m.apply(vec{x, y + h})}}
 		r := polysBounds(quad).Intersect(s.bounds())
@@ -1112,12 +1313,21 @@ func (c *Context) installCanvas2D(n *js.Object) {
 				if cv <= 0 {
 					continue
 				}
+				if s.float {
+					d := s.f[(yy*s.w+xx)*4:]
+					for k := 0; k < 4; k++ {
+						d[k] *= 1 - cv
+					}
+					s.stale = true
+					continue
+				}
 				d := s.img.Pix[s.img.PixOffset(xx, yy):]
 				for k := 0; k < 4; k++ {
 					d[k] = to8(float32(d[k]) / 255 * (1 - cv))
 				}
 			}
 		}
+		s.keepOpaque(r)
 		return js.Undefined
 	})
 	// cvClip(surface, path, pathToDevice, evenOdd, oldClip): the new clip.
@@ -1151,11 +1361,11 @@ func (c *Context) installCanvas2D(n *js.Object) {
 	// returns false when the source can't be drawn.
 	def("cvDrawImage", func(call *js.Call) js.Value {
 		s := c.cvSurfaceArg(call.Arg(0))
-		img, iw, ih, ok := c.cvSource(call.Arg(1))
+		src, im, ok := c.cvSource(call.Arg(1))
 		if !ok {
 			return js.False
 		}
-		if s == nil || iw <= 0 || ih <= 0 {
+		if s == nil || src.w <= 0 || src.h <= 0 {
 			return js.True
 		}
 		a := make([]float64, 8)
@@ -1181,82 +1391,67 @@ func (c *Context) installCanvas2D(n *js.Object) {
 		if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
 			return js.True
 		}
-		if img != nil && img == s.img {
-			img = snapshot(img, iw, ih) // drawing a canvas onto itself
+		if src.img != nil && src.img == s.img || len(src.f) > 0 && len(s.f) > 0 && &src.f[0] == &s.f[0] {
+			src = src.copy() // drawing a canvas onto itself
 		}
-		st := c.cvReadState(call.Arg(10))
-		s.drawImage(img, iw, ih, sx, sy, sw, sh, dx, dy, dw, dh, &st)
+		st := c.cvReadState(call.Arg(10), s)
+		s.drawImage(srcIn(src, im, s.cs, s.float), sx, sy, sw, sh, dx, dy, dw, dh, &st)
 		return js.True
 	})
 	// cvImageSize(source): [width, height], or null.
 	def("cvImageSize", func(call *js.Call) js.Value {
-		_, w, h, ok := c.cvSource(call.Arg(0))
+		src, _, ok := c.cvSource(call.Arg(0))
 		if !ok {
 			return js.Null
 		}
-		return c.array([]js.Value{js.Int(int64(w)), js.Int(int64(h))}).Value()
+		return c.array([]js.Value{js.Int(int64(src.w)), js.Int(int64(src.h))}).Value()
 	})
 	// cvSnapshot(source): a copy of its pixels, or null.
 	def("cvSnapshot", func(call *js.Call) js.Value {
-		img, w, h, ok := c.cvSource(call.Arg(0))
-		if !ok || w <= 0 || h <= 0 || w > cvMaxPixels/h {
+		src, _, ok := c.cvSource(call.Arg(0))
+		if !ok || src.w <= 0 || src.h <= 0 || src.w > cvMaxPixels/src.h {
 			return js.Null
 		}
-		return c.cvHandle(&cvImage{img: snapshot(img, w, h)})
+		return c.cvHandle(newCvImage(src.copy()))
 	})
-	// cvGetImageData(surface, x, y, w, h): unpremultiplied RGBA bytes.
+	// cvGetImageData(surface, x, y, w, h, colorSpace, float16): unpremultiplied
+	// RGBA in colorSpace, as bytes or half floats.
 	def("cvGetImageData", func(call *js.Call) js.Value {
 		s := c.cvSurfaceArg(call.Arg(0))
 		x0, y0, w, h := int(toInt(call.Arg(1))), int(toInt(call.Arg(2))), int(toInt(call.Arg(3))), int(toInt(call.Arg(4)))
-		if w <= 0 || h <= 0 || w > (1<<31-1)/4/h {
+		cs, float := predefinedColorSpace(call.String(5)), call.Bool(6)
+		size := 4
+		if float {
+			size = 8
+		}
+		if w <= 0 || h <= 0 || w > (1<<31-1)/size/h {
 			return js.Null
 		}
-		out := make([]byte, w*h*4)
-		if s != nil && s.img != nil {
-			r := image.Rect(x0, y0, x0+w, y0+h).Intersect(s.bounds())
-			for y := r.Min.Y; y < r.Max.Y; y++ {
-				for x := r.Min.X; x < r.Max.X; x++ {
-					p := s.img.Pix[s.img.PixOffset(x, y):]
-					o := out[((y-y0)*w+x-x0)*4:]
-					a := p[3]
-					if a == 0 {
-						continue
-					}
-					o[3] = a
-					for k := 0; k < 3; k++ {
-						o[k] = uint8(min(255, (int(p[k])*255+int(a)/2)/int(a)))
-					}
-				}
-			}
+		out := make([]byte, w*h*size)
+		if s != nil && s.allocated() {
+			s.readPixels(out, image.Rect(x0, y0, x0+w, y0+h), cs, float)
 		}
 		return vm.NewArrayBuffer(out).Value()
 	})
-	// cvPutImageData(surface, bytes, iw, ih, dx, dy, dirtyX, dirtyY, dirtyW, dirtyH)
+	// cvPutImageData(surface, data, iw, ih, dx, dy, dirtyX, dirtyY, dirtyW,
+	// dirtyH, colorSpace, float16): data is unpremultiplied RGBA in
+	// colorSpace, bytes or half floats.
 	def("cvPutImageData", func(call *js.Call) js.Value {
 		s := c.cvSurfaceArg(call.Arg(0))
 		data := bytesOf(call.Arg(1))
 		iw, ih := int(toInt(call.Arg(2))), int(toInt(call.Arg(3)))
-		if s == nil || s.bitmap() == nil || len(data) < iw*ih*4 {
+		cs, float := predefinedColorSpace(call.String(10)), call.Bool(11)
+		size := 4
+		if float {
+			size = 8
+		}
+		if s == nil || !s.alloc() || len(data) < iw*ih*size {
 			return js.Undefined
 		}
 		dx, dy := int(toInt(call.Arg(4))), int(toInt(call.Arg(5)))
 		r := image.Rect(int(toInt(call.Arg(6))), int(toInt(call.Arg(7))), int(toInt(call.Arg(6)))+int(toInt(call.Arg(8))), int(toInt(call.Arg(7)))+int(toInt(call.Arg(9))))
 		r = r.Canon().Intersect(image.Rect(0, 0, iw, ih))
-		for y := r.Min.Y; y < r.Max.Y; y++ {
-			for x := r.Min.X; x < r.Max.X; x++ {
-				tx, ty := x+dx, y+dy
-				if tx < 0 || ty < 0 || tx >= s.w || ty >= s.h {
-					continue
-				}
-				src := data[(y*iw+x)*4:]
-				d := s.img.Pix[s.img.PixOffset(tx, ty):]
-				a := int(src[3])
-				d[3] = src[3]
-				for k := 0; k < 3; k++ {
-					d[k] = uint8((int(src[k])*a + 127) / 255)
-				}
-			}
-		}
+		s.writePixels(data, iw, r, dx, dy, cs, float)
 		return js.Undefined
 	})
 	// cvPointInPath(path, pathToDevice, x, y, evenOdd)
@@ -1266,52 +1461,33 @@ func (c *Context) installCanvas2D(n *js.Object) {
 	})
 	// cvPointInStroke(path, pathToDevice, x, y, state)
 	def("cvPointInStroke", func(call *js.Call) js.Value {
-		st := c.cvReadState(call.Arg(4))
+		st := c.cvReadState(call.Arg(4), nil)
 		polys := strokePolys(parseCvPath(bytesOf(call.Arg(0))), jsMat(call.Arg(1)), &st)
 		return js.Bool(windingAt(polys, vec{call.Float(2), call.Float(3)}, false))
 	})
 	// cvEncode(source, type, quality, dataURL): the encoded image (PNG unless
 	// type is image/jpeg) as bytes, or as a data: URL.
 	def("cvEncode", func(call *js.Call) js.Value {
-		img, w, h, ok := c.cvSource(call.Arg(0))
-		if !ok || w <= 0 || h <= 0 || w > cvMaxPixels/h {
+		src, _, ok := c.cvSource(call.Arg(0))
+		if !ok || src.w <= 0 || src.h <= 0 || src.w > cvMaxPixels/src.h {
 			return js.Null
 		}
-		var buf bytes.Buffer
+		mime, q := "image/png", 0
 		if strings.EqualFold(call.String(1), "image/jpeg") {
-			q := 92
+			mime, q = "image/jpeg", 92
 			if v := call.Arg(2); v.IsNumber() {
 				if f := toNum(v); f >= 0 && f <= 1 {
 					q = max(1, int(math.Round(f*100)))
 				}
 			}
-			out := image.NewRGBA(image.Rect(0, 0, w, h))
-			if img != nil {
-				copy(out.Pix, img.Pix)
-			}
-			for i := 3; i < len(out.Pix); i += 4 {
-				out.Pix[i] = 255 // premultiplied colors are the image over black
-			}
-			if jpeg.Encode(&buf, out, &jpeg.Options{Quality: q}) != nil {
-				return js.Null
-			}
-		} else {
-			out := image.NewNRGBA(image.Rect(0, 0, w, h))
-			if img != nil {
-				draw.Draw(out, out.Bounds(), img, image.Point{}, draw.Src)
-			}
-			enc := png.Encoder{CompressionLevel: png.BestSpeed}
-			if enc.Encode(&buf, out) != nil {
-				return js.Null
-			}
+		}
+		data := encodeCanvas(src, q)
+		if data == nil {
+			return js.Null
 		}
 		if call.Bool(3) {
-			mime := "image/png"
-			if strings.EqualFold(call.String(1), "image/jpeg") {
-				mime = "image/jpeg"
-			}
-			return js.Str("data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(buf.Bytes()))
+			return js.Str("data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(data))
 		}
-		return vm.NewArrayBuffer(buf.Bytes()).Value()
+		return vm.NewArrayBuffer(data).Value()
 	})
 }

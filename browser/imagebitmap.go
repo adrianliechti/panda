@@ -2,11 +2,11 @@ package browser
 
 // ImageBitmap pixels (canvas.js keeps the ImageBitmap objects): a bitmap is
 // a cvImage handle, premultiplied RGBA like the canvas surfaces it is drawn
-// into.
+// into, in the color space and at the precision of its source.
 
 import (
+	"encoding/binary"
 	"image"
-	"image/draw"
 	"math"
 
 	"panda/js"
@@ -22,7 +22,7 @@ func (c *Context) installImageBitmap(n *js.Object) {
 	// what lies outside the source transparent black; null when the source
 	// can't be read or the bitmap would be too large.
 	def("cvBitmap", func(call *js.Call) js.Value {
-		img, iw, ih, ok := c.cvSource(call.Arg(0))
+		src, im, ok := c.cvSource(call.Arg(0))
 		if !ok {
 			return js.Null
 		}
@@ -31,68 +31,113 @@ func (c *Context) installImageBitmap(n *js.Object) {
 		if !(ow >= 1 && oh >= 1 && ow*oh <= cvMaxPixels && sw > 0 && sh > 0) || math.IsInf(sx, 0) || math.IsInf(sy, 0) {
 			return js.Null
 		}
-		s := &cvSurface{w: int(ow), h: int(oh)}
-		out := s.bitmap()
-		if img != nil && iw > 0 && ih > 0 {
-			st := cvState{m: identity6, alpha: 1, smoothing: call.Bool(8)}
-			s.drawImage(img, iw, ih, sx, sy, sw, sh, 0, 0, ow, oh, &st)
+		// The bitmap keeps the source's color space and precision.
+		s := &cvSurface{w: int(ow), h: int(oh), cs: src.cs, float: src.f != nil}
+		s.alloc()
+		if !src.empty() && src.w > 0 && src.h > 0 {
+			st := cvState{m: identity6, alpha: 1, smoothing: call.Bool(8), cs: s.cs, float: s.float}
+			s.drawImage(srcIn(src, im, s.cs, s.float), sx, sy, sw, sh, 0, 0, ow, oh, &st)
 		}
+		out := s.pix()
 		if call.Bool(7) {
-			flipRows(out)
+			out.flipRows()
 		}
-		return c.cvHandle(&cvImage{img: out})
+		return c.cvHandle(newCvImage(out))
 	})
-	// cvImageFromData(bytes, w, h): a bitmap of unpremultiplied RGBA bytes
-	// (an ImageData's).
+	// cvImageFromData(data, w, h, colorSpace, float16): a bitmap of
+	// unpremultiplied RGBA (an ImageData's: bytes or half floats).
 	def("cvImageFromData", func(call *js.Call) js.Value {
 		data := bytesOf(call.Arg(0))
 		w, h := int(toInt(call.Arg(1))), int(toInt(call.Arg(2)))
-		if w <= 0 || h <= 0 || w > cvMaxPixels/h || len(data) < w*h*4 {
+		cs, float := predefinedColorSpace(call.String(3)), call.Bool(4)
+		size := 4
+		if float {
+			size = 8
+		}
+		if w <= 0 || h <= 0 || w > cvMaxPixels/h || len(data) < w*h*size {
 			return js.Null
 		}
-		img := image.NewRGBA(image.Rect(0, 0, w, h))
-		for i := 0; i < w*h*4; i += 4 {
-			a := int(data[i+3])
-			img.Pix[i+3] = data[i+3]
-			for k := 0; k < 3; k++ {
-				img.Pix[i+k] = uint8((int(data[i+k])*a + 127) / 255)
-			}
-		}
-		return c.cvHandle(&cvImage{img: img})
+		s := &cvSurface{w: w, h: h, cs: cs, float: float}
+		s.alloc()
+		s.writePixels(data, w, image.Rect(0, 0, w, h), 0, 0, cs, float)
+		return c.cvHandle(newCvImage(s.pix()))
 	})
 	// cvDecode(bytes, type): a bitmap of an encoded image, or null.
 	def("cvDecode", func(call *js.Call) js.Value {
-		dec := decodeImage(bytesOf(call.Arg(0)), toStr(call.Arg(1)))
-		if dec == nil {
+		im := decodeCvImage(bytesOf(call.Arg(0)), toStr(call.Arg(1)))
+		if im == nil {
 			return js.Null
 		}
-		b := dec.Bounds()
-		if b.Dx() <= 0 || b.Dy() <= 0 {
-			return js.Null
-		}
-		img := image.NewRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
-		draw.Draw(img, img.Bounds(), dec, b.Min, draw.Src)
-		return c.cvHandle(&cvImage{img: img})
+		return c.cvHandle(im)
 	})
-	// cvImagePixels(bitmap) and cvImageFromPixels(bytes, w, h) move a
-	// bitmap's premultiplied pixels between realms.
+	// cvImagePixels(bitmap) and cvImageFromPixels(pixels, w, h) move a
+	// bitmap's premultiplied pixels between realms: pixels is [bytes,
+	// float, colorSpace], float pixels as float32.
 	def("cvImagePixels", func(call *js.Call) js.Value {
 		im, _ := cvHost(call.Arg(0)).(*cvImage)
-		if im == nil || im.img == nil {
+		if im == nil || im.empty() {
 			return js.Null
 		}
-		return vm.NewArrayBuffer(append([]byte(nil), im.img.Pix...)).Value()
+		p := im.cvPix
+		if p.cs != nil && p.cs.name == "" { // an image profile
+			p = p.in(csSRGB, true)
+		}
+		var buf []byte
+		if p.f != nil {
+			buf = make([]byte, len(p.f)*4)
+			for i, v := range p.f {
+				binary.LittleEndian.PutUint32(buf[i*4:], math.Float32bits(v))
+			}
+		} else {
+			buf = append([]byte(nil), p.img.Pix...)
+		}
+		return c.array([]js.Value{vm.NewArrayBuffer(buf).Value(), js.Bool(p.f != nil), js.Str(p.cs.orSRGB().name)}).Value()
 	})
 	def("cvImageFromPixels", func(call *js.Call) js.Value {
-		data := bytesOf(call.Arg(0))
-		w, h := int(toInt(call.Arg(1))), int(toInt(call.Arg(2)))
-		if w <= 0 || h <= 0 || w > cvMaxPixels/h || len(data) < w*h*4 {
+		arr, ok := asObj(call.Arg(0))
+		if !ok {
 			return js.Null
 		}
-		img := image.NewRGBA(image.Rect(0, 0, w, h))
-		copy(img.Pix, data)
-		return c.cvHandle(&cvImage{img: img})
+		data := bytesOf(jsGet(arr, "0"))
+		float := jsGet(arr, "1").Truthy()
+		cs := predefinedColorSpace(toStr(jsGet(arr, "2")))
+		w, h := int(toInt(call.Arg(1))), int(toInt(call.Arg(2)))
+		size := 4
+		if float {
+			size = 16
+		}
+		if w <= 0 || h <= 0 || w > cvMaxPixels/h || len(data) < w*h*size {
+			return js.Null
+		}
+		p := cvPix{w: w, h: h, cs: cs}
+		if float {
+			p.f = make([]float32, w*h*4)
+			for i := range p.f {
+				p.f[i] = math.Float32frombits(binary.LittleEndian.Uint32(data[i*4:]))
+			}
+		} else {
+			p.img = image.NewRGBA(image.Rect(0, 0, w, h))
+			copy(p.img.Pix, data)
+		}
+		return c.cvHandle(newCvImage(p))
 	})
+}
+
+// flipRows turns the pixels upside down.
+func (p *cvPix) flipRows() {
+	if p.f != nil {
+		row := p.w * 4
+		for y := 0; y < p.h/2; y++ {
+			a, b := p.f[y*row:(y+1)*row], p.f[(p.h-1-y)*row:(p.h-y)*row]
+			for i := range a {
+				a[i], b[i] = b[i], a[i]
+			}
+		}
+		return
+	}
+	if p.img != nil {
+		flipRows(p.img)
+	}
 }
 
 func flipRows(img *image.RGBA) {
