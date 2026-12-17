@@ -539,81 +539,150 @@
     if (it && it.readOnly) throw readOnlyError();
   };
 
-  // SVGPoint: a DOMPoint whose x and y are restricted floats.
-  const DPP = DOMPoint.prototype;
-  const pointX = Object.getOwnPropertyDescriptor(DPP, 'x');
-  const pointY = Object.getOwnPropertyDescriptor(DPP, 'y');
-  class SVGPointItem extends DOMPoint {}
-  accessor(SVGPointItem.prototype, 'x', function () { return pointX.get.call(this); }, function (v) {
-    itemWritable(this);
-    pointX.set.call(this, f32(finite(v)));
-    itemChanged(this);
-  });
-  accessor(SVGPointItem.prototype, 'y', function () { return pointY.get.call(this); }, function (v) {
-    itemWritable(this);
-    pointY.set.call(this, f32(finite(v)));
-    itemChanged(this);
-  });
-  const newPoint = (x, y) => new SVGPointItem(f32(x), f32(y));
+  // needArgs throws Chrome's error for a method called with too few
+  // arguments; pre is "Failed to execute 'm' on 'I': ".
+  const needArgs = (n, have, pre) => {
+    if (have < n) throw new TypeError(`${pre}${n} argument${n > 1 ? 's' : ''} required, but only ${have} present.`);
+  };
+  // restricted converts a float (or double) argument or attribute value.
+  const restricted = (v, pre, type = 'float') => {
+    const n = Number(v);
+    if (!Number.isFinite(n)) throw new TypeError(`${pre}The provided ${type} value is non-finite.`);
+    return type === 'float' ? f32(n) : n;
+  };
+  const setterPre = (iface, prop) => `Failed to set the '${prop}' property on '${iface}': `;
 
-  // SVGTransform, with a live DOMMatrix.
-  const DMP = DOMMatrix.prototype;
-  const DMRP = Object.getPrototypeOf(DMP);
-  const matrixProp = (k) => Object.getOwnPropertyDescriptor(DMP, k) || Object.getOwnPropertyDescriptor(DMRP, k) || {};
-  const M2D = ['a', 'b', 'c', 'd', 'e', 'f'];
-  const MATRIX_KEYS = M2D.concat(['m11', 'm12', 'm13', 'm14', 'm21', 'm22', 'm23', 'm24', 'm31', 'm32', 'm33', 'm34', 'm41', 'm42', 'm43', 'm44']);
-  const rawSet = {};
-  for (const k of M2D) rawSet[k] = matrixProp(k).set;
-  const setMatrixValue = DMP.setMatrixValue;
-  const MAT = new WeakMap(); // live matrix -> transform
-  class SVGTransformMatrix extends DOMMatrix {}
-  const matrixGuard = (m) => {
-    const t = MAT.get(m);
-    if (t && TR.get(t).readOnly) throw readOnlyError();
+  // SVGPoint: x and y are floats. PT: point -> { x, y, bound } (bound: the
+  // element's currentTranslate, which a list copies).
+  const PT = new WeakMap();
+  const ptState = (o) => PT.get(o) || (() => { throw new TypeError('Illegal invocation'); })();
+  const ptSet = (o, k, v) => {
+    const st = ptState(o);
+    const pre = setterPre('SVGPoint', k);
+    v = restricted(v, pre);
+    const it = ITEM.get(o);
+    if (it && it.readOnly) throw readOnlyError(pre);
+    st[k] = v;
+    itemChanged(o);
   };
-  const matrixChanged = (m) => {
-    if (!m.is2D) {
-      const v = M2D.map((k) => m[k]);
-      setMatrixValue.call(m, `matrix(${v.join(', ')})`);
+  class SVGPoint {
+    constructor(k) { guardNew(k); }
+    get x() { return ptState(this).x; }
+    set x(v) { ptSet(this, 'x', v); }
+    get y() { return ptState(this).y; }
+    set y(v) { ptSet(this, 'y', v); }
+    matrixTransform(matrix) {
+      const p = ptState(this);
+      const pre = "Failed to execute 'matrixTransform' on 'SVGPoint': ";
+      needArgs(1, arguments.length, pre);
+      const [a, b, c, d, e, f] = mxValues(matrix, pre);
+      return newPoint(a * p.x + c * p.y + e, b * p.x + d * p.y + f);
     }
-    const t = MAT.get(m);
-    if (!t) return;
-    const st = TR.get(t);
-    st.type = 1; st.angle = 0;
-    itemChanged(t);
+  }
+  tag(SVGPoint, 'SVGPoint');
+  const newPoint = (x, y, bound = false) => {
+    const p = new SVGPoint(KEY);
+    PT.set(p, { x: f32(x), y: f32(y), bound });
+    return p;
   };
-  for (const k of MATRIX_KEYS) {
-    const d = matrixProp(k);
-    if (!d.get) continue;
-    accessor(SVGTransformMatrix.prototype, k, function () { return d.get.call(this); }, function (v) {
-      matrixGuard(this);
-      if (d.set) d.set.call(this, v);
-      matrixChanged(this);
-    });
+
+  // SVGMatrix: a 2D matrix [a b c d e f] of doubles whose methods return new
+  // matrices. MX: matrix -> { v, t }; that of an SVGTransform (t) is live.
+  const M2D = ['a', 'b', 'c', 'd', 'e', 'f'];
+  const MX = new WeakMap();
+  const mxState = (o) => MX.get(o) || (() => { throw new TypeError('Illegal invocation'); })();
+  const mxValues = (m, pre) => {
+    const st = MX.get(m);
+    if (!st) throw new TypeError(`${pre}parameter 1 is not of type 'SVGMatrix'.`);
+    return st.v;
+  };
+  const newMatrix = (v) => {
+    const m = new SVGMatrix(KEY);
+    MX.set(m, { v: v.slice(), t: null });
+    return m;
+  };
+  const rad = (d) => (d * Math.PI) / 180;
+  // mxOp is a method returning this matrix times the matrix make(args)
+  // makes from its float arguments.
+  const mxOp = (name, n, make) => function (...args) {
+    const st = mxState(this);
+    const pre = `Failed to execute '${name}' on 'SVGMatrix': `;
+    needArgs(n, args.length, pre);
+    const v = [];
+    for (let i = 0; i < n; i++) v.push(restricted(args[i], pre));
+    return newMatrix(mul(st.v, make(pre, ...v)));
+  };
+  class SVGMatrix {
+    constructor(k) { guardNew(k); }
+    flipX() { return newMatrix(mul(mxState(this).v, [-1, 0, 0, 1, 0, 0])); }
+    flipY() { return newMatrix(mul(mxState(this).v, [1, 0, 0, -1, 0, 0])); }
+    inverse() {
+      const [a, b, c, d, e, f] = mxState(this).v;
+      const det = a * d - b * c;
+      if (!det || !Number.isFinite(det)) throw new DOMException("Failed to execute 'inverse' on 'SVGMatrix': The matrix is not invertible.", 'InvalidStateError');
+      return newMatrix([d / det, -b / det, -c / det, a / det, (c * f - d * e) / det, (b * e - a * f) / det]);
+    }
+    multiply(secondMatrix) {
+      const st = mxState(this);
+      const pre = "Failed to execute 'multiply' on 'SVGMatrix': ";
+      needArgs(1, arguments.length, pre);
+      return newMatrix(mul(st.v, mxValues(secondMatrix, pre)));
+    }
   }
-  for (const name of ['multiplySelf', 'preMultiplySelf', 'translateSelf', 'scaleSelf', 'scale3dSelf', 'rotateSelf',
-    'rotateFromVectorSelf', 'rotateAxisAngleSelf', 'skewXSelf', 'skewYSelf', 'invertSelf', 'setMatrixValue']) {
-    const f = DMP[name];
-    if (typeof f !== 'function') continue;
-    define(SVGTransformMatrix.prototype, name, function (...args) {
-      matrixGuard(this);
-      f.apply(this, args);
-      matrixChanged(this);
-      return this;
-    });
+  for (const [name, n, make] of [
+    ['rotate', 1, (pre, a) => rotateMatrix(a, 0, 0)],
+    ['rotateFromVector', 2, (pre, x, y) => {
+      if (!x || !y) throw new DOMException(`${pre}Arguments cannot be zero.`, 'InvalidAccessError');
+      const t = Math.atan2(y, x);
+      return [Math.cos(t), Math.sin(t), -Math.sin(t), Math.cos(t), 0, 0];
+    }],
+    ['scale', 1, (pre, k) => [k, 0, 0, k, 0, 0]],
+    ['scaleNonUniform', 2, (pre, x, y) => [x, 0, 0, y, 0, 0]],
+    ['skewX', 1, (pre, a) => [1, 0, Math.tan(rad(a)), 1, 0, 0]],
+    ['skewY', 1, (pre, a) => [1, Math.tan(rad(a)), 0, 1, 0, 0]],
+    ['translate', 2, (pre, x, y) => [1, 0, 0, 1, x, y]],
+  ]) {
+    const f = mxOp(name, n, make);
+    Object.defineProperty(f, 'name', { value: name });
+    Object.defineProperty(f, 'length', { value: n });
+    method(SVGMatrix.prototype, name, f);
   }
-  const loadMatrix = (m, v) => { for (let i = 0; i < 6; i++) rawSet[M2D[i]].call(m, v[i]); };
+  M2D.forEach((k, i) => {
+    accessor(SVGMatrix.prototype, k, function () { return mxState(this).v[i]; }, function (v) {
+      const st = mxState(this);
+      const pre = setterPre('SVGMatrix', k);
+      v = restricted(v, pre, 'double');
+      if (st.t) {
+        // a transform's matrix: setting it makes the transform a matrix()
+        const ts = TR.get(st.t);
+        if (ts.readOnly) throw readOnlyError(pre);
+        st.v[i] = v;
+        ts.type = 1; ts.angle = 0;
+        itemChanged(st.t);
+        return;
+      }
+      st.v[i] = v;
+    });
+  });
+  tag(SVGMatrix, 'SVGMatrix');
 
   const TR = new WeakMap();
   const trState = (o) => TR.get(o) || (() => { throw new TypeError('Illegal invocation'); })();
-  const trSet = (o, type, vals, angle, extra) => {
-    const st = trState(o);
-    if (st.readOnly) throw readOnlyError();
+  const trValues = (o) => MX.get(TR.get(o).matrix).v;
+  const trSet = (o, m, type, vals, angle, extra) => {
+    const st = TR.get(o);
+    if (st.readOnly) throw readOnlyError(`Failed to execute '${m}' on 'SVGTransform': `);
     st.type = type; st.angle = angle; st.args = extra;
-    loadMatrix(st.matrix, vals);
+    const v = trValues(o);
+    for (let i = 0; i < 6; i++) v[i] = vals[i];
     itemChanged(o);
   };
-  const rad = (d) => (d * Math.PI) / 180;
+  const trArgs = (o, m, n, args) => {
+    trState(o);
+    const pre = `Failed to execute '${m}' on 'SVGTransform': `;
+    needArgs(n, args.length, pre);
+    return Array.from(args).slice(0, n).map((v) => restricted(v, pre));
+  };
   const rotateMatrix = (a, cx, cy) => {
     const c = Math.cos(rad(a)), s = Math.sin(rad(a));
     return [c, s, -s, c, cx - c * cx + s * cy, cy - s * cx - c * cy];
@@ -623,40 +692,45 @@
     get type() { return trState(this).type; }
     get matrix() { return trState(this).matrix; }
     get angle() { return trState(this).angle; }
-    setMatrix(m) {
-      const v = matrixInit(m);
-      trSet(this, 1, v, 0, v);
+    setMatrix(matrix) {
+      trState(this);
+      const pre = "Failed to execute 'setMatrix' on 'SVGTransform': ";
+      needArgs(1, arguments.length, pre);
+      const v = mxValues(matrix, pre).slice();
+      trSet(this, 'setMatrix', 1, v, 0, v);
     }
-    setTranslate(tx, ty) { tx = finite(tx); ty = finite(ty); trSet(this, 2, [1, 0, 0, 1, tx, ty], 0, [tx, ty]); }
-    setScale(sx, sy) { sx = finite(sx); sy = finite(sy); trSet(this, 3, [sx, 0, 0, sy, 0, 0], 0, [sx, sy]); }
+    setTranslate(tx, ty) { [tx, ty] = trArgs(this, 'setTranslate', 2, arguments); trSet(this, 'setTranslate', 2, [1, 0, 0, 1, tx, ty], 0, [tx, ty]); }
+    setScale(sx, sy) { [sx, sy] = trArgs(this, 'setScale', 2, arguments); trSet(this, 'setScale', 3, [sx, 0, 0, sy, 0, 0], 0, [sx, sy]); }
     setRotate(a, cx, cy) {
-      a = finite(a); cx = finite(cx); cy = finite(cy);
-      trSet(this, 4, rotateMatrix(a, cx, cy), a, [a, cx, cy]);
+      [a, cx, cy] = trArgs(this, 'setRotate', 3, arguments);
+      trSet(this, 'setRotate', 4, rotateMatrix(a, cx, cy), a, [a, cx, cy]);
     }
-    setSkewX(a) { a = finite(a); trSet(this, 5, [1, 0, Math.tan(rad(a)), 1, 0, 0], a, [a]); }
-    setSkewY(a) { a = finite(a); trSet(this, 6, [1, Math.tan(rad(a)), 0, 1, 0, 0], a, [a]); }
+    setSkewX(a) { [a] = trArgs(this, 'setSkewX', 1, arguments); trSet(this, 'setSkewX', 5, [1, 0, Math.tan(rad(a)), 1, 0, 0], a, [a]); }
+    setSkewY(a) { [a] = trArgs(this, 'setSkewY', 1, arguments); trSet(this, 'setSkewY', 6, [1, Math.tan(rad(a)), 0, 1, 0, 0], a, [a]); }
   }
   constants(SVGTransform, {
     SVG_TRANSFORM_UNKNOWN: 0, SVG_TRANSFORM_MATRIX: 1, SVG_TRANSFORM_TRANSLATE: 2, SVG_TRANSFORM_SCALE: 3,
     SVG_TRANSFORM_ROTATE: 4, SVG_TRANSFORM_SKEWX: 5, SVG_TRANSFORM_SKEWY: 6,
   });
   tag(SVGTransform, 'SVGTransform');
-  const matrixInit = (m) => {
-    if (m === null || (typeof m !== 'object' && typeof m !== 'function')) throw new TypeError("parameter 1 is not of type 'DOMMatrix2DInit'.");
-    const g = (s, l, d) => (m[s] !== undefined ? Number(m[s]) : m[l] !== undefined ? Number(m[l]) : d);
-    return [g('a', 'm11', 1), g('b', 'm12', 0), g('c', 'm21', 0), g('d', 'm22', 1), g('e', 'm41', 0), g('f', 'm42', 0)];
+  // fromMatrixArg is the values of the SVGMatrix argument of method m of
+  // interface iface.
+  const fromMatrixArg = (args, m, iface) => {
+    const pre = `Failed to execute '${m}' on '${iface}': `;
+    needArgs(1, args.length, pre);
+    return mxValues(args[0], pre).slice();
   };
   const newTransform = (type, vals, angle, args) => {
     const t = new SVGTransform(KEY);
-    const matrix = new SVGTransformMatrix();
-    loadMatrix(matrix, vals);
-    MAT.set(matrix, t);
+    const matrix = newMatrix(vals);
+    MX.get(matrix).t = t;
     TR.set(t, { type, angle, args, matrix });
     return t;
   };
   const transformString = (t) => {
     const st = TR.get(t);
-    const m = st.matrix;
+    const [a, b, c, d, e, f] = trValues(t);
+    const m = { a, b, c, d, e, f };
     switch (st.type) {
       case 2: return `translate(${fmt(m.e)} ${fmt(m.f)})`;
       case 3: return `scale(${fmt(m.a)} ${fmt(m.d)})`;
@@ -745,10 +819,10 @@
         for (let i = 0; i + 1 < v.length; i += 2) out.push(newPoint(v[i], v[i + 1]));
         return out;
       },
-      serialize: (items) => items.map((p) => fmt(p.x) + ' ' + fmt(p.y)).join(' '),
-      accepts: (v) => v instanceof DOMPoint,
-      copy: (p) => newPoint(p.x, p.y),
-      fresh: (p) => p instanceof SVGPointItem,
+      serialize: (items) => items.map((p) => { const st = PT.get(p); return fmt(st.x) + ' ' + fmt(st.y); }).join(' '),
+      accepts: (v) => PT.has(v),
+      copy: (p) => { const st = PT.get(p); return newPoint(st.x, st.y); },
+      fresh: (p) => !PT.get(p).bound,
     },
     transform: {
       parse(s) {
@@ -757,7 +831,7 @@
       },
       serialize: (items) => items.map(transformString).join(' '),
       accepts: (v) => v instanceof SVGTransform,
-      copy(t) { const st = TR.get(t); return newTransform(st.type, M2D.map((k) => st.matrix[k]), st.angle, st.args); },
+      copy(t) { const st = TR.get(t); return newTransform(st.type, trValues(t), st.angle, st.args); },
       fresh: () => true,
     },
     length: {
@@ -923,9 +997,9 @@
   const SVGLengthList = listClass('SVGLengthList');
   const SVGNumberList = listClass('SVGNumberList');
   const SVGStringList = listClass('SVGStringList');
-  method(SVGTransformList.prototype, 'createSVGTransformFromMatrix', function (m) {
+  method(SVGTransformList.prototype, 'createSVGTransformFromMatrix', function (matrix) {
     listState(this);
-    const v = matrixInit(m);
+    const v = fromMatrixArg(arguments, 'createSVGTransformFromMatrix', 'SVGTransformList');
     return newTransform(1, v, 0, v);
   });
   method(SVGTransformList.prototype, 'consolidate', function () {
@@ -933,7 +1007,7 @@
     listWritable(st, 'consolidate');
     if (st.items.length === 0) return null;
     let m = [1, 0, 0, 1, 0, 0];
-    for (const t of st.items) m = mul(m, M2D.map((k) => TR.get(t).matrix[k]));
+    for (const t of st.items) m = mul(m, trValues(t));
     const item = newTransform(1, m, 0, m);
     for (const it of st.items) orphan(it);
     st.items = [item];
@@ -1218,7 +1292,7 @@
         return [{ t: 'M', x: x1, y: y1 }, L(x1, y1, x2, y2)];
       }
       case 'polyline': case 'polygon': {
-        const pts = KINDS.point.parse(attr(el, 'points')).map((p) => [p.x, p.y]);
+        const pts = KINDS.point.parse(attr(el, 'points')).map((p) => { const st = PT.get(p); return [st.x, st.y]; });
         if (!pts.length) return [];
         const segs = [{ t: 'M', x: pts[0][0], y: pts[0][1] }];
         for (let i = 1; i < pts.length; i++) segs.push(L(pts[i - 1][0], pts[i - 1][1], pts[i][0], pts[i][1]));
@@ -1439,10 +1513,8 @@
   };
 
   // ---------------------------------------------------------------- CTM
-  const identityMatrix = () => new DOMMatrix();
-  const toDOMMatrix = (m) => new DOMMatrix(m);
   const ctm = (el, screen) => {
-    if (!el.isConnected) return identityMatrix();
+    if (!el.isConnected) return newMatrix(ID);
     let m = el.localName === 'svg' ? ID : transformOf(el);
     let outer = el.localName === 'svg' ? el : null;
     for (let p = el.parentNode; p && isSVG(p); p = p.parentNode) {
@@ -1460,7 +1532,7 @@
       const r = outer.getBoundingClientRect();
       m = mul([1, 0, 0, 1, r.left, r.top], m);
     }
-    return toDOMMatrix(m);
+    return newMatrix(m);
   };
 
   // ---------------------------------------------------------------- interfaces
@@ -1527,21 +1599,82 @@
     const pieces = flatten(segs);
     if (!pieces.length) {
       const m = segs.find((s) => s.t === 'M');
-      return new DOMPoint(m ? m.x : 0, m ? m.y : 0);
+      return newPoint(m ? m.x : 0, m ? m.y : 0);
     }
-    if (!(d > 0)) return new DOMPoint(pieces[0][0], pieces[0][1]);
+    if (!(d > 0)) return newPoint(pieces[0][0], pieces[0][1]);
     for (const p of pieces) {
       if (d <= p[4]) {
         const t = p[4] ? d / p[4] : 0;
-        return new DOMPoint(p[0] + (p[2] - p[0]) * t, p[1] + (p[3] - p[1]) * t);
+        return newPoint(p[0] + (p[2] - p[0]) * t, p[1] + (p[3] - p[1]) * t);
       }
       d -= p[4];
     }
     const last = pieces[pieces.length - 1];
-    return new DOMPoint(last[2], last[3]);
+    return newPoint(last[2], last[3]);
   });
-  method(GEO, 'isPointInFill', function () { return false; });
-  method(GEO, 'isPointInStroke', function () { return false; });
+  // isPointInFill and isPointInStroke test a point of the element's user
+  // space against its flattened shape: the fill by its fill-rule (a point
+  // on an edge is in it), the stroke as the band stroke-width wide along the
+  // edges (without caps, joins or dashes).
+  const subpaths = (el) => {
+    const out = [];
+    let cur = null;
+    for (const sg of shapeSegments(el)) {
+      if (sg.t === 'M' || !cur) {
+        cur = { pts: [sg.t === 'M' ? [sg.x, sg.y] : [sg.x0, sg.y0]], closed: false };
+        out.push(cur);
+        if (sg.t === 'M') continue;
+      }
+      const n = sg.t === 'L' ? 1 : STEPS;
+      for (let k = 1; k <= n; k++) cur.pts.push(k === n ? [sg.x, sg.y] : segPoint(sg, k / n));
+      if (sg.close) cur.closed = true;
+    }
+    return out;
+  };
+  const segDist = (px, py, [ax, ay], [bx, by]) => {
+    const dx = bx - ax, dy = by - ay, l2 = dx * dx + dy * dy;
+    const t = l2 ? Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / l2)) : 0;
+    return Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
+  };
+  const gcs = G.getComputedStyle, gpv = CSSStyleDeclaration.prototype.getPropertyValue;
+  const styleOf = (el, prop) => {
+    const v = el.isConnected && gcs ? String(gpv.call(gcs.call(G, el), prop)).trim() : '';
+    return v || attr(el, prop) || '';
+  };
+  const pointInit = (p, m) => {
+    if (p === undefined || p === null) return [0, 0];
+    if (typeof p !== 'object' && typeof p !== 'function') {
+      throw new TypeError(`Failed to execute '${m}' on 'SVGGeometryElement': The provided value is not of type 'DOMPointInit'.`);
+    }
+    const r = {};
+    for (const k of ['w', 'x', 'y', 'z']) { const v = p[k]; r[k] = v === undefined ? 0 : Number(v); }
+    return [r.x, r.y];
+  };
+  method(GEO, 'isPointInFill', function (point) {
+    const [px, py] = pointInit(point, 'isPointInFill');
+    const evenOdd = styleOf(this, 'fill-rule') === 'evenodd';
+    let wind = 0;
+    for (const { pts } of subpaths(this)) {
+      for (let i = 0; i < pts.length; i++) {
+        const a = pts[i], b = pts[(i + 1) % pts.length];
+        if (segDist(px, py, a, b) < 1e-9) return true;
+        if (a[1] <= py) {
+          if (b[1] > py && (b[0] - a[0]) * (py - a[1]) - (px - a[0]) * (b[1] - a[1]) > 0) wind++;
+        } else if (b[1] <= py && (b[0] - a[0]) * (py - a[1]) - (px - a[0]) * (b[1] - a[1]) < 0) wind--;
+      }
+    }
+    return evenOdd ? (wind & 1) === 1 : wind !== 0;
+  });
+  method(GEO, 'isPointInStroke', function (point) {
+    const [px, py] = pointInit(point, 'isPointInStroke');
+    let w = parseFloat(styleOf(this, 'stroke-width'));
+    if (!Number.isFinite(w)) w = 1;
+    for (const { pts, closed } of subpaths(this)) {
+      const n = closed ? pts.length : pts.length - 1;
+      for (let i = 0; i < n; i++) if (segDist(px, py, pts[i], pts[(i + 1) % pts.length]) <= w / 2) return true;
+    }
+    return false;
+  });
 
   lengths('SVGRectElement', [['x', 'x', '0'], ['y', 'y', '0'], ['width', 'x', '0'], ['height', 'y', '0'], ['rx', 'x', '0'], ['ry', 'y', '0']]);
   lengths('SVGCircleElement', [['cx', 'x', '0'], ['cy', 'y', '0'], ['r', '', '0']]);
@@ -1599,8 +1732,8 @@
       if (from >= n) throw indexError(from, n, 'Failed to execute \'getSubStringLength\' on \'SVGTextContentElement\': ', 'charnum');
       return glyphsInRange(glyphs, from, Math.min(n, from + count)).reduce((k, g) => k + g.adv, 0);
     });
-    method(TC, 'getStartPositionOfChar', function (i) { const g = glyphAt(this, i, 'getStartPositionOfChar'); return new DOMPoint(g.x, g.y); });
-    method(TC, 'getEndPositionOfChar', function (i) { const g = glyphAt(this, i, 'getEndPositionOfChar'); return new DOMPoint(g.x + g.adv, g.y); });
+    method(TC, 'getStartPositionOfChar', function (i) { const g = glyphAt(this, i, 'getStartPositionOfChar'); return newPoint(g.x, g.y); });
+    method(TC, 'getEndPositionOfChar', function (i) { const g = glyphAt(this, i, 'getEndPositionOfChar'); return newPoint(g.x + g.adv, g.y); });
     method(TC, 'getExtentOfChar', function (i) { const g = glyphAt(this, i, 'getExtentOfChar'); return newRect(g.x, g.y - 0.8 * g.fs, g.adv, g.fs); });
     method(TC, 'getRotationOfChar', function (i) { glyphAt(this, i, 'getRotationOfChar'); return 0; });
     method(TC, 'getCharNumAtPosition', function (p) {
@@ -1636,10 +1769,13 @@
   method(SVGP, 'createSVGLength', function () { return newLength({ unit: 1, v: 0 }); });
   method(SVGP, 'createSVGAngle', function () { const a = new SVGAngle(KEY); ANG.set(a, { unit: 1, v: 0 }); return a; });
   method(SVGP, 'createSVGPoint', function () { return newPoint(0, 0); });
-  method(SVGP, 'createSVGMatrix', function () { return new DOMMatrix(); });
+  method(SVGP, 'createSVGMatrix', function () { return newMatrix(ID); });
   method(SVGP, 'createSVGRect', function () { return newRect(0, 0, 0, 0); });
   method(SVGP, 'createSVGTransform', function () { return newTransform(1, ID, 0, ID); });
-  method(SVGP, 'createSVGTransformFromMatrix', function (m) { const v = matrixInit(m); return newTransform(1, v, 0, v); });
+  method(SVGP, 'createSVGTransformFromMatrix', function (matrix) {
+    const v = fromMatrixArg(arguments, 'createSVGTransformFromMatrix', 'SVGSVGElement');
+    return newTransform(1, v, 0, v);
+  });
   method(SVGP, 'getElementById', function (id) {
     id = String(id);
     if (id === '') return null;
@@ -1648,7 +1784,7 @@
   });
   let currentScale = 1;
   accessor(SVGP, 'currentScale', function () { return currentScale; }, function (v) { currentScale = f32(finite(v)); });
-  accessor(SVGP, 'currentTranslate', function () { return cached(this, 'currentTranslate', () => new DOMPoint()); });
+  accessor(SVGP, 'currentTranslate', function () { return cached(this, 'currentTranslate', () => newPoint(0, 0, true)); });
   method(SVGP, 'suspendRedraw', function () { return 1; });
   for (const name of ['unsuspendRedraw', 'unsuspendRedrawAll', 'forceRedraw', 'pauseAnimations', 'unpauseAnimations', 'setCurrentTime', 'deselectAll']) {
     method(SVGP, name, function () {});
@@ -1664,8 +1800,6 @@
   for (const [name, cls] of Object.entries({
     SVGLength, SVGAnimatedLength, SVGAngle, SVGNumber, SVGAnimatedNumber, SVGAnimatedEnumeration, SVGAnimatedString,
     SVGRect, SVGAnimatedRect, SVGPreserveAspectRatio, SVGAnimatedPreserveAspectRatio, SVGTransform, SVGUnitTypes,
+    SVGPoint, SVGMatrix,
   })) defineGlobal(name, cls);
-  // SVG 2: SVGPoint and SVGMatrix are the DOM geometry types.
-  if (!G.SVGPoint) defineGlobal('SVGPoint', DOMPoint);
-  if (!G.SVGMatrix) defineGlobal('SVGMatrix', DOMMatrix);
 })

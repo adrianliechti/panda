@@ -1196,6 +1196,12 @@ func (c *Context) cssMatch(n *html.Node, pseudo string) []cssMatched {
 		if !connected {
 			return out
 		}
+		// presentation attributes: author level, before every author rule
+		if pseudo == "" {
+			if b := c.cssHintBlock(n); b != nil {
+				out = append(out, cssMatched{block: b, layer: -1, order: -1})
+			}
+		}
 	}
 	if !connected {
 		return out

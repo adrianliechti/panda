@@ -186,7 +186,7 @@ flex-wrap - k nowrap nowrap,wrap,wrap-reverse
 float - k none none,left,right,inline-start,inline-end
 flood-color - c rgb(0,_0,_0)
 flood-opacity - n 1
-font-family i F Times
+font-family i F "Times_New_Roman"
 font-feature-settings i a normal
 font-kerning i k auto auto,normal,none
 font-language-override i a normal

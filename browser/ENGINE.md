@@ -184,6 +184,17 @@ the browser the User-Agent claims, Chrome by default. After the polyfills,
   the built-in class constructed, host classes say the same, and the
   engine's own messages follow V8's ("Method Date.prototype.x called on
   incompatible receiver #<Foo>", rendered without running page code).
+  Called without new, an interface object throws Blink's TypeError:
+  "Illegal constructor" for an interface without a constructor, else
+  "Please use the 'new' operator"; `chromesurface.txt` marks which
+  (`!illegal`, `!new`) and conformSurface sets it
+  (`Object.SetInterfaceCall`).
+- SVG presentation attributes (fill, stroke-width, font-size...) and the
+  geometry attributes of shapes (x, width, r...) are in the cascade, at
+  author level before every author rule (css_hints.go), so computed
+  styles and `isPointInFill`/`isPointInStroke` see them. SVGPoint and
+  SVGMatrix are interfaces of their own, as in Chrome, not DOMPoint and
+  DOMMatrix.
 - The polyfills' internals stay out of sight: their hooks on platform
   prototypes (structured clone, transfer) are keyed by hidden symbols
   (`Realm.NewHiddenSymbol`), which no key list shows and no proxy trap

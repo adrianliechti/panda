@@ -85,8 +85,18 @@ const collect = `(() => {
   const list = (o) => Reflect.ownKeys(o).filter((k) => typeof k === 'symbol' || !/^[0-9]+$/.test(k)).map((k) => tok(o, k));
   const names = Object.getOwnPropertyNames(window).filter((k) => !/^[0-9]+$/.test(k));
   const out = { window: names.map((k) => tok(window, k)), objects: {} };
+  // call is "!illegal" for an interface object that throws "Illegal
+  // constructor" when called without new, "!new" for one with a
+  // constructor, which asks for new.
+  const call = (f) => {
+    try { f(); } catch (e) {
+      if (e instanceof TypeError && e.message === 'Illegal constructor') return ['!illegal'];
+      if (e instanceof TypeError && e.message.includes("Please use the 'new' operator")) return ['!new'];
+    }
+    return [];
+  };
   const iface = (path, f) => {
-    out.objects[path] = list(f);
+    out.objects[path] = call(f).concat(list(f));
     const p = Object.getOwnPropertyDescriptor(f, 'prototype');
     if (p && p.value && (typeof p.value === 'object' || typeof p.value === 'function') && p.value.constructor === f) out.objects[path + '.prototype'] = list(p.value);
   };
@@ -192,7 +202,7 @@ try {
   const name = (t) => t.replace(/^-/, '').replace(/=.*$/, '').replace(/:\d+$/, '');
   const isES = (k) => k.startsWith('%') || (esGlobals.has(k.split('.')[0]) && !k.startsWith('Intl'));
   const keep = (has, es) => (t) => {
-    if (has.has(name(t))) return true;
+    if (has.has(name(t)) || t.startsWith('!')) return true;
     const same = t.split('=')[1];
     return !es && same !== undefined && (same.startsWith('Array.prototype.') || has.has(same));
   };
@@ -204,7 +214,9 @@ try {
   writeFileSync(join(root, 'js', 'v8order.txt'), es);
   let web = head('Chrome\'s Web IDL surface: object path, then its own keys in order; "-" marks\n' +
     '# a non-enumerable key, ":n" a method\'s length (a constructor\'s, after "length"),\n' +
-    '# "=key" a method that is the same function as key (or Array.prototype.key).');
+    '# "=key" a method that is the same function as key (or Array.prototype.key);\n' +
+    '# an interface object called without new throws "Illegal constructor" (!illegal)\n' +
+    '# or asks for new (!new).');
   web += line('window', c.window);
   for (const k of both) if (!isES(k)) web += line(k, c.objects[k]);
   writeFileSync(join(root, 'browser', 'chromesurface.txt'), web);

@@ -60,6 +60,31 @@ func TestChromeSurface(t *testing.T) {
 		{`[Object.prototype.toString.call(visualViewport), Object.prototype.toString.call(trustedTypes), typeof Object.getOwnPropertyDescriptor(window, 'crypto').get].join()`,
 			"[object VisualViewport],[object TrustedTypePolicyFactory],function"},
 		{`(() => { const h = trustedTypes.createPolicy('t', { createHTML: (s) => s + '!' }).createHTML('<b>'); return [String(h), trustedTypes.isHTML(h), h instanceof TrustedHTML].join(); })()`, "<b>!,true,true"},
+		// an interface object called without new
+		{`[Node, Event, DOMMatrix, SVGPoint, Map, Promise, BigInt, class Foo {}].map(f => { try { f(); } catch (e) { return e.message; } }).join('|')`,
+			"Illegal constructor|Failed to construct 'Event': Please use the 'new' operator, this DOM object constructor cannot be called as a function." +
+				"|Failed to construct 'DOMMatrix': Please use the 'new' operator, this DOM object constructor cannot be called as a function." +
+				"|Illegal constructor|Constructor Map requires 'new'|Promise constructor cannot be invoked without 'new'" +
+				"|Cannot convert undefined to a BigInt|Class constructor Foo cannot be invoked without 'new'"},
+		// setlike CustomStateSet, FontFace's state, setters Chrome has
+		{`[Object.getPrototypeOf(CustomStateSet.prototype) === Object.prototype, CustomStateSet.prototype[Symbol.iterator] === CustomStateSet.prototype.values].join()`, "true,true"},
+		{`[new FontFace('a', 'url(x)').status, new FontFace('b', new ArrayBuffer(4)).status, new FontFace('c', 'url(x)').display].join()`, "unloaded,error,auto"},
+		{`(() => { try { document.createElement('video').srcObject = {}; } catch (e) { return e.message; } })()`,
+			"Failed to set the 'srcObject' property on 'HTMLMediaElement': The provided value is not of type '(MediaSourceHandle or MediaStream)'."},
+		{`(() => { const s = document.createElement('style'); s.textContent = 'p { color: red } @counter-style x { system: cyclic; symbols: a }'; document.head.append(s);
+		   const [r, cs] = s.sheet.cssRules; r.style = 'color: blue'; cs.system = 'fixed'; cs.name = 'none'; cs.name = 'y'; return [r.style.cssText, cs.system, cs.name].join('|'); })()`, "color: blue;|fixed|y"},
+		// SVGPoint and SVGMatrix are interfaces of their own
+		{`(() => { const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg'), p = svg.createSVGPoint(), m = svg.createSVGMatrix().translate(1, 2);
+		   p.x = 3; const q = p.matrixTransform(m);
+		   return [p instanceof DOMPoint, m instanceof DOMMatrix, Object.prototype.toString.call(q), q.x, q.y, 'z' in p, typeof m.flipX].join(); })()`, "false,false,[object SVGPoint],4,2,false,function"},
+		{`(() => { try { document.createElementNS('http://www.w3.org/2000/svg', 'svg').createSVGPoint().matrixTransform(new DOMMatrix()); } catch (e) { return e.message; } })()`,
+			"Failed to execute 'matrixTransform' on 'SVGPoint': parameter 1 is not of type 'SVGMatrix'."},
+		// SVG presentation attributes are in the cascade; paints compute
+		{`(() => { document.body.innerHTML = '<svg><g stroke-width="3"><rect width=10 height=5 fill="red" fill-rule="evenodd" stroke-dasharray="5 3"/></g></svg>';
+		   const r = document.querySelector('rect'), cs = getComputedStyle(r);
+		   return [cs.fill, cs.fillRule, cs.strokeWidth, cs.strokeDasharray, cs.width, r.isPointInFill({ x: 5, y: 2 }), r.isPointInFill({ x: 11, y: 2 }), r.isPointInStroke({ x: 11, y: 2 })].join('|'); })()`,
+			"rgb(255, 0, 0)|evenodd|3px|5px, 3px|10px|true|false|true"},
+		{`getComputedStyle(document.body).fontFamily`, `"Times New Roman"`},
 	})
 	// MutationRecord attributes are accessors on its prototype.
 	eval(t, p, `new MutationObserver(rs => window.rec = [Object.getOwnPropertyNames(rs[0]).length, rs[0].type, rs[0].attributeName, rs[0].addedNodes.length].join()).observe(document.body, { attributes: true }); document.body.setAttribute('x', 1)`)

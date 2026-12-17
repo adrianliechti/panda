@@ -40,6 +40,9 @@ type surfaceObject struct {
 	path string
 	keys []surfaceKey
 	rank map[string]int
+	// call is "illegal" or "new" for an interface object: its [[Call]]
+	// throws "Illegal constructor", or asks for new.
+	call string
 }
 
 var chromeSurface = sync.OnceValue(func() []surfaceObject {
@@ -51,6 +54,10 @@ var chromeSurface = sync.OnceValue(func() []surfaceObject {
 		f := strings.Fields(line)
 		so := surfaceObject{path: f[0], rank: make(map[string]int, len(f)-1)}
 		for _, t := range f[1:] {
+			if flag, ok := strings.CutPrefix(t, "!"); ok {
+				so.call = flag
+				continue
+			}
 			k := surfaceKey{enum: true, length: -1}
 			t, k.same, _ = strings.Cut(t, "=")
 			if strings.HasPrefix(t, "-") {
@@ -87,6 +94,9 @@ func (c *Context) conformSurface(enumerable func(key string, v js.Value, cur boo
 			continue
 		}
 		done[o] = true
+		if so.call != "" {
+			o.SetInterfaceCall(so.call == "new")
+		}
 		for i := range so.keys {
 			if k := &so.keys[i]; k.same != "" {
 				c.sameFunction(o, k)

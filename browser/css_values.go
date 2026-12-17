@@ -972,8 +972,85 @@ func cssNormalizeSpecial(name string, vals []cssValue) (string, bool, bool) {
 	switch name {
 	case "content":
 		return cssSerializeValues(vals), true, true
+	case "fill", "stroke":
+		s, ok := cssNormalizePaint(vals)
+		return s, ok, true
+	case "stroke-dasharray":
+		s, ok := cssNormalizeDashArray(vals)
+		return s, ok, true
 	}
 	return "", false, false
+}
+
+// cssNormalizePaint validates a <paint> (fill, stroke): none, a color, a
+// url() with an optional fallback (none or a color), context-fill or
+// context-stroke.
+func cssNormalizePaint(vals []cssValue) (string, bool) {
+	parts := cssSplitSpaces(vals)
+	if len(parts) == 0 || len(parts) > 2 {
+		return "", false
+	}
+	color := func(p []cssValue) (string, bool) {
+		if len(p) != 1 {
+			return "", false
+		}
+		if p[0].isIdent("none") {
+			return "none", true
+		}
+		return cssColorSpecified(&p[0])
+	}
+	if first := parts[0]; len(first) == 1 && (first[0].isToken(tkURL) || first[0].fn && strings.EqualFold(first[0].tok.value, "url")) {
+		u, ok := cssNormalizeImage(&first[0])
+		if !ok {
+			return "", false
+		}
+		if len(parts) == 1 {
+			return u, true
+		}
+		f, ok := color(parts[1])
+		if !ok {
+			return "", false
+		}
+		return u + " " + f, true
+	}
+	if len(parts) != 1 {
+		return "", false
+	}
+	if p := parts[0]; len(p) == 1 && (p[0].isIdent("context-fill") || p[0].isIdent("context-stroke")) {
+		return strings.ToLower(p[0].tok.value), true
+	}
+	return color(parts[0])
+}
+
+// cssNormalizeDashArray validates stroke-dasharray: none, or a list of
+// non-negative lengths, percentages and numbers separated by commas and/or
+// spaces, serialized with commas.
+func cssNormalizeDashArray(vals []cssValue) (string, bool) {
+	if len(vals) == 1 && vals[0].isIdent("none") {
+		return "none", true
+	}
+	var out []string
+	for _, part := range cssSplitCommas(vals) {
+		items := cssSplitSpaces(cssTrimWS(part))
+		if len(items) == 0 {
+			return "", false
+		}
+		for _, it := range items {
+			if len(it) != 1 {
+				return "", false
+			}
+			v := &it[0]
+			s, ok := cssNumberValue(v, true, false)
+			if !ok {
+				s, ok = cssLengthValue(v, true, true, false)
+			}
+			if !ok {
+				return "", false
+			}
+			out = append(out, s)
+		}
+	}
+	return strings.Join(out, ", "), true
 }
 
 // ---------------------------------------------------------------------------

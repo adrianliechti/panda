@@ -253,6 +253,22 @@ func (o *Object) IsArray() bool { return o.class == classArray }
 
 // IsFunction reports whether typeof o is "function" (callable, and not an
 // [[IsHTMLDDA]] object such as document.all).
+// SetInterfaceCall makes o, a function standing for a Web IDL interface,
+// throw Blink's TypeError when called without new: "Illegal constructor"
+// for an interface without a constructor, else "Failed to construct
+// '<name>': Please use the 'new' operator, ...". new o() is unchanged.
+func (o *Object) SetInterfaceCall(constructible bool) {
+	if o.flags&objCallable == 0 {
+		return
+	}
+	o.flags &^= objWebCtor | objIllegalCtor
+	if constructible {
+		o.flags |= objWebCtor
+	} else {
+		o.flags |= objIllegalCtor
+	}
+}
+
 func (o *Object) IsFunction() bool {
 	return o.flags&objCallable != 0 && o.flags&objIsHTMLDDA == 0
 }

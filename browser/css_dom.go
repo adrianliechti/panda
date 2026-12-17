@@ -789,7 +789,16 @@ func (c *Context) cssInstall() {
 		c.cssChanged()
 		return nil
 	})
-	styleRule.getter("style", func(this js.Value) (js.Value, error) { return c.cssRuleStyle(c.cssThisRule(this)), nil })
+	// style is [PutForwards=cssText]: assigning it sets the declarations.
+	styleGetter := func(this js.Value) (js.Value, error) { return c.cssRuleStyle(c.cssThisRule(this)), nil }
+	styleSetter := func(this js.Value, v js.Value) error {
+		st, err := styleGetter(this)
+		if err != nil {
+			return err
+		}
+		return toObj(st).Set("cssText", v)
+	}
+	styleRule.accessor("style", styleGetter, styleSetter)
 
 	importRule := c.defineClass("CSSImportRule", rule, nil)
 	importRule.getter("href", func(this js.Value) (js.Value, error) { return js.Str(c.cssThisRule(this).href), nil })
@@ -830,10 +839,9 @@ func (c *Context) cssInstall() {
 		return js.Str(r.supportsText), nil
 	})
 
-	styleGetter := func(this js.Value) (js.Value, error) { return c.cssRuleStyle(c.cssThisRule(this)), nil }
 	c.defineClass("CSSFontFaceRule", rule, nil).getter("style", styleGetter)
 	page := c.defineClass("CSSPageRule", grouping, nil)
-	page.getter("style", styleGetter)
+	page.accessor("style", styleGetter, styleSetter)
 	page.accessor("selectorText", func(this js.Value) (js.Value, error) { return js.Str(c.cssThisRule(this).prelude), nil },
 		func(this js.Value, v js.Value) error {
 			r := c.cssThisRule(this)
@@ -843,11 +851,11 @@ func (c *Context) cssInstall() {
 			}
 			return nil
 		})
-	c.defineClass("CSSMarginRule", rule, nil).getter("style", styleGetter).getter("name", func(this js.Value) (js.Value, error) {
+	c.defineClass("CSSMarginRule", rule, nil).accessor("style", styleGetter, styleSetter).getter("name", func(this js.Value) (js.Value, error) {
 		return js.Str(c.cssThisRule(this).name), nil
 	})
 	nd := c.defineClass("CSSNestedDeclarations", rule, nil)
-	nd.getter("style", styleGetter)
+	nd.accessor("style", styleGetter, styleSetter)
 
 	kfs := c.defineClass("CSSKeyframesRule", rule, nil)
 	kfs.accessor("name", func(this js.Value) (js.Value, error) { return js.Str(c.cssThisRule(this).name), nil },
@@ -913,7 +921,7 @@ func (c *Context) cssInstall() {
 			c.cssChanged()
 			return nil
 		})
-	kf.getter("style", styleGetter)
+	kf.accessor("style", styleGetter, styleSetter)
 
 	ns := c.defineClass("CSSNamespaceRule", rule, nil)
 	ns.getter("namespaceURI", func(this js.Value) (js.Value, error) { return js.Str(c.cssThisRule(this).href), nil })
@@ -949,15 +957,46 @@ func (c *Context) cssInstall() {
 	})
 	c.defineClass("CSSStartingStyleRule", grouping, nil)
 	cs := c.defineClass("CSSCounterStyleRule", rule, nil)
-	cs.getter("name", func(this js.Value) (js.Value, error) { return js.Str(c.cssThisRule(this).name), nil })
+	cs.accessor("name", func(this js.Value) (js.Value, error) { return js.Str(c.cssThisRule(this).name), nil },
+		func(this js.Value, v js.Value) error {
+			// a <counter-style-name> other than the names @counter-style may
+			// not redefine; anything else leaves the rule unchanged
+			r := c.cssThisRule(this)
+			s := strings.TrimSpace(toStr(v))
+			if !cssValidIdentStart(s) || strings.ContainsAny(s, " \t\n;{}()") {
+				return nil
+			}
+			switch strings.ToLower(s) {
+			case "none", "inherit", "initial", "unset", "revert", "revert-layer", "default",
+				"decimal", "disc", "square", "circle", "disclosure-open", "disclosure-closed":
+				return nil
+			}
+			r.name = s
+			c.cssChanged()
+			return nil
+		})
 	for _, d := range []string{"system", "symbols", "additiveSymbols", "negative", "prefix", "suffix", "range", "pad", "speakAs", "fallback"} {
 		desc := cssPropName(d)
-		cs.getter(d, func(this js.Value) (js.Value, error) {
+		cs.accessor(d, func(this js.Value) (js.Value, error) {
 			r := c.cssThisRule(this)
 			if r.decls == nil {
 				return js.Str(""), nil
 			}
 			return js.Str(r.decls.get(desc)), nil
+		}, func(this js.Value, v js.Value) error {
+			// one declaration of this descriptor; anything else is ignored
+			r := c.cssThisRule(this)
+			ds := cssParseDeclList(desc + ":" + toStr(v))
+			if len(ds) != 1 || ds[0].name != desc || ds[0].important {
+				return nil
+			}
+			if r.decls == nil {
+				r.decls = &cssDeclBlock{rule: r, descriptors: true}
+			}
+			if cssBlockSet(r.decls, desc, ds[0].value, false, false) {
+				c.cssChanged()
+			}
+			return nil
 		})
 	}
 	prop := c.defineClass("CSSPropertyRule", rule, nil)
@@ -978,11 +1017,18 @@ func (c *Context) cssInstall() {
 		return js.Str(r.decls.get("initial-value")), nil
 	})
 	ffv := c.defineClass("CSSFontFeatureValuesRule", rule, nil)
-	ffv.getter("fontFamily", func(this js.Value) (js.Value, error) { return js.Str(c.cssThisRule(this).prelude), nil })
+	ffv.accessor("fontFamily", func(this js.Value) (js.Value, error) { return js.Str(c.cssThisRule(this).prelude), nil },
+		func(this js.Value, v js.Value) error {
+			if s := strings.TrimSpace(toStr(v)); s != "" && !strings.ContainsAny(s, ";{}") {
+				c.cssThisRule(this).prelude = s
+				c.cssChanged()
+			}
+			return nil
+		})
 	fpv := c.defineClass("CSSFontPaletteValuesRule", rule, nil)
 	fpv.getter("name", func(this js.Value) (js.Value, error) { return js.Str(c.cssThisRule(this).name), nil })
 	c.defineClass("CSSViewTransitionRule", rule, nil)
-	c.defineClass("CSSPositionTryRule", rule, nil).getter("style", styleGetter).getter("name", func(this js.Value) (js.Value, error) {
+	c.defineClass("CSSPositionTryRule", rule, nil).accessor("style", styleGetter, styleSetter).getter("name", func(this js.Value) (js.Value, error) {
 		return js.Str(c.cssThisRule(this).name), nil
 	})
 

@@ -496,11 +496,17 @@ func (c *Context) defineExoticClass(name string, parent *class, construct ctorFu
 	if construct == nil && parent != nil && name != "HTMLUnknownElement" && c.isHTMLElementClass(parent) {
 		construct = func(call *js.Call, this *js.Object) (*js.Object, error) { return c.htmlConstruct(name, call, this) }
 	}
+	// Called without new, an interface without a constructor is illegal;
+	// one with a constructor asks for new.
+	callMsg := "Illegal constructor"
+	if construct != nil {
+		callMsg = "Failed to construct '" + name + "': Please use the 'new' operator, this DOM object constructor cannot be called as a function."
+	}
 	spec := js.ClassSpec{
 		Name:   name,
 		Exotic: x,
 		Call: func(*js.Call) (js.Value, error) {
-			return js.Undefined, js.TypeError("Failed to construct '%s': Please use the 'new' operator, this DOM object constructor cannot be called as a function.", name)
+			return js.Undefined, js.TypeError("%s", callMsg)
 		},
 	}
 	if parent != nil {
@@ -702,6 +708,13 @@ var idlMethodLength = map[string]int{
 
 func (cl *class) static(name string, v any) *class {
 	_ = defineData(cl.ctor, name, toValue(cl.c.realm, v), false, false, true)
+	return cl
+}
+
+// staticMethod defines a static operation of the interface (writable,
+// configurable and enumerable, as WebIDL's operations are).
+func (cl *class) staticMethod(name string, length int, fn js.Func) *class {
+	_ = defineData(cl.ctor, name, newFnN(cl.c.realm, name, length, fn), true, true, true)
 	return cl
 }
 

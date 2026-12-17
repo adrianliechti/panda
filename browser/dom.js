@@ -193,19 +193,35 @@
   define(DOMImplementation.prototype, 'hasFeature', function () { return true; });
 
   // ---------------------------------------------------------------- CustomStateSet
+  // ElementInternals.states: a setlike of strings (no Set: its members
+  // stand for one kept out of sight). N.customStateHas answers :state()
+  // without the page's code.
   {
-    let allow = false;
-    class CustomStateSet extends Set {
-      constructor() {
-        if (!allow) throw new TypeError('Illegal constructor');
-        super();
+    const TOKEN = N.hiddenSymbol('customStateSet');
+    const sets = new WeakMap();
+    const setOf = (o) => { const s = sets.get(o); if (!s) throw new TypeError('Illegal invocation'); return s; };
+    const S = Set.prototype;
+    const { add, clear, delete: del, entries, forEach, has, keys, values } = S;
+    const size = Object.getOwnPropertyDescriptor(S, 'size').get;
+    class CustomStateSet {
+      constructor(t) { if (t !== TOKEN) throw new TypeError('Illegal constructor'); sets.set(this, new Set()); }
+      get size() { return size.call(setOf(this)); }
+      add(value) { add.call(setOf(this), String(value)); }
+      clear() { clear.call(setOf(this)); }
+      delete(value) { return del.call(setOf(this), String(value)); }
+      entries() { return entries.call(setOf(this)); }
+      forEach(callback) {
+        const s = setOf(this), thisArg = arguments[1];
+        if (typeof callback !== 'function') throw new TypeError("Failed to execute 'forEach' on 'CustomStateSet': The callback provided as parameter 1 is not a function.");
+        forEach.call(s, (v) => { callback.call(thisArg, v, v, this); });
       }
+      has(value) { return has.call(setOf(this), String(value)); }
+      keys() { return keys.call(setOf(this)); }
+      values() { return values.call(setOf(this)); }
     }
     tag(CustomStateSet, 'CustomStateSet');
     defineGlobal('CustomStateSet', CustomStateSet);
-    N.newCustomStateSet = () => {
-      allow = true;
-      try { return new CustomStateSet(); } finally { allow = false; }
-    };
+    N.newCustomStateSet = () => new CustomStateSet(TOKEN);
+    N.customStateHas = (o, name) => { const s = sets.get(o); return !!s && has.call(s, name); };
   }
 })

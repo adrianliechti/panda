@@ -473,7 +473,7 @@ func (r *Runtime) classRealm(cls *Class) *classRealm {
 	if spec.Call == nil {
 		name := spec.Name
 		ctor.internal.(*nativeFunc).fn = func(r *Runtime, this Value, args []Value) Value {
-			panic(r.newTypeError("Failed to construct '%s': Please use the 'new' operator", name))
+			panic(r.newTypeError("Failed to construct '%s': Please use the 'new' operator, this DOM object constructor cannot be called as a function.", name))
 		}
 	}
 	if spec.Construct == nil {

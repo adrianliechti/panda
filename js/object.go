@@ -57,6 +57,10 @@ const (
 	objClassCtor      // class constructor: [[Call]] throws
 	objIsHTMLDDA
 	objIsProto // on a cached prototype chain (see protoChanged)
+	// a Web IDL interface object: [[Call]] throws Blink's TypeError, for
+	// an interface with a constructor or without one (SetInterfaceCall)
+	objWebCtor
+	objIllegalCtor
 )
 
 // Object is a JavaScript object.

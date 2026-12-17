@@ -2055,8 +2055,10 @@ func (c *Context) installDocument(document *class) {
 	})
 	document.getter("visibilityState", func(this js.Value) (js.Value, error) { return js.Str("visible"), nil })
 	document.getter("hidden", func(this js.Value) (js.Value, error) { return js.Bool(false), nil })
-	document.getter("fullscreenElement", func(this js.Value) (js.Value, error) { return js.Null, nil })
-	document.getter("fullscreenEnabled", func(this js.Value) (js.Value, error) { return js.Bool(false), nil })
+	// [LegacyLenientSetter]: assigning them does nothing
+	lenient := func(this js.Value, v js.Value) error { return nil }
+	document.accessor("fullscreenElement", func(this js.Value) (js.Value, error) { return js.Null, nil }, lenient)
+	document.accessor("fullscreenEnabled", func(this js.Value) (js.Value, error) { return js.Bool(true), nil }, lenient)
 	document.getter("pointerLockElement", func(this js.Value) (js.Value, error) { return js.Null, nil })
 	document.getter("scrollingElement", func(this js.Value) (js.Value, error) { return c.wrap(documentElement(docOf(this))), nil })
 	document.getter("currentScript", func(this js.Value) (js.Value, error) {

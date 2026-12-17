@@ -1135,10 +1135,13 @@ func (r *Runtime) valueDesc(v Value) string {
 }
 
 func (r *Runtime) callObj(f *Object, this Value, args []Value) Value {
+	if f.flags&(objWebCtor|objIllegalCtor) != 0 {
+		panic(r.interfaceCallError(f))
+	}
 	switch fi := f.internal.(type) {
 	case *closure:
 		if f.flags&objClassCtor != 0 {
-			panic(r.newTypeError("class constructors must be invoked with 'new'"))
+			panic(r.newTypeError("Class constructor %s cannot be invoked without 'new'", fi.code.name))
 		}
 		return r.callClosure(f, fi, this, args, nil)
 	case *nativeFunc:
@@ -1179,12 +1182,24 @@ func (r *Runtime) callNative(f *Object, nf *nativeFunc, this Value, args []Value
 		return r.callHost(f, nf, nf.host, this, args, nil)
 	}
 	if nf.fn == nil {
-		panic(r.newTypeError("%s constructor requires 'new'", nf.name))
+		if nf.name == "Promise" {
+			panic(r.newTypeError("Promise constructor cannot be invoked without 'new'"))
+		}
+		panic(r.newTypeError("Constructor %s requires 'new'", nf.name))
 	}
 	r.pushNativeFrame(f, this, nil)
 	v := nf.fn(r, this, args)
 	r.popFrame()
 	return v
+}
+
+// interfaceCallError is the TypeError Blink throws for a call of an
+// interface object (SetInterfaceCall) without new.
+func (r *Runtime) interfaceCallError(f *Object) *Exception {
+	if f.flags&objIllegalCtor != 0 {
+		return r.newTypeError("Illegal constructor")
+	}
+	return r.newTypeError("Failed to construct '%s': Please use the 'new' operator, this DOM object constructor cannot be called as a function.", r.functionNameOf(f))
 }
 
 func (r *Runtime) callNativeInRealm(f *Object, nf *nativeFunc, this Value, args []Value) Value {

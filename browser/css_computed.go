@@ -798,6 +798,37 @@ func (c *Context) cssCompute(es *cssElemStyle, prop string) string {
 		return spec
 	case "width", "height":
 		return c.cssComputeSize(es, prop, spec)
+	case "fill", "stroke":
+		// colors compute; a paint server's url() resolves, unless it is
+		// a fragment of this document
+		var parts []string
+		for _, p := range cssSplitSpaces(cssTrimWS(cssParseComponents(spec))) {
+			t := cssSerializeValues(p)
+			switch {
+			case len(p) != 1 || p[0].isIdent("none") || p[0].isIdent("context-fill") || p[0].isIdent("context-stroke"):
+			case p[0].isToken(tkURL) || p[0].fn && strings.EqualFold(p[0].tok.value, "url"):
+				if !strings.HasPrefix(t, `url("#`) && !strings.HasPrefix(t, "url(#") {
+					t = c.cssResolveURLs(t, base)
+				}
+			default:
+				t = cssColorComputed(t, c.cssGet(es, "color"))
+			}
+			parts = append(parts, t)
+		}
+		return strings.Join(parts, " ")
+	case "stroke-dasharray":
+		if spec == "none" {
+			return spec
+		}
+		var parts []string
+		for _, item := range strings.Split(spec, ", ") {
+			if n, err := strconv.ParseFloat(item, 64); err == nil {
+				parts = append(parts, cssPx(n))
+				continue
+			}
+			parts = append(parts, c.cssComputeLengths(es, item, true))
+		}
+		return strings.Join(parts, ", ")
 	case "opacity", "fill-opacity", "stroke-opacity", "flood-opacity", "stop-opacity":
 		vals := cssTrimWS(cssParseComponents(spec))
 		if len(vals) == 1 {
@@ -1385,6 +1416,9 @@ func (c *Context) cssResolvedSize(es *cssElemStyle, prop, computed string) strin
 		return computed
 	}
 	b := c.lyBox(es.n)
+	if b == nil && es.n.Namespace == "svg" {
+		return computed // an SVG shape's width and height are its own
+	}
 	if b == nil || b.IsInline() && !b.IsReplaced() {
 		return "auto"
 	}

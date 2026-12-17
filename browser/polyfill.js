@@ -1515,10 +1515,8 @@
   defineGlobal('caches', undefined);
   delete G.caches;
   if (!G.Audio) defineGlobal('Audio', function Audio(src) { const a = document.createElement('audio'); if (src !== undefined) a.src = src; return a; });
-  defineGlobal('FontFace', class FontFace { constructor(f, s) { this.family = f; this.source = s; this.status = 'loaded'; } load() { return Promise.resolve(this); } });
   if (!G.Touch) defineGlobal('Touch', class Touch { constructor(i = {}) { Object.assign(this, i); } });
   if (!G.ElementInternals) defineGlobal('ElementInternals', class ElementInternals {});
-  if (!G.CustomStateSet) defineGlobal('CustomStateSet', Set);
   if (typeof G.Event === 'function') {
     for (const k of ['NONE', 'CAPTURING_PHASE', 'AT_TARGET', 'BUBBLING_PHASE']) void k;
   }
