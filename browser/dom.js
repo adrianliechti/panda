@@ -206,9 +206,10 @@
     class CustomStateSet {
       constructor(t) { if (t !== TOKEN) throw new TypeError('Illegal constructor'); sets.set(this, new Set()); }
       get size() { return size.call(setOf(this)); }
-      add(value) { add.call(setOf(this), String(value)); }
-      clear() { clear.call(setOf(this)); }
-      delete(value) { return del.call(setOf(this), String(value)); }
+      // a change restyles (:state() reads the set)
+      add(value) { const s = setOf(this), v = String(value); if (!has.call(s, v)) { add.call(s, v); N.customStatesChanged(); } }
+      clear() { const s = setOf(this); if (size.call(s)) { clear.call(s); N.customStatesChanged(); } }
+      delete(value) { const r = del.call(setOf(this), String(value)); if (r) N.customStatesChanged(); return r; }
       entries() { return entries.call(setOf(this)); }
       forEach(callback) {
         const s = setOf(this), thisArg = arguments[1];

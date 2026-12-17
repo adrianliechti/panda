@@ -71,6 +71,7 @@ func (c *Context) attachShadowRoot(host *html.Node, init shadowInit) (*html.Node
 	c.shadowRoots[host] = root
 	c.shadowHosts[root] = host
 	c.shadowModes[root] = init.mode
+	c.cssShadowAttached(host)
 	si := c.shadowOf(root)
 	si.delegatesFocus = init.delegatesFocus
 	si.clonable = init.clonable

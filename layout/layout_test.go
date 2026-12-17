@@ -246,14 +246,15 @@ func TestReplacedAndControls(t *testing.T) {
 	d.eq("canvas w", d.find("cv").W, 300)
 	d.eq("canvas h", d.find("cv").H, 150)
 	d.eq("canvas2", d.find("cv2").W, 200)
-	// text fields: round(avg char width) * size + round(bbox width) -
-	// round(avg) for Liberation Sans at 13.33px (8 and 25), plus padding
-	// and border, as Chrome sizes them with that font
+	// text fields: round(avg char width) * size + round(max char width) -
+	// round(avg), as Chrome on macOS takes them from the font (the width of
+	// "x" and the ascent: 7 and 12 for Liberation Sans at 13.33px), plus
+	// padding and border; the values are Mac Chrome's
 	in := d.find("in")
-	d.eq("input w", in.W, 185)
+	d.eq("input w", in.W, 153)
 	d.eq("input h", in.H, 21)
-	d.eq("input1 w", d.find("in1").W, 33)
-	d.eq("input40 w", d.find("in40").W, 345)
+	d.eq("input1 w", d.find("in1").W, 20)
+	d.eq("input40 w", d.find("in40").W, 293)
 	d.eq("checkbox", d.find("cb").W, 13)
 	d.eq("svg", d.find("svg").W, 300)
 }

@@ -86,8 +86,10 @@ func (c *Context) layoutTree() *layout.Tree {
 	st := c.cssValidateCache()
 	vw, vh := c.viewport()
 	ly := c.lyState()
+	sx, sy := c.windowScroll()
 	if lc := c.layoutCache; lc != nil && lc.mut == c.mutationVersion && lc.key == st.cacheKey && lc.epoch == ly.epoch &&
 		lc.vw == vw && lc.vh == vh {
+		lc.tree.Scroll(sx, sy) // sticky boxes follow the viewport
 		return lc.tree
 	}
 	root := documentElement(c.doc)
@@ -100,7 +102,7 @@ func (c *Context) layoutTree() *layout.Tree {
 		st.pinned = true
 		func() {
 			defer func() { st.pinned = false }()
-			tree = layout.Layout(root, s, layout.Options{ViewportWidth: vw, ViewportHeight: vh})
+			tree = layout.Layout(root, s, layout.Options{ViewportWidth: vw, ViewportHeight: vh, ScrollX: sx, ScrollY: sy})
 		}()
 		ly.styles, ly.pseudo = s.styles, s.pseudo
 		// the dropped styles this pass did not take back are of removed

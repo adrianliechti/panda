@@ -106,7 +106,7 @@ func (c *Context) cssSetAdopted(root *html.Node, v js.Value) {
 	}
 	target := c.cssAdoptedArray(root)
 	_ = target.Set("length", js.Int(0))
-	defer c.cssChanged()
+	defer c.cssAdoptedChanged(root)
 	doc := c.ownerDocument(root)
 	if root.Type == html.DocumentNode && c.shadowHosts[root] == nil {
 		doc = root
@@ -142,6 +142,54 @@ func itoa(i int) string {
 		b[p] = '-'
 	}
 	return string(b[p:])
+}
+
+// cssAdoptedChanged invalidates after root's adoptedStyleSheets changed. A
+// shadow root's sheets style its tree, its host and the host's children
+// (::slotted): only the host's subtree restyles, as Blink invalidates the
+// tree scope (each instance of a component adopting its sheets would
+// otherwise restyle the page). The document's restyle everything.
+func (c *Context) cssAdoptedChanged(root *html.Node) {
+	host := c.shadowHosts[root]
+	if host == nil {
+		c.cssChanged()
+		return
+	}
+	delete(c.cssState().scopes, root) // (cssScopeFor compiles it again)
+	c.cssDropHost(host)
+}
+
+// cssShadowAttached restyles a host's subtree after it got a shadow root:
+// the flat tree changed there only (its children are slotted or not
+// rendered now).
+func (c *Context) cssShadowAttached(host *html.Node) {
+	if c.css == nil {
+		return
+	}
+	c.css.cq.nearest = nil // (other query containers)
+	c.cssDropHost(host)
+}
+
+// cssDropHost drops the styles of a shadow host's subtree, its shadow
+// trees included.
+func (c *Context) cssDropHost(host *html.Node) {
+	st := c.cssState()
+	c.layoutCache = nil
+	var walk func(n *html.Node)
+	walk = func(n *html.Node) {
+		if n.Type == html.ElementNode {
+			st.dropStyles(n)
+			delete(st.blooms, n)
+			if sr := c.shadowRoots[n]; sr != nil {
+				walk(sr)
+			}
+		}
+		for ch := n.FirstChild; ch != nil; ch = ch.NextSibling {
+			walk(ch)
+		}
+	}
+	walk(host)
+	c.cssAnimSchedule()
 }
 
 // cssAdoptedSheets reads a root's adopted sheets.

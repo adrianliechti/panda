@@ -302,6 +302,7 @@ func (c *Context) missingImageURLs() []string {
 		if st.ListStyleImage != "" && b.Marker != nil {
 			add(st.ListStyleImage)
 		}
+		add(st.ContentImage)
 		if b.Node != nil && b.Pseudo == "" && b.Node.Namespace == "svg" && b.Node.Data == "svg" {
 			// documents its <use>s show (icon sprites)
 			walkSVGUses(b.Node, func(href string) {

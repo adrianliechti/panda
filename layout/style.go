@@ -430,7 +430,8 @@ const (
 )
 
 // TrackEntry is a part of grid-template-rows/columns: a track or a
-// repeat() of tracks, with line names before each track and after the last.
+// repeat() of tracks, with line names before each track and after the last
+// (of each repetition). An entry without tracks names a line only.
 type TrackEntry struct {
 	Repeat RepeatKind
 	Count  int // for RepeatCount (1 for a plain track)
@@ -563,6 +564,9 @@ type Corner struct{ X, Y Length }
 // percentages), keywords as enums. The zero value is not the initial
 // style: start from NewStyle.
 type Style struct {
+	// Display is the display type; for an absolutely positioned box, the
+	// one before blockification (layout blockifies it), which decides its
+	// static position.
 	Display    Display
 	Position   Position
 	Float      Float
@@ -587,8 +591,17 @@ type Style struct {
 	OverflowY  Overflow
 	Visibility Visibility
 	Opacity    float64
-	// AspectRatio is width/height, 0 for auto.
-	AspectRatio float64
+	// AspectRatio is width/height, 0 for auto. AspectRatioAuto: it is
+	// "auto && <ratio>", so a replaced element's natural ratio wins.
+	AspectRatio     float64
+	AspectRatioAuto bool
+	// Contain is the layout and paint containment of contain, and whether
+	// container-type makes the box a size container.
+	Contain Contain
+	// Isolated: a property layout doesn't otherwise model makes the box a
+	// stacking context (filter, isolation: isolate, mix-blend-mode,
+	// will-change and the like).
+	Isolated bool
 
 	// Text
 	FontFamily    []string
@@ -677,6 +690,9 @@ type Style struct {
 	GridColumnEnd       GridLine
 	GridRowStart        GridLine
 	GridRowEnd          GridLine
+	// grid-template-columns/rows: subgrid; GridTemplateColumns/Rows then
+	// name its lines, an entry each
+	SubgridColumns, SubgridRows bool
 
 	// Tables
 	BorderCollapse bool
@@ -689,13 +705,19 @@ type Style struct {
 	Content string
 
 	// Replaced elements: the natural size of an image, video poster, canvas
-	// or the like, when known (HasNatural).
-	HasNatural            bool
-	NaturalW, NaturalH    float64
+	// or the like, when known (HasNatural). An SVG image can lack a
+	// natural width or height (0) and have only a NaturalRatio (0: none).
+	HasNatural         bool
+	NaturalW, NaturalH float64
+	NaturalRatio       float64
+	// ContentImage is the URL of the image content: url() replaces an
+	// element's content with: it is a replaced element then.
+	ContentImage          string
 	ObjectFit             ObjectFit
-	ObjectPosition        [2]Length // object-position x, y
-	ControlText           string    // the text shown in a form control (its value or placeholder)
-	ControlPlaceholder    bool      // ControlText is a placeholder
+	ObjectPosition        [2]Length   // object-position x, y
+	ControlText           string      // the text shown in a form control (its value or placeholder)
+	ControlPlaceholder    bool        // ControlText is a placeholder
+	PlaceholderColor      color.NRGBA // of ::placeholder, when ControlPlaceholder
 	Transform             *Transform
 	transformOriginIgnore bool
 	// ClipKind and ClipBox are the clip property (rect(top, right,
@@ -714,6 +736,20 @@ type Style struct {
 	// menu list appearance, not appearance: none
 	MenuList bool
 }
+
+// Contain flags (css-contain-2). Layout and paint containment make the box
+// an independent formatting context, a stacking context and the
+// containing block of its absolutely positioned descendants; paint
+// containment also clips its content to the padding box. A size container
+// (container-type: size or inline-size) is an independent formatting
+// context only (css-conditional-5).
+type Contain uint8
+
+const (
+	ContainLayout Contain = 1 << iota
+	ContainPaint
+	ContainSizeQuery
+)
 
 // WebkitAlign is a text-align of -webkit-left, -webkit-center or
 // -webkit-right, which also aligns block-level children narrower than
@@ -842,6 +878,21 @@ func (s *Style) isScrollContainer() bool {
 }
 
 func (s *Style) clips() bool { return s.OverflowX != OverflowVisible || s.OverflowY != OverflowVisible }
+
+// contained reports whether the box has layout or paint containment.
+func (s *Style) contained() bool { return s.Contain&(ContainLayout|ContainPaint) != 0 }
+
+// clipsAxes reports on which axes the box clips its content to its padding
+// box: overflow other than visible, or paint containment (as overflow:
+// clip).
+func (s *Style) clipsAxes() (x, y bool) {
+	p := s.Contain&ContainPaint != 0
+	return p || s.OverflowX != OverflowVisible, p || s.OverflowY != OverflowVisible
+}
+
+// containsAbs reports whether the box is the containing block of its
+// absolutely positioned descendants.
+func (s *Style) containsAbs() bool { return s.isPositioned() || s.Transform != nil || s.contained() }
 
 // Font returns the font face of a style and whether it is synthesized
 // oblique (no italic face).

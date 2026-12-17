@@ -20,6 +20,11 @@ func fixedBP(st *Style) float64 {
 	return st.Border[Left] + st.Border[Right] + st.Padding[Left].Or(0, 0) + st.Padding[Right].Or(0, 0)
 }
 
+// fixedBPV returns the vertical borders and non-percentage padding.
+func fixedBPV(st *Style) float64 {
+	return st.Border[Top] + st.Border[Bottom] + st.Padding[Top].Or(0, 0) + st.Padding[Bottom].Or(0, 0)
+}
+
 func fixedM(st *Style) float64 {
 	return st.Margin[Left].Or(0, 0) + st.Margin[Right].Or(0, 0)
 }
@@ -55,8 +60,15 @@ func (lc *lctx) computeIntrinsicW(b *Box, ignoreWidth bool) (float64, float64) {
 		}
 		return math.Max(w, bp)
 	}
+	// a replaced box with a percentage width or max-width is compressible:
+	// its min-content contribution resolves them against 0
+	// (css-sizing-3 §5.2.2)
+	compressible := b.kind == kReplaced && (st.Width.HasPct() || st.MaxWidth.HasPct())
 	if v, ok := st.Width.Resolve(-1); ok && b.kind != kInline && !ignoreWidth {
 		w := clamp(toBorder(v))
+		if compressible {
+			return clamp(bp), w
+		}
 		return w, w
 	}
 	if h, ok := st.Height.Resolve(-1); ok && st.AspectRatio > 0 && !ignoreWidth && b.kind != kInline && b.kind != kText && b.kind != kReplaced {
@@ -73,12 +85,11 @@ func (lc *lctx) computeIntrinsicW(b *Box, ignoreWidth bool) (float64, float64) {
 	var mn, mx float64
 	switch b.kind {
 	case kReplaced:
-		w := lc.replacedIntrinsicW(b)
-		if st.Width.HasPct() || st.MaxWidth.HasPct() {
-			mn = 0 // a percentage of an unknown width: compressible
-			return clamp(bp), clamp(w + bp)
+		w := clamp(lc.replacedIntrinsicW(b) + bp)
+		if compressible {
+			return clamp(bp), w
 		}
-		return clamp(w + bp), clamp(w + bp)
+		return w, w
 	case kFlex:
 		mn, mx = lc.flexIntrinsic(b)
 	case kGrid:

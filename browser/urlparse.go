@@ -46,7 +46,15 @@ func wDefaultPort(scheme string) int {
 	return -1
 }
 
-func (u *wURL) special() bool { _, ok := wSpecialSchemes[u.scheme]; return ok }
+// special reports whether the scheme is special (a switch: the parser asks
+// for every character of a path).
+func (u *wURL) special() bool {
+	switch u.scheme {
+	case "ftp", "file", "http", "https", "ws", "wss":
+		return true
+	}
+	return false
+}
 
 func (u *wURL) credentials() bool { return u.username != "" || u.password != "" }
 
@@ -634,23 +642,27 @@ func (u *wURL) parse(in string, base *wURL, override int) error {
 				buf = append(buf, []rune(sb.String())...)
 			}
 		case stOpaquePath:
+			// the path up to ? or # at once: appending a character at a time
+			// to the string is quadratic (megabytes of data: URLs)
+			var sb strings.Builder
+			sb.WriteString(u.opath)
+			for ; p < n && input[p] != '?' && input[p] != '#'; p++ {
+				if input[p] != ' ' {
+					pctEncodeRune(&sb, input[p], inC0Set)
+				} else if nx := next(1); nx == '?' || nx == '#' {
+					sb.WriteString("%20")
+				} else {
+					sb.WriteByte(' ')
+				}
+			}
+			u.opath = sb.String()
 			switch {
-			case c == '?':
+			case p < n && input[p] == '?':
 				u.query, u.hasQuery = "", true
 				state = stQuery
-			case c == '#':
+			case p < n && input[p] == '#':
 				u.frag, u.hasFrag = "", true
 				state = stFragment
-			case c == ' ':
-				if nx := next(1); nx == '?' || nx == '#' {
-					u.opath += "%20"
-				} else {
-					u.opath += " "
-				}
-			case c != eof:
-				var sb strings.Builder
-				pctEncodeRune(&sb, c, inC0Set)
-				u.opath += sb.String()
 			}
 		case stQuery:
 			if (override == 0 && c == '#') || c == eof {
@@ -672,11 +684,13 @@ func (u *wURL) parse(in string, base *wURL, override int) error {
 				buf = append(buf, c)
 			}
 		case stFragment:
-			if c != eof {
-				var sb strings.Builder
-				pctEncodeRune(&sb, c, inFragmentSet)
-				u.frag += sb.String()
+			// the rest at once (see stOpaquePath)
+			var sb strings.Builder
+			sb.WriteString(u.frag)
+			for ; p < n; p++ {
+				pctEncodeRune(&sb, input[p], inFragmentSet)
 			}
+			u.frag = sb.String()
 		}
 	}
 	return nil

@@ -233,15 +233,18 @@ func (c *Context) cssHintText(n *html.Node) string {
 			}
 		}
 	}
-	sizes := func(ratio bool) {
-		dim("width", "width", false)
-		dim("height", "height", false)
-		if !ratio {
-			return
+	// sizes maps the width and height attributes of src (n, or the
+	// <source> an img shows) to width, height and, with ratio, the
+	// aspect-ratio they give
+	sizes := func(src *html.Node, ratio bool) {
+		w, h := attr(src, "width"), attr(src, "height")
+		if d, ok := cssHTMLDimension(w, false); ok {
+			decl("width", d)
 		}
-		w, wok := get("width")
-		h, hok := get("height")
-		if wok && hok {
+		if d, ok := cssHTMLDimension(h, false); ok {
+			decl("height", d)
+		}
+		if ratio {
 			wv, ok1 := cssHTMLNumber(w)
 			hv, ok2 := cssHTMLNumber(h)
 			if ok1 && ok2 && wv > 0 && hv > 0 && !strings.Contains(w, "%") && !strings.Contains(h, "%") {
@@ -339,7 +342,7 @@ func (c *Context) cssHintText(n *html.Node) string {
 			}
 		}
 	case "img":
-		sizes(true)
+		sizes(c.imgDimensionSource(n), true)
 		replacedAlign()
 		space()
 		if v, ok := get("border"); ok {
@@ -349,7 +352,7 @@ func (c *Context) cssHintText(n *html.Node) string {
 			}
 		}
 	case "video":
-		sizes(true)
+		sizes(n, true)
 	case "canvas":
 		// the attributes are the natural size, and the ratio
 		w, h := 300, 150
@@ -367,7 +370,7 @@ func (c *Context) cssHintText(n *html.Node) string {
 			decl("aspect-ratio", "auto "+strconv.Itoa(w)+" / "+strconv.Itoa(h))
 		}
 	case "iframe", "embed", "object":
-		sizes(false)
+		sizes(n, false)
 		replacedAlign()
 		space()
 		if n.Data == "iframe" {
@@ -379,7 +382,7 @@ func (c *Context) cssHintText(n *html.Node) string {
 		}
 	case "input":
 		if strings.EqualFold(attr(n, "type"), "image") {
-			sizes(true)
+			sizes(n, true)
 			replacedAlign()
 			space()
 		}
@@ -451,7 +454,7 @@ func (c *Context) cssHintText(n *html.Node) string {
 		}
 	case "marquee":
 		color("bgcolor", "background-color")
-		sizes(false)
+		sizes(n, false)
 	}
 	return sb.String()
 }

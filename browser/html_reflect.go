@@ -248,21 +248,51 @@ func (c *Context) reflectCrossOrigin(cl *class) {
 
 // documentBaseW returns the document base URL as a WHATWG URL record.
 func (c *Context) documentBaseW() *wURL {
-	b, err := whatwgParse(c.baseURL().String(), nil)
+	return c.urlCacheFor().base
+}
+
+// urlCache holds the URLs parseURLW parsed against one base URL and
+// encoding: scripts read the href of the same links again and again.
+type urlCache struct {
+	baseText, enc string
+	base          *wURL // parsed baseText
+	urls          map[string]*wURL
+}
+
+// urlCacheFor returns the cache of the current base URL and encoding.
+func (c *Context) urlCacheFor() *urlCache {
+	text, enc := c.baseURL().String(), c.urlEncoding()
+	if uc := c.urlCache; uc != nil && uc.baseText == text && uc.enc == enc {
+		return uc
+	}
+	b, err := whatwgParse(text, nil)
 	if err != nil {
 		b, _ = whatwgParse("about:blank", nil)
 	}
-	return b
+	c.urlCache = &urlCache{baseText: text, enc: enc, base: b, urls: map[string]*wURL{}}
+	return c.urlCache
 }
 
 // parseURLW parses s relative to the document base URL (the "encoding-
-// parsing a URL" steps); nil on failure.
+// parsing a URL" steps); nil on failure. The result is the caller's to
+// change.
 func (c *Context) parseURLW(s string) *wURL {
-	u, err := whatwgParseEnc(s, c.documentBaseW(), c.urlEncoding()) // encoding.go
-	if err != nil {
+	uc := c.urlCacheFor()
+	u, ok := uc.urls[s]
+	if !ok {
+		var err error
+		if u, err = whatwgParseEnc(s, uc.base, uc.enc); err != nil { // encoding.go
+			u = nil
+		}
+		if len(uc.urls) >= 4096 {
+			clear(uc.urls)
+		}
+		uc.urls[s] = u
+	}
+	if u == nil {
 		return nil
 	}
-	return u
+	return u.clone()
 }
 
 // reflectedURL is the getter of a reflected USVString URL attribute: "" if

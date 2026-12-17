@@ -18,11 +18,10 @@ import (
 )
 
 var (
-	controlGray   = color.NRGBA{0x76, 0x76, 0x76, 0xff}
-	controlBlue   = color.NRGBA{0x00, 0x75, 0xff, 0xff}
-	controlTrack  = color.NRGBA{0xef, 0xef, 0xef, 0xff}
-	placeholderFg = color.NRGBA{0x75, 0x75, 0x75, 0xff}
-	white         = color.NRGBA{0xff, 0xff, 0xff, 0xff}
+	controlGray  = color.NRGBA{0x76, 0x76, 0x76, 0xff}
+	controlBlue  = color.NRGBA{0x00, 0x75, 0xff, 0xff}
+	controlTrack = color.NRGBA{0xef, 0xef, 0xef, 0xff}
+	white        = color.NRGBA{0xff, 0xff, 0xff, 0xff}
 )
 
 func attr(n *html.Node, name string) (string, bool) {
@@ -42,11 +41,17 @@ func (p *painter) replaced(dst *image.RGBA, b *layout.Box) {
 	}
 	cb := b.ContentBox()
 	cr := p.frect(b, cb)
-	if p.opt.Image != nil {
-		if img := p.opt.Image(n); img != nil && !img.Bounds().Empty() {
-			p.drawFitted(dst, img, cr, b.Style)
-			return
-		}
+	var img image.Image
+	switch {
+	case b.Style.ContentImage != "" && p.opt.URLImage != nil:
+		// content: url() replaces the element's content
+		img = p.opt.URLImage(b.Style.ContentImage)
+	case p.opt.Image != nil:
+		img = p.opt.Image(n)
+	}
+	if img != nil && !img.Bounds().Empty() {
+		p.drawFitted(dst, img, cr, b.Style)
+		return
 	}
 	switch n.Data {
 	case "input":
@@ -227,7 +232,7 @@ func (p *painter) input(dst *image.RGBA, b *layout.Box, r frect) {
 	f, obl, size := p.controlFont(st)
 	c := st.Color
 	if st.ControlPlaceholder {
-		c = placeholderFg
+		c = st.PlaceholderColor
 	}
 	y := p.centeredBaseline(f, size, r)
 	x := r.x0
@@ -459,7 +464,7 @@ func (p *painter) textBlock(dst *image.RGBA, b *layout.Box, r frect, text string
 	f, obl, size := p.controlFont(st)
 	c := st.Color
 	if st.ControlPlaceholder && b.Node != nil && b.Node.Data == "textarea" {
-		c = placeholderFg
+		c = st.PlaceholderColor
 	}
 	m := f.Metrics(size)
 	lh := m.LineHeight

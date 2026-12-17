@@ -1072,6 +1072,55 @@ func cssSplitSpaces(vals []cssValue) [][]cssValue {
 	return out
 }
 
+// cssWordLike reports whether a component value is a word of a property
+// value: a function, a ( or [ block, or a token that whitespace normally
+// separates from the next word.
+func cssWordLike(v *cssValue) bool {
+	if v.fn || v.block == '(' || v.block == '[' {
+		return true
+	}
+	switch v.tok.typ {
+	case tkIdent, tkNumber, tkPercentage, tkDimension, tkHash, tkString, tkURL:
+		return true // (a block's token is its opening one)
+	}
+	return false
+}
+
+var cssSpace = cssValue{tok: cssTk{typ: tkWhitespace, value: " "}}
+
+// cssSeparate puts whitespace between adjacent words, at every depth.
+// Minified CSS leaves it out where the tokenizer doesn't need it
+// ("var(--w)solid", "minmax(0,1fr)max(...)", "1fr[b]", `"a""b"`): they
+// are distinct component values all the same (css-syntax-3), which the
+// consumers splitting at whitespace must see and Chrome serializes
+// spaced. It allocates only when it inserts.
+func cssSeparate(vals []cssValue) []cssValue {
+	var out []cssValue
+	for i := range vals {
+		v := vals[i]
+		changed := false
+		if v.fn || v.block != 0 {
+			if ch := cssSeparate(v.children); len(ch) != len(v.children) {
+				v.children, changed = ch, true
+			}
+		}
+		space := i > 0 && cssWordLike(&vals[i-1]) && cssWordLike(&v)
+		if out == nil && (changed || space) {
+			out = append(make([]cssValue, 0, len(vals)+2), vals[:i]...)
+		}
+		if space {
+			out = append(out, cssSpace)
+		}
+		if out != nil {
+			out = append(out, v)
+		}
+	}
+	if out == nil {
+		return vals
+	}
+	return out
+}
+
 // cssRawText reconstructs source text of component values (for preludes
 // whose original spelling is kept, like @supports conditions).
 func cssRawText(vals []cssValue) string {
