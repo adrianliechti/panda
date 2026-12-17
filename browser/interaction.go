@@ -8,6 +8,7 @@ import (
 
 	"golang.org/x/net/html"
 	"panda/js"
+	"panda/layout"
 )
 
 // MouseInit carries pointer details for synthesized mouse events.
@@ -226,19 +227,80 @@ func (c *Context) Click(n *html.Node) {
 	b := c.box(n)
 	m := MouseInit{X: b.x + b.w/2, Y: b.y + b.h/2, ClickCount: 1}
 	c.MouseEvent("mouseMoved", m)
-	c.mouseAt(n, "pressed", m)
-	c.mouseAt(n, "released", m)
+	c.mouseAt(n, "pressed", m, inputRoute{root: c})
+	c.mouseAt(n, "released", m, inputRoute{root: c})
 }
 
 // MouseEvent handles a CDP-style mouse event (mouseMoved, mousePressed,
 // mouseReleased, mouseWheel) at a point of the synthetic layout.
 func (c *Context) MouseEvent(kind string, m MouseInit) {
-	target := c.hitTest(m.X, m.Y)
-	if target == nil {
+	if c.dragInput(kind, m) {
 		return
 	}
+	c.mouseInput(kind, m, inputRoute{root: c})
+	if kind == "mouseMoved" {
+		c.dragMoved(m)
+	}
+}
+
+// inputRoute is the document pointer input entered (root) and the origin
+// of the document it was routed to in root's viewport.
+type inputRoute struct {
+	root   *Context
+	ox, oy float64
+}
+
+// frameDoc returns the document of a frame element whose content is under
+// the pointer, and the origin of its viewport in c's.
+func (c *Context) frameDoc(n *html.Node) (*Context, float64, float64) {
+	if n == nil || !isFrameElement(n) {
+		return nil, 0, 0
+	}
+	f := c.frameOf(n)
+	if f == nil || f.ctx == nil || f.ctx.disposed || f.ctx.realm == nil || f.ctx.doc == nil {
+		return nil, 0, 0
+	}
+	b := c.box(n)
+	ox, oy := b.x, b.y
+	if lb := c.lyBox(n); lb != nil {
+		ox += lb.Border[layout.Left] + lb.Padding[layout.Left]
+		oy += lb.Border[layout.Top] + lb.Padding[layout.Top]
+	}
+	return f.ctx, ox, oy
+}
+
+// mouseInput delivers pointer input at a point of c's viewport to the
+// innermost document under it: over a frame, the frame's document gets the
+// input (and the frame element only the boundary events). A release goes
+// to the document that got the press.
+func (c *Context) mouseInput(kind string, m MouseInit, in inputRoute) {
+	if kind == "mouseReleased" && c.pressFrame != nil {
+		fe := c.pressFrame
+		c.pressFrame = nil
+		if ch, ox, oy := c.frameDoc(fe); ch != nil && ch == c.pressDoc {
+			m.X, m.Y = m.X-ox, m.Y-oy
+			ch.mouseInput(kind, m, inputRoute{in.root, in.ox + ox, in.oy + oy})
+			return
+		}
+	}
+	target := c.hitTest(m.X, m.Y)
+	if target == nil {
+		if kind == "mouseMoved" && c.hoverDoc != nil {
+			c.hoverDoc.pointerLeft(m)
+			c.hoverDoc = nil
+		}
+		return
+	}
+	child, ox, oy := c.frameDoc(target)
+	cm := m
+	cm.X, cm.Y = m.X-ox, m.Y-oy
+	cin := inputRoute{in.root, in.ox + ox, in.oy + oy}
 	switch kind {
 	case "mouseMoved":
+		if c.hoverDoc != nil && c.hoverDoc != child {
+			c.hoverDoc.pointerLeft(m)
+			c.hoverDoc = nil
+		}
 		if target != c.hovered {
 			if c.hovered != nil && c.isConnected(c.hovered) {
 				c.dispatch(c.wrap(c.hovered).Object(), c.mouseEvent("PointerEvent", "pointerout", c.hovered, m, true))
@@ -250,18 +312,55 @@ func (c *Context) MouseEvent(kind string, m MouseInit) {
 			c.dispatch(c.wrap(target).Object(), c.mouseEvent("MouseEvent", "mouseover", target, m, true))
 			c.dispatch(c.wrap(target).Object(), c.mouseEvent("MouseEvent", "mouseenter", target, m, true))
 		}
+		if child != nil {
+			c.hoverDoc = child
+			child.mouseInput(kind, cm, cin)
+			return
+		}
 		c.dispatch(c.wrap(target).Object(), c.mouseEvent("PointerEvent", "pointermove", target, m, true))
 		c.dispatch(c.wrap(target).Object(), c.mouseEvent("MouseEvent", "mousemove", target, m, true))
 	case "mousePressed":
-		c.mouseAt(target, "pressed", m)
+		if child != nil {
+			c.pressFrame, c.pressDoc = target, child
+			child.mouseInput(kind, cm, cin)
+			// The frame's browsing context got the focus: its container is
+			// this document's focused area.
+			if m.Button == 0 && !c.disposed && c.focused != target && c.isFocusable(target) {
+				c.focus(target)
+			}
+			return
+		}
+		c.mouseAt(target, "pressed", m, in)
 	case "mouseReleased":
-		c.mouseAt(target, "released", m)
+		c.mouseAt(target, "released", m, in)
 	case "mouseWheel":
+		if child != nil {
+			child.mouseInput(kind, cm, cin)
+			return
+		}
 		c.dispatch(c.wrap(target).Object(), c.mouseEvent("WheelEvent", "wheel", target, m, true))
 	}
 }
 
-func (c *Context) mouseAt(target *html.Node, phase string, m MouseInit) {
+// pointerLeft fires the boundary events of the pointer leaving c's
+// document (into its parent's).
+func (c *Context) pointerLeft(m MouseInit) {
+	if c.disposed || c.realm == nil {
+		return
+	}
+	if c.hoverDoc != nil {
+		c.hoverDoc.pointerLeft(m)
+		c.hoverDoc = nil
+	}
+	if h := c.hovered; h != nil && c.isConnected(h) {
+		c.dispatch(c.wrap(h).Object(), c.mouseEvent("PointerEvent", "pointerout", h, m, true))
+		c.dispatch(c.wrap(h).Object(), c.mouseEvent("MouseEvent", "mouseout", h, m, true))
+		c.dispatch(c.wrap(h).Object(), c.mouseEvent("MouseEvent", "mouseleave", h, m, true))
+	}
+	c.hovered = nil
+}
+
+func (c *Context) mouseAt(target *html.Node, phase string, m MouseInit, in inputRoute) {
 	if phase == "pressed" {
 		m.Buttons = 1
 		if m.Button == 2 {
@@ -270,7 +369,9 @@ func (c *Context) mouseAt(target *html.Node, phase string, m MouseInit) {
 		c.pressed = target
 		ok := c.dispatch(c.wrap(target).Object(), c.mouseEvent("PointerEvent", "pointerdown", target, m, true))
 		ok = c.dispatch(c.wrap(target).Object(), c.mouseEvent("MouseEvent", "mousedown", target, m, true)) && ok
+		*in.root.dragSlot() = nil
 		if ok {
+			c.dragPress(target, m, in)
 			// Focus the nearest focusable ancestor, or blur.
 			focused := false
 			for p := target; p != nil && p.Type == html.ElementNode; p = p.Parent {
@@ -286,6 +387,7 @@ func (c *Context) mouseAt(target *html.Node, phase string, m MouseInit) {
 		}
 		return
 	}
+	*in.root.dragSlot() = nil
 	c.dispatch(c.wrap(target).Object(), c.mouseEvent("PointerEvent", "pointerup", target, m, true))
 	c.dispatch(c.wrap(target).Object(), c.mouseEvent("MouseEvent", "mouseup", target, m, true))
 	pressed := c.pressed
@@ -365,6 +467,10 @@ func (c *Context) keyTarget() *html.Node {
 // KeyDown dispatches keydown (and keypress plus text insertion when the key
 // produces text) to the focused element.
 func (c *Context) KeyDown(k KeyInit) {
+	// Escape cancels a drag, which has the input until it ends.
+	if k.Key == "Escape" && c.cancelDrag() {
+		return
+	}
 	t := c.keyTarget()
 	if t == nil {
 		return

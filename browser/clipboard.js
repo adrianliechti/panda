@@ -262,6 +262,28 @@
   N.clipboardData = clipboardData;
   N.detachDataTransfer = detach;
 
+  // The DataTransfer of a drag-and-drop event (dnd.go): a new object per
+  // event, over a copy of the drag data store's items, in the store mode
+  // the event gets. dragTransferDone ends the association and returns the
+  // store's items (which only dragstart can change) and effects.
+  N.dragTransfer = (mode, entries, allowed, dropEffect) => {
+    const dt = new DataTransfer();
+    const st = DT.get(dt);
+    st.store = { mode, items: Array.from(entries, (e) => ({ kind: e.kind, type: e.type, data: e.data })) };
+    st.effectAllowed = allowed;
+    st.dropEffect = dropEffect;
+    sync(st);
+    return dt;
+  };
+  N.dragTransferDone = (dt) => {
+    const st = DT.get(dt);
+    const out = { items: st.store ? st.store.items.map((e) => ({ kind: e.kind, type: e.type, data: e.data })) : [],
+      allowed: st.effectAllowed, dropEffect: st.dropEffect };
+    st.store = null;
+    sync(st);
+    return out;
+  };
+
   // ---------------------------------------------------------------- Clipboard
   const permission = (name) => (N.permissionState ? N.permissionState(name) : 'prompt');
   const readText = () => (N.clipboardRead ? N.clipboardRead() : '');

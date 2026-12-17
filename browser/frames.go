@@ -37,10 +37,11 @@ type frame struct {
 	popup     bool
 	discarded bool
 	navSeq    int
-	delaying  *Context // document whose load event this frame delays
-	creating  bool     // building the initial about:blank document
-	group     int      // browsing context group of a top-level frame (noopener popups get their own)
-	fetching  int      // navigations whose document is being fetched or about to commit (Frame.Loading)
+	delaying  *Context   // document whose load event this frame delays
+	creating  bool       // building the initial about:blank document
+	group     int        // browsing context group of a top-level frame (noopener popups get their own)
+	fetching  int        // navigations whose document is being fetched or about to commit (Frame.Loading)
+	drag      *dragState // the drag of pointer input entering this browsing context (dnd.go)
 }
 
 // pageFrames is the page-wide frame state (owned by the event loop).

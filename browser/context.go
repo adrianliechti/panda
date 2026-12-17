@@ -130,6 +130,9 @@ type Context struct {
 	clicking                map[*html.Node]bool
 	dirty                   map[*html.Node]bool
 	hovered, pressed        *html.Node
+	drag                    *dragState // the drag of a document without a browsing context (dnd.go dragSlot)
+	hoverDoc, pressDoc      *Context   // the child frame documents the pointer is over and was pressed in
+	pressFrame              *html.Node // the frame element of pressDoc
 	target                  *html.Node
 	scrollRestoration       string
 	cloneDepth              int
