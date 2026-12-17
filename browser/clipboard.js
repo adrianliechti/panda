@@ -57,10 +57,14 @@
   const dts = (o) => DT.get(o) || illegalInvocation();
   const dropEffects = ['none', 'copy', 'link', 'move'];
   const allowedEffects = ['none', 'copy', 'copyLink', 'copyMove', 'link', 'linkMove', 'move', 'all', 'uninitialized'];
+  // A format is matched after stripping whitespace, ASCII
+  // case-insensitively; "text" and text/plain with parameters are
+  // text/plain, "url" (which converts to a URL) and text/uri-list with
+  // parameters are text/uri-list.
   const normalizeFormat = (f) => {
-    f = String(f).toLowerCase();
-    if (f === 'text') return ['text/plain', false];
-    if (f === 'url') return ['text/uri-list', true];
+    f = String(f).replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, '').replace(/[A-Z]+/g, (x) => x.toLowerCase());
+    if (f === 'text' || f.startsWith('text/plain;')) return ['text/plain', false];
+    if (f === 'url' || f.startsWith('text/uri-list')) return ['text/uri-list', f === 'url'];
     return [f, false];
   };
   const items = (st) => (st.store ? st.store.items : []);
@@ -152,12 +156,14 @@
     clearData(format) {
       const st = dts(this);
       if (!st.store || st.store.mode !== 'readwrite') return;
+      const before = st.store.items.length;
       if (format === undefined) st.store.items = st.store.items.filter((x) => x.kind !== 'string');
       else {
         const [f] = normalizeFormat(format);
         st.store.items = st.store.items.filter((x) => !(x.kind === 'string' && x.type === f));
       }
-      sync(st);
+      // types stays the same object while the item list is unchanged
+      if (st.store.items.length !== before) sync(st);
     }
     get files() { return dts(this).files; }
   }
@@ -198,7 +204,7 @@
     }
     clear() {
       const st = dtl(this);
-      if (!st.store || st.store.mode !== 'readwrite') return;
+      if (!st.store || st.store.mode !== 'readwrite' || !st.store.items.length) return;
       st.store.items = [];
       sync(st);
     }
