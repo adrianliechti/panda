@@ -166,7 +166,17 @@ func (c *Context) cssLinkUpdate(n *html.Node) {
 		c.cssQueueEvent(n, "load", func() bool { return st.links[n] == ls && c.isConnected(n) })
 		return
 	}
-	f := c.cssStartFetch(u, c.parsing)
+	// Only a sheet the parser inserted blocks scripts (the replay of an XML
+	// document has no parser that marks its links).
+	parser := c.parsing && (c.mainParser == nil || c.parserLinks[n])
+	c.noteFetched(u.String())
+	f := c.cssPreloads[u.String()]
+	if f != nil {
+		delete(c.cssPreloads, u.String()) // the preload scanner's download
+		f.parser = parser
+	} else {
+		f = c.cssStartFetch(u, parser)
+	}
 	f.media = attr(n, "media")
 	ls.fetch = f
 	st.inflight++
@@ -175,6 +185,20 @@ func (c *Context) cssLinkUpdate(n *html.Node) {
 	go func() {
 		<-f.done
 		p.post(func() {
+			if lp := c.mainParser; lp != nil && lp.waiting && f.parser && !c.disposed {
+				// The parser waiting for the sheet goes on first, and the
+				// load event follows in a task of its own (as in Chrome:
+				// scripts after the link run before its load event).
+				c.cssLinkFetched(n, ls, f, false)
+				lp.kick()
+				p.post(func() {
+					defer c.cssUndelayLoad()
+					if !c.disposed {
+						c.cssLinkFetched(n, ls, f, true)
+					}
+				})
+				return
+			}
 			defer c.cssUndelayLoad()
 			if c.disposed {
 				return
@@ -182,6 +206,20 @@ func (c *Context) cssLinkUpdate(n *html.Node) {
 			c.cssLinkFetched(n, ls, f, true)
 		})
 	}()
+}
+
+// cssPreload starts the preload scanner's download of a style sheet, which
+// the first link that asks for its URL takes.
+func (c *Context) cssPreload(u *url.URL) {
+	if c.cssSkipStylesheets() || c.page == nil {
+		return
+	}
+	if c.cssPreloads == nil {
+		c.cssPreloads = map[string]*cssFetch{}
+	}
+	if c.cssPreloads[u.String()] == nil {
+		c.cssPreloads[u.String()] = c.cssStartFetch(u, true)
+	}
 }
 
 func (c *Context) cssLinkURL(n *html.Node) string {
@@ -359,6 +397,31 @@ func (c *Context) cssBlockingWait() {
 		}
 		c.cssLinkFetched(n, ls, f, false)
 	}
+}
+
+// cssScriptBlocking returns the downloads that the parser-inserted style
+// sheets blocking scripts still wait for (cssBlockingWait's sheets): a
+// parser waits for them without blocking the event loop.
+func (c *Context) cssScriptBlocking() []chan struct{} {
+	if c.css == nil {
+		return nil
+	}
+	var out []chan struct{}
+	for _, ls := range c.css.links {
+		f := ls.fetch
+		if f == nil || !f.parser || f.applied {
+			continue
+		}
+		if f.media != "" && !c.cssMediaTextMatches(f.media) {
+			continue
+		}
+		select {
+		case <-f.done:
+		default:
+			out = append(out, f.done)
+		}
+	}
+	return out
 }
 
 // cssDelayLoad/cssUndelayLoad hold the document's load event while a

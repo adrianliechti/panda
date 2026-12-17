@@ -121,7 +121,6 @@ type docState struct {
 
 	mutationDeliveryQueued  bool
 	mutationHook            MutationHook
-	writeDepth              int
 	customElements          map[string]*customElementDef
 	customState             map[*html.Node]string
 	elemStateVersion        uint64                      // bumped when an element state selectors read changes (cssElemStateFingerprint)
@@ -142,6 +141,9 @@ type docState struct {
 	sp                      *parserState
 	orderedScripts          []*scriptRun
 	preloads                map[string]*scriptFetch // URL -> unconsumed speculative fetch
+	cssPreloads             map[string]*cssFetch    // URL -> unconsumed speculative style sheet fetch
+	imgPreloads             map[string]*imgPrefetch // URL -> unconsumed speculative image fetch
+	specURLs                map[string]bool         // URLs fetched while parsing (speculate.go)
 	linkHints               map[*html.Node]bool
 	hintedURLs              map[string]bool
 	scriptPos               map[*html.Node][2]int
@@ -176,7 +178,6 @@ type docState struct {
 	attrValues              map[*js.Object]string
 	nnmOwners               map[*js.Object]*html.Node
 	shadowModes             map[*html.Node]string
-	writtenAfter            map[*html.Node]bool
 	referrer                string
 	designMode              string
 	mediaProps              map[*js.Object]map[string]js.Value
@@ -213,30 +214,38 @@ type docState struct {
 	// in the event path (idb.go).
 	eventParents map[*js.Object]*js.Object
 
-	values          map[*html.Node]string
-	checkedState    map[*html.Node]bool
-	selectedState   map[*html.Node]bool
-	focused         *html.Node
-	currentScript   *html.Node
-	startedScripts  map[*html.Node]bool
-	parserScripts   map[*html.Node]bool
-	parsing         bool
-	fragments       map[*html.Node]bool
-	templateContent map[*html.Node]*html.Node
-	handlerCache    map[*html.Node]map[string]js.Value
-	shadowRoots     map[*html.Node]*html.Node
-	attrElements    map[attrElemKey]*html.Node // explicitly set attr-elements (popover.go)
-	shadowHosts     map[*html.Node]*html.Node
-	mutationVersion int
-	layoutCache     *layoutState
-	ly              *lyState                  // layout inputs and caches (layout.go)
-	cvColors        map[cvColorKey][4]float64 // parsed canvas colors (canvas2d.go)
+	values         map[*html.Node]string
+	checkedState   map[*html.Node]bool
+	selectedState  map[*html.Node]bool
+	focused        *html.Node
+	currentScript  *html.Node
+	startedScripts map[*html.Node]bool
+	parserScripts  map[*html.Node]bool
+	parserLinks    map[*html.Node]bool // <link> elements the document's parser created (css_link.go)
+	// renderBlocked's answer at DOM version renderBlockVer (render_blocking.go)
+	renderBlockVer                 int
+	renderBlockSet, renderBlockVal bool
+	parsing                        bool
+	fragments                      map[*html.Node]bool
+	templateContent                map[*html.Node]*html.Node
+	handlerCache                   map[*html.Node]map[string]js.Value
+	shadowRoots                    map[*html.Node]*html.Node
+	attrElements                   map[attrElemKey]*html.Node // explicitly set attr-elements (popover.go)
+	shadowHosts                    map[*html.Node]*html.Node
+	mutationVersion                int
+	layoutCache                    *layoutState
+	ly                             *lyState                  // layout inputs and caches (layout.go)
+	cvColors                       map[cvColorKey][4]float64 // parsed canvas colors (canvas2d.go)
 	// css is the style sheet and cascade state (css_cascade.go).
 	css          *cssState
 	hs           *htmlState    // per-document HTML element state (html_elements.go)
 	scriptParser *scriptParser // document.open()'s parser (docwrite.go)
+	// mainParser is the parser of the document's source while it runs
+	// (scripts.go load); source is that source until load() starts it.
+	mainParser   *liveParser
+	source       []byte
+	parsePending bool
 
-	mutationObservers []*mutationObserver
 	baseCache         *url.URL // document base URL cache (scripts.go baseURL)
 	baseCacheVer      int
 	baseCacheFallback string
@@ -256,10 +265,8 @@ type jsHelpers struct {
 
 func newContext(p *Page, u *url.URL, body []byte, mimeType, loaderID string) *Context {
 	scripting := p == nil || !p.js.disabled.Load()
-	doc, err := htmlparse.ParseWithOptions(bytes.NewReader(body), htmlparse.ParseOptionEnableScripting(scripting))
-	if err != nil || doc == nil {
-		doc, _ = html.Parse(strings.NewReader("<html><head></head><body></body></html>"))
-	}
+	// An HTML document starts empty: load() parses its source.
+	doc := &html.Node{Type: html.DocumentNode}
 	c := &Context{
 		ID:              contextSeq.Add(1),
 		page:            p,
@@ -290,6 +297,7 @@ func newContext(p *Page, u *url.URL, body []byte, mimeType, loaderID string) *Co
 			selectedState:     map[*html.Node]bool{},
 			startedScripts:    map[*html.Node]bool{},
 			parserScripts:     map[*html.Node]bool{},
+			parserLinks:       map[*html.Node]bool{},
 			fragments:         p.fragmentSet(),
 			templateContent:   map[*html.Node]*html.Node{},
 			handlerCache:      map[*html.Node]map[string]js.Value{},
@@ -311,7 +319,6 @@ func newContext(p *Page, u *url.URL, body []byte, mimeType, loaderID string) *Co
 			plainDocs:         map[*html.Node]bool{},
 			nnmOwners:         map[*js.Object]*html.Node{},
 			shadowModes:       map[*html.Node]string{},
-			writtenAfter:      map[*html.Node]bool{},
 			designMode:        "off",
 			mediaProps:        map[*js.Object]map[string]js.Value{},
 			nonAsync:          map[*html.Node]bool{},
@@ -335,13 +342,16 @@ func newContext(p *Page, u *url.URL, body []byte, mimeType, loaderID string) *Co
 	if d := c.parseNavigatedXML(body, mimeType); d != nil { // xml_nav.go
 		doc = d
 		c.doc = d
+		c.scriptPos, c.handlerPos = scriptPositions(body, doc)
+		c.extractTemplates(doc)
+		c.attachDeclarativeShadows(doc, nil)
+	} else {
+		c.source, c.parsePending = body, true
+		c.scriptPos, c.handlerPos = map[*html.Node][2]int{}, map[*html.Node][2]int{}
 	}
 	if mimeType != "" && mimeType != "text/html" {
 		c.setDocContentType(doc, mimeType) // document.contentType
 	}
-	c.scriptPos, c.handlerPos = scriptPositions(body, doc)
-	c.extractTemplates(doc)
-	c.attachDeclarativeShadows(doc, nil)
 	c.Handles = newHandleTable()
 	origin := c.origin()
 	c.localStorage = p.b.storageFor(origin)
@@ -352,6 +362,23 @@ func newContext(p *Page, u *url.URL, body []byte, mimeType, loaderID string) *Co
 		p.sessionStorage[origin] = c.sessionStorage
 	}
 	return c
+}
+
+// parseWhole parses the source of a document that load() does not run
+// (a worker's placeholder document) at once, without running scripts.
+func (c *Context) parseWhole() {
+	if !c.parsePending {
+		return
+	}
+	body := c.source
+	c.parsePending, c.source = false, nil
+	doc, err := htmlparse.ParseWithOptions(bytes.NewReader(body), htmlparse.ParseOptionEnableScripting(c.scripting))
+	if err != nil || doc == nil {
+		return
+	}
+	c.doc = doc
+	c.extractTemplates(doc)
+	c.attachDeclarativeShadows(doc, nil)
 }
 
 // Page returns the page that owns the context.
@@ -401,6 +428,7 @@ func (c *Context) dispose() {
 	c.discardChildFrames()
 	c.disposeWorlds() // world.go
 	c.disposed = true
+	c.dropObservers() // mutation.go
 	for _, f := range c.onDispose {
 		f()
 	}
@@ -1180,6 +1208,14 @@ func (c *Context) addTimer(fn js.Value, delay time.Duration, repeat bool, args [
 	return t.id
 }
 
+// rearmTimer schedules again, under the same id, the one-shot timer id
+// whose callback fn is running: it fires delay later.
+func (c *Context) rearmTimer(id int, fn js.Value, delay time.Duration) {
+	t := &jsTimer{id: id, when: time.Now().Add(delay), interval: delay, fn: fn, seq: int(seqCounter.Add(1))}
+	c.timerMap[id] = t
+	heap.Push(&c.timers, t)
+}
+
 // maxLiveIntervals caps a document's live setInterval timers: a runaway
 // page can't make the browser spin on thousands of them.
 const maxLiveIntervals = 2048
@@ -1241,11 +1277,14 @@ func (c *Context) runDueTimers() {
 // ---------------------------------------------------------------------------
 // Microtasks
 
+// queueMicrotask queues a microtask implemented in Go. It runs at the next
+// microtask checkpoint: when the script running now returns, at a script
+// end tag the parser reaches, or at the end of the task (Page.runTask), not
+// right away when no script runs (the parser inserting nodes).
 func (c *Context) queueMicrotask(fn func()) {
-	if c.helpers.queueMicrotask == nil {
+	if c.helpers.queueMicrotask == nil || c.realm == nil {
 		fn()
 		return
 	}
-	cb := newFn(c.realm, "", func(*js.Call) (js.Value, error) { fn(); return js.Undefined, nil })
-	_, _ = c.helpers.queueMicrotask(js.Undefined, cb)
+	c.realm.EnqueueJob(func() error { fn(); return nil })
 }

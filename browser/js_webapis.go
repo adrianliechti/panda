@@ -112,7 +112,33 @@ func (c *Context) installWebAPIHelpers(n *js.Object) {
 			}
 			return nil
 		}
+		// whenDone(cb) calls cb(ok) once the input is parsed and no
+		// parser-blocking script is pending; ok is false when the reference
+		// node left the target meanwhile.
+		var waiters []js.Value
+		settle := func(cb js.Value) {
+			if f, ok := assertFunction(cb); ok {
+				if _, err := f(js.Undefined, js.Bool(check() == nil)); err != nil {
+					c.reportException(err)
+				}
+			}
+		}
+		lp.onDone = func() {
+			ws := waiters
+			waiters = nil
+			for _, w := range ws {
+				settle(w)
+			}
+		}
 		h := vm.NewObject()
+		_ = h.Set("whenDone", newFn(vm, "whenDone", func(call *js.Call) (js.Value, error) {
+			if lp.stopped || (lp.ps.Done() && lp.blocking == nil && lp.scriptDepth == 0) {
+				settle(call.Arg(0))
+			} else {
+				waiters = append(waiters, call.Arg(0))
+			}
+			return js.Undefined, nil
+		}))
 		_ = h.Set("write", newFn(vm, "write", func(call *js.Call) (js.Value, error) {
 			if err := check(); err != nil || lp.stopped {
 				return js.Undefined, err

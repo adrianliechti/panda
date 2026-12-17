@@ -75,13 +75,27 @@ func (c *Context) queueMutation(rec mutationRecord) {
 	c.notifyObservers(rec)
 }
 
+// dropObservers forgets the mutation observers of disposed realms.
+func (c *Context) dropObservers() {
+	var keep []*mutationObserver
+	for _, mo := range c.page.mutationObservers {
+		if !mo.ctx.disposed {
+			keep = append(keep, mo)
+		}
+	}
+	c.page.mutationObservers = keep
+}
+
 // notifyObservers queues rec for the interested mutation observers.
 func (c *Context) notifyObservers(rec mutationRecord) {
-	if len(c.mutationObservers) == 0 {
+	if len(c.page.mutationObservers) == 0 {
 		return
 	}
 	queued := false
-	for _, mo := range c.mutationObservers {
+	for _, mo := range c.page.mutationObservers {
+		if mo.ctx.disposed {
+			continue
+		}
 		var match *observerOptions
 		for i := range mo.regs {
 			r := &mo.regs[i]
@@ -139,11 +153,11 @@ func (c *Context) deliverMutations() {
 	c.mutationDeliveryQueued = false
 	slots := c.signalSlots
 	c.signalSlots = nil
-	for _, mo := range append([]*mutationObserver(nil), c.mutationObservers...) {
+	for _, mo := range append([]*mutationObserver(nil), c.page.mutationObservers...) {
 		if len(mo.records) == 0 {
 			continue
 		}
-		if mo.ctx.realm == nil || (mo.ctx != c && mo.ctx.mainWorld != nil && !mo.ctx.inDocument()) {
+		if mo.ctx.realm == nil || mo.ctx.disposed || (mo.ctx != c && mo.ctx.mainWorld != nil && !mo.ctx.inDocument()) {
 			mo.records = nil
 			continue
 		}
@@ -262,13 +276,13 @@ func (c *Context) installMutationObserver() {
 		}
 		mo.regs = append(mo.regs, mutationRegistration{target: target, opts: opts})
 		registered := false
-		for _, x := range c.mutationObservers {
+		for _, x := range c.page.mutationObservers {
 			if x == mo {
 				registered = true
 			}
 		}
 		if !registered {
-			c.mutationObservers = append(c.mutationObservers, mo)
+			c.page.mutationObservers = append(c.page.mutationObservers, mo)
 		}
 		return js.Undefined, nil
 	})
@@ -276,9 +290,9 @@ func (c *Context) installMutationObserver() {
 		mo := get(call.This())
 		mo.regs = nil
 		mo.records = nil
-		for i, x := range c.mutationObservers {
+		for i, x := range c.page.mutationObservers {
 			if x == mo {
-				c.mutationObservers = append(c.mutationObservers[:i:i], c.mutationObservers[i+1:]...)
+				c.page.mutationObservers = append(c.page.mutationObservers[:i:i], c.page.mutationObservers[i+1:]...)
 				break
 			}
 		}

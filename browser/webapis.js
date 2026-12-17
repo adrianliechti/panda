@@ -1685,8 +1685,16 @@
     const h = N.streamParser(parent, ref, runScripts, filter);
     if (h === null) throw hierarchyError(name);
     return new WritableStream({
-      write(chunk) { h.write('' + chunk); },
-      close() { h.close(); },
+      // A rejected write stops the parser: a pending parser-blocking script
+      // and the markup buffered after it never run.
+      write(chunk) { try { h.write('' + chunk); } catch (e) { h.abort(); throw e; } },
+      // Settles once a pending parser-blocking script ran and the rest of
+      // the input is parsed.
+      close() {
+        h.close();
+        return new Promise((resolve, reject) => h.whenDone((ok) => ok ? resolve() :
+          reject(new DOMException('The node to insert before is no longer a child of the target.', 'HierarchyRequestError'))));
+      },
       abort() { h.abort(); },
     });
   }

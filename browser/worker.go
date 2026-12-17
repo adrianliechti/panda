@@ -475,6 +475,7 @@ func (ws *workerState) start(src string, u *url.URL) {
 		return
 	}
 	c := newContext(ws.page, u, []byte("<!DOCTYPE html><html><head></head><body></body></html>"), "text/html", ws.loaderID)
+	c.parseWhole()
 	c.worker = ws
 	c.isolated = ws.owner.isolated // a worker shares its owner's agent cluster
 	ws.ctx = c

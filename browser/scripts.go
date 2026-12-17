@@ -89,6 +89,7 @@ type scriptFetch struct {
 // fetchScript fetches a script, adopting a preload (the preload scanner's
 // or a <link rel=preload/modulepreload> hint's) of the same URL if any.
 func (c *Context) fetchScript(u *url.URL) *scriptFetch {
+	c.noteFetched(u.String())
 	if f := c.preloads[u.String()]; f != nil {
 		delete(c.preloads, u.String())
 		return f
@@ -99,6 +100,7 @@ func (c *Context) fetchScript(u *url.URL) *scriptFetch {
 // moduleFetch is fetchScript for a module script (a cors request), adopting
 // a preload of it.
 func (c *Context) moduleFetch(u *url.URL) *scriptFetch {
+	c.noteFetched(u.String())
 	if f := c.preloads[u.String()]; f != nil {
 		delete(c.preloads, u.String())
 		return f
@@ -202,9 +204,15 @@ func (c *Context) startFetch(u *url.URL, mode string) *scriptFetch {
 	return f
 }
 
+// resolve resolves ref against the document's base URL.
 func (c *Context) resolve(ref string) (*url.URL, error) {
-	// The URL parser drops leading and trailing C0 controls and spaces,
-	// and ASCII tabs and newlines anywhere.
+	return c.resolveAgainst(ref, c.baseURL())
+}
+
+// resolveAgainst resolves ref against base. The URL parser drops leading
+// and trailing C0 controls and spaces, and ASCII tabs and newlines
+// anywhere.
+func (c *Context) resolveAgainst(ref string, base *url.URL) (*url.URL, error) {
 	ref = strings.TrimFunc(ref, func(r rune) bool { return r <= ' ' })
 	if strings.ContainsAny(ref, "\t\n\r") {
 		ref = strings.Map(func(r rune) rune {
@@ -214,12 +222,13 @@ func (c *Context) resolve(ref string) (*url.URL, error) {
 			return r
 		}, ref)
 	}
-	base := c.baseURL()
 	r, err := url.Parse(ref)
 	if err != nil {
 		// Go rejects some input the WHATWG parser accepts.
-		if w := c.parseURLW(ref); w != nil {
-			return w.toNetURL(), nil
+		if b, berr := whatwgParse(base.String(), nil); berr == nil {
+			if w, werr := whatwgParseEnc(ref, b, c.urlEncoding()); werr == nil {
+				return w.toNetURL(), nil
+			}
 		}
 		return nil, err
 	}
@@ -282,12 +291,10 @@ func (c *Context) resolveAttrURL(n *html.Node, name string) string {
 	return u.String()
 }
 
-// parseStep is one node of the parsed document, in tree order, with the
-// parent the parser put it in. A step with run set executes a pending
-// parser-blocking script instead.
+// parseStep is one node of a document that was parsed as a whole (an XML
+// document), in tree order, with the parent the parser put it in.
 type parseStep struct {
 	n, parent *html.Node
-	run       *scriptRun
 }
 
 func isScriptElement(n *html.Node) bool {
@@ -300,23 +307,21 @@ type scriptRun struct {
 	kind        scriptKind
 	external    bool
 	fetch       *scriptFetch
-	source      string // inline source text, as it was when prepared
-	ready       bool   // ordered scripts: fetched
-	graphLoaded bool   // module scripts: static imports fetched
-	delaying    bool   // delays the load event
-	encoding    string // classic external scripts: the fallback encoding (encoding.go)
+	source      string     // inline source text, as it was when prepared
+	ready       bool       // ordered scripts: fetched
+	graphLoaded bool       // module scripts: static imports fetched
+	delaying    bool       // delays the load event
+	encoding    string     // classic external scripts: the fallback encoding (encoding.go)
+	doc         *html.Node // the preparation-time document
 }
 
-// parserState is the state of the document's (emulated) parser.
+// parserState receives the scripts a parser prepares: the pending
+// parsing-blocking script and the scripts that execute when the document
+// has finished parsing.
 type parserState struct {
-	steps    []parseStep
-	pos      int
-	insertAt int  // where markup written by the running script goes
-	paused   bool // a written parser-blocking script is pending
 	blocking *scriptRun
 	deferred []*scriptRun
-	prefetch map[*html.Node]*scriptFetch
-	subst    map[*html.Node]*html.Node // parser node -> constructed element
+	subst    map[*html.Node]*html.Node // tree replay: parser node -> constructed element
 }
 
 // collectSteps takes the children of p apart into parse steps (script
@@ -343,27 +348,81 @@ func collectSteps(p *html.Node, steps []parseStep) []parseStep {
 	return steps
 }
 
-// load builds the document and runs its scripts like an incremental parser
-// would, then fires the load events.
+// load parses the document's source and runs its scripts as the parser
+// reaches them, then fires the load events.
 //
-// The markup was parsed up front (x/net/html has no script-pausing parser),
-// so the tree is taken apart and its nodes are inserted again one by one in
-// tree order: a script only sees the nodes before it, document.write output
-// lands after the running script, mutation observers and custom elements see
-// parser insertions, and a script that moves or removes an open element
-// doesn't stop the parser from appending to it.
+// An HTML document is parsed incrementally (liveparse.go): the parser
+// stops at each script end tag to run the script, a document.write() goes
+// to the insertion point after it, and the parser waits for a
+// parsing-blocking script (and the style sheets blocking it) to download
+// while the event loop runs other tasks. Mutation observers, custom
+// elements and scripts see the tree as the parser builds it.
 func (c *Context) load() {
 	if c.disposed {
 		return
 	}
-	sp := &parserState{prefetch: map[*html.Node]*scriptFetch{}}
-	sp.steps = collectSteps(c.doc, nil)
+	if !c.parsePending {
+		c.loadTree()
+		return
+	}
+	body := c.source
+	c.parsePending, c.source = false, nil
+	pos := scanSource(body)
+	lp := newLiveParser(c, c.doc)
+	lp.real = make(map[*html.Node]*html.Node, pos.tokens)
+	lp.main, lp.pos = true, pos
+	lp.ps = htmlparse.NewParser(lp.hooks(), c.scripting)
+	lp.real[lp.ps.Document()] = c.doc
+	lp.onDone = func() { c.finishParsing(lp) }
+	c.mainParser = lp
+	c.parsing = true
+	lp.ps.Write(string(body))
+	lp.ps.Close()
+	lp.resume()
+}
+
+// finishParsing runs "the end" once the main parser reached the end of
+// its input.
+func (c *Context) finishParsing(lp *liveParser) {
+	if c.mainParser != lp {
+		return
+	}
+	c.mainParser = nil
+	c.parsing = false
+	if c.disposed {
+		return
+	}
+	c.microtaskCheckpoint()
+	c.setReadyState("interactive")
+	c.runDeferred(lp.sp.deferred, c.afterParsing)
+}
+
+// abortParser aborts the main parser (document.open() while it waits): no
+// more input is parsed and "the end" does not run.
+func (c *Context) abortParser() {
+	lp := c.mainParser
+	if lp == nil {
+		return
+	}
+	c.mainParser = nil
+	c.parsing = false
+	lp.stop()
+}
+
+// loadTree loads a document that was parsed as a whole (an XML document):
+// its tree is taken apart and its nodes are inserted again one by one in
+// tree order, running scripts as they are inserted, so that a script only
+// sees the nodes before it and mutation observers and custom elements see
+// parser insertions.
+func (c *Context) loadTree() {
+	sp := &parserState{}
+	steps := collectSteps(c.doc, nil)
 	c.sp = sp
 
 	// Speculative fetch of external scripts (the preload scanner),
 	// resolved against the <base> seen so far.
 	base := c.url
-	for _, st := range sp.steps {
+	for _, st := range steps {
 		n := st.n
 		if isTag(n, "base") && base == c.url {
 			if href, ok := getAttr(n, "href"); ok {
@@ -372,39 +431,17 @@ func (c *Context) load() {
 				}
 			}
 		}
-		if isTag(n, "link") {
-			rel := " " + strings.ToLower(attr(n, "rel")) + " "
-			if strings.Contains(rel, " modulepreload ") || (strings.Contains(rel, " preload ") && strings.EqualFold(attr(n, "as"), "script")) {
-				if r, err := url.Parse(strings.TrimSpace(attr(n, "href"))); err == nil && strings.TrimSpace(attr(n, "href")) != "" {
-					c.preload(base.ResolveReference(r))
-				}
-			}
-			continue
-		}
-		if !isScriptElement(n) {
-			continue
-		}
-		kind := scriptKindOf(n)
-		if kind == scriptNone || (kind == scriptClassic && hasAttr(n, "nomodule")) {
-			continue
-		}
-		if src, ok := getAttr(n, "src"); ok && strings.TrimSpace(src) != "" {
-			if r, err := url.Parse(strings.TrimSpace(src)); err == nil {
-				sp.prefetch[n] = c.preload(base.ResolveReference(r))
-			}
+		if isTag(n, "link") || isScriptElement(n) {
+			pos := &srcPositions{}
+			pos.preloadHint(n)
+			pos.preload(c, base)
 		}
 	}
 
 	c.parsing = true
-	for sp.pos = 0; sp.pos < len(sp.steps); sp.pos++ {
+	for _, st := range steps {
 		if c.disposed || c.page.pendingNav != nil {
 			break
-		}
-		sp.insertAt, sp.paused = sp.pos+1, false
-		st := sp.steps[sp.pos]
-		if st.run != nil {
-			c.runBlocking(st.run)
-			continue
 		}
 		if b := c.parserInsert(st); b != nil {
 			c.runBlocking(b)
@@ -581,69 +618,6 @@ func (c *Context) runBlocking(r *scriptRun) {
 	c.executeScript(r)
 }
 
-// parserWrite handles document.write while the parser runs a script: the
-// markup is parsed and inserted after the script right away, running inline
-// scripts as it goes; a parser-blocking script and everything after it wait
-// until the running script returns.
-func (c *Context) parserWrite(markup string) bool {
-	sp := c.sp
-	if sp == nil || c.currentScript == nil || c.currentScript.Parent == nil {
-		return false
-	}
-	parent := c.currentScript.Parent
-	holder := &html.Node{Type: html.ElementNode, Data: parent.Data, DataAtom: parent.DataAtom, Namespace: parent.Namespace}
-	if parent.Type != html.ElementNode {
-		holder.Data, holder.DataAtom, holder.Namespace = "body", 0, ""
-	}
-	ctx := &html.Node{Type: html.ElementNode, Data: holder.Data, DataAtom: holder.DataAtom, Namespace: holder.Namespace}
-	nodes, err := htmlparse.ParseFragmentWithOptions(strings.NewReader(markup), ctx, htmlparse.ParseOptionEnableScripting(true), htmlparse.ParseOptionHeadContextInHead())
-	if err != nil {
-		return true
-	}
-	for _, n := range nodes {
-		if n.Parent != nil {
-			n.Parent.RemoveChild(n)
-		}
-		holder.AppendChild(n)
-	}
-	c.extractTemplates(holder)
-	c.attachDeclarativeShadows(holder, nil)
-	steps := collectSteps(holder, nil)
-	for i := range steps {
-		if steps[i].parent == holder {
-			steps[i].parent = parent
-		}
-	}
-	splice := func(rest []parseStep) {
-		if len(rest) == 0 {
-			return
-		}
-		at := sp.insertAt
-		if at > len(sp.steps) {
-			at = len(sp.steps)
-		}
-		tail := append(append([]parseStep(nil), rest...), sp.steps[at:]...)
-		sp.steps = append(sp.steps[:at], tail...)
-		sp.insertAt = at + len(rest)
-	}
-	if sp.paused {
-		splice(steps)
-		return true
-	}
-	for i, st := range steps {
-		if b := c.parserInsert(st); b != nil {
-			splice(append([]parseStep{{run: b}}, steps[i+1:]...))
-			sp.paused = true
-			return true
-		}
-		if sp.paused {
-			splice(steps[i+1:])
-			return true
-		}
-	}
-	return true
-}
-
 // childText returns the concatenated data of n's Text children.
 func childText(n *html.Node) string {
 	var sb strings.Builder
@@ -695,7 +669,7 @@ func (c *Context) prepareScript(n *html.Node) {
 		}
 		return // import maps are read from the document (importMap)
 	}
-	r := &scriptRun{n: n, kind: kind}
+	r := &scriptRun{n: n, kind: kind, doc: c.ownerDocument(n)}
 	if hasSrc {
 		if strings.TrimSpace(src) == "" {
 			c.queueScriptError(n)
@@ -735,6 +709,12 @@ func (c *Context) prepareScript(n *html.Node) {
 			c.scriptOrdered(r)
 		}
 	default:
+		if parserInserted && c.sp != nil && len(c.cssScriptBlocking()) > 0 {
+			// A style sheet blocks scripts: the inline script waits for it
+			// as the pending parsing-blocking script.
+			c.sp.blocking = r
+			return
+		}
 		if parserInserted {
 			c.cssBlockingWait() // script-blocking style sheets (css_link.go)
 		}
@@ -854,6 +834,9 @@ func (c *Context) executeScript(r *scriptRun) {
 		return
 	}
 	n := r.n
+	if r.doc != nil && c.ownerDocument(n) != r.doc {
+		return // moved to another document since it was prepared: no events either
+	}
 	var code, name string
 	var line, col int
 	var srcURL *url.URL
@@ -1031,16 +1014,29 @@ func (c *Context) importMap(spec string) string {
 	return ""
 }
 
-// scriptPositions maps the inline scripts of a parsed document to the line
-// and (UTF-16) column where their text starts in the markup, so errors in
-// them report document positions. Elements with event handler attributes
-// map to where their start tag ends, where Chrome places handler code.
-func scriptPositions(body []byte, doc *html.Node) (scripts, handlers map[*html.Node][2]int) {
-	type tok struct {
-		line, col int
-		text      string
-	}
-	var toks, htoks []tok // htoks: tag name and first on* attribute
+// srcPositions maps the inline scripts of a document's source, and its
+// elements with event handler attributes, to the line and (UTF-16) column
+// where their code starts in the markup, so errors in them report document
+// positions; Chrome places handler code where the start tag ends. The
+// parser asks as it reaches them, in source order: each lookup searches a
+// few entries past the last match.
+type srcPositions struct {
+	scripts, handlers []srcTok
+	j, h              int
+	// preloads are what loadTree's preload scanner fetches (preloadHint).
+	preloads []string
+	// tokens counts the source's tokens, an estimate of its node count.
+	tokens int
+}
+
+type srcTok struct {
+	line, col int
+	text      string // script text; for handlers: tag, attribute and value
+}
+
+// scanSource tokenizes a document's source for srcPositions.
+func scanSource(body []byte) *srcPositions {
+	sp := &srcPositions{}
 	z := html.NewTokenizer(bytes.NewReader(body))
 	off, line, lineStart := 0, 1, 0
 	advance := func(to int) {
@@ -1059,62 +1055,151 @@ func scriptPositions(body []byte, doc *html.Node) (scripts, handlers map[*html.N
 			break
 		}
 		raw := len(z.Raw())
+		sp.tokens++
 		if inScript && tt == html.TextToken {
 			advance(off)
 			col := utf16Len(string(body[lineStart:off])) + 1
-			toks = append(toks, tok{line, col, string(z.Raw())})
+			sp.scripts = append(sp.scripts, srcTok{line, col, string(z.Raw())})
 		}
 		inScript = false
 		var handler string
-		if tt == html.StartTagToken || tt == html.SelfClosingTagToken {
+		switch tt {
+		case html.StartTagToken, html.SelfClosingTagToken:
 			name, more := z.TagName()
-			if tt == html.StartTagToken && string(name) == "script" {
+			tag := string(name)
+			if tt == html.StartTagToken && tag == "script" {
 				inScript = true
 			}
 			for more {
 				var k, v []byte
 				k, v, more = z.TagAttr()
-				if len(k) > 2 && k[0] == 'o' && k[1] == 'n' {
-					handler = string(name) + "\x00" + string(k) + "\x00" + string(v)
-					break
+				if handler == "" && len(k) > 2 && k[0] == 'o' && k[1] == 'n' {
+					handler = tag + "\x00" + string(k) + "\x00" + string(v)
 				}
 			}
 		}
 		advance(off + raw)
 		if handler != "" {
-			htoks = append(htoks, tok{line, utf16Len(string(body[lineStart:off])) + 1, handler})
+			sp.handlers = append(sp.handlers, srcTok{line, utf16Len(string(body[lineStart:off])) + 1, handler})
 		}
 	}
+	return sp
+}
+
+// preloadHint records what the preload scanner of an XML document
+// (loadTree) fetches for element n; HTML documents have a speculative
+// parser instead (speculate.go): external scripts, script preload hints and style sheets (marked with a
+// leading SOH). A <base> before them changes their base URL (the first
+// <base> only, marked with a leading NUL).
+func (sp *srcPositions) preloadHint(n *html.Node) {
+	switch n.Data {
+	case "base":
+		if href, ok := getAttr(n, "href"); ok {
+			for _, p := range sp.preloads {
+				if strings.HasPrefix(p, "\x00") {
+					return
+				}
+			}
+			sp.preloads = append(sp.preloads, "\x00"+strings.TrimSpace(href))
+		}
+	case "link":
+		rel := " " + strings.ToLower(attr(n, "rel")) + " "
+		href := strings.TrimSpace(attr(n, "href"))
+		switch {
+		case href == "":
+		case strings.Contains(rel, " modulepreload ") || (strings.Contains(rel, " preload ") && strings.EqualFold(attr(n, "as"), "script")):
+			sp.preloads = append(sp.preloads, href)
+		case strings.Contains(rel, " stylesheet ") && !strings.Contains(rel, " alternate ") && !hasAttr(n, "disabled"):
+			if t := strings.TrimSpace(attr(n, "type")); t == "" || strings.EqualFold(t, "text/css") {
+				sp.preloads = append(sp.preloads, "\x01"+href)
+			}
+		}
+	case "script":
+		kind := scriptKindOf(n)
+		if kind == scriptNone || (kind == scriptClassic && hasAttr(n, "nomodule")) {
+			return
+		}
+		if src := strings.TrimSpace(attr(n, "src")); src != "" {
+			sp.preloads = append(sp.preloads, src)
+		}
+	}
+}
+
+// preload starts the preload scanner's fetches (the source's external
+// scripts and style sheets), resolved against base and then the first
+// <base>.
+func (sp *srcPositions) preload(c *Context, base *url.URL) {
+	for _, ref := range sp.preloads {
+		r, err := url.Parse(strings.TrimLeft(ref, "\x00\x01"))
+		if err != nil {
+			continue
+		}
+		switch ref[0] {
+		case 0:
+			base = base.ResolveReference(r)
+		case 1:
+			c.cssPreload(base.ResolveReference(r))
+		default:
+			c.preload(base.ResolveReference(r))
+		}
+	}
+	sp.preloads = nil
+}
+
+// script returns where the code of the next inline script of the source
+// with this text starts.
+func (sp *srcPositions) script(text string) ([2]int, bool) {
+	if sp == nil || text == "" {
+		return [2]int{}, false
+	}
+	for k := sp.j; k < len(sp.scripts) && k < sp.j+8; k++ {
+		if sp.scripts[k].text == text {
+			sp.j = k + 1
+			return [2]int{sp.scripts[k].line, sp.scripts[k].col}, true
+		}
+	}
+	return [2]int{}, false
+}
+
+// handler returns where the code of the event handler attributes of
+// element n of the source starts (where its start tag ends).
+func (sp *srcPositions) handler(n *html.Node) ([2]int, bool) {
+	if sp == nil || sp.h >= len(sp.handlers) {
+		return [2]int{}, false
+	}
+	for _, a := range n.Attr {
+		if a.Namespace != "" || len(a.Key) <= 2 || !strings.HasPrefix(a.Key, "on") {
+			continue
+		}
+		want := n.Data + "\x00" + a.Key + "\x00" + a.Val
+		for k := sp.h; k < len(sp.handlers) && k < sp.h+8; k++ {
+			if sp.handlers[k].text == want {
+				sp.h = k + 1
+				return [2]int{sp.handlers[k].line, sp.handlers[k].col}, true
+			}
+		}
+		break
+	}
+	return [2]int{}, false
+}
+
+// scriptPositions maps the inline scripts and handler elements of a
+// document that was parsed as a whole (an XML document) to their source
+// positions.
+func scriptPositions(body []byte, doc *html.Node) (scripts, handlers map[*html.Node][2]int) {
+	sp := scanSource(body)
 	scripts, handlers = map[*html.Node][2]int{}, map[*html.Node][2]int{}
-	j, h := 0, 0
 	var walk func(n *html.Node)
 	walk = func(n *html.Node) {
 		for ch := n.FirstChild; ch != nil; ch = ch.NextSibling {
-			if ch.Type == html.ElementNode && h < len(htoks) {
-				for _, a := range ch.Attr {
-					if a.Namespace == "" && len(a.Key) > 2 && strings.HasPrefix(a.Key, "on") {
-						want := ch.Data + "\x00" + a.Key + "\x00" + a.Val
-						for k := h; k < len(htoks) && k < h+8; k++ {
-							if htoks[k].text == want {
-								handlers[ch] = [2]int{htoks[k].line, htoks[k].col}
-								h = k + 1
-								break
-							}
-						}
-						break
-					}
+			if ch.Type == html.ElementNode {
+				if p, ok := sp.handler(ch); ok {
+					handlers[ch] = p
 				}
 			}
 			if isTag(ch, "script") {
-				text := childText(ch)
-				if text != "" {
-					for k := j; k < len(toks) && k < j+8; k++ {
-						if toks[k].text == text {
-							scripts[ch] = [2]int{toks[k].line, toks[k].col}
-							j = k + 1
-							break
-						}
-					}
+				if p, ok := sp.script(childText(ch)); ok {
+					scripts[ch] = p
 				}
 				continue
 			}

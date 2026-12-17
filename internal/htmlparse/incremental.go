@@ -325,20 +325,30 @@ func (ps *Parser) Insert(s string) { ps.f.insert(s) }
 // tag it parsed last, to be run before pumping again, or nil once the
 // input is exhausted or the parser is done.
 func (ps *Parser) Pump() (script *Node) {
+	script, _ = ps.PumpLimit(0)
+	return script
+}
+
+// PumpLimit is Pump stopping after max tokens (0: no limit), with paused
+// set, when the input goes on: the caller pumps again later.
+func (ps *Parser) PumpLimit(max int) (script *Node, paused bool) {
 	p := ps.p
 	defer func() {
 		if r := recover(); r != nil {
 			ps.done, ps.err = true, fmt.Errorf("%v", r)
-			script = nil
+			script, paused = nil, false
 		}
 	}()
-	for !ps.done {
+	for count := 0; !ps.done; count++ {
+		if max > 0 && count >= max {
+			return nil, true
+		}
 		n := p.oe.top()
 		p.tokenizer.AllowCDATA(n != nil && n.Namespace != "")
 		rawTag := p.tokenizer.rawTag
 		p.tokenizer.Next()
 		if p.tokenizer.err == errNeedMore && !p.tokenizer.suspend(rawTag) {
-			return nil
+			return nil, false
 		}
 		p.tok = p.tokenizer.Token()
 		if p.tok.Type == ProcessingInstructionToken {
@@ -353,11 +363,89 @@ func (ps *Parser) Pump() (script *Node) {
 		p.parseCurrentToken()
 		if s := p.scriptEnded; s != nil {
 			p.scriptEnded = nil
-			return s
+			return s, false
 		}
 	}
-	return nil
+	return nil, false
 }
 
 // OpenElements returns the stack of open elements.
 func (ps *Parser) OpenElements() []*Node { return ps.p.oe }
+
+// Speculate returns a parser for the speculative HTML parser (the preload
+// scanner): it parses a copy of the input not parsed yet, starting in this
+// parser's state, without running scripts. Its tree is a skeleton copy of
+// this parser's: the nodes the parser refers to (open elements, active
+// formatting elements, head and form elements) and their ancestors, not
+// necessarily in their order. The copy is independent of p: it may be
+// parsed on another goroutine. hooks observe the speculative tree.
+func (ps *Parser) Speculate(hooks *Hooks) *Parser {
+	if hooks == nil {
+		hooks = &Hooks{}
+	}
+	p := ps.p
+	z := p.tokenizer
+	input := make([]byte, 0, len(z.buf)-z.raw.end+len(ps.f.buf))
+	input = append(append(input, z.buf[z.raw.end:]...), ps.f.buf...)
+	f := &feed{buf: input, closed: true}
+
+	doc := &Node{Type: DocumentNode}
+	m := map[*Node]*Node{p.doc: doc}
+	var clone func(n *Node) *Node
+	clone = func(n *Node) *Node {
+		if n == nil || n.Type == scopeMarkerNode {
+			return n
+		}
+		if c, ok := m[n]; ok {
+			return c
+		}
+		c := &Node{Type: n.Type, DataAtom: n.DataAtom, Data: n.Data, Namespace: n.Namespace, Attr: append([]Attribute(nil), n.Attr...)}
+		m[n] = c
+		if n.Parent != nil {
+			clone(n.Parent).AppendChild(c)
+		}
+		return c
+	}
+	cloneStack := func(s nodeStack) nodeStack {
+		out := make(nodeStack, len(s))
+		for i, n := range s {
+			out[i] = clone(n)
+		}
+		return out
+	}
+	q := &parser{
+		tokenizer:           NewTokenizer(f),
+		hasSelfClosingToken: p.hasSelfClosingToken,
+		doc:                 doc,
+		oe:                  cloneStack(p.oe),
+		afe:                 cloneStack(p.afe),
+		head:                clone(p.head),
+		form:                clone(p.form),
+		scripting:           p.scripting,
+		framesetOK:          p.framesetOK,
+		templateStack:       append(insertionModeStack(nil), p.templateStack...),
+		im:                  p.im,
+		originalIM:          p.originalIM,
+		fosterParenting:     p.fosterParenting,
+		quirks:              p.quirks,
+		fragment:            p.fragment,
+		context:             clone(p.context),
+		hooks:               hooks,
+		ignoreLF:            p.ignoreLF,
+		headInHead:          p.headInHead,
+		tableText:           p.tableText,
+		tableTextIM:         p.tableTextIM,
+	}
+	for k, pt := range p.patches {
+		if q.patches == nil {
+			q.patches = map[*Node]*patch{}
+		}
+		cp := *pt
+		cp.parent, cp.ref = clone(pt.parent), clone(pt.ref)
+		cp.markers = cloneStack(pt.markers)
+		q.patches[clone(k)] = &cp
+	}
+	q.tokenizer.rawTag = z.rawTag
+	q.tokenizer.maxBuf = z.maxBuf
+	return &Parser{p: q, f: f, done: ps.done}
+}

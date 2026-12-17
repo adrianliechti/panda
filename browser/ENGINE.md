@@ -51,7 +51,10 @@ port code that was written for goja. `tools/gojaport` does most of that work.
   and any interrupt reset, when the nesting is back to 0.
 - **Microtasks.** The engine performs a checkpoint when the outermost call
   from Go returns. `microtaskCheckpoint` calls `RunJobs` for jobs that Go
-  code queued. Job exceptions go to the error reporter, which calls
+  code queued. Those (`Context.queueMicrotask`: mutation observers, custom
+  element reactions) wait for a checkpoint: the end of the running script,
+  a script end tag the parser reaches, or the end of the task
+  (`Page.endOfTask`). Job exceptions go to the error reporter, which calls
   `reportException`.
 
 ## Classes (context.go)
@@ -131,6 +134,25 @@ throw through `*hostThrow`. Use them only inside bindings, or defer
 
 ## Scripts and modules
 
+- **Page parsing.** A navigated HTML document starts empty, and `load`
+  (scripts.go) runs the incremental parser on its source (liveparse.go,
+  internal/htmlparse), mirroring the parser's tree into the DOM. The parser
+  stops at each script end tag to run the script; `document.write()` from
+  it feeds the input at the insertion point after the script. While a
+  parsing-blocking script (or a style sheet blocking scripts) downloads,
+  the parser returns to the event loop and a task resumes it; a style
+  sheet's load event comes after that task. A long document is parsed
+  over several tasks (`parserBudget` tokens each), so timers and observer
+  callbacks run in between. Mutation observers, custom elements and
+  `<template for>` patches therefore see the parser's own insertions. When
+  the parser starts waiting for a script, a speculative parser
+  (speculate.go; `Parser.Speculate` copies the parser's state) parses the
+  input not parsed yet on another goroutine, and the scripts, script
+  preload hints, style sheets and images it finds are fetched ahead, once
+  per URL; the first element asking for one of those URLs takes its
+  download. The whole response body is fetched
+  before parsing starts. XML documents are still parsed whole and
+  replayed node by node (`loadTree`).
 - **Classic page scripts** run with `Realm.RunScript`. They are compiled per
   runtime, so page code does not intern names in the process-global atom
   table. The browser's own polyfills are compiled once with

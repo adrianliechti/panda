@@ -2402,40 +2402,23 @@ func (c *Context) documentWrite(d *html.Node, markup string) {
 		return
 	}
 	c.checkDynamicMarkup("write")
+	if c.xmlDocs[d] {
+		c.throwDOM("InvalidStateError", "Failed to execute 'write' on 'Document': Only HTML documents support write().")
+	}
 	if c.scriptParser != nil {
 		c.scriptParserWrite(markup) // after document.open() (docwrite.go)
 		return
 	}
-	if c.parsing && c.parserWrite(markup) {
+	if lp := c.mainParser; lp != nil && lp.scriptDepth > 0 {
+		// A script the parser runs: the markup goes to the insertion
+		// point, right after the script.
+		lp.write(markup)
 		return
 	}
 	if c.ignoreDestructiveWrites > 0 {
-		return // an async or dynamic external script can't wipe the document
+		return // an async or deferred external script can't wipe the document
 	}
-	if c.readyState == "loading" && c.currentScript != nil && c.currentScript.Parent != nil {
-		// Insert the markup right after the running script, like the parser would.
-		parent := c.currentScript.Parent
-		nodes := c.parseFragment(markup, parent)
-		for _, n := range nodes {
-			c.unmarkScripts(n)
-		}
-		f := c.newFragment()
-		for _, n := range nodes {
-			f.AppendChild(n)
-		}
-		ref := c.currentScript.NextSibling
-		for ref != nil && c.writtenAfter[ref] {
-			ref = ref.NextSibling
-		}
-		for _, n := range nodes {
-			c.writtenAfter[n] = true
-		}
-		c.writeDepth++
-		c.insertBefore(parent, f, ref)
-		c.writeDepth--
-		return
-	}
-	// Without an active parser, write implies open().
+	// Without an insertion point, write implies open().
 	c.documentOpen(d)
 	if c.scriptParser != nil {
 		c.scriptParserWrite(markup)
