@@ -3,6 +3,7 @@ package browser
 import (
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 
 	"golang.org/x/net/html"
@@ -16,6 +17,10 @@ type MouseInit struct {
 	Buttons    int
 	ClickCount int
 	Modifiers  int // CDP bit field: Alt=1, Ctrl=2, Meta=4, Shift=8
+
+	// synthetic: a click without a pointing device (click(), keyboard
+	// activation), whose pointerId is -1
+	synthetic bool
 }
 
 func (c *Context) mouseEvent(class, typ string, n *html.Node, m MouseInit, trusted bool) *js.Object {
@@ -56,7 +61,10 @@ func (c *Context) mouseEvent(class, typ string, n *html.Node, m MouseInit, trust
 	set("ctrlKey", m.Modifiers&2 != 0)
 	set("metaKey", m.Modifiers&4 != 0)
 	set("shiftKey", m.Modifiers&8 != 0)
-	if class == "PointerEvent" {
+	if class == "PointerEvent" && m.synthetic {
+		set("pointerId", -1)
+		set("pointerType", "")
+	} else if class == "PointerEvent" {
 		set("pointerId", 1)
 		set("pointerType", "mouse")
 		set("isPrimary", true)
@@ -78,7 +86,17 @@ func (c *Context) clickFromScript(n *html.Node) {
 	}
 	c.clicking[n] = true
 	defer delete(c.clicking, n)
-	c.dispatchClick(n, MouseInit{}, false)
+	c.dispatchClick(n, MouseInit{synthetic: true}, false)
+}
+
+// keyboardClick fires the trusted click of a keyboard activation.
+func (c *Context) keyboardClick(n *html.Node) {
+	if isFormControl(n) && c.isDisabled(n) || c.clicking[n] {
+		return
+	}
+	c.clicking[n] = true
+	defer delete(c.clicking, n)
+	c.dispatchClick(n, MouseInit{synthetic: true}, true)
 }
 
 // dispatchClick fires a click event; dispatch runs the activation behavior
@@ -378,8 +396,8 @@ func (c *Context) KeyDown(k KeyInit) {
 	case "ArrowLeft", "ArrowRight", "Home", "End":
 		c.moveCaret(t, k.Key)
 	case " ":
-		if isTag(t, "button") || (isCheckable(t)) {
-			c.clickFromScript(t)
+		if isTag(t, "button") || isCheckable(t) || isTag(t, "input") && slices.Contains([]string{"submit", "reset", "button", "image"}, inputType(t)) {
+			c.keyboardClick(t)
 		}
 	}
 }
@@ -509,8 +527,8 @@ func (c *Context) enterKey(t *html.Node) {
 		c.InsertText("\n")
 		return
 	}
-	if isTag(t, "a") && hasAttr(t, "href") || isTag(t, "button") {
-		c.clickFromScript(t)
+	if isTag(t, "a") && hasAttr(t, "href") || isTag(t, "button") || isTag(t, "input") && slices.Contains([]string{"submit", "reset", "button", "image"}, inputType(t)) {
+		c.keyboardClick(t)
 		return
 	}
 	if isTag(t, "input") {
