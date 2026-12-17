@@ -118,11 +118,17 @@ func (t *Tree) Boxes(n *html.Node) []*Box {
 }
 
 // Rects returns the border boxes of a node's boxes in document coordinates
-// (getClientRects): one per line fragment for inline boxes.
+// (getClientRects): one per line fragment for inline boxes. An inline box
+// split by block-level children (<a><div>…</div></a>) also has the boxes
+// that wrap those children, which span their container as in Chrome.
 func (t *Tree) Rects(n *html.Node) []Rect {
 	var out []Rect
-	for _, b := range t.Boxes(n) {
+	boxes := t.Boxes(n)
+	for _, b := range boxes {
 		out = append(out, b.Rects()...)
+	}
+	if len(boxes) > 1 {
+		out = append(out, blockInInlineRects(boxes)...)
 	}
 	return out
 }
@@ -138,6 +144,65 @@ func (t *Tree) BoundingRect(n *html.Node) Rect {
 		}
 	}
 	return r
+}
+
+// blockInInlineRects returns the rectangles of the block-level boxes
+// between the pieces of a split inline box, as wide as their container's
+// content box. The pieces sit in anonymous block boxes of that container.
+func blockInInlineRects(pieces []*Box) []Rect {
+	within := func(x, a *Box) bool {
+		for ; x != nil; x = x.Parent {
+			if x == a {
+				return true
+			}
+		}
+		return false
+	}
+	cont := pieces[0].Parent
+	for ; cont != nil; cont = cont.Parent {
+		all := true
+		for _, p := range pieces[1:] {
+			if !within(p, cont) {
+				all = false
+				break
+			}
+		}
+		if all {
+			break
+		}
+	}
+	if cont == nil {
+		return nil
+	}
+	holds := func(ch *Box) bool {
+		for _, p := range pieces {
+			if within(p, ch) {
+				return true
+			}
+		}
+		return false
+	}
+	first, last := -1, -1
+	for i, ch := range cont.Children {
+		if holds(ch) {
+			if first < 0 {
+				first = i
+			}
+			last = i
+		}
+	}
+	var out []Rect
+	cb := cont.ContentBox()
+	xf := cont.Xform()
+	for i := first + 1; first >= 0 && i < last; i++ {
+		ch := cont.Children[i]
+		if ch.IsInline() || ch.isOutOfFlow() || ch.Style == nil || ch.Style.Float != FloatNone || holds(ch) {
+			continue
+		}
+		m := ch.MarginBox()
+		out = append(out, xf.Rect(Rect{cb.X, m.Y, cb.W, m.H}))
+	}
+	return out
 }
 
 // lctx is the state of one layout pass.
@@ -475,6 +540,9 @@ func (lc *lctx) relOffset(b *Box) (float64, float64) {
 	} else if v, ok := st.Inset[Bottom].Resolve(cbH); ok {
 		dy = -v
 	}
+	// the used insets: the start sides win, the end ones mirror them
+	b.insets = [4]float64{Top: dy, Right: -dx, Bottom: -dy, Left: dx}
+	b.hasInsets = true
 	return dx, dy
 }
 

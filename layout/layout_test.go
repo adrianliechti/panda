@@ -334,3 +334,19 @@ func TestCalcResolve(t *testing.T) {
 		t.Errorf("NaN resolves to %v %v, want 0", v, ok)
 	}
 }
+
+// Found comparing www.blick.ch with Chrome (tools/pagecompare): an icon
+// button (line-height: 0, an inline svg) was 4px taller and its icon sat
+// at the bottom.
+func TestLineHeightZeroAndButtonContent(t *testing.T) {
+	d := lay(t, sans+`<div id=z style="line-height:0"><img style="width:24px;height:24px"></div>
+		<div id=zn style="line-height:0;font-size:30px">x<img style="width:24px;height:24px"></div>
+		<button id=b style="width:40px;height:40px;border:0;padding:0;line-height:0"><img id=bi style="width:24px;height:24px"></button>
+		<button id=b2 style="width:40px;height:40px;border:0;padding:0"><img id=b2i style="width:24px;height:24px"></button>`)
+	// line-height: 0 is no line-height: normal; the strut adds nothing
+	d.eq("line-height 0", d.find("z").H, 24)
+	d.eq("line-height 0, large font", d.find("zn").H, 24)
+	// the content of a button is centered once, atomic inlines included
+	d.eq("button icon", d.find("bi").Y-d.find("b").Y, 8)
+	d.eq("button icon on a strut", d.find("b2i").Y-d.find("b2").Y, 6.5)
+}

@@ -92,6 +92,8 @@ func (lc *lctx) metrics(st *Style) *fmetrics {
 		m.lh = st.LineHeight
 	case st.LineHeightNum > 0:
 		m.lh = st.LineHeightNum * size
+	case st.LineHeightZero:
+		m.lh = 0
 	default:
 		m.lh = fm.LineHeight
 	}

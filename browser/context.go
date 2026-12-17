@@ -102,6 +102,7 @@ type docState struct {
 	worldState // world.go
 	doc        *html.Node
 	url        *url.URL
+	cqEval     *[2]float64 // the container size a container query reads (css_container.go)
 	loaderID   string
 	mimeType   string
 	disposed   bool

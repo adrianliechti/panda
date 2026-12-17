@@ -712,6 +712,7 @@ func (lc *lctx) layoutGrid(b *Box, c cons) {
 	rows := sizeTracks(rowsT, items, false, ch, rowGap, stretchRows, func(it *gridItem) (float64, float64) {
 		return it.rh, it.rh
 	})
+	b.gridCols, b.gridRows = cols, rows
 	sumRows := rowGap * float64(maxInt(len(rows)-1, 0))
 	for _, r := range rows {
 		sumRows += r

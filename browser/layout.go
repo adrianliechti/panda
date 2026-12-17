@@ -92,7 +92,9 @@ func (c *Context) layoutTree() *layout.Tree {
 	}
 	root := documentElement(c.doc)
 	var tree *layout.Tree
-	if root != nil {
+	// a layout that gives query containers other sizes than the styles
+	// read lays out again with them (css_container.go)
+	for pass := 0; root != nil; pass++ {
 		s := &lyStyler{c: c, st: st, old: ly.styles, oldPseudo: ly.pseudo,
 			styles: make(map[*html.Node]lyEntry, len(ly.styles)+16), pseudo: map[cssStyleKey]lyEntry{}}
 		st.pinned = true
@@ -104,6 +106,10 @@ func (c *Context) layoutTree() *layout.Tree {
 		// the dropped styles this pass did not take back are of removed
 		// or unrendered elements
 		st.clearStale()
+		if pass >= 2 || !c.cssUpdateContainerSizes(tree) {
+			break
+		}
+		st = c.cssValidateCache()
 	}
 	c.layoutCache = &layoutState{mut: c.mutationVersion, key: st.cacheKey, epoch: ly.epoch, vw: vw, vh: vh, tree: tree}
 	return tree
@@ -161,7 +167,11 @@ func (c *Context) box(n *html.Node) rect {
 			for p := n.Parent; p != nil; p = p.Parent {
 				if p.Type == html.ElementNode && p.Namespace == "svg" && p.Data == "svg" {
 					if pb := t.Box(p); pb != nil {
-						return c.toViewport(pb, pb.BorderBox())
+						r := c.toViewport(pb, pb.BorderBox())
+						if n.Data == "use" && !c.svgUseResolves(n) {
+							r.w, r.h = 0, 0 // it shows nothing
+						}
+						return r
 					}
 				}
 			}

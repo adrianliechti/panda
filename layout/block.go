@@ -56,6 +56,11 @@ func (lc *lctx) layoutFlow(b *Box, c cons, f *floats, fx, fy float64) {
 			contentH = fb - oy
 		}
 	}
+	if n := b.Style.LineClamp; n > 0 {
+		if bottom, ok := clampLines(b, n); ok {
+			contentH = math.Max(0, bottom-oy)
+		}
+	}
 	if hasDefH {
 		b.H = defH
 		if lc.heightFromRatio(b, c) && b.Style.MinHeight.IsAuto() && !b.Style.clips() {
@@ -68,6 +73,50 @@ func (lc *lctx) layoutFlow(b *Box, c cons, f *floats, fx, fy float64) {
 	if b.kind == kBlock && b.Node != nil && isTag(b.Node, "button") {
 		lc.centerButton(b, contentH)
 	}
+}
+
+// clampLines applies a line clamp of n lines to the block container b
+// (css-overflow-4's legacy -webkit-line-clamp, as Chrome lays it out): it
+// finds the n-th line of b's content, counting the lines of the in-flow
+// block containers in it in order, and, when more lines follow, marks that
+// line for an ellipsis and returns its bottom relative to b's border box.
+func clampLines(b *Box, n int) (bottom float64, ok bool) {
+	count := 0
+	var target *Box
+	line := -1
+	more := false
+	var walk func(p *Box, off float64)
+	walk = func(p *Box, off float64) {
+		p.ellipsisLine = 0
+		if p.inlineFC {
+			for i := range p.Lines {
+				if target != nil {
+					more = true
+					return
+				}
+				if count++; count == n {
+					target, line = p, i
+					bottom = off + p.Lines[i].ry + p.Lines[i].H
+				}
+			}
+			return
+		}
+		for _, ch := range p.Children {
+			// lines of the same formatting context only
+			if ch.kind != kBlock || ch.bfcRoot || ch.isOutOfFlow() || ch.Style.Float != FloatNone {
+				continue
+			}
+			if walk(ch, off+ch.y); more {
+				return
+			}
+		}
+	}
+	walk(b, 0)
+	if target == nil || !more {
+		return 0, false
+	}
+	target.ellipsisLine = line + 1
+	return bottom, true
 }
 
 // centerButton centers a button's content vertically, as browsers do.
@@ -83,9 +132,9 @@ func (lc *lctx) centerButton(b *Box, contentH float64) {
 	}
 	b.baseline += d
 	b.firstBL += d
-	shiftInline(b, d)
+	shiftInline(b, d) // inline-level children, atomic ones included
 	for _, ch := range b.Children {
-		if !ch.IsInline() {
+		if !ch.IsInline() && !ch.inlineLevel {
 			ch.y += d
 		}
 	}

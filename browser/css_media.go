@@ -582,6 +582,26 @@ func cssMCompare(actual float64, op string, want float64) bool {
 
 func (c *Context) cssMFeatureValue(name string) (float64, string) {
 	vw, vh := c.viewport()
+	if q := c.cqEval; q != nil {
+		// a container query: the container's size (css_container.go)
+		switch name {
+		case "width":
+			return q[0], ""
+		case "height":
+			return q[1], ""
+		case "aspect-ratio":
+			if q[1] == 0 {
+				return math.Inf(1), ""
+			}
+			return q[0] / q[1], ""
+		case "orientation":
+			if q[1] > q[0] {
+				return 0, "portrait"
+			}
+			return 0, "landscape"
+		}
+		return 0, ""
+	}
 	sw, sh := vw, vh
 	if (name == "device-width" || name == "device-height" || name == "device-aspect-ratio") && c.page != nil {
 		// the screen, as window.screen reports it
@@ -886,25 +906,3 @@ func cssSupportsDecl(name string, value []cssValue) bool {
 // ---------------------------------------------------------------------------
 // @container (cheap): size queries against the viewport-sized containers are
 // not evaluated; only conditions that hold for any size match.
-
-func (c *Context) cssContainerMatches(cond string) bool {
-	vals := cssParseComponents(cond)
-	var toks []cssValue
-	for _, v := range vals {
-		if !v.isWS() {
-			toks = append(toks, v)
-		}
-	}
-	// strip an optional container name
-	if len(toks) > 0 && toks[0].isToken(tkIdent) && !toks[0].isIdent("not") {
-		toks = toks[1:]
-	}
-	if len(toks) == 0 {
-		return true
-	}
-	mc, ok := cssParseMCond(toks, true)
-	if !ok {
-		return false
-	}
-	return c.cssEvalMCond(mc) == 1
-}

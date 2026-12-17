@@ -104,6 +104,15 @@ type Box struct {
 	ScrollW, ScrollH float64
 	scrollX, scrollY float64
 
+	// used insets of a relatively, absolutely or fixed positioned box
+	insets    [4]float64
+	hasInsets bool
+	// used track sizes of a grid container
+	gridCols, gridRows []float64
+	// ellipsisLine is 1 + the index of the line that ends with an
+	// ellipsis because a line clamp ends there (0: none)
+	ellipsisLine int
+
 	baseline    float64 // distance from the border-box top to the box's baseline
 	hasBaseline bool
 	hDef        bool // its height was definite when it was laid out
@@ -213,6 +222,15 @@ func (b *Box) IsText() bool { return b.kind == kText }
 // IsInline reports whether b is a non-atomic inline box (or text or a
 // line break), whose geometry is its fragments.
 func (b *Box) IsInline() bool { return b.kind == kInline || b.kind == kText || b.kind == kBreak }
+
+// UsedInsets returns the used top, right, bottom and left of a
+// relatively, absolutely or fixed positioned box (getComputedStyle's
+// resolved values); ok is false for other boxes.
+func (b *Box) UsedInsets() (insets [4]float64, ok bool) { return b.insets, b.hasInsets }
+
+// GridTracks returns the used sizes of a grid container's columns and
+// rows, implicit tracks included (nil for other boxes).
+func (b *Box) GridTracks() (cols, rows []float64) { return b.gridCols, b.gridRows }
 
 // IsReplaced reports whether b is a replaced element or form control.
 func (b *Box) IsReplaced() bool { return b.kind == kReplaced }

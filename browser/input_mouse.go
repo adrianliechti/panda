@@ -571,8 +571,35 @@ func (c *Context) wheelScroll(n *html.Node, dx, dy float64) {
 			return
 		}
 	}
+	ux, uy := c.ViewportUserScrolls()
+	if !ux {
+		dx = 0
+	}
+	if !uy {
+		dy = 0
+	}
+	if dx == 0 && dy == 0 {
+		return
+	}
 	sx, sy := c.windowScroll()
 	c.scrollViewportTo(sx+dx, sy+dy)
+}
+
+// ViewportUserScrolls reports whether the user may scroll the viewport
+// horizontally and vertically: not on an axis where the overflow it takes
+// from the root or the body is hidden or clip (a dialog's scroll lock).
+// Scripts may scroll it all the same.
+func (c *Context) ViewportUserScrolls() (x, y bool) {
+	n := c.viewportOverflowElement(c.doc)
+	if n == nil {
+		return true, true
+	}
+	es := c.cssStyleOf(n, "")
+	ok := func(p string) bool {
+		v := c.cssGet(es, p)
+		return v != "hidden" && v != "clip"
+	}
+	return ok("overflow-x"), ok("overflow-y")
 }
 
 func userScrolls(o layout.Overflow) bool {

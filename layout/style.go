@@ -579,18 +579,25 @@ type Style struct {
 	Italic        bool
 	LineHeight    float64 // px; 0 for normal (LineHeightNum for numbers)
 	LineHeightNum float64 // a <number> line-height, times FontSize
-	LetterSpacing float64
-	WordSpacing   float64
-	TextTransform TextTransform
-	WhiteSpace    WhiteSpace
-	WordBreak     WordBreak
-	OverflowWrap  OverflowWrap
-	TextAlign     TextAlign
-	WebkitAlign   WebkitAlign // text-align: -webkit-left/center/right (aligns block children too)
-	TextIndent    Length
-	VerticalAlign VerticalAlign
-	VerticalLen   Length // for VALength (percent of line-height)
-	TextOverflow  uint8  // 0 clip, 1 ellipsis
+	// LineHeightZero is line-height: 0 (both fields above are 0 then,
+	// which alone means normal).
+	LineHeightZero bool
+	LetterSpacing  float64
+	WordSpacing    float64
+	TextTransform  TextTransform
+	WhiteSpace     WhiteSpace
+	WordBreak      WordBreak
+	OverflowWrap   OverflowWrap
+	TextAlign      TextAlign
+	WebkitAlign    WebkitAlign // text-align: -webkit-left/center/right (aligns block children too)
+	TextIndent     Length
+	VerticalAlign  VerticalAlign
+	VerticalLen    Length // for VALength (percent of line-height)
+	TextOverflow   uint8  // 0 clip, 1 ellipsis
+	// LineClamp is the -webkit-line-clamp of a legacy -webkit-box that
+	// clamps (Chrome lays it out as a block container): its content ends
+	// after that many lines (0: no clamp).
+	LineClamp     int
 	Color         color.NRGBA
 	Decoration    uint8 // DecoUnderline | ...
 	DecoColor     color.NRGBA
@@ -756,6 +763,7 @@ func Inherit(parent *Style) *Style {
 	s.Italic = parent.Italic
 	s.LineHeight = parent.LineHeight
 	s.LineHeightNum = parent.LineHeightNum
+	s.LineHeightZero = parent.LineHeightZero
 	s.LetterSpacing = parent.LetterSpacing
 	s.WordSpacing = parent.WordSpacing
 	s.TextTransform = parent.TextTransform

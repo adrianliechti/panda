@@ -26,7 +26,10 @@ func (lc *lctx) ellipsis(b *Box, ox float64) {
 	}
 	reset(b)
 	st := b.Style
-	if st.TextOverflow == 0 || st.OverflowX == OverflowVisible || st.RTL || len(b.Lines) == 0 || st.FontSize <= 0 {
+	// text-overflow, and the line a line clamp ends with (clampLines)
+	textOverflow := st.TextOverflow != 0 && st.OverflowX != OverflowVisible
+	forced := b.ellipsisLine - 1
+	if !textOverflow && forced < 0 || st.RTL || len(b.Lines) == 0 || st.FontSize <= 0 {
 		return
 	}
 	edge := b.ax + b.W - b.Border[Right] - b.Padding[Right]
@@ -59,10 +62,10 @@ func (lc *lctx) ellipsis(b *Box, ox float64) {
 		ew += k + a
 	}
 	limit := edge - ew
-	for _, ps := range lines {
-		overflow := false
+	for i, ps := range lines {
+		overflow := i == forced
 		for _, pc := range ps {
-			if pc.fr.X+pc.fr.W > edge+0.01 {
+			if textOverflow && pc.fr.X+pc.fr.W > edge+0.01 {
 				overflow = true
 				break
 			}
