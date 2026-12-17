@@ -47,6 +47,7 @@ type wcKey struct {
 	edPub   ed25519.PublicKey
 	xPriv   *ecdh.PrivateKey
 	xPub    *ecdh.PublicKey
+	pq      *pqKey
 }
 
 func (k *wcKey) public() any {
@@ -619,6 +620,7 @@ func (c *Context) installWebCrypto(n *js.Object) {
 		return ab(digest(hashOf(call, 0), arg(call, 1))), nil
 	})
 	c.installWebCryptoModern(set, ab)
+	c.installWebCryptoPQ(set, ab)
 	set("wcB64Decode", func(call *js.Call) (js.Value, error) {
 		b, err := wcB64(call.String(0))
 		if err != nil {
@@ -800,6 +802,8 @@ func (c *Context) installWebCrypto(n *js.Object) {
 	set("wcPublicOf", func(call *js.Call) (js.Value, error) {
 		k := key(call, 0)
 		switch {
+		case k.pq != nil && k.pq.seed != nil:
+			return handle(&wcKey{pq: k.pq.public()}), nil
 		case k.rsaPriv != nil:
 			return handle(&wcKey{rsaPub: &k.rsaPriv.PublicKey}), nil
 		case k.ecPriv != nil:
@@ -1153,6 +1157,8 @@ func (c *Context) installWebCrypto(n *js.Object) {
 		var der []byte
 		var err error
 		switch {
+		case k.pq != nil:
+			der = pqSerialize(k.pq)
 		case k.rsaPriv != nil:
 			der, err = wcRsaPkcs8(k.rsaPriv)
 		case k.private() != nil:
@@ -1168,7 +1174,9 @@ func (c *Context) installWebCrypto(n *js.Object) {
 	set("wcDeserialize", func(call *js.Call) (js.Value, error) {
 		der := arg(call, 1)
 		var k *wcKey
-		if call.String(0) == "public" {
+		if pk := pqDeserialize(call.String(0) == "private", der); pk != nil {
+			k = &wcKey{pq: pk}
+		} else if call.String(0) == "public" {
 			if pub, err := x509.ParsePKIXPublicKey(der); err == nil {
 				switch p := pub.(type) {
 				case *rsa.PublicKey:
