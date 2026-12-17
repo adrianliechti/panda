@@ -209,8 +209,10 @@ func (c *Context) parseFragment(markup string, ctxNode *html.Node) []*html.Node 
 	if origCtx == nil {
 		origCtx = c.doc
 	}
-	if nodes, ok := c.xmlFragmentHook(markup, origCtx); ok { // XML documents (xml.go)
-		return nodes
+	if !c.forceHTMLParse {
+		if nodes, ok := c.xmlFragmentHook(markup, origCtx); ok { // XML documents (xml.go)
+			return nodes
+		}
 	}
 	if isTag(origCtx, "template") {
 		if f := c.templateContent[origCtx]; f != nil {

@@ -62,6 +62,7 @@ type Context struct {
 	manualAssigned          map[*html.Node][]*html.Node
 	dsdParse                bool
 	dsdNoContextHost        bool // ShadowRoot.setHTMLUnsafe: top-level templates stay templates
+	forceHTMLParse          bool // the HTML parsing methods: the HTML parser in XML documents too
 	sp                      *parserState
 	orderedScripts          []*scriptRun
 	preloads                map[string]*scriptFetch // URL -> unconsumed speculative fetch

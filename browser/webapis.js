@@ -1533,6 +1533,58 @@
     define(ShadowRoot.prototype, 'setHTML', function setHTML(html, options = {}) { setAndFilter(this, html, options, true); });
     define(ShadowRoot.prototype, 'setHTMLUnsafe', function setHTMLUnsafe(html, options = {}) { setAndFilter(this, html, options, false); });
   }
+  // The HTML parsing methods {append,prepend,before,after,replaceWith}HTML
+  // and their Unsafe variants: parse in the context of the insertion parent
+  // (the HTML parser even in XML documents), sanitize, insert.
+  const isScriptEl = (n) => n && n.nodeType === 1 && n.localName === 'script' && (n.namespaceURI === NS_HTML || n.namespaceURI === NS_SVG);
+  const isHTMLRoot = (n) => n && n.nodeType === 1 && n.localName === 'html' && n.namespaceURI === NS_HTML;
+  const hierarchyError = (what) => new DOMException(`Failed to execute '${what}': the parent cannot hold parsed HTML.`, 'HierarchyRequestError');
+  function parseForInsertion(parent, html, options, safe, inert) {
+    const c = configFromOptions(options, safe);
+    const runScripts = !safe && !inert && isObj(options) && !!options.runScripts;
+    const frag = N.parseHTMLFor(parent, String(html), runScripts);
+    if (frag === null) return null;
+    if (c !== null) sanitizeTree(frag, c, !c.javascriptURLs);
+    return frag;
+  }
+  for (const [pos, safe] of [['append', true], ['append', false], ['prepend', true], ['prepend', false]]) {
+    const name = `${pos}HTML${safe ? '' : 'Unsafe'}`;
+    const method = {
+      [name](html, options = {}) {
+        if (isHTMLRoot(this)) throw hierarchyError(name);
+        if (safe && isScriptEl(this)) return;
+        const target = isHTMLTemplate(this) ? this.content : this;
+        const frag = parseForInsertion(this, html, options, safe, target !== this);
+        if (frag === null) throw hierarchyError(name);
+        if (pos === 'append') target.appendChild(frag);
+        else target.insertBefore(frag, target.firstChild);
+      },
+    }[name];
+    define(Element.prototype, name, method);
+    if (typeof ShadowRoot !== 'undefined') define(ShadowRoot.prototype, name, method);
+  }
+  for (const pos of ['before', 'after', 'replaceWith']) {
+    for (const safe of [true, false]) {
+      const name = `${pos}HTML${safe ? '' : 'Unsafe'}`;
+      const method = {
+        [name](html, options = {}) {
+          const parent = this.parentNode;
+          if (parent === null) return;
+          if (parent.nodeType === 9 || isHTMLRoot(parent) || isHTMLTemplate(parent)) throw hierarchyError(name);
+          if (safe && isScriptEl(parent)) return;
+          const inert = parent.nodeType === 11 && !(typeof ShadowRoot !== 'undefined' && parent instanceof ShadowRoot);
+          const frag = parseForInsertion(parent, html, options, safe, inert);
+          if (frag === null) throw hierarchyError(name);
+          if (this.parentNode !== parent) return;
+          if (pos === 'before') parent.insertBefore(frag, this);
+          else if (pos === 'after') parent.insertBefore(frag, this.nextSibling);
+          else parent.replaceChild(frag, this);
+        },
+      }[name];
+      define(Element.prototype, name, method);
+      define(CharacterData.prototype, name, method);
+    }
+  }
   function parseDocument(html, options, safe) {
     const c = configFromOptions(options, safe);
     const doc = document.implementation.createHTMLDocument();

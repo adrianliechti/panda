@@ -4,6 +4,7 @@ import (
 	"net/url"
 	"strings"
 
+	"golang.org/x/net/html"
 	"panda/js"
 )
 
@@ -43,6 +44,44 @@ func (c *Context) installWebAPIHelpers(n *js.Object) {
 			c.replaceChildren(root, c.parseFragment(html, host))
 		})
 		return js.Undefined, nil
+	}))
+	// parseHTMLFor(parent, html, runScripts) parses html with the HTML
+	// parser (also in XML documents) and declarative shadow roots, in the
+	// context of the element that children of parent are parsed in: parent
+	// itself, a shadow root's host or a template content's template. It
+	// returns a DocumentFragment, or null when parent has no such element
+	// (the HTML parsing methods). With runScripts, the fragment's scripts
+	// run once inserted.
+	_ = n.Set("parseHTMLFor", newFn(vm, "parseHTMLFor", func(call *js.Call) (js.Value, error) {
+		parent := c.nodeArg(call.Arg(0))
+		if parent == nil {
+			return js.Null, nil
+		}
+		ctx := parent
+		if host := c.shadowHosts[parent]; host != nil {
+			ctx = host
+		} else if c.isFragment(parent) {
+			if ctx = c.templateHostOf(parent); ctx == nil {
+				return js.Null, nil
+			}
+		} else if parent.Type != html.ElementNode {
+			return js.Null, nil
+		}
+		markup := call.String(1)
+		var nodes []*html.Node
+		c.ceScope(func() {
+			c.dsdParse, c.dsdNoContextHost, c.forceHTMLParse = true, true, true
+			defer func() { c.dsdParse, c.dsdNoContextHost, c.forceHTMLParse = false, false, false }()
+			nodes = c.parseFragment(markup, ctx)
+		})
+		frag := c.createdIn(c.ownerDocument(ctx), c.newFragment())
+		for _, x := range nodes {
+			frag.AppendChild(x)
+		}
+		if call.Bool(2) {
+			c.unmarkScripts(frag)
+		}
+		return c.wrap(frag), nil
 	}))
 	// policyAllows(feature) reports whether the permissions policy lets this
 	// document use feature (one whose default allowlist is 'self').
