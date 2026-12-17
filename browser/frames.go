@@ -298,11 +298,12 @@ func (f *frame) navigate(req *navRequest, initiator *Context) {
 	if u.Scheme == "javascript" {
 		if cur != nil && !cur.disposed {
 			src := percentDecode(strings.TrimPrefix(u.String(), "javascript:"))
+			// A navigation that starts before the task runs cancels it.
+			seq := f.navSeq
 			p.post(func() {
-				if cur.disposed {
+				if cur.disposed || f.navSeq != seq {
 					return
 				}
-				seq := f.navSeq
 				v, err := cur.runScriptSource(src, "javascript:")
 				// A string result becomes the frame's new document, at
 				// the URL of the one it replaces, unless the script
