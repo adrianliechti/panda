@@ -639,7 +639,11 @@ func (p *Page) navigate(req *navRequest) {
 	if req.content != nil {
 		res = &fetchedDocument{url: u, body: []byte(*req.content), contentType: "text/html"}
 	} else {
-		res, err = p.fetchDocument(req, loaderID)
+		var initiator *url.URL
+		if req.initiator != nil && !req.browserUI {
+			initiator = req.initiator.url
+		}
+		res, err = p.fetchDocument(req, loaderID, "document", initiator)
 	}
 	if err != nil {
 		p.log.Warn("navigation failed", "url", u.String(), "err", err)

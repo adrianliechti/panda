@@ -45,6 +45,14 @@ type resourceRequest struct {
 	// onRedirect, if set, adjusts each redirected request (netreq.go:
 	// per-hop Referer and Sec-Fetch-Site).
 	onRedirect func(req *http.Request, via []*http.Request)
+	// The fetch metadata of a subresource or navigation request (netreq.go
+	// sets fetch()'s itself): its destination (image, script, style,
+	// worker, document, iframe...), mode, initiating document's URL (nil
+	// for a navigation the user started) and whether a user started it.
+	dest      string
+	mode      string
+	initiator *url.URL
+	user      bool
 }
 
 type resourceResponse struct {
@@ -59,7 +67,10 @@ type resourceResponse struct {
 
 var requestSeq atomic.Int64
 
-func (p *Page) fetchDocument(req *navRequest, loaderID string) (*fetchedDocument, error) {
+// fetchDocument fetches a navigation's document; dest is its fetch
+// destination (document, iframe, frame...) and initiator the URL of the
+// document that started it (nil for the user).
+func (p *Page) fetchDocument(req *navRequest, loaderID, dest string, initiator *url.URL) (*fetchedDocument, error) {
 	method := req.method
 	if method == "" {
 		method = http.MethodGet
@@ -81,6 +92,7 @@ func (p *Page) fetchDocument(req *navRequest, loaderID string) (*fetchedDocument
 	res, err := p.doRequest(ctx, resourceRequest{
 		url: req.url, method: method, headers: h, body: req.body,
 		typ: "Document", loaderID: loaderID, referrer: req.referrer,
+		dest: dest, mode: "navigate", initiator: initiator, user: initiator == nil && dest == "document",
 		onRedirect: func(*http.Request, []*http.Request) {
 			timing.redirects++
 			timing.redirectEnd = time.Now()
@@ -138,6 +150,9 @@ func (p *Page) doRequest(ctx context.Context, r resourceRequest) (*resourceRespo
 		headers[k] = vs
 	}
 	p.identify(r.url, headers)
+	if r.dest != "" && headers.Get("Sec-Fetch-Dest") == "" {
+		r.onRedirect = fetchMetadata(r, headers)
+	}
 	if r.referrer != "" && headers.Get("Referer") == "" {
 		headers.Set("Referer", r.referrer)
 	}

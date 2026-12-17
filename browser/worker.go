@@ -341,7 +341,8 @@ func (c *Context) installWorkerNatives(n *js.Object) {
 		u, err := url.Parse(raw)
 		if err == nil {
 			res, err2 := c.page.doRequest(context.Background(), resourceRequest{url: u, typ: "Script", loaderID: c.loaderID,
-				referrer: c.url.String(), headers: http.Header{"Accept": {"*/*"}}})
+				referrer: c.url.String(), headers: http.Header{"Accept": {"*/*"}},
+				dest: "script", mode: "no-cors", initiator: c.url})
 			if err2 == nil && res.status < 400 {
 				return js.Str(string(res.body)), nil
 			}
@@ -436,8 +437,12 @@ func (ws *workerState) fetch() {
 	u := ws.url
 	go func() {
 		defer p.post(p.requestFinished)
+		dest := "worker"
+		if ws.shared {
+			dest = "sharedworker"
+		}
 		res, err := p.doRequest(context.Background(), resourceRequest{url: u, typ: "Script", loaderID: ws.loaderID, referrer: referrer,
-			headers: http.Header{"Accept": {"*/*"}}})
+			headers: http.Header{"Accept": {"*/*"}}, dest: dest, mode: "same-origin", initiator: ws.owner.url})
 		p.post(func() {
 			if err != nil || res.status < 200 || res.status >= 300 {
 				ws.loadFailed()

@@ -240,6 +240,47 @@ func (c *Context) buildRequest(spec *js.Object) (resourceRequest, time.Duration)
 	}, timeout
 }
 
+// fetchMetadata sets the fetch metadata headers (Sec-Fetch-Site, -Mode,
+// -Dest and -User) of a subresource or navigation request to a potentially
+// trustworthy URL, and returns the request's onRedirect, extended to set
+// them again (or drop them) on each hop.
+func fetchMetadata(r resourceRequest, headers http.Header) func(*http.Request, []*http.Request) {
+	site := func(target *url.URL, via []*http.Request) string {
+		if r.initiator == nil {
+			return "none"
+		}
+		s := ""
+		for _, v := range via {
+			s = fetchSite(r.initiator, v.URL, s)
+		}
+		return fetchSite(r.initiator, target, s)
+	}
+	set := func(h http.Header, u *url.URL, s string) {
+		if !metadataTarget(u) {
+			for _, k := range []string{"Sec-Fetch-Site", "Sec-Fetch-Mode", "Sec-Fetch-Dest", "Sec-Fetch-User"} {
+				h.Del(k)
+			}
+			return
+		}
+		h.Set("Sec-Fetch-Site", s)
+		h.Set("Sec-Fetch-Mode", r.mode)
+		h.Set("Sec-Fetch-Dest", r.dest)
+		if r.user {
+			h.Set("Sec-Fetch-User", "?1")
+		} else {
+			h.Del("Sec-Fetch-User")
+		}
+	}
+	set(headers, r.url, site(r.url, nil))
+	prev := r.onRedirect
+	return func(req *http.Request, via []*http.Request) {
+		if prev != nil {
+			prev(req, via)
+		}
+		set(req.Header, req.URL, site(req.URL, via))
+	}
+}
+
 // strictOriginReferrer applies the strict-origin-when-cross-origin policy:
 // the full URL same-origin, the origin cross-origin, nothing on downgrade.
 func strictOriginReferrer(source, target *url.URL) string {

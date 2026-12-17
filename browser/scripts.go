@@ -92,7 +92,17 @@ func (c *Context) fetchScript(u *url.URL) *scriptFetch {
 		delete(c.preloads, u.String())
 		return f
 	}
-	return c.startFetch(u)
+	return c.startFetch(u, "no-cors")
+}
+
+// moduleFetch is fetchScript for a module script (a cors request), adopting
+// a preload of it.
+func (c *Context) moduleFetch(u *url.URL) *scriptFetch {
+	if f := c.preloads[u.String()]; f != nil {
+		delete(c.preloads, u.String())
+		return f
+	}
+	return c.startFetch(u, "cors")
 }
 
 // preload starts a speculative fetch of u for a later consumer.
@@ -103,7 +113,7 @@ func (c *Context) preload(u *url.URL) *scriptFetch {
 	if f := c.preloads[u.String()]; f != nil {
 		return f
 	}
-	f := c.startFetch(u)
+	f := c.startFetch(u, "no-cors")
 	c.preloads[u.String()] = f
 	return f
 }
@@ -164,7 +174,9 @@ func (c *Context) linkConnected(n *html.Node) {
 	}()
 }
 
-func (c *Context) startFetch(u *url.URL) *scriptFetch {
+// startFetch fetches a script in the given request mode (no-cors for a
+// classic script, cors for a module).
+func (c *Context) startFetch(u *url.URL, mode string) *scriptFetch {
 	f := &scriptFetch{done: make(chan struct{}), url: u, reqURL: u.String()}
 	p := c.page
 	p.requestStarted()
@@ -174,7 +186,7 @@ func (c *Context) startFetch(u *url.URL) *scriptFetch {
 		defer close(f.done)
 		defer p.post(func() { untrack(); p.requestFinished() })
 		res, err := p.doRequest(ctx, resourceRequest{url: u, typ: "Script", loaderID: c.loaderID, referrer: referrer,
-			headers: http.Header{"Accept": {"*/*"}}})
+			headers: http.Header{"Accept": {"*/*"}}, dest: "script", mode: mode, initiator: c.url})
 		if err != nil {
 			f.err = err
 			return

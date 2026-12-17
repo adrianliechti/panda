@@ -204,6 +204,7 @@ func (c *Context) cssStartFetch(u *url.URL, parser bool) *cssFetch {
 	p.requestStarted()
 	referrer := c.url.String()
 	loaderID := c.loaderID
+	initiator := c.url
 	timeout := p.b.opts.NavigationTimeout
 	if timeout <= 0 {
 		timeout = 30 * time.Second
@@ -221,7 +222,8 @@ func (c *Context) cssStartFetch(u *url.URL, parser bool) *cssFetch {
 			}
 		}()
 		res, err := p.doRequest(ctx, resourceRequest{url: u, typ: "Stylesheet", loaderID: loaderID,
-			referrer: referrer, headers: http.Header{"Accept": {"text/css,*/*;q=0.1"}}})
+			referrer: referrer, headers: http.Header{"Accept": {"text/css,*/*;q=0.1"}},
+			dest: "style", mode: "no-cors", initiator: initiator})
 		if err != nil || res.status >= 400 || res.status == 0 {
 			f.err = true
 			return

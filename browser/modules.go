@@ -76,7 +76,7 @@ func (c *Context) moduleSource(u *url.URL) *scriptFetch {
 	key := u.String()
 	f := c.moduleSrc[key]
 	if f == nil {
-		f = c.fetchScript(u)
+		f = c.moduleFetch(u)
 		c.moduleSrc[key] = f
 	}
 	return f

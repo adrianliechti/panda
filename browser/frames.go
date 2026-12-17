@@ -359,9 +359,27 @@ func (f *frame) navigate(req *navRequest, initiator *Context) {
 	if f.owner != nil {
 		frameLoadOwners.Store(loaderID, f.owner) // an iframe resource of its container (perf_nav.go)
 	}
+	// The fetch destination and the initiating document (the container's
+	// for a child frame's own navigations).
+	dest := "document"
+	if f.element != nil {
+		switch f.element.Data {
+		case "iframe", "frame", "object", "embed":
+			dest = f.element.Data
+		}
+	}
+	var initURL *url.URL
+	switch {
+	case initiator != nil && !req.browserUI:
+		initURL = initiator.url
+	case req.initiator != nil && !req.browserUI:
+		initURL = req.initiator.url
+	case f.owner != nil:
+		initURL = f.owner.url
+	}
 	f.fetching++
 	go func() {
-		res, err := p.fetchDocument(req, loaderID)
+		res, err := p.fetchDocument(req, loaderID, dest, initURL)
 		p.post(func() {
 			f.fetching--
 			frameLoadOwners.Delete(loaderID)

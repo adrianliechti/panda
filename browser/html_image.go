@@ -481,7 +481,7 @@ func (c *Context) imgFetch(n *html.Node, gen int, u *url.URL) {
 	}
 	delayed := c.delayLoad()
 	p.requestStarted()
-	referrer, loaderID := c.url.String(), c.loaderID
+	referrer, loaderID, initiator := c.url.String(), c.loaderID, c.url
 	timeout := p.b.opts.NavigationTimeout
 	if timeout <= 0 {
 		timeout = 30 * time.Second
@@ -512,7 +512,8 @@ func (c *Context) imgFetch(n *html.Node, gen int, u *url.URL) {
 			}
 		}()
 		res, err := p.doRequest(ctx, resourceRequest{url: u, typ: "Image", loaderID: loaderID, referrer: referrer,
-			headers: http.Header{"Accept": {"image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"}}})
+			headers: http.Header{"Accept": {"image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"}},
+			dest: "image", mode: "no-cors", initiator: initiator})
 		if err != nil || res.status == 0 || res.status >= 400 {
 			return
 		}
