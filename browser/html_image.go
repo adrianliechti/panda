@@ -513,7 +513,7 @@ func (c *Context) imgFetch(n *html.Node, gen int, u *url.URL) {
 		}()
 		res, err := p.doRequest(ctx, resourceRequest{url: u, typ: "Image", loaderID: loaderID, referrer: referrer,
 			headers: http.Header{"Accept": {"image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"}},
-			dest: "image", mode: "no-cors", initiator: initiator})
+			dest:    "image", mode: "no-cors", initiator: initiator})
 		if err != nil || res.status == 0 || res.status >= 400 {
 			return
 		}
