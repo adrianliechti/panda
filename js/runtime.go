@@ -270,6 +270,7 @@ type realm struct {
 	callSiteProto, domExceptionProto, domExceptionCtor               *Object
 	evalFn                                                           *Object
 	throwTypeErrorFn                                                 *Object
+	objectProtoToString, errorProtoToString                          *Object // for noSideEffectsToString
 	arrayProtoValues, arrayIterNext                                  *Object
 	promiseResolveFn, promiseThenFn                                  *Object
 	setAdd                                                           *Object
@@ -822,24 +823,7 @@ func (r *Runtime) receiverTypeName(this Value) string {
 			return n // a static method's class
 		}
 	}
-	dataProp := func(key Atom) (Value, bool) {
-		for p, depth := o, 0; p != nil && depth < 100; p, depth = p.proto, depth+1 {
-			if p.exotic != nil && p.class == classProxy {
-				return Undefined, false
-			}
-			if i := p.shape.find(key); i >= 0 {
-				if p.shape.entries[i].flags&propAccessor != 0 {
-					return Undefined, false
-				}
-				v := p.slots[i]
-				if v.k == kindLazy {
-					return Undefined, false
-				}
-				return v, true
-			}
-		}
-		return Undefined, false
-	}
+	dataProp := func(key Atom) (Value, bool) { return r.dataPropNoSideEffects(o, key) }
 	if v, ok := dataProp(symToStringTag); ok && v.k == KindString {
 		return v.str().String()
 	}
@@ -849,6 +833,83 @@ func (r *Runtime) receiverTypeName(this Value) string {
 		}
 	}
 	return "Object"
+}
+
+// dataPropNoSideEffects finds key as a data property of o or its
+// prototype chain, running no script: it gives up at an accessor, a proxy
+// or a builtin not built yet.
+func (r *Runtime) dataPropNoSideEffects(o *Object, key Atom) (Value, bool) {
+	for p, depth := o, 0; p != nil && depth < 100; p, depth = p.proto, depth+1 {
+		if p.exotic != nil && p.class == classProxy {
+			return Undefined, false
+		}
+		if i := p.shape.find(key); i >= 0 {
+			if p.shape.entries[i].flags&propAccessor != 0 {
+				return Undefined, false
+			}
+			v := p.slots[i]
+			if v.k == kindLazy {
+				return Undefined, false
+			}
+			return v, true
+		}
+	}
+	return Undefined, false
+}
+
+// noSideEffectsToString renders v for an error message the way V8's
+// Object::NoSideEffectsToString does, running no script: a primitive as
+// itself, a function as its source, an error as "TypeError: message", an
+// object whose toString is Object.prototype's as "#<Constructor>", others
+// as "[object Tag]".
+func (r *Runtime) noSideEffectsToString(v Value) string {
+	switch v.k {
+	case KindObject:
+	case KindSymbol:
+		return r.symbolDescriptiveString(v.sym())
+	default:
+		return r.toString(v).String()
+	}
+	o := v.obj()
+	if o.flags&objCallable != 0 {
+		return r.functionToString(o)
+	}
+	str := func(key Atom) (string, bool) {
+		if s, ok := r.dataPropNoSideEffects(o, key); ok && s.k == KindString {
+			return s.str().String(), true
+		}
+		return "", false
+	}
+	ts, _ := r.dataPropNoSideEffects(o, atomToString)
+	if o.class == classError || ts.k == KindObject && ts.obj() == r.errorProtoToString {
+		name, ok := str(atomName)
+		if !ok {
+			name = "Error"
+		}
+		msg, _ := str(atomMessage)
+		switch {
+		case name == "":
+			return msg
+		case msg == "":
+			return name
+		}
+		return name + ": " + msg
+	}
+	if ts.k == KindObject && ts.obj() == r.objectProtoToString {
+		if c, ok := r.dataPropNoSideEffects(o, atomConstructor); ok && c.k == KindObject && c.obj().flags&objCallable != 0 {
+			if n := r.functionNameOf(c.obj()); n != "" {
+				return "#<" + n + ">"
+			}
+		}
+	}
+	tag := "Object"
+	if o.class == classArray {
+		tag = "Array"
+	}
+	if t, ok := str(symToStringTag); ok {
+		tag = t
+	}
+	return "[object " + tag + "]"
 }
 
 // captureStack stores the current stack trace in o.stack.

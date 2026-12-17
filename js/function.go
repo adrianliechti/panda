@@ -293,35 +293,20 @@ func (r *Runtime) initFunction() {
 	r.addProp(tte, atomLength, Number(0), 0)
 	r.addProp(tte, atomName, StringValue(""), 0)
 	r.throwTypeErrorFn = tte
-	r.setOwnAccessor(fp, atomCaller, tte, tte, propConfigurable)
-	r.setOwnAccessor(fp, atomArguments, tte, tte, propConfigurable)
-	// QuickJS extensions: source positions
-	r.defineGetter(fp, r.atoms.internGo("lineNumber"), "lineNumber", func(r *Runtime, this Value, args []Value) Value {
-		if this.k == KindObject {
-			if c, ok := this.obj().internal.(*closure); ok {
-				l, _ := c.code.source.position(c.code.funcPos)
-				return Int(int64(l))
+	// caller and arguments: V8's accessors, which answer for sloppy
+	// functions (a permitted extension, §17.1) and throw for the others.
+	for _, key := range []Atom{atomCaller, atomArguments} {
+		key := key
+		name := r.atoms.goString(key)
+		get := r.newNativeFunc("get "+name, 0, func(r *Runtime, this Value, args []Value) Value {
+			if v, ok := r.sloppyFuncProp(this, key); ok {
+				return v
 			}
-		}
-		return Undefined
-	}, nil)
-	r.defineGetter(fp, r.atoms.internGo("columnNumber"), "columnNumber", func(r *Runtime, this Value, args []Value) Value {
-		if this.k == KindObject {
-			if c, ok := this.obj().internal.(*closure); ok {
-				_, col := c.code.source.position(c.code.funcPos)
-				return Int(int64(col))
-			}
-		}
-		return Undefined
-	}, nil)
-	r.defineGetter(fp, r.atoms.internGo("fileName"), "fileName", func(r *Runtime, this Value, args []Value) Value {
-		if this.k == KindObject {
-			if c, ok := this.obj().internal.(*closure); ok {
-				return StringValue(c.code.source.file)
-			}
-		}
-		return Undefined
-	}, nil)
+			panic(r.newTypeError("'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them"))
+		})
+		set := r.newNativeFunc("set "+name, 1, func(r *Runtime, this Value, args []Value) Value { return Undefined })
+		r.setOwnAccessor(fp, key, get, set, propConfigurable)
+	}
 
 	r.functionCtor = r.newNativeCtor("Function", 1, func(r *Runtime, this Value, args []Value) Value {
 		return r.createDynamicFunction(args, "normal", nil)
@@ -484,4 +469,37 @@ func (r *Runtime) syntaxError(err error, script bool) *Exception {
 		return e
 	}
 	return r.newSyntaxError("%s", err.Error())
+}
+
+// addSourcePositions gives Function.prototype QuickJS's lineNumber,
+// columnNumber and fileName getters (its test suite reads them; V8 has
+// none).
+func (r *Runtime) addSourcePositions() {
+	fp := r.functionProto
+	r.defineGetter(fp, r.atoms.internGo("lineNumber"), "lineNumber", func(r *Runtime, this Value, args []Value) Value {
+		if this.k == KindObject {
+			if c, ok := this.obj().internal.(*closure); ok {
+				l, _ := c.code.source.position(c.code.funcPos)
+				return Int(int64(l))
+			}
+		}
+		return Undefined
+	}, nil)
+	r.defineGetter(fp, r.atoms.internGo("columnNumber"), "columnNumber", func(r *Runtime, this Value, args []Value) Value {
+		if this.k == KindObject {
+			if c, ok := this.obj().internal.(*closure); ok {
+				_, col := c.code.source.position(c.code.funcPos)
+				return Int(int64(col))
+			}
+		}
+		return Undefined
+	}, nil)
+	r.defineGetter(fp, r.atoms.internGo("fileName"), "fileName", func(r *Runtime, this Value, args []Value) Value {
+		if this.k == KindObject {
+			if c, ok := this.obj().internal.(*closure); ok {
+				return StringValue(c.code.source.file)
+			}
+		}
+		return Undefined
+	}, nil)
 }

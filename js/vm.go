@@ -1153,11 +1153,6 @@ func (r *Runtime) callGetter(v Value, receiver Value, key Atom) Value {
 	if g == nil {
 		return Undefined
 	}
-	if g == r.throwTypeErrorFn {
-		if v, ok := r.sloppyFuncProp(receiver, key); ok {
-			return v
-		}
-	}
 	return r.callObj(g, receiver, nil)
 }
 

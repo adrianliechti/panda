@@ -185,7 +185,10 @@ func (r *Runtime) thisTimeValue(v Value, method string) (*Object, float64) {
 	if v.k == KindObject && v.obj().class == classDate {
 		return v.obj(), v.obj().internal.(Value).n
 	}
-	panic(r.newTypeError("Date.prototype.%s called on incompatible receiver", method))
+	if method == "valueOf" || strings.HasPrefix(method, "get") && method != "getYear" {
+		panic(r.newTypeError("this is not a Date object.")) // V8's getters
+	}
+	panic(r.newTypeError("Method Date.prototype.%s called on incompatible receiver %s", method, r.noSideEffectsToString(v)))
 }
 
 func setTimeValue(o *Object, t float64) { o.internal = Number(t) }
@@ -377,7 +380,7 @@ func (r *Runtime) initDate() {
 	})
 	f := r.newNativeFunc("[Symbol.toPrimitive]", 1, func(r *Runtime, this Value, args []Value) Value {
 		if this.k != KindObject {
-			panic(r.newTypeError("Date.prototype[Symbol.toPrimitive] called on non-object"))
+			panic(r.newTypeError("Method Date.prototype [ @@toPrimitive ] called on incompatible receiver %s", r.noSideEffectsToString(this)))
 		}
 		h := arg(args, 0)
 		if h.k == KindString {
@@ -388,7 +391,7 @@ func (r *Runtime) initDate() {
 				return r.ordinaryToPrimitive(this.obj(), hintNumber)
 			}
 		}
-		panic(r.newTypeError("invalid hint"))
+		panic(r.newTypeError("Invalid hint: %s", r.noSideEffectsToString(h)))
 	})
 	r.setOwn(proto, symToPrimitive, objVal(f), propConfigurable)
 }

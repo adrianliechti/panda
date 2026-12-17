@@ -161,7 +161,11 @@ func (r *Runtime) initErrors() {
 				r.addProp(o, atomSuppressed, arg(args, 1), propHidden)
 			}
 			if m := arg(args, msgIdx); m.k != KindUndefined {
-				r.addProp(o, atomMessage, strVal(r.toString(m)), propHidden)
+				msg := r.toString(m)
+				if kind == errType {
+					msg = r.illegalConstructorMessage(msg)
+				}
+				r.addProp(o, atomMessage, strVal(msg), propHidden)
 			}
 			if opts := arg(args, msgIdx+1); opts.k == KindObject && r.hasProperty(opts.obj(), atomCause) {
 				r.addProp(o, atomCause, r.get(opts.obj(), atomCause, opts), propHidden)
@@ -185,14 +189,12 @@ func (r *Runtime) initErrors() {
 		r.errorCtors[kind] = ctor
 		r.setOwn(proto, atomName, StringValue(name), propHidden)
 		r.setOwn(proto, atomMessage, StringValue(""), propHidden)
-		if kind != errInternal {
-			r.setOwn(r.global, r.atoms.internGo(name), objVal(ctor), propHidden)
-		} else {
+		if kind != errInternal { // the engine's own errors: V8 has no such global
 			r.setOwn(r.global, r.atoms.internGo(name), objVal(ctor), propHidden)
 		}
 	}
 	ep := r.errorProto
-	r.defineFunc(ep, "toString", 0, func(r *Runtime, this Value, args []Value) Value {
+	r.errorProtoToString = r.defineFunc(ep, "toString", 0, func(r *Runtime, this Value, args []Value) Value {
 		if this.k != KindObject {
 			panic(r.newTypeError("Error.prototype.toString called on non-object"))
 		}
@@ -339,4 +341,37 @@ func (r *Runtime) newCallSite(cs callSiteInfo) *Object {
 	c := cs
 	o.internal = &c
 	return o
+}
+
+// illegalConstructorMessage gives the TypeError "Illegal constructor" that
+// the embedder's JavaScript throws Chrome's message, "Failed to construct
+// 'X': Illegal constructor", X being the built-in class constructed: the
+// outermost of the built-in class constructors running (a subclass's, not
+// its base's). The errors of a page's own code keep their message.
+func (r *Runtime) illegalConstructorMessage(msg *String) *String {
+	const illegal = "Illegal constructor"
+	if msg.Len() != len(illegal) || msg.String() != illegal {
+		return msg
+	}
+	name := ""
+	for i := len(r.frames) - 1; i >= 0; i-- {
+		fr := r.frames[i]
+		if fr.code == nil {
+			continue // a native, such as this constructor
+		}
+		builtin := fr.code.source != nil && fr.code.source.builtin
+		if builtin && fr.code.isClassCtor && fr.fnObj != nil {
+			if n := r.functionNameOf(fr.fnObj); n != "" {
+				name = n
+			}
+			continue
+		}
+		if !builtin || name != "" {
+			break // the page's code, or the built-in code that constructed
+		}
+	}
+	if name == "" {
+		return msg
+	}
+	return goStringToJS("Failed to construct '" + name + "': " + illegal)
 }

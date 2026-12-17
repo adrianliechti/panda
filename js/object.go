@@ -953,11 +953,6 @@ func (r *Runtime) get(o *Object, key Atom, receiver Value) Value {
 				if g == nil {
 					return Undefined
 				}
-				if g == r.throwTypeErrorFn {
-					if v, ok := r.sloppyFuncProp(receiver, key); ok {
-						return v
-					}
-				}
 				return r.call(objVal(g), receiver)
 			}
 			return v

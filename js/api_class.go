@@ -365,7 +365,8 @@ type ClassSpec struct {
 	// Length is the constructor's "length".
 	Length int
 	// Construct implements new X(...). Use c.NewInstance(host) to create
-	// the object. Nil: the constructor throws "Illegal constructor".
+	// the object. Nil: the constructor throws "Failed to construct 'Name':
+	// Illegal constructor".
 	Construct Func
 	// Call implements X(...) without new. Nil: TypeError.
 	Call Func
@@ -476,7 +477,8 @@ func (r *Runtime) classRealm(cls *Class) *classRealm {
 		}
 	}
 	if spec.Construct == nil {
-		ctor.internal.(*nativeFunc).hctor = illegalConstructor
+		msg := "Failed to construct '" + spec.Name + "': Illegal constructor"
+		ctor.internal.(*nativeFunc).hctor = func(*Call) (Value, error) { return Undefined, TypeError(msg) }
 	}
 	cr := &classRealm{ctor: ctor, proto: proto}
 	r.classes[cls] = cr
@@ -499,10 +501,6 @@ func (r *Runtime) classRealm(cls *Class) *classRealm {
 		spec.Init((*Realm)(r.realm), ctor, proto)
 	}
 	return cr
-}
-
-func illegalConstructor(c *Call) (Value, error) {
-	return Undefined, TypeError("Illegal constructor")
 }
 
 func (r *Runtime) defineHostMembers(o *Object, methods []Method, accessors []Accessor) {
