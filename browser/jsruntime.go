@@ -84,6 +84,16 @@ func (p *Page) nodeWrappers() map[*html.Node]*js.Object {
 	return p.wrappers
 }
 
+// fragmentSet returns the page's set of DocumentNodes that are
+// DocumentFragments (or template contents and shadow roots), shared by its
+// frames so a fragment from one document is one in another.
+func (p *Page) fragmentSet() map[*html.Node]bool {
+	if p.fragments == nil {
+		p.fragments = map[*html.Node]bool{}
+	}
+	return p.fragments
+}
+
 // setWrapper records o, created by this realm, as n's wrapper.
 func (c *Context) setWrapper(n *html.Node, o *js.Object) {
 	c.wrappers[n] = o

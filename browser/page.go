@@ -58,6 +58,7 @@ type Page struct {
 	rt             *js.Runtime               // JavaScript agent shared by the page's realms (jsruntime.go)
 	jsDepth        int                       // nesting of Context.guard across the page's realms
 	wrappers       map[*html.Node]*js.Object // node wrappers of every realm (jsruntime.go)
+	fragments      map[*html.Node]bool       // DocumentNodes that are fragments, for every realm
 	globals        map[*js.Object]*Context   // realms' global objects (jsruntime.go)
 	proxyFrames    map[*js.Object]*frame     // WindowProxy objects of every realm
 	classOwner     map[*js.Class]*Context    // the realm of each host class

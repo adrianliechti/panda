@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"golang.org/x/net/html"
+	"panda/internal/htmlparse"
 	"panda/js"
 )
 
@@ -223,7 +224,7 @@ type jsHelpers struct {
 }
 
 func newContext(p *Page, u *url.URL, body []byte, mimeType, loaderID string) *Context {
-	doc, err := html.ParseWithOptions(bytes.NewReader(body), html.ParseOptionEnableScripting(true))
+	doc, err := htmlparse.ParseWithOptions(bytes.NewReader(body), htmlparse.ParseOptionEnableScripting(true))
 	if err != nil || doc == nil {
 		doc, _ = html.Parse(strings.NewReader("<html><head></head><body></body></html>"))
 	}
@@ -246,7 +247,7 @@ func newContext(p *Page, u *url.URL, body []byte, mimeType, loaderID string) *Co
 		selectedState:     map[*html.Node]bool{},
 		startedScripts:    map[*html.Node]bool{},
 		parserScripts:     map[*html.Node]bool{},
-		fragments:         map[*html.Node]bool{},
+		fragments:         p.fragmentSet(),
 		templateContent:   map[*html.Node]*html.Node{},
 		handlerCache:      map[*html.Node]map[string]js.Value{},
 		shadowRoots:       map[*html.Node]*html.Node{},

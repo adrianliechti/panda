@@ -11,6 +11,7 @@ import (
 	"sync"
 
 	"golang.org/x/net/html"
+	"panda/internal/htmlparse"
 	"panda/js"
 )
 
@@ -595,7 +596,7 @@ func (c *Context) parserWrite(markup string) bool {
 		holder.Data, holder.DataAtom, holder.Namespace = "body", 0, ""
 	}
 	ctx := &html.Node{Type: html.ElementNode, Data: holder.Data, DataAtom: holder.DataAtom, Namespace: holder.Namespace}
-	nodes, err := html.ParseFragmentWithOptions(strings.NewReader(markup), ctx, html.ParseOptionEnableScripting(true))
+	nodes, err := htmlparse.ParseFragmentWithOptions(strings.NewReader(markup), ctx, htmlparse.ParseOptionEnableScripting(true), htmlparse.ParseOptionHeadContextInHead())
 	if err != nil {
 		return true
 	}

@@ -5,6 +5,8 @@ import (
 	"strings"
 
 	"golang.org/x/net/html"
+	"golang.org/x/net/html/atom"
+	"panda/internal/htmlparse"
 	"panda/js"
 )
 
@@ -53,18 +55,8 @@ func (c *Context) installWebAPIHelpers(n *js.Object) {
 	// (the HTML parsing methods). With runScripts, the fragment's scripts
 	// run once inserted.
 	_ = n.Set("parseHTMLFor", newFn(vm, "parseHTMLFor", func(call *js.Call) (js.Value, error) {
-		parent := c.nodeArg(call.Arg(0))
-		if parent == nil {
-			return js.Null, nil
-		}
-		ctx := parent
-		if host := c.shadowHosts[parent]; host != nil {
-			ctx = host
-		} else if c.isFragment(parent) {
-			if ctx = c.templateHostOf(parent); ctx == nil {
-				return js.Null, nil
-			}
-		} else if parent.Type != html.ElementNode {
+		ctx, _ := c.htmlInsertionContext(c.nodeArg(call.Arg(0)))
+		if ctx == nil {
 			return js.Null, nil
 		}
 		markup := call.String(1)
@@ -82,6 +74,69 @@ func (c *Context) installWebAPIHelpers(n *js.Object) {
 			c.unmarkScripts(frag)
 		}
 		return c.wrap(frag), nil
+	}))
+	// streamParser(parent, ref, runScripts, filter) starts an incremental
+	// fragment parser whose nodes go into parent (before ref): the HTML
+	// streaming methods. It returns {write, close, abort}, or null when
+	// parent has no context element. filter(node) sanitizes each element
+	// or comment as it is inserted: 0 keep, 1 drop, 2 replace with children.
+	_ = n.Set("streamParser", newFn(vm, "streamParser", func(call *js.Call) (js.Value, error) {
+		parent := c.nodeArg(call.Arg(0))
+		ctx, target := c.htmlInsertionContext(parent)
+		if ctx == nil {
+			return js.Null, nil
+		}
+		ref := c.nodeArg(call.Arg(1))
+		lp := newLiveParser(c, c.docForInsert(target))
+		lp.fragment, lp.scripts, lp.rootRef = true, call.Bool(2), ref
+		if fn, ok := assertFunction(call.Arg(3)); ok {
+			lp.filter = func(r *html.Node) int {
+				v, err := fn(js.Undefined, c.wrap(r))
+				if err != nil {
+					c.reportException(err)
+					return 0
+				}
+				return int(toNum(v))
+			}
+		}
+		ps, err := htmlparse.NewFragmentParser(parseContextFor(ctx), lp.hooks(), true)
+		if err != nil {
+			return js.Null, nil
+		}
+		lp.ps = ps
+		lp.real[ps.Root()] = target
+		check := func() error {
+			if lp.refGone {
+				return js.DOMException("HierarchyRequestError", "The node to insert before is no longer a child of the target.")
+			}
+			return nil
+		}
+		h := vm.NewObject()
+		_ = h.Set("write", newFn(vm, "write", func(call *js.Call) (js.Value, error) {
+			if err := check(); err != nil || lp.stopped {
+				return js.Undefined, err
+			}
+			markup := call.String(0)
+			c.ceScope(func() { lp.write(markup) })
+			return js.Undefined, check()
+		}))
+		_ = h.Set("close", newFn(vm, "close", func(call *js.Call) (js.Value, error) {
+			if lp.stopped {
+				return js.Undefined, check()
+			}
+			c.ceScope(func() { lp.close() })
+			return js.Undefined, check()
+		}))
+		_ = h.Set("abort", newFn(vm, "abort", func(call *js.Call) (js.Value, error) {
+			lp.stop()
+			return js.Undefined, nil
+		}))
+		return h.Value(), nil
+	}))
+	// htmlContextOf(parent) reports whether markup can be parsed for parent.
+	_ = n.Set("htmlContextOf", newFn(vm, "htmlContextOf", func(call *js.Call) (js.Value, error) {
+		ctx, _ := c.htmlInsertionContext(c.nodeArg(call.Arg(0)))
+		return js.Bool(ctx != nil), nil
 	}))
 	// policyAllows(feature) reports whether the permissions policy lets this
 	// document use feature (one whose default allowlist is 'self').
@@ -156,4 +211,38 @@ func allowlistHas(list []string, s string) bool {
 		}
 	}
 	return false
+}
+
+// htmlInsertionContext returns the context element that markup inserted
+// into parent is parsed in (parent itself, a shadow root's host, a template
+// content's template) and the node it goes into (a template's content for
+// a template), or nils.
+func (c *Context) htmlInsertionContext(parent *html.Node) (ctx, target *html.Node) {
+	switch {
+	case parent == nil:
+		return nil, nil
+	case c.shadowHosts[parent] != nil:
+		return c.shadowHosts[parent], parent
+	case c.isFragment(parent):
+		if t := c.templateHostOf(parent); t != nil {
+			return t, parent
+		}
+		return nil, nil
+	case parent.Type != html.ElementNode:
+		return nil, nil
+	case isTag(parent, "template"):
+		if f := c.templateContent[parent]; f != nil {
+			return parent, f
+		}
+	}
+	return parent, parent
+}
+
+// parseContextFor returns a detached stand-in for context element n that
+// the parser accepts: XML and null-namespace elements parse like a div.
+func parseContextFor(n *html.Node) *html.Node {
+	if n.Namespace != "" && n.Namespace != "svg" && n.Namespace != "math" {
+		return &html.Node{Type: html.ElementNode, Data: "div", DataAtom: atom.Div}
+	}
+	return &html.Node{Type: html.ElementNode, Data: n.Data, DataAtom: atom.Lookup([]byte(n.Data)), Namespace: n.Namespace}
 }

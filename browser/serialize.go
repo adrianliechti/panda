@@ -5,6 +5,7 @@ import (
 
 	"golang.org/x/net/html"
 	"golang.org/x/net/html/atom"
+	"panda/internal/htmlparse"
 )
 
 // HTML fragment serialization as specified for innerHTML/outerHTML.
@@ -94,7 +95,11 @@ func (c *Context) serialize(sb *strings.Builder, n, parent *html.Node) {
 			c.serialize(sb, ch, n)
 		}
 	case html.RawNode:
-		sb.WriteString(n.Data)
+		if t, ok := c.piTarget[n]; ok {
+			sb.WriteString("<?" + t + " " + n.Data + "?>")
+		} else {
+			sb.WriteString(n.Data)
+		}
 	}
 }
 
@@ -173,10 +178,12 @@ func (c *Context) extractTemplates(root *html.Node) {
 	if isTag(root, "template") {
 		templates = append(templates, root)
 	}
+	c.adoptParsedPI(root)
 	walkDescendants(root, func(n *html.Node) bool {
 		if isTag(n, "template") {
 			templates = append(templates, n)
 		}
+		c.adoptParsedPI(n)
 		return true
 	})
 	// Innermost first so nested templates end up in their own content.
@@ -193,6 +200,16 @@ func (c *Context) extractTemplates(root *html.Node) {
 			ch = next
 		}
 		c.templateContent[t] = frag
+	}
+}
+
+// adoptParsedPI moves the target of a processing instruction the HTML
+// parser (internal/htmlparse) made, which it keeps in Namespace, to
+// c.piTarget.
+func (c *Context) adoptParsedPI(n *html.Node) {
+	if n.Type == html.RawNode && n.Namespace != "" {
+		c.piTarget[n] = n.Namespace
+		n.Namespace = ""
 	}
 }
 
@@ -227,7 +244,7 @@ func (c *Context) parseFragment(markup string, ctxNode *html.Node) []*html.Node 
 		// XML and null-namespace contexts parse like a generic HTML element.
 		ctxForParse = &html.Node{Type: html.ElementNode, Data: "div", DataAtom: atom.Div}
 	}
-	nodes, err := html.ParseFragmentWithOptions(strings.NewReader(markup), ctxForParse, html.ParseOptionEnableScripting(true))
+	nodes, err := htmlparse.ParseFragmentWithOptions(strings.NewReader(markup), ctxForParse, htmlparse.ParseOptionEnableScripting(true))
 	if err != nil {
 		return nil
 	}

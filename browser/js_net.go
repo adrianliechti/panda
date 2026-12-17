@@ -15,6 +15,7 @@ import (
 
 	"golang.org/x/net/html"
 	"golang.org/x/net/html/charset"
+	"panda/internal/htmlparse"
 	"panda/js"
 )
 
@@ -166,7 +167,7 @@ func (c *Context) installNetwork() {
 	}))
 	_ = n.Set("fetch", newFn(vm, "fetch", c.nativeFetch))
 	_ = n.Set("parseHTMLDocument", newFn(vm, "parseHTMLDocument", func(call *js.Call) (js.Value, error) {
-		d, err := html.ParseWithOptions(strings.NewReader(call.String(0)), html.ParseOptionEnableScripting(false))
+		d, err := htmlparse.ParseWithOptions(strings.NewReader(call.String(0)), htmlparse.ParseOptionEnableScripting(false))
 		if err != nil {
 			return js.Null, nil
 		}
