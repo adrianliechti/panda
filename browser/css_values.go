@@ -978,8 +978,64 @@ func cssNormalizeSpecial(name string, vals []cssValue) (string, bool, bool) {
 	case "stroke-dasharray":
 		s, ok := cssNormalizeDashArray(vals)
 		return s, ok, true
+	case "aspect-ratio":
+		s, ok := cssNormalizeAspectRatio(vals)
+		return s, ok, true
 	}
 	return "", false, false
+}
+
+// cssNormalizeAspectRatio validates aspect-ratio (auto || <ratio>) and
+// serializes it as Chrome does: "auto" first, the ratio as "a / b".
+func cssNormalizeAspectRatio(vals []cssValue) (string, bool) {
+	if len(vals) == 1 && vals[0].isToken(tkIdent) && cssIsWideKeyword(strings.ToLower(vals[0].tok.value)) {
+		return strings.ToLower(vals[0].tok.value), true
+	}
+	auto := false
+	var nums []string
+	slash, autoAfter := false, false
+	for i := range vals {
+		v := &vals[i]
+		switch {
+		case v.isWS():
+		case v.isIdent("auto"):
+			if auto {
+				return "", false
+			}
+			auto, autoAfter = true, len(nums) > 0
+		case v.isDelim("/"):
+			if len(nums) != 1 || slash || autoAfter {
+				return "", false
+			}
+			slash = true
+		default:
+			if autoAfter || len(nums) == 2 || len(nums) == 1 && !slash {
+				return "", false
+			}
+			s, ok := cssNumberValue(v, true, false)
+			if !ok {
+				return "", false
+			}
+			nums = append(nums, s)
+		}
+	}
+	if slash && len(nums) != 2 {
+		return "", false
+	}
+	switch len(nums) {
+	case 0:
+		if !auto {
+			return "", false
+		}
+		return "auto", true
+	case 1:
+		nums = append(nums, "1")
+	}
+	s := nums[0] + " / " + nums[1]
+	if auto {
+		s = "auto " + s
+	}
+	return s, true
 }
 
 // cssNormalizePaint validates a <paint> (fill, stroke): none, a color, a

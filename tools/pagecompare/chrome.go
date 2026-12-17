@@ -1,0 +1,384 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/coder/websocket"
+)
+
+// findChrome returns the Chrome to compare with: -chrome, $CHROME_BIN, or
+// the first Chrome, Chromium, chrome-headless-shell or Edge found.
+func findChrome(flag string) (string, error) {
+	if flag != "" {
+		return flag, nil
+	}
+	if env := os.Getenv("CHROME_BIN"); env != "" {
+		return env, nil
+	}
+	var cands []string
+	switch runtime.GOOS {
+	case "darwin":
+		for _, app := range []string{
+			"Google Chrome.app/Contents/MacOS/Google Chrome",
+			"Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
+			"Chromium.app/Contents/MacOS/Chromium",
+			"Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+		} {
+			cands = append(cands, "/Applications/"+app)
+			if home, err := os.UserHomeDir(); err == nil {
+				cands = append(cands, filepath.Join(home, "Applications", app))
+			}
+		}
+	case "windows":
+		for _, dir := range []string{os.Getenv("ProgramFiles"), os.Getenv("ProgramFiles(x86)"), os.Getenv("LocalAppData")} {
+			if dir != "" {
+				cands = append(cands, filepath.Join(dir, `Google\Chrome\Application\chrome.exe`),
+					filepath.Join(dir, `Microsoft\Edge\Application\msedge.exe`))
+			}
+		}
+	default:
+		cands = append(cands, "/opt/pw-browsers/chromium")
+		for _, name := range []string{"google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "chrome-headless-shell", "microsoft-edge"} {
+			if p, err := exec.LookPath(name); err == nil {
+				cands = append(cands, p)
+			}
+		}
+	}
+	// chrome-headless-shell installed by @puppeteer/browsers
+	if home, err := os.UserHomeDir(); err == nil {
+		m, _ := filepath.Glob(filepath.Join(home, ".cache/puppeteer/chrome-headless-shell/*/*/chrome-headless-shell"))
+		cands = append(cands, m...)
+	}
+	for _, c := range cands {
+		if st, err := os.Stat(c); err == nil && !st.IsDir() {
+			return c, nil
+		}
+	}
+	return "", errors.New("no Chrome found: pass -chrome or set CHROME_BIN")
+}
+
+// chrome is one headless Chrome with one page, driven over CDP.
+type chrome struct {
+	cmd  *exec.Cmd
+	conn *websocket.Conn
+
+	mu      sync.Mutex
+	nextID  int
+	pending map[int]chan cdpMsg
+	events  chan cdpMsg
+	errors  []pageError // uncaught exceptions of the current page
+}
+
+// pageError is an uncaught exception: its message and the top of its stack.
+type pageError struct{ msg, stack string }
+
+type cdpMsg struct {
+	ID     int             `json:"id"`
+	Method string          `json:"method"`
+	Params json.RawMessage `json:"params"`
+	Result json.RawMessage `json:"result"`
+	Error  *struct {
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
+var devtoolsRE = regexp.MustCompile(`DevTools listening on (ws://\S+)`)
+
+func startChrome(ctx context.Context, bin string, w, h int) (*chrome, error) {
+	profile, err := os.MkdirTemp("", "pagecompare-chrome-")
+	if err != nil {
+		return nil, err
+	}
+	cmd := exec.Command(bin, "--headless=new", "--remote-debugging-port=0",
+		"--user-data-dir="+profile, "--no-first-run", "--no-default-browser-check",
+		"--hide-scrollbars", "--disable-gpu", "--mute-audio", "--disable-extensions",
+		fmt.Sprintf("--window-size=%d,%d", w, h), "about:blank")
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		return nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	c := &chrome{cmd: cmd, pending: map[int]chan cdpMsg{}, events: make(chan cdpMsg, 256)}
+	wsURL := make(chan string, 1)
+	go func() {
+		sc := bufio.NewScanner(stderr)
+		for sc.Scan() {
+			if m := devtoolsRE.FindStringSubmatch(sc.Text()); m != nil {
+				select {
+				case wsURL <- m[1]:
+				default:
+				}
+			}
+		}
+		os.RemoveAll(profile)
+	}()
+	var browserWS string
+	select {
+	case browserWS = <-wsURL:
+	case <-time.After(30 * time.Second):
+		c.close()
+		return nil, fmt.Errorf("%s did not start its DevTools server", bin)
+	}
+	// The page target of the about:blank tab.
+	host := strings.TrimPrefix(browserWS, "ws://")
+	host = host[:strings.IndexByte(host, '/')]
+	resp, err := http.Get("http://" + host + "/json/list")
+	if err != nil {
+		c.close()
+		return nil, err
+	}
+	var targets []struct{ Type, WebSocketDebuggerURL string }
+	err = json.NewDecoder(resp.Body).Decode(&targets)
+	resp.Body.Close()
+	if err != nil {
+		c.close()
+		return nil, err
+	}
+	pageWS := ""
+	for _, t := range targets {
+		if t.Type == "page" {
+			pageWS = t.WebSocketDebuggerURL
+			break
+		}
+	}
+	if pageWS == "" {
+		c.close()
+		return nil, errors.New("chrome has no page target")
+	}
+	c.conn, _, err = websocket.Dial(ctx, pageWS, nil)
+	if err != nil {
+		c.close()
+		return nil, err
+	}
+	c.conn.SetReadLimit(1 << 30) // full-page screenshots
+	go c.read()
+	return c, nil
+}
+
+func (c *chrome) read() {
+	for {
+		_, data, err := c.conn.Read(context.Background())
+		if err != nil {
+			c.mu.Lock()
+			for id, ch := range c.pending {
+				close(ch)
+				delete(c.pending, id)
+			}
+			c.mu.Unlock()
+			return
+		}
+		var m cdpMsg
+		if json.Unmarshal(data, &m) != nil {
+			continue
+		}
+		if m.Method == "Runtime.exceptionThrown" {
+			var p struct {
+				ExceptionDetails struct {
+					Text      string `json:"text"`
+					Exception *struct {
+						Description string `json:"description"`
+					} `json:"exception"`
+				} `json:"exceptionDetails"`
+			}
+			json.Unmarshal(m.Params, &p)
+			d := p.ExceptionDetails.Text
+			if e := p.ExceptionDetails.Exception; e != nil && e.Description != "" {
+				d = e.Description
+			}
+			msg, stack, _ := strings.Cut(d, "\n")
+			c.mu.Lock()
+			c.errors = append(c.errors, pageError{msg, stack})
+			c.mu.Unlock()
+			continue
+		}
+		if m.ID != 0 {
+			c.mu.Lock()
+			ch := c.pending[m.ID]
+			delete(c.pending, m.ID)
+			c.mu.Unlock()
+			if ch != nil {
+				ch <- m
+			}
+			continue
+		}
+		select {
+		case c.events <- m:
+		default: // nobody waits for this one
+		}
+	}
+}
+
+// call sends a CDP command and decodes its result into out (if not nil).
+func (c *chrome) call(ctx context.Context, method string, params any, out any) error {
+	c.mu.Lock()
+	c.nextID++
+	id := c.nextID
+	ch := make(chan cdpMsg, 1)
+	c.pending[id] = ch
+	c.mu.Unlock()
+	if params == nil {
+		params = struct{}{}
+	}
+	msg, _ := json.Marshal(map[string]any{"id": id, "method": method, "params": params})
+	if err := c.conn.Write(ctx, websocket.MessageText, msg); err != nil {
+		return err
+	}
+	select {
+	case m, ok := <-ch:
+		if !ok {
+			return errors.New("chrome closed the connection")
+		}
+		if m.Error != nil {
+			return fmt.Errorf("%s: %s", method, m.Error.Message)
+		}
+		if out != nil {
+			return json.Unmarshal(m.Result, out)
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (c *chrome) close() {
+	if c.conn != nil {
+		c.conn.Close(websocket.StatusNormalClosure, "")
+	}
+	if c.cmd.Process != nil {
+		c.cmd.Process.Kill()
+		c.cmd.Wait()
+	}
+}
+
+// load navigates and waits for the load event (or the timeout, after which
+// the page is taken as it is).
+func (c *chrome) load(ctx context.Context, o options, url string) error {
+	if err := c.call(ctx, "Page.enable", nil, nil); err != nil {
+		return err
+	}
+	if err := c.call(ctx, "Runtime.enable", nil, nil); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	c.errors = nil
+	c.mu.Unlock()
+	if err := c.call(ctx, "Emulation.setDeviceMetricsOverride", map[string]any{
+		"width": o.w, "height": o.h, "deviceScaleFactor": 1, "mobile": false}, nil); err != nil {
+		return err
+	}
+	// panda's preferences: light, no reduced motion.
+	if err := c.call(ctx, "Emulation.setEmulatedMedia", map[string]any{"features": []map[string]string{
+		{"name": "prefers-color-scheme", "value": "light"},
+		{"name": "prefers-reduced-motion", "value": "no-preference"},
+	}}, nil); err != nil {
+		return err
+	}
+	if o.noJS {
+		if err := c.call(ctx, "Emulation.setScriptExecutionDisabled", map[string]any{"value": true}, nil); err != nil {
+			return err
+		}
+	}
+	for len(c.events) > 0 {
+		<-c.events
+	}
+	var nav struct{ ErrorText string }
+	if err := c.call(ctx, "Page.navigate", map[string]any{"url": url}, &nav); err != nil {
+		return err
+	}
+	if nav.ErrorText != "" {
+		return fmt.Errorf("chrome: %s", nav.ErrorText)
+	}
+	deadline := time.After(o.timeout)
+	for {
+		select {
+		case ev := <-c.events:
+			if ev.Method == "Page.loadEventFired" {
+				return sleep(ctx, o.wait)
+			}
+		case <-deadline:
+			fmt.Fprintf(os.Stderr, "pagecompare: chrome: no load event after %s, comparing anyway\n", o.timeout)
+			return sleep(ctx, o.wait)
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+// pageErrors returns the uncaught exceptions since load.
+func (c *chrome) pageErrors() []pageError {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]pageError(nil), c.errors...)
+}
+
+// eval evaluates an expression that returns a string.
+func (c *chrome) eval(ctx context.Context, expr string) (string, error) {
+	var res struct {
+		Result struct {
+			Value any `json:"value"`
+		} `json:"result"`
+		ExceptionDetails *struct {
+			Text      string `json:"text"`
+			Exception *struct {
+				Description string `json:"description"`
+			} `json:"exception"`
+		} `json:"exceptionDetails"`
+	}
+	if err := c.call(ctx, "Runtime.evaluate", map[string]any{"expression": expr, "returnByValue": true, "awaitPromise": true}, &res); err != nil {
+		return "", err
+	}
+	if e := res.ExceptionDetails; e != nil {
+		if e.Exception != nil {
+			return "", errors.New(e.Exception.Description)
+		}
+		return "", errors.New(e.Text)
+	}
+	s, _ := res.Result.Value.(string)
+	return s, nil
+}
+
+// screenshot captures the viewport, or the page up to o.maxHeight.
+func (c *chrome) screenshot(ctx context.Context, o options) ([]byte, error) {
+	params := map[string]any{"format": "png"}
+	if o.full {
+		var m struct {
+			CSSContentSize struct{ Width, Height float64 } `json:"cssContentSize"`
+		}
+		if err := c.call(ctx, "Page.getLayoutMetrics", nil, &m); err != nil {
+			return nil, err
+		}
+		h := min(m.CSSContentSize.Height, o.maxHeight)
+		params["captureBeyondViewport"] = true
+		params["clip"] = map[string]any{"x": 0, "y": 0, "width": o.w, "height": h, "scale": 1}
+	}
+	var res struct{ Data string }
+	if err := c.call(ctx, "Page.captureScreenshot", params, &res); err != nil {
+		return nil, err
+	}
+	return base64.StdEncoding.DecodeString(res.Data)
+}
+
+func sleep(ctx context.Context, d time.Duration) error {
+	select {
+	case <-time.After(d):
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}

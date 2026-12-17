@@ -51,9 +51,9 @@ var cssComputedList []string
 // s=lengths t=time
 var cssPropTable = `
 accent-color i c auto auto
-align-content - k normal normal,start,end,center,flex-start,flex-end,space-between,space-around,space-evenly,stretch,baseline,first,last,safe,unsafe
-align-items - k normal normal,stretch,start,end,center,flex-start,flex-end,self-start,self-end,baseline,first,last,safe,unsafe,anchor-center
-align-self - k auto auto,normal,stretch,start,end,center,flex-start,flex-end,self-start,self-end,baseline,first,last,safe,unsafe,anchor-center
+align-content - k normal normal,start,end,center,flex-start,flex-end,flow-start,flow-end,space-between,space-around,space-evenly,stretch,baseline,first,last,safe,unsafe
+align-items - k normal normal,stretch,start,end,center,flex-start,flex-end,flow-start,flow-end,self-start,self-end,baseline,first,last,safe,unsafe,anchor-center
+align-self - k auto auto,normal,stretch,start,end,center,flex-start,flex-end,flow-start,flow-end,self-start,self-end,baseline,first,last,safe,unsafe,anchor-center
 alignment-baseline - k auto auto,baseline,alphabetic,ideographic,middle,central,mathematical,text-before-edge,text-after-edge,before-edge,after-edge,hanging
 anchor-name - a none
 anchor-scope - a none
@@ -89,15 +89,15 @@ baseline-source - k auto auto,first,last
 block-size - l auto auto,min-content,max-content,fit-content,stretch,-webkit-fill-available
 border-block-end-color - c rgb(0,_0,_0) currentcolor
 border-block-end-style - k none none,hidden,dotted,dashed,solid,double,groove,ridge,inset,outset
-border-block-end-width - b 0px
+border-block-end-width - b 3px
 border-block-start-color - c rgb(0,_0,_0) currentcolor
 border-block-start-style - k none none,hidden,dotted,dashed,solid,double,groove,ridge,inset,outset
-border-block-start-width - b 0px
+border-block-start-width - b 3px
 border-bottom-color - c rgb(0,_0,_0) currentcolor
 border-bottom-left-radius - s 0px
 border-bottom-right-radius - s 0px
 border-bottom-style - k none none,hidden,dotted,dashed,solid,double,groove,ridge,inset,outset
-border-bottom-width - b 0px
+border-bottom-width - b 3px
 border-collapse i k separate separate,collapse
 border-end-end-radius - s 0px
 border-end-start-radius - s 0px
@@ -108,16 +108,16 @@ border-image-source - a none
 border-image-width - a 1
 border-inline-end-color - c rgb(0,_0,_0) currentcolor
 border-inline-end-style - k none none,hidden,dotted,dashed,solid,double,groove,ridge,inset,outset
-border-inline-end-width - b 0px
+border-inline-end-width - b 3px
 border-inline-start-color - c rgb(0,_0,_0) currentcolor
 border-inline-start-style - k none none,hidden,dotted,dashed,solid,double,groove,ridge,inset,outset
-border-inline-start-width - b 0px
+border-inline-start-width - b 3px
 border-left-color - c rgb(0,_0,_0) currentcolor
 border-left-style - k none none,hidden,dotted,dashed,solid,double,groove,ridge,inset,outset
-border-left-width - b 0px
+border-left-width - b 3px
 border-right-color - c rgb(0,_0,_0) currentcolor
 border-right-style - k none none,hidden,dotted,dashed,solid,double,groove,ridge,inset,outset
-border-right-width - b 0px
+border-right-width - b 3px
 border-spacing i s 0px
 border-start-end-radius - s 0px
 border-start-start-radius - s 0px
@@ -125,7 +125,7 @@ border-top-color - c rgb(0,_0,_0) currentcolor
 border-top-left-radius - s 0px
 border-top-right-radius - s 0px
 border-top-style - k none none,hidden,dotted,dashed,solid,double,groove,ridge,inset,outset
-border-top-width - b 0px
+border-top-width - b 3px
 bottom - l auto auto
 box-decoration-break - k slice slice,clone
 box-shadow - a none
@@ -234,9 +234,9 @@ inset-inline-start - l auto auto
 interactivity i k auto auto,inert
 interpolate-size i k numeric-only numeric-only,allow-keywords
 isolation - k auto auto,isolate
-justify-content - k normal normal,start,end,center,flex-start,flex-end,left,right,space-between,space-around,space-evenly,stretch,safe,unsafe
-justify-items - k normal normal,stretch,start,end,center,flex-start,flex-end,self-start,self-end,left,right,baseline,first,last,legacy,safe,unsafe,anchor-center
-justify-self - k auto auto,normal,stretch,start,end,center,flex-start,flex-end,self-start,self-end,left,right,baseline,first,last,safe,unsafe,anchor-center
+justify-content - k normal normal,start,end,center,flex-start,flex-end,flow-start,flow-end,left,right,space-between,space-around,space-evenly,stretch,safe,unsafe
+justify-items - k normal normal,stretch,start,end,center,flex-start,flex-end,flow-start,flow-end,self-start,self-end,left,right,baseline,first,last,legacy,safe,unsafe,anchor-center
+justify-self - k auto auto,normal,stretch,start,end,center,flex-start,flex-end,flow-start,flow-end,self-start,self-end,left,right,baseline,first,last,safe,unsafe,anchor-center
 left - l auto auto
 letter-spacing i l normal normal
 lighting-color - c rgb(255,_255,_255)
@@ -746,6 +746,13 @@ var cssBlockShorthands = map[string][]string{
 	"padding-inline":      {"padding-inline-start", "padding-inline-end"},
 	"inset-block":         {"inset-block-start", "inset-block-end"},
 	"inset-inline":        {"inset-inline-start", "inset-inline-end"},
+	// Tailwind's border-x and border-y utilities set these
+	"border-block-width":  {"border-block-start-width", "border-block-end-width"},
+	"border-inline-width": {"border-inline-start-width", "border-inline-end-width"},
+	"border-block-style":  {"border-block-start-style", "border-block-end-style"},
+	"border-inline-style": {"border-inline-start-style", "border-inline-end-style"},
+	"border-block-color":  {"border-block-start-color", "border-block-end-color"},
+	"border-inline-color": {"border-inline-start-color", "border-inline-end-color"},
 }
 
 var cssBlockShorthandOf = map[string]string{}

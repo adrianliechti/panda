@@ -1237,13 +1237,45 @@
         if (o.style === 'unit' && o.unit) out += ' ' + o.unit;
         return (v < 0 ? '-' : '') + out;
       }
-      formatToParts(n) { return [{ type: 'integer', value: this.format(n) }]; }
+      // the parts of format()'s string, typed as ECMA-402 types them
+      formatToParts(n) {
+        const out = [];
+        const re = /(-)|(\d+)|(,)|(\.)|(%)|(\s+)|([^-\d,.%\s]+)/g;
+        const str = this.format(n);
+        let seenDecimal = false;
+        for (const [t, minus, digits, group, dec, pct, sp, other] of str.matchAll(re)) {
+          const type = minus ? 'minusSign' : digits ? (seenDecimal ? 'fraction' : 'integer') : group ? 'group'
+            : dec ? (seenDecimal = true, 'decimal') : pct ? 'percentSign' : sp ? 'literal'
+            : this.o.style === 'currency' ? 'currency' : this.o.style === 'unit' ? 'unit' : (t === 'NaN' ? 'nan' : t === '∞' || t === 'Infinity' ? 'infinity' : 'literal');
+          out.push({ type, value: t });
+        }
+        return out;
+      }
       resolvedOptions() { return Object.assign({ locale: 'en-US', numberingSystem: 'latn' }, this.o); }
       static supportedLocalesOf(l) { return [].concat(l || []); }
     }
     const pad = (n) => String(n).padStart(2, '0');
-    const months = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
-    const days = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+    // Month and day names, and how dates read, for the languages panda
+    // formats; others get en-US.
+    const NAMES = {
+      en: { months: ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'],
+        days: ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'] },
+      de: { months: ['Januar', 'Februar', 'März', 'April', 'Mai', 'Juni', 'Juli', 'August', 'September', 'Oktober', 'November', 'Dezember'],
+        days: ['Sonntag', 'Montag', 'Dienstag', 'Mittwoch', 'Donnerstag', 'Freitag', 'Samstag'] },
+      fr: { months: ['janvier', 'février', 'mars', 'avril', 'mai', 'juin', 'juillet', 'août', 'septembre', 'octobre', 'novembre', 'décembre'],
+        days: ['dimanche', 'lundi', 'mardi', 'mercredi', 'jeudi', 'vendredi', 'samedi'] },
+      it: { months: ['gennaio', 'febbraio', 'marzo', 'aprile', 'maggio', 'giugno', 'luglio', 'agosto', 'settembre', 'ottobre', 'novembre', 'dicembre'],
+        days: ['domenica', 'lunedì', 'martedì', 'mercoledì', 'giovedì', 'venerdì', 'sabato'] },
+    };
+    // pickLocale returns the first requested locale panda has names for.
+    const pickLocale = (locales) => {
+      for (const l of locales === undefined ? [] : [].concat(locales)) {
+        const [lang = '', region = ''] = String(l).split(/[-_]/);
+        const k = lang.toLowerCase(), r = /^[a-z]{2}$/i.test(region) ? region.toUpperCase() : '';
+        if (NAMES[k]) return { tag: r ? k + '-' + r : k === 'en' ? 'en-US' : k, lang: k, region: r, us: k === 'en' && (r === '' || r === 'US') };
+      }
+      return { tag: 'en-US', lang: 'en', region: 'US', us: true };
+    };
     class DateTimeFormat {
       constructor(locale, opts = {}) {
         opts = opts === undefined ? {} : Object(opts);
@@ -1253,33 +1285,93 @@
           if (!f) throw new RangeError('Invalid time zone specified: ' + String(opts.timeZone));
           zone = f[8];
         }
+        this.l = pickLocale(locale);
         this.o = Object.assign({}, opts, { timeZone: zone });
       }
-      format(d = new Date()) {
-        d = new Date(d); const o = this.o;
+      format(d = new Date()) { return this.formatToParts(d).map((p) => p.value).join(''); }
+      formatToParts(d = new Date()) {
+        d = new Date(d); const o = this.o, L = this.l, names = NAMES[L.lang];
         if (isNaN(d.getTime())) throw new RangeError('Invalid time value');
         // the time value's fields in the formatter's time zone
         const z = N.zonedFields ? N.zonedFields(d.getTime(), o.timeZone) : null;
         const Y = z ? z[0] : d.getFullYear(), M = z ? z[1] : d.getMonth(), D = z ? z[2] : d.getDate();
         const h = z ? z[3] : d.getHours(), m = z ? z[4] : d.getMinutes(), s = z ? z[5] : d.getSeconds(), wd = z ? z[6] : d.getDay();
+        const off = z ? z[7] : -d.getTimezoneOffset();
         const parts = [];
-        const hasDate = o.year || o.month || o.day || o.weekday || o.dateStyle || (!o.hour && !o.minute && !o.second && !o.timeStyle);
-        if (hasDate) {
-          if (o.month === 'long' || o.month === 'short' || o.dateStyle === 'long' || o.dateStyle === 'medium') {
-            const mn = o.month === 'short' || o.dateStyle === 'medium' ? months[M].slice(0, 3) : months[M];
-            parts.push((o.weekday ? (o.weekday === 'long' ? days[wd] : days[wd].slice(0, 3)) + ', ' : '') + mn + (o.day !== undefined || o.dateStyle ? ' ' + D : '') + (o.year !== undefined || o.dateStyle ? ', ' + Y : ''));
-          } else parts.push(`${M + 1}/${D}/${Y}`);
+        const add = (type, value) => parts.push({ type, value: String(value) });
+        const ds = o.dateStyle, ts = o.timeStyle;
+        const anyTime = o.hour || o.minute || o.second || ts;
+        let weekday = o.weekday, year = o.year, month = o.month, day = o.day;
+        if (ds) {
+          weekday = ds === 'full' ? 'long' : undefined;
+          month = ds === 'full' || ds === 'long' ? 'long' : ds === 'medium' && L.lang !== 'de' ? 'short' : 'numeric';
+          day = 'numeric';
+          year = ds === 'short' && (L.us || L.lang === 'de' || L.lang === 'it') ? '2-digit' : 'numeric';
+        } else if (!weekday && !year && !month && !day && !anyTime) {
+          year = month = day = 'numeric';
         }
-        if (o.hour || o.minute || o.timeStyle) {
-          const h12 = o.hour12 !== false && o.hourCycle !== 'h23';
-          const hh = h12 ? ((h % 12) || 12) : pad(h);
-          parts.push(`${hh}:${pad(m)}${o.second || o.timeStyle === 'medium' ? ':' + pad(s) : ''}${h12 ? (h < 12 ? ' AM' : ' PM') : ''}`);
+        if (weekday || year || month || day) {
+          const y = year === '2-digit' ? pad(Y % 100) : Y;
+          const wname = weekday === 'long' ? names.days[wd] : weekday === 'narrow' ? names.days[wd][0] : weekday && names.days[wd].slice(0, 3);
+          const textual = month === 'long' || month === 'short' || month === 'narrow';
+          // day-first numeric dates pad day and month (05/12/2026), as do short styles
+          const padNum = !L.us && (L.lang === 'fr' || L.lang === 'en' || L.region === 'CH' && L.lang !== 'de' || ds === 'short' || ds === 'medium');
+          const dd = day === '2-digit' || day && padNum && !textual ? pad(D) : D;
+          if (wname) {
+            add('weekday', wname);
+            if (month || day || year) add('literal', L.lang === 'en' && L.us || L.lang === 'de' || !textual ? ', ' : ' ');
+          }
+          if (textual) {
+            const mname = month === 'long' ? names.months[M] : month === 'narrow' ? names.months[M][0]
+              : L.lang === 'en' ? names.months[M].slice(0, 3) : names.months[M].slice(0, names.months[M].length > 4 ? 3 : 4) + (names.months[M].length > 4 && L.lang !== 'it' ? '.' : '');
+            if (L.us) {
+              add('month', mname);
+              if (day) { add('literal', ' '); add('day', dd); }
+              if (year) { add('literal', day ? ', ' : ' '); add('year', y); }
+            } else {
+              if (day) { add('day', dd); add('literal', L.lang === 'de' ? '. ' : ' '); }
+              add('month', mname);
+              if (year) { add('literal', ' '); add('year', y); }
+            }
+          } else {
+            const mm = month === '2-digit' || month && padNum ? pad(M + 1) : M + 1;
+            const sep = L.lang === 'de' || L.lang === 'fr' && L.region === 'CH' ? '.' : '/';
+            const fields = L.us ? [['month', month && mm], ['day', day && dd], ['year', year && y]]
+              : [['day', day && dd], ['month', month && mm], ['year', year && y]];
+            let first = true;
+            for (const [type, v] of fields) {
+              if (!v && v !== 0) continue;
+              if (!first) add('literal', sep);
+              add(type, v); first = false;
+            }
+          }
         }
-        return parts.join(', ');
+        if (anyTime) {
+          if (parts.length) add('literal', L.lang === 'fr' ? ' ' : ', ');
+          const h12 = o.hour12 !== undefined ? !!o.hour12 : o.hourCycle ? o.hourCycle === 'h11' || o.hourCycle === 'h12' : L.us;
+          const showMin = o.minute || ts || o.second;
+          const hv = h12 ? (o.hour === '2-digit' ? pad((h % 12) || 12) : (h % 12) || 12) : pad(h);
+          if (o.hour || ts) add('hour', hv);
+          if (showMin) {
+            if (o.hour || ts) add('literal', ':');
+            add('minute', pad(m));
+          }
+          if (o.second || ts === 'medium' || ts === 'long' || ts === 'full') {
+            if (showMin) add('literal', ':');
+            add('second', pad(s));
+          }
+          if (o.hour && !showMin && L.lang === 'de' && !h12) add('literal', ' Uhr');
+          if (h12 && (o.hour || ts)) { add('literal', ' '); add('dayPeriod', h < 12 ? 'AM' : 'PM'); }
+          if (o.timeZoneName || ts === 'long' || ts === 'full') {
+            const a = Math.abs(off);
+            add('literal', ' ');
+            add('timeZoneName', off === 0 ? 'GMT' : 'GMT' + (off < 0 ? '-' : '+') + Math.floor(a / 60) + (a % 60 ? ':' + pad(a % 60) : ''));
+          }
+        }
+        return parts;
       }
-      formatToParts(d) { return [{ type: 'literal', value: this.format(d) }]; }
       formatRange(a, b) { return this.format(a) + ' – ' + this.format(b); }
-      resolvedOptions() { return Object.assign({ locale: 'en-US', calendar: 'gregory', numberingSystem: 'latn' }, this.o); }
+      resolvedOptions() { return Object.assign({ locale: this.l.tag, calendar: 'gregory', numberingSystem: 'latn' }, this.o); }
       static supportedLocalesOf(l) { return [].concat(l || []); }
     }
     class Collator {

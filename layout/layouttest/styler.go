@@ -618,9 +618,9 @@ func (s *Styler) apply(st *layout.Style, name, v string, parent *layout.Style) {
 		switch strings.TrimPrefix(strings.TrimPrefix(x, "safe "), "unsafe ") {
 		case "stretch":
 			return layout.AlignStretch
-		case "start", "flex-start", "self-start":
+		case "start", "flex-start", "flow-start", "self-start":
 			return layout.AlignStart
-		case "end", "flex-end", "self-end":
+		case "end", "flex-end", "flow-end", "self-end":
 			return layout.AlignEnd
 		case "center":
 			return layout.AlignCenter
@@ -828,6 +828,7 @@ func (s *Styler) apply(st *layout.Style, name, v string, parent *layout.Style) {
 		} else if l, ok := s.length(lv, fs); ok {
 			st.LineHeight = l.Px + l.Pct*fs/100
 		}
+		st.LineHeightZero = st.LineHeight <= 0 && st.LineHeightNum <= 0
 	case "letter-spacing":
 		st.LetterSpacing = s.px(lv, fs)
 	case "word-spacing":

@@ -82,6 +82,10 @@ func (c *Context) cssComputedValue(n *html.Node, pseudo, name string) string {
 	if !c.cssHasComputedStyle(n) {
 		return ""
 	}
+	if st := c.css; st != nil && !st.pinned && len(st.cq.used) > 0 {
+		// container queries read the sizes of a current layout
+		c.layoutTree()
+	}
 	if !strings.HasPrefix(name, "--") {
 		name = cssCanonicalProperty(name)
 		if name == "" {
@@ -124,9 +128,13 @@ func (c *Context) cssComputedValue(n *html.Node, pseudo, name string) string {
 		return c.cssResolvedSize(es, name, v)
 	case "margin-top", "margin-right", "margin-bottom", "margin-left",
 		"padding-top", "padding-right", "padding-bottom", "padding-left":
-		if strings.ContainsAny(v, "%(") {
+		if strings.ContainsAny(v, "%(") || v == "auto" {
 			return c.cssResolvedEdge(es, name, v)
 		}
+	case "top", "right", "bottom", "left":
+		return c.cssResolvedInset(es, name, v)
+	case "grid-template-columns", "grid-template-rows":
+		return c.cssResolvedTracks(es, name, v)
 	case "min-width", "min-height":
 		// auto resolves to 0px except for flex and grid items (as Chrome)
 		if v == "auto" && !c.cssIsFlexOrGridItem(es) {
@@ -272,6 +280,13 @@ func (c *Context) cssComputedShorthand(es *cssElemStyle, name string) string {
 			return x
 		}
 		return x + " " + y
+	case "grid-area", "grid-row", "grid-column":
+		longs := cssWholeShorthands[name]
+		vals := make([]string, len(longs))
+		for i, l := range longs {
+			vals[i] = get(l)
+		}
+		return cssGridPlacementText(vals)
 	}
 	var parts []string
 	for _, l := range cssLeafLonghands(name) {
@@ -280,6 +295,24 @@ func (c *Context) cssComputedShorthand(es *cssElemStyle, name string) string {
 		}
 	}
 	return strings.Join(parts, " ")
+}
+
+// cssFlowAlign renames flex-start and flex-end, kept as specified, to
+// flow-start and flow-end in an alignment value.
+func cssFlowAlign(v string) string {
+	if !strings.Contains(v, "flex-") {
+		return v
+	}
+	f := strings.Fields(v)
+	for i, w := range f {
+		switch strings.ToLower(w) {
+		case "flex-start":
+			f[i] = "flow-start"
+		case "flex-end":
+			f[i] = "flow-end"
+		}
+	}
+	return strings.Join(f, " ")
 }
 
 // cssInitial returns a property's initial computed value.
@@ -549,7 +582,10 @@ func (c *Context) cssSubstVals(es *cssElemStyle, vals []cssValue, depth int) ([]
 			name := args[0].tok.value
 			rest := cssTrimWS(args[1:])
 			val, ok := c.cssCustom(es, name)
-			if ok && strings.TrimSpace(val) != "" || ok && len(rest) == 0 {
+			// An empty value is a valid one (the "space toggle" idiom
+			// relies on it): only the guaranteed-invalid value takes the
+			// fallback.
+			if ok {
 				sub, ok2 := c.cssSubstVals(es, cssParseComponents(val), depth+1)
 				if !ok2 {
 					return nil, false
@@ -563,9 +599,6 @@ func (c *Context) cssSubstVals(es *cssElemStyle, vals []cssValue, depth int) ([]
 					return nil, false
 				}
 				out = append(out, fb...)
-				continue
-			}
-			if ok {
 				continue
 			}
 			return nil, false
@@ -687,14 +720,16 @@ func (c *Context) cssLengthPx(es *cssElemStyle, v *cssValue, fontSize float64, p
 			return n * fontSize, true
 		case "lh", "rlh":
 			return n * fontSize * 1.2, true
-		case "vw", "svw", "lvw", "dvw", "vi", "svi", "lvi", "dvi", "cqw", "cqi":
+		case "vw", "svw", "lvw", "dvw", "vi", "svi", "lvi", "dvi":
 			return n * vw / 100, true
-		case "vh", "svh", "lvh", "dvh", "vb", "svb", "lvb", "dvb", "cqh", "cqb":
+		case "vh", "svh", "lvh", "dvh", "vb", "svb", "lvb", "dvb":
 			return n * vh / 100, true
-		case "vmin", "svmin", "lvmin", "dvmin", "cqmin":
+		case "vmin", "svmin", "lvmin", "dvmin":
 			return n * math.Min(vw, vh) / 100, true
-		case "vmax", "svmax", "lvmax", "dvmax", "cqmax":
+		case "vmax", "svmax", "lvmax", "dvmax":
 			return n * math.Max(vw, vh) / 100, true
+		case "cqw", "cqi", "cqh", "cqb", "cqmin", "cqmax":
+			return n * c.cssCQLength(es, strings.ToLower(u)) / 100, true
 		case "cm":
 			return n * 96 / 2.54, true
 		case "mm":
@@ -791,6 +826,29 @@ func (c *Context) cssCompute(es *cssElemStyle, prop string) string {
 		return cssColorComputed(spec, c.cssInherited(es, "color"))
 	case "position":
 		return spec
+	case "align-content", "align-items", "align-self", "justify-content", "justify-items", "justify-self":
+		// Chrome computes the flex-* positions to their flow-* names.
+		return cssFlowAlign(spec)
+	case "overflow-x", "overflow-y":
+		// visible and clip compute to auto and hidden when the other
+		// axis is neither (css-overflow-3 §3.1)
+		other := "overflow-y"
+		if prop == "overflow-y" {
+			other = "overflow-x"
+		}
+		o, _, inh := c.cssSpecified(es, other)
+		if inh {
+			o = c.cssInherited(es, other)
+		}
+		if o = strings.ToLower(o); o != "" && o != "visible" && o != "clip" && cssProps[other].keywords[o] {
+			switch strings.ToLower(spec) {
+			case "visible":
+				return "auto"
+			case "clip":
+				return "hidden"
+			}
+		}
+		return spec
 	case "float":
 		if c.cssGet(es, "position") == "absolute" || c.cssGet(es, "position") == "fixed" {
 			return "none"
@@ -853,6 +911,9 @@ func (c *Context) cssCompute(es *cssElemStyle, prop string) string {
 	case "visibility", "pointer-events", "cursor", "text-transform", "white-space-collapse", "text-wrap-mode":
 		return spec
 	case "content":
+		if spec == "normal" && (es.pseudo == "before" || es.pseudo == "after") {
+			return "none" // as Chrome computes it
+		}
 		return c.cssComputeContent(es, spec)
 	case "transform":
 		return c.cssComputeTransform(es, spec)
@@ -1461,12 +1522,108 @@ func (c *Context) cssResolvedEdge(es *cssElemStyle, prop, computed string) strin
 	return cssPx(b.Padding[side])
 }
 
+// cssResolvedInset is the resolved value of top, right, bottom or left
+// (getComputedStyle): the used value for a relatively, absolutely or fixed
+// positioned box, as in Chrome (sticky ones keep the computed value).
+func (c *Context) cssResolvedInset(es *cssElemStyle, prop, computed string) string {
+	if es.pseudo != "" || !c.isRendered(es.n) {
+		return computed
+	}
+	switch c.cssGet(es, "position") {
+	case "relative", "absolute", "fixed":
+	default:
+		return computed
+	}
+	if d := c.cssGet(es, "display"); d == "none" || d == "contents" {
+		return computed
+	}
+	b := c.lyBox(es.n)
+	if b == nil {
+		return computed
+	}
+	ins, ok := b.UsedInsets()
+	if !ok {
+		return computed
+	}
+	side := map[string]int{"top": layout.Top, "right": layout.Right, "bottom": layout.Bottom, "left": layout.Left}[prop]
+	return cssPx(ins[side])
+}
+
+// cssResolvedTracks is the resolved value of grid-template-columns or
+// -rows (getComputedStyle): the used size of every track of a rendered grid
+// container, implicit ones included, between the explicit grid's line
+// names (a repeat() with line names keeps the computed value).
+func (c *Context) cssResolvedTracks(es *cssElemStyle, prop, computed string) string {
+	if es.pseudo != "" || !c.isRendered(es.n) || strings.Contains(computed, "subgrid") || strings.Contains(computed, "masonry") {
+		return computed
+	}
+	if d := c.cssGet(es, "display"); d != "grid" && d != "inline-grid" {
+		return computed
+	}
+	b := c.lyBox(es.n)
+	if b == nil {
+		return computed
+	}
+	tracks, rows := b.GridTracks()
+	if prop == "grid-template-rows" {
+		tracks = rows
+	}
+	if len(tracks) == 0 {
+		return computed
+	}
+	var parts []string
+	i := 0
+	if strings.Contains(computed, "[") {
+		for _, v := range cssTrimWS(cssParseComponents(computed)) {
+			switch {
+			case v.isWS():
+			case v.block == '[':
+				parts = append(parts, cssSerializeValues([]cssValue{v}))
+			case v.fn && strings.EqualFold(v.tok.value, "repeat"):
+				return computed
+			case i < len(tracks):
+				parts = append(parts, cssPx(tracks[i]))
+				i++
+			}
+		}
+	}
+	for ; i < len(tracks); i++ {
+		parts = append(parts, cssPx(tracks[i]))
+	}
+	return strings.Join(parts, " ")
+}
+
 // ---------------------------------------------------------------------------
 // display
 
 // cssComputeDisplay applies blockification and the root element rules.
 func (c *Context) cssComputeDisplay(es *cssElemStyle, spec string) string {
+	if c.cssLineClamp(es, spec) > 0 {
+		// a block container that clamps its lines, in Chrome
+		if spec == "-webkit-box" {
+			spec = "flow-root"
+		} else {
+			spec = "inline-block"
+		}
+	}
 	if es.pseudo != "" {
+		if es.pseudo != "before" && es.pseudo != "after" {
+			return spec
+		}
+		// generated boxes are blockified like children: as flex and grid
+		// items, and when out of flow
+		if spec == "none" || spec == "contents" {
+			return spec
+		}
+		if pos := c.cssGet(es, "position"); pos == "absolute" || pos == "fixed" {
+			return cssBlockify(spec)
+		}
+		if f := c.cssGet(es, "float"); f != "none" && f != "" {
+			return cssBlockify(spec)
+		}
+		if pd := c.cssGet(c.cssStyleOf(es.n, ""), "display"); strings.Contains(pd, "flex") || strings.Contains(pd, "grid") {
+			return cssBlockify(spec)
+		}
 		return spec
 	}
 	n := es.n
@@ -1496,6 +1653,43 @@ func (c *Context) cssComputeDisplay(es *cssElemStyle, spec string) string {
 		}
 	}
 	return spec
+}
+
+// viewportOverflowElement returns the element whose overflow applies to
+// the viewport (css-overflow-3 §3.5): the root element, or, when the root
+// is an <html> whose overflow is visible, its <body>. That element's
+// own used overflow is visible.
+func (c *Context) viewportOverflowElement(doc *html.Node) *html.Node {
+	root := documentElement(doc)
+	if root == nil {
+		return nil
+	}
+	if isTag(root, "html") {
+		es := c.cssStyleOf(root, "")
+		if c.cssGet(es, "overflow-x") == "visible" && c.cssGet(es, "overflow-y") == "visible" {
+			if b := docBody(doc); isTag(b, "body") {
+				return b
+			}
+		}
+	}
+	return root
+}
+
+// cssLineClamp returns the -webkit-line-clamp of a legacy -webkit-box
+// (display, before computation) that clamps lines: a vertical one with a
+// clamp, which Chrome lays out as a block container. 0 when it doesn't.
+func (c *Context) cssLineClamp(es *cssElemStyle, display string) int {
+	if display != "-webkit-box" && display != "-webkit-inline-box" {
+		return 0
+	}
+	if o := c.cssGet(es, "-webkit-box-orient"); o != "vertical" && o != "block-axis" {
+		return 0
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(c.cssGet(es, "-webkit-line-clamp")))
+	if err != nil || n < 1 {
+		return 0
+	}
+	return n
 }
 
 // cssLayoutParent is the box parent, skipping display:contents ancestors.

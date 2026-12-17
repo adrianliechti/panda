@@ -72,8 +72,8 @@ var svgPresentationAttrs = map[string]bool{
 
 // svgGeometryAttrs are the geometry properties an SVG element's attributes
 // set. Like Blink, an attribute is an SVG length there: an invalid value is
-// 0, and so is a negative size. The <svg> element's width and height size
-// its box (layout.go) instead.
+// 0, and so is a negative size. The <svg> element's width and height are
+// CSS sizes too, but an invalid one is ignored (cssSVGHintText).
 var svgGeometryAttrs = map[string]map[string]bool{
 	"rect":          {"x": true, "y": true, "width": true, "height": true, "rx": true, "ry": true},
 	"circle":        {"cx": true, "cy": true, "r": true},
@@ -121,6 +121,13 @@ func cssSVGHintText(n *html.Node) string {
 		px, ok := svgPresentationAttrs[a.Key]
 		if !ok && geometry[a.Key] {
 			v, ok = cssSVGLength(a.Key, v), true
+		}
+		if !ok && n.Data == "svg" && (a.Key == "width" || a.Key == "height") {
+			// the size of an <svg> (SVG 2, as in Chrome): a valid
+			// non-negative length or percentage, else none
+			if l := cssSVGLength(a.Key, v); l != "0px" || strings.TrimSuffix(strings.TrimSpace(v), "px") == "0" {
+				v, ok = l, true
+			}
 		}
 		if !ok {
 			continue

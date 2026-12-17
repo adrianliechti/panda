@@ -79,6 +79,7 @@ type cssState struct {
 	animRules  bool // a sheet or style attribute declares animations
 	transRules bool // a sheet or style attribute declares transitions (css_anim.go)
 	imports    []*cssImportFetch
+	cq         cssCQ // container queries (css_container.go)
 }
 
 type cssStyleKey struct {
@@ -97,6 +98,7 @@ type cssCacheKey struct {
 	form, elems                  uint64
 	designMode                   string
 	vw, vh                       float64
+	cq                           int // container sizes (cssCQ.version)
 }
 
 func (c *Context) cssState() *cssState {
@@ -193,6 +195,8 @@ hr { color: gray; border-style: inset; border-width: 1px; margin-block: 0.5em; m
 fieldset { margin-inline: 2px; border: 2px groove rgb(192, 192, 192); padding-block: 0.35em 0.625em; padding-inline: 0.75em; min-inline-size: min-content; }
 legend { padding-inline: 2px; }
 iframe { border: 2px inset; }
+img, video, canvas, iframe, embed, object, select { overflow: clip; overflow-clip-margin: content-box; }
+input { overflow: clip; }
 img:is([sizes="auto" i], [sizes^="auto," i]) { contain: size; }
 dialog { position: absolute; inset-inline: 0; margin: auto; border: solid; padding: 1em; background-color: white; color: black; width: fit-content; height: fit-content; }
 q::before { content: open-quote; }
@@ -359,6 +363,7 @@ type cssEntry struct {
 	host     bool // the selector can match the shadow host (from its own tree)
 	slotted  *cssComplexSel
 	scope    *cssScopeCond
+	cq       *cssContainerCond
 	base     *url.URL
 	starting bool
 	anc      []uint64 // features needed among the ancestors (css_match.go)
@@ -389,6 +394,7 @@ type cssScope struct {
 	properties []*cssRule
 	animIdx    []int // entries whose block declares animations (css_anim.go)
 	features   cssFeatures
+	containers bool     // container-type or @container rules (css_container.go)
 	refs       *cssRefs // names its selectors use (css_invalidate.go)
 	hasAnchors []cssHasAnchor
 	// the sheets it was compiled from, and whether each applied, to reuse
@@ -413,6 +419,7 @@ func (c *Context) cssValidateCache() *cssState {
 	}
 	key.elems = c.cssElemStateFingerprint()
 	key.designMode = c.designMode
+	key.cq = st.cq.version
 	if st.validMut != c.mutationVersion {
 		st.validMut = c.mutationVersion
 		if !c.cssAdoptedUnchanged(st) {
@@ -423,14 +430,16 @@ func (c *Context) cssValidateCache() *cssState {
 	if st.scopes == nil || key != st.cacheKey || st.dropAll || st.accounted != c.mutationVersion {
 		// scopes only depend on the tree's sheets (cssScopeFor)
 		if st.scopes == nil || key.css != st.cacheKey.css || key.vw != st.cacheKey.vw || key.vh != st.cacheKey.vh ||
-			key.shadows != st.cacheKey.shadows {
+			key.shadows != st.cacheKey.shadows || key.cq != st.cacheKey.cq {
 			st.scopes = map[*html.Node]*cssScope{}
 			st.formState = c.cssFeaturesInUse(st)&cssFeatFormState != 0
 			if st.formState && key.form == 0 {
 				key.form = c.cssFormFingerprint()
 			}
-			// other rules or another viewport: no computed value is reusable
+			// other rules, another viewport or other container sizes: no
+			// computed value is reusable
 			st.clearStale()
+			st.cq.nearest = nil
 		} else {
 			// a mutation or a state change: only which rules match changes
 			st.keepStyles()
@@ -542,6 +551,27 @@ func (c *Context) cssUAScope() *cssScope {
 	return cssUAScope.scope
 }
 
+// cssSVGUA is the user agent style sheet of SVG elements (Chrome's
+// svg.css, the parts panda's layout uses). An inline <svg> clips: as a
+// flex or grid item its automatic minimum size is 0.
+const cssSVGUA = `svg:not(:root), symbol, image, marker, pattern, foreignObject { overflow: hidden; }
+svg:not(:root) { overflow-clip-margin: content-box; }
+`
+
+var cssSVGUAScope struct {
+	once  sync.Once
+	scope *cssScope
+}
+
+func (c *Context) cssSVGUAScope() *cssScope {
+	cssSVGUAScope.once.Do(func() {
+		s := &cssSheet{ua: true, loaded: true}
+		s.rules = cssParseSheetText(nil, s, cssSVGUA)
+		cssSVGUAScope.scope = cssCompileScope(nil, nil, []*cssSheet{s}, true)
+	})
+	return cssSVGUAScope.scope
+}
+
 func (c *Context) cssScopeFor(root *html.Node) *cssScope {
 	st := c.cssValidateCache()
 	sc := st.scopes[root]
@@ -594,6 +624,7 @@ type cssCompiler struct {
 	// layer statements in non-matching conditions must not register: the
 	// first pass collects the layer tree from active rules only
 	collectOnly bool
+	cq          *cssContainerCond // the @container rules around the rules added
 }
 
 func cssCompileScope(c *Context, root *html.Node, sheets []*cssSheet, ua bool) *cssScope {
@@ -641,9 +672,16 @@ func (cc *cssCompiler) addRule(r *cssRule, sheet *cssSheet, layer *cssLayer, par
 			cc.addRules(r.children, sheet, layer, parents, scope, depth+1)
 		}
 	case cssRuleContainer:
-		if cc.c.cssContainerMatches(r.condition) {
-			cc.addRules(r.children, sheet, layer, parents, scope, depth+1)
+		// evaluated for each element against its query container
+		cond := cssParseContainerCond(r.condition)
+		if cond == nil {
+			return
 		}
+		cond.parent = cc.cq
+		cc.cq = cond
+		cc.sc.containers = true
+		cc.addRules(r.children, sheet, layer, parents, scope, depth+1)
+		cc.cq = cond.parent
 	case cssRuleLayerBlock:
 		var l *cssLayer
 		if r.name == "" {
@@ -741,6 +779,14 @@ func (cc *cssCompiler) addBlockSels(sels []*cssComplexSel, b *cssDeclBlock, shee
 	if len(b.decls) == 0 {
 		return
 	}
+	if !cc.sc.containers {
+		for _, d := range b.decls {
+			if d.name == "container-type" || d.name == "container" {
+				cc.sc.containers = true
+				break
+			}
+		}
+	}
 	var base *url.URL
 	if sheet != nil && !sheet.ua {
 		// (once per sheet: the document base URL is looked up in the tree)
@@ -760,7 +806,7 @@ func (cc *cssCompiler) addBlockSels(sels []*cssComplexSel, b *cssDeclBlock, shee
 			continue
 		}
 		e := &cssEntry{sel: cs, compiled: compiled, pseudo: cs.pseudoElement(), block: b, order: cc.order,
-			layer: layer, ua: cc.ua, scope: scope, base: base}
+			layer: layer, ua: cc.ua, scope: scope, base: base, cq: cc.cq}
 		cc.sc.features |= cssSelFeatures(compiled)
 		cc.sc.refs.add(compiled)
 		cc.sc.hasAnchors = cssCollectHas(compiled, cc.sc.hasAnchors)
@@ -1106,6 +1152,7 @@ type cssShareKey struct {
 	parent  *cssVals
 	ns      string
 	matched string
+	cq      *html.Node // the nearest query container, on pages with any
 }
 
 // cssShare gives es the computed values of an element with the same
@@ -1132,6 +1179,9 @@ func (c *Context) cssShare(st *cssState, es *cssElemStyle) {
 	ps := c.cssStyleOf(p, "")
 	ps.values()
 	k := cssShareKey{parent: ps.vals, ns: n.Namespace, matched: cssMatchedKey(es.matched)}
+	if c.cssUsesContainers(st) {
+		k.cq = c.cssNearestContainer(n)
+	}
 	if v := st.share[k]; v != nil {
 		es.vals = v
 		return
@@ -1167,6 +1217,15 @@ func cssMatchedKey(ms []cssMatched) string {
 func (c *Context) cssMatch(n *html.Node, pseudo string) []cssMatched {
 	var out []cssMatched
 	connected := c.isConnected(n)
+	if n.Namespace == "svg" && pseudo == "" {
+		ua := c.cssSVGUAScope()
+		m := c.newSelMatcher(n, c.doc)
+		for _, e := range ua.entries {
+			if e.pseudo == "" && m.matchList(e.compiled, n) {
+				out = append(out, cssMatched{block: e.block, ua: true, spec: e.spec, order: e.order})
+			}
+		}
+	}
 	// user agent rules (HTML elements only)
 	if n.Namespace == "" {
 		ua := c.cssUAScope()
@@ -1275,8 +1334,11 @@ func (c *Context) cssEntryMatches(m *selMatcher, e *cssEntry, n *html.Node) bool
 	if !m.matchList(e.compiled, n) {
 		return false
 	}
-	if e.scope != nil {
-		return c.cssInScope(e.scope, n, m)
+	if e.scope != nil && !c.cssInScope(e.scope, n, m) {
+		return false
+	}
+	if e.cq != nil {
+		return c.cssContainerCondMatches(e.cq, n, e.pseudo != "")
 	}
 	return true
 }

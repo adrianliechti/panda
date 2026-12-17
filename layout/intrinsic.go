@@ -164,6 +164,18 @@ func (lc *lctx) inlineIntrinsic(b *Box) (float64, float64) {
 				endRun()
 			}
 			continue
+		case iOpen, iClose, iBreak:
+			// the edges of inline boxes: spaces before them still end the
+			// line when nothing follows (" | " in an ::after hangs)
+			run += a.w
+			line += a.w
+			if a.brk || a.forced {
+				endRun()
+			}
+			if a.forced {
+				endLine()
+			}
+			continue
 		}
 		run += runSW + a.w
 		runSW = a.sw

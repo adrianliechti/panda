@@ -38,11 +38,53 @@ type SVG struct {
 	// nil (or a value it rejects) leaves the hex, rgb() and named colors
 	// to the renderer's own parser.
 	ParseColor func(v string, current color.NRGBA) (color.NRGBA, bool)
+	// External resolves a <use> reference into another document
+	// ("sprite.svg#icon") to the element and the document that holds it,
+	// whose style rules then apply to it; nil, or a nil element, draws
+	// nothing.
+	External func(href string) (*html.Node, *SVG)
 
 	once  sync.Once
 	img   *image.RGBA
+	prep  sync.Once
 	rules []svgRule
 	ids   map[string]*html.Node
+}
+
+// prepare collects the style rules and element ids of the document.
+func (s *SVG) prepare() {
+	s.prep.Do(func() {
+		if s.Prop == nil && s.rules == nil {
+			s.rules = parseSVGStyles(s.Root)
+		}
+		if s.ids != nil {
+			return
+		}
+		s.ids = map[string]*html.Node{}
+		var walk func(n *html.Node)
+		walk = func(n *html.Node) {
+			if n.Type == html.ElementNode {
+				if id := svgAttr(n, "id"); id != "" {
+					if _, ok := s.ids[id]; !ok {
+						s.ids[id] = n
+					}
+				}
+			}
+			for c := n.FirstChild; c != nil; c = c.NextSibling {
+				walk(c)
+			}
+		}
+		walk(s.Root)
+	})
+}
+
+// Lookup returns the element with the given id ("" if none).
+func (s *SVG) Lookup(id string) *html.Node {
+	if s.Root == nil {
+		return nil
+	}
+	s.prepare()
+	return s.ids[id]
 }
 
 // ParseSVG parses an SVG document.
@@ -126,26 +168,7 @@ func (s *SVG) Render(w, h int) *image.RGBA {
 	if s.Root == nil {
 		return img
 	}
-	if s.Prop == nil && s.rules == nil {
-		s.rules = parseSVGStyles(s.Root)
-	}
-	if s.ids == nil {
-		s.ids = map[string]*html.Node{}
-		var walk func(n *html.Node)
-		walk = func(n *html.Node) {
-			if n.Type == html.ElementNode {
-				if id := svgAttr(n, "id"); id != "" {
-					if _, ok := s.ids[id]; !ok {
-						s.ids[id] = n
-					}
-				}
-			}
-			for c := n.FirstChild; c != nil; c = c.NextSibling {
-				walk(c)
-			}
-		}
-		walk(s.Root)
-	}
+	s.prepare()
 	r := &svgRenderer{s: s, dst: img}
 	// the root's viewport
 	m := s.viewportTransform(s.Root, float64(w), float64(h))
@@ -155,6 +178,10 @@ func (s *SVG) Render(w, h int) *image.RGBA {
 	} else {
 		st.color = color.NRGBA{A: 255}
 	}
+	// The root's own paint properties (fill on the <svg>, inherited by its
+	// content); its opacity is the compositor's (CSS opacity of the box).
+	st = r.style(s.Root, st)
+	st.opacity = 1
 	r.children(s.Root, m, st, 0)
 	return img
 }
@@ -235,6 +262,24 @@ type svgRenderer struct {
 	z   vector.Rasterizer
 }
 
+// lookup resolves the href of a <use>: an element of this document, or
+// through External one of another, with a renderer that reads that
+// document's style rules.
+func (r *svgRenderer) lookup(href string) (*html.Node, *svgRenderer) {
+	if strings.HasPrefix(href, "#") {
+		return r.s.ids[href[1:]], r
+	}
+	if href == "" || r.s.External == nil {
+		return nil, nil
+	}
+	n, doc := r.s.External(href)
+	if n == nil || doc == nil {
+		return nil, nil
+	}
+	doc.prepare()
+	return n, &svgRenderer{s: doc, dst: r.dst}
+}
+
 func (r *svgRenderer) children(n *html.Node, m svgMatrix, st svgState, depth int) {
 	for c := n.FirstChild; c != nil; c = c.NextSibling {
 		if c.Type == html.ElementNode {
@@ -306,10 +351,7 @@ func (r *svgRenderer) element(n *html.Node, m svgMatrix, st svgState, depth int)
 		if href == "" {
 			href = attrNS(n, "xlink", "href")
 		}
-		if !strings.HasPrefix(href, "#") {
-			return
-		}
-		ref := r.s.ids[href[1:]]
+		ref, rr := r.lookup(href)
 		if ref == nil || ref == n {
 			return
 		}
@@ -332,10 +374,10 @@ func (r *svgRenderer) element(n *html.Node, m svgMatrix, st svgState, depth int)
 				f := math.Min(sx, sy)
 				um = um.mul(svgMatrix{f, 0, 0, f, -vb[0]*f + (w-vb[2]*f)/2, -vb[1]*f + (h-vb[3]*f)/2})
 			}
-			r.children(ref, um, r.style(ref, st), depth+1)
+			rr.children(ref, um, rr.style(ref, st), depth+1)
 			return
 		}
-		r.element(ref, um, st, depth+1)
+		rr.element(ref, um, st, depth+1)
 		return
 	}
 	var p svgPath

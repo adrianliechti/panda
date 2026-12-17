@@ -210,7 +210,9 @@ func (t *Tab) Key(down bool, k browser.KeyInit) {
 			// Keys that scroll the page when nothing has the focus.
 			switch k.Key {
 			case "ArrowDown", "ArrowUp", "PageDown", "PageUp", " ", "Home", "End":
-				_, _ = c.CallFunction(scrollKeyJS, js.Undefined, js.StringValue(k.Key), js.Bool(k.Modifiers&8 != 0))
+				if _, y := c.ViewportUserScrolls(); y {
+					_, _ = c.CallFunction(scrollKeyJS, js.Undefined, js.StringValue(k.Key), js.Bool(k.Modifiers&8 != 0))
+				}
 			}
 		})
 		t.seq.Add(1)
@@ -286,8 +288,7 @@ func (t *Tab) applyPending() {
 	}
 	if scroll != nil {
 		t.do(func(c *browser.Context) {
-			_, _ = c.CallFunction(wheelJS, js.Undefined,
-				js.Number(scroll.x), js.Number(scroll.y), js.Number(scroll.dx), js.Number(scroll.dy))
+			c.MouseEvent("mouseWheel", browser.MouseInit{X: scroll.x, Y: scroll.y, DeltaX: scroll.dx, DeltaY: scroll.dy})
 		})
 		t.seq.Add(1)
 	}
@@ -485,22 +486,6 @@ const cursorJS = `function () {
 	if (this.isContentEditable || this.closest('textarea') ||
 		(this.localName === 'input' && !/^(button|submit|reset|checkbox|radio|image|range|color|file|hidden)$/.test(this.type))) return 'text';
 	return 'default';
-}`
-
-// wheelJS dispatches a wheel event at (x, y) and, unless a handler
-// cancels it, scrolls the element under the point or the page.
-const wheelJS = `function (x, y, dx, dy) {
-	const target = document.elementFromPoint(x, y) || document.documentElement;
-	const ev = new WheelEvent('wheel', {deltaX: dx, deltaY: dy, clientX: x, clientY: y, bubbles: true, cancelable: true});
-	if (!target.dispatchEvent(ev)) return;
-	for (let el = target; el && el !== document.body && el !== document.documentElement; el = el.parentElement) {
-		const style = getComputedStyle(el);
-		if (!/(auto|scroll)/.test(style.overflowX + style.overflowY)) continue;
-		const left = el.scrollLeft, top = el.scrollTop;
-		el.scrollBy(dx, dy);
-		if (el.scrollLeft !== left || el.scrollTop !== top) return;
-	}
-	window.scrollBy(dx, dy);
 }`
 
 // scrollKeyJS scrolls the page for a key when no element has the focus.

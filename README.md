@@ -248,11 +248,23 @@ Chromium, and reports the results, timings, memory and screenshot
 differences side by side. It needs Node.js, Python with Selenium, a
 Chromium and its chromedriver ([README](tools/chromecompare/README.md)).
 
+[`tools/pagecompare`](tools/pagecompare) renders a page in panda and in a
+local Chrome and shows where they differ: a side-by-side image of the
+differing pixels, the elements whose boxes differ with the computed styles
+that differ on them, and the page errors only panda has. With `-snapshot`
+both render the same static copy of the page, so only panda's CSS, layout
+and painting differ ([README](tools/pagecompare/README.md)).
+
+```sh
+go run ./tools/pagecompare -snapshot -font Arial https://www.blick.ch/
+```
+
 ## Limitations
 
 - Layout is approximate, so screenshots will not match Chrome's pixel for
   pixel.
-- No `Intl` (locale formatting is fixed to en-US), no Temporal, and no
+- A minimal `Intl`: dates format in English, German, French and Italian
+  (other locales as en-US), numbers as en-US. No Temporal, and no
   WebAssembly.
 - No audio or video decoding.
 

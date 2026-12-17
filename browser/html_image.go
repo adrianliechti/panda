@@ -361,6 +361,39 @@ func pickCandidate(set []imgCandidate, size float64) (string, bool) {
 // imgSelectSource implements "select an image source" for an img that
 // uses srcset or picture.
 func (c *Context) imgSelectSource(n *html.Node) (string, bool) {
+	return c.imgSelectSourceOf(n, supportedImageType)
+}
+
+// imgPaintFallback returns, for an img whose selected source is an AVIF
+// image (which panda cannot decode), the image the img would show without
+// its AVIF sources: what screenshots paint in its place ("" when none).
+func (c *Context) imgPaintFallback(n *html.Node) string {
+	if !isHTMLTag(n.Parent, "picture") {
+		return ""
+	}
+	u, ok := c.imgSelectSourceOf(n, func(t string) bool { return supportedImageType(t) && !isAVIFType(t) })
+	if !ok || u == "" {
+		return ""
+	}
+	pu := c.parseURLW(u)
+	if pu == nil {
+		return ""
+	}
+	return pu.String()
+}
+
+// isAVIFType reports whether a MIME type names AVIF.
+func isAVIFType(t string) bool {
+	t = strings.ToLower(strings.TrimSpace(t))
+	if i := strings.IndexByte(t, ';'); i >= 0 {
+		t = strings.TrimSpace(t[:i])
+	}
+	return t == "image/avif"
+}
+
+// imgSelectSourceOf selects the source of an img, using the <source>s of
+// a <picture> whose type passes typeOK.
+func (c *Context) imgSelectSourceOf(n *html.Node, typeOK func(string) bool) (string, bool) {
 	if p := n.Parent; isHTMLTag(p, "picture") {
 		for ch := p.FirstChild; ch != nil && ch != n; ch = ch.NextSibling {
 			if !isHTMLTag(ch, "source") {
@@ -377,7 +410,7 @@ func (c *Context) imgSelectSource(n *html.Node) (string, bool) {
 			if m, ok := getAttr(ch, "media"); ok && !c.cssMediaTextMatches(m) {
 				continue
 			}
-			if t, ok := getAttr(ch, "type"); ok && !supportedImageType(t) {
+			if t, ok := getAttr(ch, "type"); ok && !typeOK(t) {
 				continue
 			}
 			sizes, has := getAttr(ch, "sizes")
@@ -625,6 +658,12 @@ func imageSize(b []byte, contentType string) (int, int, bool) {
 			return 1 + le24(24), 1 + le24(27), true
 		}
 		return 0, 0, true
+	case len(b) >= 12 && string(b[4:8]) == "ftyp":
+		// AVIF and HEIF: the image spatial extents in the item properties
+		if w, h, ok := isobmffImageSize(b); ok {
+			return w, h, true
+		}
+		return 0, 0, strings.HasPrefix(strings.ToLower(contentType), "image/")
 	case len(b) >= 26 && string(b[:2]) == "BM":
 		w, h := int32(binary.LittleEndian.Uint32(b[18:])), int32(binary.LittleEndian.Uint32(b[22:]))
 		if h < 0 {
@@ -659,6 +698,60 @@ func imageSize(b []byte, contentType string) (int, int, bool) {
 		return w, h, true
 	}
 	return 0, 0, strings.HasPrefix(ct, "image/")
+}
+
+// isobmffImageSize reads the size of an AVIF or HEIF image (ISO/IEC
+// 23008-12): the largest "ispe" property in meta/iprp/ipco, which is the
+// primary image's (a grid's, past its tiles and thumbnails), turned by an
+// "irot" of 90 or 270 degrees.
+func isobmffImageSize(b []byte) (w, h int, ok bool) {
+	rot := false
+	var walk func(b []byte, depth int)
+	walk = func(b []byte, depth int) {
+		for len(b) >= 8 && depth < 6 {
+			size := int64(binary.BigEndian.Uint32(b))
+			typ := string(b[4:8])
+			hdr := int64(8)
+			switch size {
+			case 0:
+				size = int64(len(b))
+			case 1:
+				if len(b) < 16 {
+					return
+				}
+				size, hdr = int64(binary.BigEndian.Uint64(b[8:])), 16
+			}
+			if size < hdr || size > int64(len(b)) {
+				return
+			}
+			body := b[hdr:size]
+			switch typ {
+			case "meta":
+				if len(body) >= 4 {
+					walk(body[4:], depth+1) // a full box
+				}
+			case "iprp", "ipco":
+				walk(body, depth+1)
+			case "ispe":
+				if len(body) >= 12 {
+					iw, ih := int(binary.BigEndian.Uint32(body[4:])), int(binary.BigEndian.Uint32(body[8:]))
+					if iw*ih > w*h {
+						w, h, ok = iw, ih, true
+					}
+				}
+			case "irot":
+				if len(body) >= 1 && body[0]&3%2 == 1 {
+					rot = true
+				}
+			}
+			b = b[size:]
+		}
+	}
+	walk(b, 0)
+	if rot {
+		w, h = h, w
+	}
+	return w, h, ok && w > 0 && h > 0
 }
 
 // imgMutation runs the image steps for a DOM change (html_steps.go).
@@ -756,7 +849,8 @@ func (c *Context) imgInserted(parent *html.Node, added []*html.Node) {
 		if n.Namespace == "" && n.Data == "img" {
 			if hs.img[n] != nil {
 				c.updateImage(n, false)
-			} else if hasAttr(n, "src") || hasAttr(n, "srcset") {
+			} else if hasAttr(n, "src") || imgUsesSrcset(n) {
+				// a <picture>'s img may take its source from the <source>s
 				c.updateImage(n, true)
 			}
 		} else if isImageInput(n) {

@@ -279,18 +279,61 @@ func controlBaseline(b *Box) bool {
 }
 
 func (lc *lctx) replacedIntrinsicW(b *Box) float64 {
-	nw, nh, hasW, _, ratio := lc.natural(b, -1)
+	nw, _, hasW, _, ratio := lc.natural(b, -1)
+	if ratio <= 0 && b.Style.AspectRatio > 0 {
+		ratio = b.Style.AspectRatio
+	}
+	// a definite height and a ratio give the width (CSS 2.1 §10.3.2)
+	if h, ok := lc.replacedDefiniteH(b); ok && ratio > 0 {
+		return h * ratio
+	}
 	if hasW {
 		return nw
-	}
-	if h, ok := b.Style.Height.Resolve(-1); ok && ratio > 0 {
-		_ = nh
-		return h * ratio
 	}
 	if ratio > 0 {
 		return 0
 	}
 	return 300
+}
+
+// replacedDefiniteH returns the content height of a replaced box when it
+// is definite before layout: a length, or a percentage of a parent with a
+// fixed height (an <img style="height:100%"> in a 28px link), clamped by
+// min- and max-height.
+func (lc *lctx) replacedDefiniteH(b *Box) (float64, bool) {
+	st := b.Style
+	bpV := func(s *Style) float64 {
+		return s.Border[Top] + s.Border[Bottom] + s.Padding[Top].Or(0, 0) + s.Padding[Bottom].Or(0, 0)
+	}
+	cbH := -1.0
+	if p := b.Parent; p != nil && p.Style != nil && st.Height.HasPct() {
+		if ph, ok := p.Style.Height.Resolve(-1); ok {
+			if p.Style.BoxSizing == BorderBox {
+				ph -= bpV(p.Style)
+			}
+			cbH = math.Max(0, ph)
+		}
+	}
+	h, ok := st.Height.Resolve(cbH)
+	if !ok {
+		return 0, false
+	}
+	if st.BoxSizing == BorderBox {
+		h -= bpV(st)
+	}
+	toContent := func(v float64) float64 {
+		if st.BoxSizing == BorderBox {
+			return v - bpV(st)
+		}
+		return v
+	}
+	if v, ok := st.MaxHeight.Resolve(cbH); ok {
+		h = math.Min(h, toContent(v))
+	}
+	if v, ok := st.MinHeight.Resolve(cbH); ok {
+		h = math.Max(h, toContent(v))
+	}
+	return math.Max(0, h), true
 }
 
 func (lc *lctx) layoutReplaced(b *Box, c cons) {

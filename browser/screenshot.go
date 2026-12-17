@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -160,7 +161,7 @@ func (c *Context) screenshot(o ScreenshotOptions, fetched map[string]image.Image
 		opt.ScrollX, opt.ScrollY = 0, 0
 	}
 	opt.Image = c.paintImages(fetched, opt.Scale, 0)
-	opt.URLImage = func(u string) image.Image { return ly.images[u] }
+	opt.URLImage = ly.paintable
 	opt.Checked = c.isChecked
 	return paint.Paint(tree, opt), nil
 }
@@ -236,7 +237,7 @@ func (c *Context) frameImage(n *html.Node, fetched map[string]image.Image, scale
 		Scale:      scale,
 		Background: color.NRGBA{},
 		Image:      cc.paintImages(fetched, scale, depth+1),
-		URLImage:   func(u string) image.Image { return ly.images[u] },
+		URLImage:   ly.paintable,
 		Checked:    cc.isChecked,
 	})
 }
@@ -301,8 +302,19 @@ func (c *Context) missingImageURLs() []string {
 		if st.ListStyleImage != "" && b.Marker != nil {
 			add(st.ListStyleImage)
 		}
+		if b.Node != nil && b.Pseudo == "" && b.Node.Namespace == "svg" && b.Node.Data == "svg" {
+			// documents its <use>s show (icon sprites)
+			walkSVGUses(b.Node, func(href string) {
+				if doc, _ := c.svgExternalRef(href); doc != "" {
+					add(doc)
+				}
+			})
+		}
 		if b.Node != nil && b.Pseudo == "" && b.IsReplaced() {
 			add(c.replacedURL(b.Node))
+			if isHTMLTag(b.Node, "img") {
+				add(c.imgPaintFallback(b.Node))
+			}
 			if shotDebug {
 				fmt.Fprintf(os.Stderr, "shot: replaced %s %q %v\n", b.Node.Data, c.replacedURL(b.Node), b.BorderBox())
 			}
@@ -310,6 +322,76 @@ func (c *Context) missingImageURLs() []string {
 		return true
 	})
 	return out
+}
+
+// walkSVGUses calls fn with the href of every <use> under an inline svg.
+func walkSVGUses(n *html.Node, fn func(href string)) {
+	for ch := n.FirstChild; ch != nil; ch = ch.NextSibling {
+		if ch.Type != html.ElementNode {
+			continue
+		}
+		if ch.Namespace == "svg" && ch.Data == "use" {
+			href, ok := getAttr(ch, "href")
+			for _, at := range ch.Attr {
+				if !ok && at.Key == "href" && at.Namespace == "xlink" {
+					href, ok = at.Val, true
+				}
+			}
+			fn(href)
+		}
+		walkSVGUses(ch, fn)
+	}
+}
+
+// svgUseResolves reports whether a <use> references an element: one of
+// its document, or one of a same-origin document (loaded or not).
+func (c *Context) svgUseResolves(n *html.Node) bool {
+	href := attr(n, "href")
+	if !hasAttr(n, "href") {
+		for _, a := range n.Attr {
+			if a.Namespace == "xlink" && a.Key == "href" {
+				href = a.Val
+			}
+		}
+	}
+	href = strings.TrimSpace(href)
+	if id, ok := strings.CutPrefix(href, "#"); ok {
+		if f, err := url.PathUnescape(id); err == nil {
+			id = f
+		}
+		root := n
+		for root.Parent != nil {
+			root = root.Parent
+		}
+		return id != "" && findFirst(root, func(e *html.Node) bool { return attr(e, "id") == id }) != nil
+	}
+	doc, _ := c.svgExternalRef(href)
+	return doc != ""
+}
+
+// svgExternalRef splits the href of a <use> that points into another
+// document into that document's URL and the fragment ("" when the href is
+// local or no URL). Only same-origin documents are used (SVG 2 §5.6.3, as
+// Chrome does); a file: page may use other files.
+func (c *Context) svgExternalRef(href string) (doc, frag string) {
+	href = strings.TrimSpace(href)
+	if href == "" || strings.HasPrefix(href, "#") {
+		return "", ""
+	}
+	u := c.parseURLW(href)
+	if u == nil || !u.hasFrag || u.frag == "" {
+		return "", ""
+	}
+	if c.url != nil && u.origin() != c.origin() && !(u.scheme == "file" && c.url.Scheme == "file") {
+		return "", ""
+	}
+	frag = u.frag
+	if f, err := url.PathUnescape(frag); err == nil {
+		frag = f
+	}
+	cp := *u
+	cp.frag, cp.hasFrag = "", false
+	return cp.String(), frag
 }
 
 // replacedURL returns the URL of the image a replaced element shows.
@@ -368,10 +450,66 @@ func (c *Context) paintImage(n *html.Node) image.Image {
 	}
 	if u := c.replacedURL(n); u != "" {
 		if im := c.lyState().images[u]; im != nil {
-			return im
+			if _, undecoded := im.(undecodedImage); !undecoded {
+				return im
+			}
+		}
+	}
+	if isHTMLTag(n, "img") {
+		// an AVIF image: the picture's other image, cut to its shape
+		if u := c.imgPaintFallback(n); u != "" {
+			if im := c.lyState().images[u]; im != nil {
+				if is := c.hstate().img[n]; is != nil && is.natW > 0 && is.natH > 0 {
+					return cropToAspect(im, float64(is.natW)/float64(is.natH))
+				}
+				return im
+			}
 		}
 	}
 	return nil
+}
+
+// paintable returns the loaded image of a URL that can be painted.
+func (ly *lyState) paintable(u string) image.Image {
+	im := ly.images[u]
+	if _, undecoded := im.(undecodedImage); undecoded {
+		return nil
+	}
+	return im
+}
+
+// undecodedImage stands for an image panda cannot decode (AVIF): it has
+// the image's size, for layout, and no pixels.
+type undecodedImage struct{ r image.Rectangle }
+
+func (u undecodedImage) ColorModel() color.Model { return color.RGBAModel }
+func (u undecodedImage) Bounds() image.Rectangle { return u.r }
+func (u undecodedImage) At(x, y int) color.Color { return color.RGBA{} }
+
+// cropToAspect returns the centered part of im with the aspect ratio r.
+func cropToAspect(im image.Image, r float64) image.Image {
+	b := im.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w == 0 || h == 0 {
+		return im
+	}
+	cw, ch := w, h
+	if float64(w)/float64(h) > r {
+		cw = int(math.Round(float64(h) * r))
+	} else {
+		ch = int(math.Round(float64(w) / r))
+	}
+	if cw == w && ch == h || cw <= 0 || ch <= 0 {
+		return im
+	}
+	sub, ok := im.(interface {
+		SubImage(image.Rectangle) image.Image
+	})
+	if !ok {
+		return im
+	}
+	x, y := b.Min.X+(w-cw)/2, b.Min.Y+(h-ch)/2
+	return sub.SubImage(image.Rect(x, y, x+cw, y+ch))
 }
 
 // fetchImages downloads and decodes images concurrently.
@@ -430,6 +568,12 @@ func (p *Page) fetchImages(ctx context.Context, urls []string, base *url.URL, ti
 				return
 			}
 			im := decodeImage(res.body, res.headers.Get("Content-Type"))
+			if im == nil {
+				// a format panda doesn't decode (AVIF): its size alone
+				if w, h, ok := imageSize(res.body, res.headers.Get("Content-Type")); ok && w > 0 && h > 0 {
+					im = undecodedImage{image.Rect(0, 0, w, h)}
+				}
+			}
 			if shotDebug {
 				fmt.Fprintf(os.Stderr, "shot: %s %s %d bytes -> %v\n", raw, res.headers.Get("Content-Type"), len(res.body), im != nil)
 			}
@@ -503,6 +647,17 @@ func (c *Context) inlineSVG(n *html.Node) image.Image {
 			return lyColor(c.cssGet(c.cssStyleOf(e, ""), "color"))
 		},
 		ParseColor: cssParseColorNRGBA,
+		External: func(href string) (*html.Node, *paint.SVG) {
+			doc, frag := c.svgExternalRef(href)
+			if doc == "" {
+				return nil, nil
+			}
+			s, _ := c.lyState().images[doc].(*paint.SVG)
+			if s == nil {
+				return nil, nil
+			}
+			return s.Lookup(frag), s
+		},
 	}
 }
 

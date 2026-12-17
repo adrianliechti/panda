@@ -511,6 +511,15 @@ func (lc *lctx) finishLine(d *ifcData, b *Box, atoms []atom, stack *[]int, left,
 	for _, oi := range *stack {
 		opens[oi] = ox + x
 	}
+	// On a line without content (only empty inline boxes: a phantom line
+	// box), inline boxes have no height: their fragments sit at the line
+	// top, as in Chrome.
+	phantom := func(ib *Box) {
+		if !content && len(ib.Frags) > 0 {
+			f := &ib.Frags[len(ib.Frags)-1]
+			f.ry, f.rb, f.H = oy+y, oy+y, 0
+		}
+	}
 	var curText *atom
 	var curStartX float64
 	flushText := func(endX float64, endAtom *atom) {
@@ -579,6 +588,7 @@ func (lc *lctx) finishLine(d *ifcData, b *Box, atoms []atom, stack *[]int, left,
 				endX += ib.Border[Right] + ib.Padding[Right]
 			}
 			lc.inlineFrag(ib, it, opens[oi], endX, by, lineIdx, !ib.noStart && openedHere(atoms, oi), !ib.noEnd)
+			phantom(ib)
 			delete(opens, oi)
 			x += a.w
 		case iAtomic:
@@ -627,6 +637,7 @@ func (lc *lctx) finishLine(d *ifcData, b *Box, atoms []atom, stack *[]int, left,
 		if sx, ok := opens[oi]; ok {
 			it := &d.items[oi]
 			lc.inlineFrag(it.box, it, sx, lineEnd, by, lineIdx, !it.box.noStart && openedHere(atoms, oi), false)
+			phantom(it.box)
 			next = append(next, oi)
 		}
 	}

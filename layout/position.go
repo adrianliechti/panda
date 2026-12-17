@@ -147,6 +147,13 @@ func (lc *lctx) placeAbs(b *Box) {
 		y = sy + b.Margin[Top]
 	}
 	b.x, b.y = x-cx, y-cy
+	b.insets = [4]float64{
+		Top:    y - b.Margin[Top] - cr.Y,
+		Right:  cr.X + cbW - (x + b.W + b.Margin[Right]),
+		Bottom: cr.Y + cbH - (y + b.H + b.Margin[Bottom]),
+		Left:   x - b.Margin[Left] - cr.X,
+	}
+	b.hasInsets = true
 	b.static.set = true
 	lc.absPass(b, cx, cy, cont.fixed || b.Style.Position == PositionFixed)
 }

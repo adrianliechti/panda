@@ -263,7 +263,8 @@ var lyOverflows = map[string]layout.Overflow{"visible": layout.OverflowVisible, 
 
 var lyAligns = map[string]layout.Align{
 	"normal": layout.AlignNormal, "stretch": layout.AlignStretch, "start": layout.AlignStart, "flex-start": layout.AlignStart,
-	"self-start": layout.AlignStart, "end": layout.AlignEnd, "flex-end": layout.AlignEnd, "self-end": layout.AlignEnd,
+	"flow-start": layout.AlignStart, "self-start": layout.AlignStart, "end": layout.AlignEnd, "flex-end": layout.AlignEnd,
+	"flow-end": layout.AlignEnd, "self-end": layout.AlignEnd,
 	"center": layout.AlignCenter, "baseline": layout.AlignBaseline, "first baseline": layout.AlignBaseline,
 	"last baseline": layout.AlignLastBaseline, "space-between": layout.AlignSpaceBetween, "space-around": layout.AlignSpaceAround,
 	"space-evenly": layout.AlignSpaceEvenly, "left": layout.AlignLeft, "right": layout.AlignRight, "auto": layout.AlignAuto,
@@ -293,6 +294,11 @@ func (s *lyStyler) compute(es *cssElemStyle, n *html.Node, pseudo string) *layou
 	st.Display = lyDisplay(get("display"))
 	if st.Display == layout.DisplayNone {
 		return nil
+	}
+	if st.Display == layout.DisplayFlowRoot || st.Display == layout.DisplayInlineBlock {
+		if spec, _, _ := c.cssSpecified(es, "display"); spec != "" {
+			st.LineClamp = c.cssLineClamp(es, strings.ToLower(spec))
+		}
 	}
 	fs := c.cssFontSize(es)
 	st.FontSize = fs
@@ -369,6 +375,13 @@ func (s *lyStyler) compute(es *cssElemStyle, n *html.Node, pseudo string) *layou
 	if st.OverflowY == layout.OverflowVisible && st.OverflowX != layout.OverflowVisible && st.OverflowX != layout.OverflowClip {
 		st.OverflowY = layout.OverflowAuto
 	}
+	if pseudo == "" && (st.OverflowX != layout.OverflowVisible || st.OverflowY != layout.OverflowVisible) && n.Namespace == "" {
+		// the overflow of the root (or the body) is the viewport's: the
+		// element itself doesn't clip
+		if doc := c.ownerDocument(n); doc != nil && (documentElement(doc) == n || isTag(n, "body") && c.viewportOverflowElement(doc) == n) {
+			st.OverflowX, st.OverflowY = layout.OverflowVisible, layout.OverflowVisible
+		}
+	}
 	switch get("visibility") {
 	case "hidden":
 		st.Visibility = layout.Hidden
@@ -401,6 +414,7 @@ func (s *lyStyler) compute(es *cssElemStyle, n *html.Node, pseudo string) *layou
 		} else if l := s.length(es, lh, fs); l.Kind == layout.LengthFixed {
 			st.LineHeight = l.Or(fs, 0)
 		}
+		st.LineHeightZero = st.LineHeight <= 0 && st.LineHeightNum <= 0
 	}
 	if v := get("letter-spacing"); v != "normal" {
 		st.LetterSpacing = s.px(es, v, fs)

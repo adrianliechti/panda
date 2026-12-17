@@ -4,6 +4,7 @@ package browser
 // border...) into their longhands, for the cascade.
 
 import (
+	"strconv"
 	"strings"
 )
 
@@ -41,6 +42,11 @@ func init() {
 		if p != "" {
 			cssPhysicalToLogical[p] = l
 		}
+	}
+	// the logical border shorthands set the physical longhands
+	// (horizontal-tb, ltr), like border-top and the others
+	for _, name := range []string{"border-block", "border-inline", "border-block-start", "border-block-end", "border-inline-start", "border-inline-end"} {
+		cssWholeShorthands[name] = cssLeafLonghands(name)
 	}
 }
 
@@ -337,31 +343,52 @@ func cssExpandWhole(name string, vals []cssValue, _ any) ([][2]string, bool) {
 			out = append(out, [2]string{l, v})
 		}
 		return out, true
-	case "grid-area", "grid-row", "grid-column", "container", "text-emphasis":
+	case "grid-area", "grid-row", "grid-column":
+		// css-grid "Placement shorthands": an omitted end line copies its
+		// start line when that is a lone <custom-ident>, else is auto; in
+		// grid-area an omitted grid-column-start copies grid-row-start the
+		// same way. grid-area: hdr sets all four lines to hdr.
+		longs := cssWholeShorthands[name]
+		parts := cssSplitOn(vals, "/")
+		if len(parts) > len(longs) {
+			return nil, false
+		}
+		lines := make([]string, len(longs))
+		idents := make([]bool, len(longs))
+		for i := range longs {
+			if i < len(parts) {
+				lines[i], idents[i] = cssGridLineText(cssTrimWS(parts[i]))
+				continue
+			}
+			from := 0 // grid-row, grid-column: the end copies the start
+			if len(longs) == 4 {
+				from = map[int]int{1: 0, 2: 0, 3: 1}[i]
+			}
+			if idents[from] {
+				lines[i], idents[i] = lines[from], true
+			} else {
+				lines[i] = "auto"
+			}
+		}
+		out := make([][2]string, len(longs))
+		for i, l := range longs {
+			out[i] = [2]string{l, lines[i]}
+		}
+		return out, true
+	case "container", "text-emphasis":
 		longs := cssWholeShorthands[name]
 		parts := cssSplitOn(vals, "/")
 		out := [][2]string{}
 		for i, l := range longs {
-			v := "auto"
-			if name == "container" {
-				v = "none"
-				if i == 1 {
-					v = "normal"
-				}
-			}
-			if name == "text-emphasis" {
-				v = "none"
-				if i == 1 {
+			v := "none"
+			if i == 1 {
+				v = "normal"
+				if name == "text-emphasis" {
 					v = "currentcolor"
 				}
 			}
 			if i < len(parts) {
 				v = cssSerializeValues(cssTrimWS(parts[i]))
-			} else if (name == "grid-row" || name == "grid-column") && len(parts) == 1 {
-				first := cssSerializeValues(cssTrimWS(parts[0]))
-				if !strings.HasPrefix(first, "span") && !cssIsNumeric(first) {
-					v = first
-				}
 			}
 			out = append(out, [2]string{l, v})
 		}
@@ -370,16 +397,69 @@ func cssExpandWhole(name string, vals []cssValue, _ any) ([][2]string, bool) {
 	return nil, false
 }
 
-func cssIsNumeric(s string) bool {
-	if s == "" {
-		return false
-	}
-	for _, r := range s {
-		if !(r >= '0' && r <= '9' || r == '-') {
+// cssGridPlacementText serializes grid-area, grid-row or grid-column from
+// their lines: trailing lines the shorthand would set by itself are left
+// out (see the expansion above).
+func cssGridPlacementText(lines []string) string {
+	isIdent := func(v string) bool {
+		if v == "auto" || v == "" || strings.ContainsRune(v, ' ') {
 			return false
 		}
+		_, err := strconv.Atoi(v)
+		return err != nil
 	}
-	return true
+	n := len(lines)
+	for ; n > 1; n-- {
+		from := 0
+		if len(lines) == 4 {
+			from = map[int]int{1: 0, 2: 0, 3: 1}[n-1]
+		}
+		want := "auto"
+		if isIdent(lines[from]) {
+			want = lines[from]
+		}
+		if lines[n-1] != want {
+			break
+		}
+	}
+	return strings.Join(lines[:n], " / ")
+}
+
+// cssGridLineText serializes a <grid-line> the way Chrome does (span first,
+// then the integer, then the name: "foo 2" is "2 foo") and reports whether
+// it is a lone <custom-ident>.
+func cssGridLineText(vals []cssValue) (string, bool) {
+	var span, num, ident string
+	n := 0
+	for _, v := range vals {
+		if v.isWS() {
+			continue
+		}
+		n++
+		switch {
+		case v.isIdent("span"):
+			span = "span"
+		case v.isToken(tkNumber):
+			num = cssSerializeValues([]cssValue{v})
+		case v.isToken(tkIdent) && ident == "":
+			ident = v.tok.value
+		default:
+			return cssSerializeValues(vals), false
+		}
+	}
+	if n == 1 && ident != "" {
+		return ident, !strings.EqualFold(ident, "auto")
+	}
+	var parts []string
+	for _, p := range []string{span, num, ident} {
+		if p != "" {
+			parts = append(parts, p)
+		}
+	}
+	if len(parts) != n {
+		return cssSerializeValues(vals), false
+	}
+	return strings.Join(parts, " "), false
 }
 
 // cssSplitOn splits component values at a top-level delimiter.
