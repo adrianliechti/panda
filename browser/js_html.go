@@ -224,6 +224,8 @@ func (c *Context) installHTMLClasses() {
 	c.reflectString(he, "inputMode", "inputmode")
 	c.reflectNullableString(he, "popover", "popover")
 	c.reflectBool(he, "inert", "inert")
+	c.reflectBool(he, "headingReset", "headingreset")
+	c.reflectULongRange(he, "headingOffset", "headingoffset", 0, false, 0, 8)
 	c.reflectEnum(he, "dir", "dir", []string{"ltr", "rtl", "auto"}, "", "")
 	he.accessor("hidden", func(this js.Value) (js.Value, error) {
 		n := c.thisElement(this)

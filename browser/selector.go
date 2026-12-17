@@ -18,6 +18,7 @@ package browser
 import (
 	"errors"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -567,6 +568,8 @@ const (
 	pcLang
 	pcDir
 	pcState
+	pcHeading   // :heading
+	pcHeadingFn // :heading(levels)
 )
 
 type simpleSel struct {
@@ -626,7 +629,7 @@ var pseudoClassNames = map[string]pcKind{
 	"in-range": pcInRange, "out-of-range": pcOutOfRange, "required": pcRequired, "optional": pcOptional,
 	"autofill": pcNever, "-webkit-autofill": pcNever, "defined": pcDefined, "modal": pcModal,
 	"open": pcOpen, "popover-open": pcPopoverOpen, "fullscreen": pcNever, "-webkit-full-screen": pcNever,
-	"picture-in-picture": pcNever, "host": pcHost,
+	"picture-in-picture": pcNever, "host": pcHost, "heading": pcHeading,
 }
 
 // pseudo-classes only valid right after some pseudo-elements
@@ -1262,6 +1265,15 @@ func parsePseudoClass(toks []selToken, i int, ctx selParseCtx, pe *peInfo) (simp
 			s.args = append(s.args, selLower(part[0].val))
 		}
 		s.pc = pcLang
+	case "heading":
+		for _, part := range selSplitCommas(args) {
+			part = selTrimWS(part)
+			if len(part) != 1 || part[0].typ != stNumber || !part[0].isInt {
+				return s, i, errBadSelector
+			}
+			s.args = append(s.args, strconv.FormatFloat(part[0].num, 'f', 0, 64))
+		}
+		s.pc = pcHeadingFn
 	case "dir":
 		if len(args) != 1 || args[0].typ != stIdent {
 			return s, i, errBadSelector
@@ -2264,6 +2276,12 @@ func (m *selMatcher) matchPseudo(s *simpleSel, n *html.Node) bool {
 		return !m.matchNested(s.list, n)
 	case pcHas:
 		return m.matchHas(s.list, n)
+	case pcHeading, pcHeadingFn:
+		level := c.headingLevel(n)
+		if level == 0 || s.pc == pcHeading {
+			return level != 0
+		}
+		return slices.Contains(s.args, strconv.Itoa(level))
 	case pcLang:
 		lang, ok := c.selLanguage(n)
 		if !ok || lang == "" {
@@ -2886,4 +2904,27 @@ func (m *selMatcher) matchRule(l *selectorList, n *html.Node, pseudo string) (bo
 		}
 	}
 	return matched, spec
+}
+
+// headingLevel returns the heading level (1 to 9) of an h1-h6 element, or
+// 0: its tag's level plus the headingoffset values (negative ones count as
+// 0) of its shadow-including inclusive ancestors up to the first one with
+// headingreset.
+func (c *Context) headingLevel(n *html.Node) int {
+	if n.Type != html.ElementNode || n.Namespace != "" || len(n.Data) != 2 || n.Data[0] != 'h' || n.Data[1] < '1' || n.Data[1] > '6' {
+		return 0
+	}
+	level := int(n.Data[1] - '0')
+	for x := n; x != nil && level < 9; x = c.parentOrHost(x) {
+		if x.Type != html.ElementNode {
+			continue
+		}
+		if v, ok := parseHTMLInt(attr(x, "headingoffset")); ok && v > 0 {
+			level += int(min(v, 9))
+		}
+		if hasAttr(x, "headingreset") {
+			break
+		}
+	}
+	return min(level, 9)
 }
