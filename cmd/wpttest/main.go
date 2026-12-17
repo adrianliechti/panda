@@ -33,6 +33,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"runtime/debug"
 	"runtime/pprof"
 	"sort"
 	"strings"
@@ -41,6 +42,7 @@ import (
 	"time"
 
 	"panda/browser"
+	"panda/webdriver"
 )
 
 // defaultDirs is the "basic" set: the parts of the platform panda implements
@@ -140,7 +142,14 @@ func main() {
 	summary := flag.Bool("summary", false, "print the summary of the wptreport.json files given as arguments and exit")
 	extra := flag.String("url", "", "debug: also run these comma-separated test URLs (paths on the WPT server) even if the manifest lacks them")
 	cpuProfile := flag.String("cpuprofile", "", "debug: write a CPU profile of the run to this file")
+	memProfile := flag.String("memprofile", "", "debug: write a heap profile (after a GC) at the end of the run to this file")
+	useWebDriver := flag.Bool("webdriver", true, "run tests that use testdriver.js in WebDriver sessions, which perform its commands")
 	flag.Parse()
+	// Sixteen browsers make a lot of garbage between collections: a soft
+	// limit keeps the runner's heap from growing to twice its live size.
+	if os.Getenv("GOMEMLIMIT") == "" {
+		debug.SetMemoryLimit(4 << 30)
+	}
 	if *dir == "" {
 		fmt.Fprintln(os.Stderr, "wpttest: set -dir or WPT_DIR to a WPT checkout")
 		os.Exit(2)
@@ -231,6 +240,29 @@ func main() {
 		fatal(fmt.Errorf("WPT server not reachable (run ./wpt serve --config cmd/wpttest/serve-config.json --no-websocket-h3): %w", err))
 	}
 
+	wd := webdriver.NewServer(webdriver.Options{Browser: browser.Options{
+		NavigationTimeout: time.Duration(float64(65*time.Second) * *mult),
+		ScriptTimeout:     time.Duration(float64(60*time.Second) * *mult),
+		Transport:         transport,
+		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
+		ViewportWidth:     800,
+		ViewportHeight:    600,
+		LoadImages:        true,
+	}})
+	defer wd.Close()
+
+	if *memProfile != "" {
+		defer func() {
+			runtime.GC()
+			f, err := os.Create(*memProfile)
+			if err != nil {
+				fatal(err)
+			}
+			defer f.Close()
+			_ = pprof.WriteHeapProfile(f)
+		}()
+	}
+
 	results := make([]testResult, len(selected))
 	var next, done atomic.Int64
 	var wg sync.WaitGroup
@@ -251,7 +283,12 @@ func main() {
 					timeout = 60 * time.Second
 				}
 				timeout = time.Duration(float64(timeout) * *mult)
-				r := runOne(t, testURL(t, *host), timeout, transport, *verbose)
+				var r testResult
+				if t.testdrive && *useWebDriver {
+					r = runOneWebDriver(t, testURL(t, *host), timeout, wd)
+				} else {
+					r = runOne(t, testURL(t, *host), timeout, transport, *verbose)
+				}
 				results[i] = r
 				n := done.Add(1)
 				outMu.Lock()
@@ -570,7 +607,14 @@ type reportTransport struct {
 }
 
 func (t *reportTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	if req.URL.Path == "/resources/testharnessreport.js" && isWPTHost(strings.ToLower(req.URL.Hostname()), t.host) {
+	var body string
+	switch req.URL.Path {
+	case "/resources/testharnessreport.js":
+		body = testharnessreport
+	case "/resources/testdriver-vendor.js":
+		body = testdriverVendor
+	}
+	if body != "" && isWPTHost(strings.ToLower(req.URL.Hostname()), t.host) {
 		if req.Body != nil {
 			req.Body.Close()
 		}
@@ -581,8 +625,8 @@ func (t *reportTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 			ProtoMajor:    1,
 			ProtoMinor:    1,
 			Header:        http.Header{"Content-Type": {"text/javascript; charset=utf-8"}, "Cache-Control": {"no-cache"}},
-			Body:          io.NopCloser(strings.NewReader(testharnessreport)),
-			ContentLength: int64(len(testharnessreport)),
+			Body:          io.NopCloser(strings.NewReader(body)),
+			ContentLength: int64(len(body)),
 			Request:       req,
 		}, nil
 	}
