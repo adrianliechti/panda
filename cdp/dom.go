@@ -27,25 +27,36 @@ func init() {
 	handlers["DOM.focus"] = domFocus
 	handlers["DOM.getOuterHTML"] = domGetOuterHTML
 	handlers["DOM.getAttributes"] = domGetAttributes
-	handlers["DOM.setAttributeValue"] = domJSOp(`function (n, v) { this.setAttribute(n, v) }`, "name", "value")
-	handlers["DOM.removeAttribute"] = domJSOp(`function (n) { this.removeAttribute(n) }`, "name")
-	handlers["DOM.setNodeValue"] = domJSOp(`function (v) { this.nodeValue = v }`, "value")
-	handlers["DOM.setOuterHTML"] = domJSOp(`function (h) { this.outerHTML = h }`, "outerHTML")
-	handlers["DOM.removeNode"] = domJSOp(`function () { this.remove() }`)
-	handlers["DOM.setAttributesAsText"] = domJSOp(`function (text, name) {
-		const t = document.createElement('template');
-		t.innerHTML = '<div ' + text + '></div>';
-		const src = t.content.firstChild;
-		if (name) this.removeAttribute(name);
-		for (const a of Array.from(src.attributes)) this.setAttribute(a.name, a.value);
-	}`, "text", "name")
-	handlers["DOM.setFileInputFiles"] = domJSOp(`function (files) {
-		if (this.localName !== 'input' || this.type !== 'file') throw new Error('Node is not a file input element');
-		const list = files.map(f => new File([], f.split(/[\\/]/).pop()));
-		Object.defineProperty(this, 'files', { value: Object.assign(list, { item: i => list[i] || null }), configurable: true });
-		this.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
-		this.dispatchEvent(new Event('change', { bubbles: true }));
-	}`, "files")
+	// edits are native, as in Chrome: no page script runs for them
+	handlers["DOM.setAttributeValue"] = domEdit(func(c *browser.Context, n *html.Node, p domEditParams) error {
+		return c.SetAttribute(n, p.Name, p.Value)
+	})
+	handlers["DOM.removeAttribute"] = domEdit(func(c *browser.Context, n *html.Node, p domEditParams) error {
+		return c.RemoveAttribute(n, p.Name)
+	})
+	handlers["DOM.setNodeValue"] = domEdit(func(c *browser.Context, n *html.Node, p domEditParams) error {
+		return c.SetNodeValue(n, p.Value)
+	})
+	handlers["DOM.setOuterHTML"] = domEdit(func(c *browser.Context, n *html.Node, p domEditParams) error {
+		return c.SetOuterHTML(n, p.OuterHTML)
+	})
+	handlers["DOM.removeNode"] = domEdit(func(c *browser.Context, n *html.Node, p domEditParams) error {
+		return c.RemoveNode(n)
+	})
+	handlers["DOM.setAttributesAsText"] = domEdit(func(c *browser.Context, n *html.Node, p domEditParams) error {
+		return c.SetAttributesAsText(n, p.Text, p.Name)
+	})
+	handlers["DOM.setFileInputFiles"] = domEdit(func(c *browser.Context, n *html.Node, p domEditParams) error {
+		files := make([]browser.InputFile, 0, len(p.Files))
+		for _, path := range p.Files {
+			f, err := browser.ReadInputFile(path)
+			if err != nil {
+				return err
+			}
+			files = append(files, f)
+		}
+		return c.SetInputFiles(n, files, false)
+	})
 	handlers["DOM.getNodeForLocation"] = domNodeForLocation
 	handlers["DOM.performSearch"] = domPerformSearch
 	handlers["DOM.getSearchResults"] = domGetSearchResults
@@ -534,12 +545,18 @@ func domGetAttributes(r *request) (any, error) {
 	})
 }
 
-// domJSOp builds a handler that calls fn with this = node and the named
-// params as arguments.
-func domJSOp(fn string, names ...string) handler {
+// domEditParams are the parameters of the DOM domain's edits.
+type domEditParams struct {
+	Name, Value, Text string
+	OuterHTML         string `json:"outerHTML"`
+	Files             []string
+}
+
+// domEdit builds a handler of an edit of the node the request names.
+func domEdit(fn func(c *browser.Context, n *html.Node, p domEditParams) error) handler {
 	return func(r *request) (any, error) {
-		var raw map[string]any
-		if err := r.decode(&raw); err != nil {
+		var p domEditParams
+		if err := r.decode(&p); err != nil {
 			return nil, err
 		}
 		var ref nodeRef
@@ -549,16 +566,7 @@ func domJSOp(fn string, names ...string) handler {
 			if err != nil {
 				return nil, err
 			}
-			vm := c.VM()
-			args := make([]js.Value, 0, len(names))
-			for _, k := range names {
-				if v, ok := raw[k]; ok {
-					args = append(args, toValue(vm, v))
-				} else {
-					args = append(args, js.Undefined)
-				}
-			}
-			if _, err := c.CallFunction(fn, c.Wrap(n), args...); err != nil {
+			if err := fn(c, n, p); err != nil {
 				return nil, serverError(err.Error())
 			}
 			return nil, nil
@@ -593,18 +601,22 @@ func domPerformSearch(r *request) (any, error) {
 		var found []*html.Node
 		if ns, err := c.QuerySelectorAll(c.Document(), p.Query); err == nil {
 			found = ns
-		} else if v, err := c.CallFunction(`function (q) {
-			if (typeof document.evaluate !== 'function') return null;
-			try {
-				const r = document.evaluate(q, document, null, 7, null);
-				const out = []; for (let i = 0; i < r.snapshotLength; i++) out.push(r.snapshotItem(i));
-				return out;
-			} catch (e) { return null; }
-		}`, js.Undefined, js.Str(p.Query)); err == nil && !v.IsUndefined() && !v.IsNull() {
-			arr := v.Object()
-			for _, k := range keysOf(arr) {
-				if n := c.NodeOf(jsGet(arr, k)); n != nil {
-					found = append(found, n)
+		} else if w := c.PrivateWorld(); w != nil {
+			// an XPath search, in the private world: no page code sees it
+			v, err := w.CallFunction(`function (q) {
+				if (typeof document.evaluate !== 'function') return null;
+				try {
+					const r = document.evaluate(q, document, null, 7, null);
+					const out = []; for (let i = 0; i < r.snapshotLength; i++) out.push(r.snapshotItem(i));
+					return out;
+				} catch (e) { return null; }
+			}`, js.Undefined, js.Str(p.Query))
+			if err == nil && !v.IsUndefined() && !v.IsNull() {
+				arr := v.Object()
+				for _, k := range keysOf(arr) {
+					if n := w.NodeOf(jsGet(arr, k)); n != nil {
+						found = append(found, n)
+					}
 				}
 			}
 		}

@@ -225,6 +225,26 @@ Automation clients are not visible either:
   state (an event's target, a mutation record's nodes) are converted to the
   receiving world (`Context.own`). `Page.AddWorldInitScript` and
   `Page.AddWorldBinding` set up a world in every new document.
+- The front-ends' own helper scripts run in a private world
+  (`Context.PrivateWorld`): an element's rectangle, an XPath or
+  accessibility lookup, the active element, clearing a control. It is an
+  isolated world that no client lists or hears of (no
+  `ContextCreatedEvent`, not in `IsolatedWorlds`) and that runs none of the
+  scripts and bindings clients add. A page that wraps
+  `getBoundingClientRect`, `document.evaluate` or the `activeElement`
+  getter sees none of these calls, as no page sees Chrome's native code.
+  Scripts the client sends (CDP `Runtime.evaluate`, WebDriver Execute
+  Script, BiDi `script.evaluate`) and WebDriver's Get Element Property stay
+  in the page's world.
+- DOM edits are native (automation_edit.go): CDP `DOM.setAttributeValue`,
+  `removeAttribute`, `setNodeValue`, `setOuterHTML`, `removeNode`,
+  `setAttributesAsText`, `setFileInputFiles` and `Page.setDocumentContent`,
+  and WebDriver's and BiDi's file selection call no method, getter or
+  constructor of the page. The page sees only what the edit causes:
+  mutation records, custom element reactions and the trusted events Chrome
+  fires (a file selection's `input` and `change`). The agent's input
+  (`CommitValue`, `PickOption`, `ClearEditable`, `Wheel`) fires the trusted
+  events of a user's pick, delete or wheel turn.
 - Logging and serializing values run no page code: the console text, CDP
   RemoteObjects and BiDi remote values use the js package's inspection API
   (`PeekOwn`, `PeekKeys`, `ProxyTarget`, ...) instead of getters, Proxy
@@ -263,8 +283,9 @@ Automation clients are not visible either:
   - Tab past either end leaves the page and comes back, as in headless
     Chrome.
 
-`world_test.go`, `input_mouse_test.go`, `cdp/serialize_test.go` and
-`webdriver/bidi_serialize_test.go` check this.
+`world_test.go`, `input_mouse_test.go`, `cdp/serialize_test.go`,
+`webdriver/bidi_serialize_test.go`, `TestCDPFlow`, `TestHelpersInvisible`
+and `TestAgentInputTrusted` check this.
 
 ## tools/gojaport
 

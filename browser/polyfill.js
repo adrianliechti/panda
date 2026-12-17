@@ -770,6 +770,13 @@
   }
   tag(File, 'File');
   defineGlobal('File', File);
+  // makeFile makes a File of bytes (a Uint8Array) without the constructor's
+  // conversions (a file input's selection, made by automation).
+  N.makeFile = (bytes, name, type, lastModified) => {
+    const f = makeBlob(File.prototype, bytes, blobType(type));
+    fileData.set(f, { name, lastModified });
+    return f;
+  };
 
   const frData = new WeakMap();
   const frOf = (r) => { const d = frData.get(r); if (!d) throw new TypeError('Illegal invocation'); return d; };

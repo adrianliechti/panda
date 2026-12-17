@@ -693,11 +693,16 @@ func init() {
 			if len(files) > 1 && !hasAttr(n, "multiple") {
 				return errorf("unable to set file input", "unable to set file input: the input does not accept multiple files")
 			}
-			if len(files) == 0 {
-				_, err := c.CallFunction(clearJS, c.Wrap(n))
-				return asError(err)
+			// the selection replaces the input's files (none clears it)
+			sel := make([]browser.InputFile, 0, len(files))
+			for _, p := range files {
+				f, err := browser.ReadInputFile(p)
+				if err != nil {
+					return errorf(errInvalidArgument, "invalid argument: File not found: %s", p)
+				}
+				sel = append(sel, f)
 			}
-			return ss.setFiles(c, n, strings.Join(files, "\n"))
+			return asError(c.SetInputFiles(n, sel, false))
 		})
 	}
 }

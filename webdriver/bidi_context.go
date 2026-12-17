@@ -500,7 +500,7 @@ func bidiScreenshot(ss *Session, r *bidiRequest) (any, error) {
 	}
 	var sx, sy float64
 	err = ss.inCtx(b, func(c *browser.Context) error {
-		v, err := c.Evaluate(`[scrollX, scrollY]`)
+		v, _, err := helperEval(c, `[scrollX, scrollY]`)
 		if err == nil {
 			if f := numbers(v); len(f) == 2 {
 				sx, sy = f[0], f[1]
@@ -534,7 +534,7 @@ func bidiScreenshot(ss *Session, r *bidiRequest) (any, error) {
 			if err != nil {
 				return err
 			}
-			v, err := c.CallFunction(`function () { const r = this.getBoundingClientRect(); return [r.left + scrollX, r.top + scrollY, r.width, r.height]; }`, c.Wrap(n))
+			v, _, err := helperCall(c, `function () { const r = this.getBoundingClientRect(); return [r.left + scrollX, r.top + scrollY, r.width, r.height]; }`, n)
 			if err != nil {
 				return asError(err)
 			}
@@ -665,21 +665,19 @@ func bidiLocateNodes(ss *Session, r *bidiRequest) (any, error) {
 	}
 	var out []any
 	err = ss.inCtx(b, func(c *browser.Context) error {
-		vm := c.VM()
+		// the locators run in the private world (private.go)
+		w := c.PrivateWorld()
+		vm := w.VM()
 		var roots []js.Value
 		for _, s := range starts {
 			n, err := ss.nodeRef(c, s)
 			if err != nil {
 				return err
 			}
-			roots = append(roots, c.Wrap(n))
+			roots = append(roots, w.Wrap(n))
 		}
 		if roots == nil {
-			doc, err := c.Evaluate("document")
-			if err != nil {
-				return asError(err)
-			}
-			roots = []js.Value{doc}
+			roots = []js.Value{w.Wrap(c.Document())}
 		}
 		rootArr := jsport.NewArray(vm, roots).Value()
 		var res js.Value
@@ -689,13 +687,13 @@ func bidiLocateNodes(ss *Session, r *bidiRequest) (any, error) {
 			if json.Unmarshal(loc.Value, &sel) != nil {
 				return errorf(errInvalidArgument, "the css locator needs a string")
 			}
-			res, err = c.CallFunction(locateCSSJS, js.Undefined, rootArr, js.Str(sel), js.Int(int64(maxCount)))
+			res, err = w.CallFunction(locateCSSJS, js.Undefined, rootArr, js.Str(sel), js.Int(int64(maxCount)))
 		case "xpath":
 			var expr string
 			if json.Unmarshal(loc.Value, &expr) != nil {
 				return errorf(errInvalidArgument, "the xpath locator needs a string")
 			}
-			res, err = c.CallFunction(locateXPathJS, js.Undefined, rootArr, js.Str(expr), js.Int(int64(maxCount)))
+			res, err = w.CallFunction(locateXPathJS, js.Undefined, rootArr, js.Str(expr), js.Int(int64(maxCount)))
 		case "innerText":
 			var text string
 			if json.Unmarshal(loc.Value, &text) != nil || text == "" {
@@ -705,14 +703,14 @@ func bidiLocateNodes(ss *Session, r *bidiRequest) (any, error) {
 			if loc.MaxDepth != nil {
 				depth = *loc.MaxDepth
 			}
-			res, err = c.CallFunction(locateTextJS, js.Undefined, rootArr, js.Str(text), js.Bool(loc.MatchType != "partial"),
+			res, err = w.CallFunction(locateTextJS, js.Undefined, rootArr, js.Str(text), js.Bool(loc.MatchType != "partial"),
 				js.Bool(loc.IgnoreCase), js.Int(int64(depth)), js.Int(int64(maxCount)))
 		case "accessibility":
 			var v struct{ Role, Name string }
 			if json.Unmarshal(loc.Value, &v) != nil || (v.Role == "" && v.Name == "") {
 				return errorf(errInvalidArgument, "the accessibility locator needs a role or a name")
 			}
-			res, err = ss.locateAX(c, rootArr, v.Role, v.Name, maxCount)
+			res, err = ss.locateAX(w, rootArr, v.Role, v.Name, maxCount)
 		case "context":
 			var v struct{ Context string }
 			if json.Unmarshal(loc.Value, &v) != nil {
@@ -724,7 +722,7 @@ func bidiLocateNodes(ss *Session, r *bidiRequest) (any, error) {
 			}
 			var nodes []js.Value
 			if el := child.frame.Element(); el != nil {
-				nodes = append(nodes, c.Wrap(el))
+				nodes = append(nodes, w.Wrap(el))
 			}
 			res = jsport.NewArray(vm, nodes).Value()
 		default:
@@ -735,6 +733,9 @@ func bidiLocateNodes(ss *Session, r *bidiRequest) (any, error) {
 		}
 		re := ss.realmOf(c, "", b)
 		for _, v := range arrayItems(res) {
+			if n := w.NodeOf(v); n != nil {
+				v = c.Wrap(n) // the page's node, as the client sees it
+			}
 			x, err := ss.serialize(c, re, v, sopts, "none")
 			if err != nil {
 				return err

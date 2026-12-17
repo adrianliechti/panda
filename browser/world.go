@@ -43,9 +43,39 @@ func (c *Context) MainWorld() *Context {
 	return c
 }
 
-// IsolatedWorlds returns the isolated worlds of c's document.
+// IsolatedWorlds returns the isolated worlds of c's document (not its
+// private world).
 func (c *Context) IsolatedWorlds() []*Context {
-	return append([]*Context(nil), c.worlds...)
+	var out []*Context
+	for _, w := range c.worlds {
+		if !w.hidden {
+			out = append(out, w)
+		}
+	}
+	return out
+}
+
+// privateWorldName names the private world, a name no client can give.
+const privateWorldName = "\x00private"
+
+// PrivateWorld returns the private world of c's document: an isolated
+// world for the automation front-ends' own helper scripts (an element's
+// rectangle, an XPath locator...), so that no page code observes them,
+// as no page code observes Chrome's native implementations. No client
+// lists it or hears of it (no ContextCreatedEvent), and it runs none of
+// the scripts or bindings clients add. It is c itself where a document
+// can have no worlds (a worker's).
+func (c *Context) PrivateWorld() *Context {
+	m := c.MainWorld()
+	for _, w := range m.worlds {
+		if w.hidden {
+			return w
+		}
+	}
+	if w := m.newWorld(privateWorldName, true); w != nil {
+		return w
+	}
+	return c
 }
 
 // allWorlds lists the main world, then the isolated worlds.
@@ -60,14 +90,21 @@ func (c *Context) allWorlds() []*Context {
 func (c *Context) IsolatedWorld(name string) *Context {
 	m := c.MainWorld()
 	for _, w := range m.worlds {
-		if w.worldName == name {
+		if w.worldName == name && !w.hidden {
 			return w
 		}
 	}
+	return m.newWorld(name, false)
+}
+
+// newWorld makes an isolated world of the main world m's document; a
+// hidden one is its private world.
+func (m *Context) newWorld(name string, hidden bool) *Context {
 	if m.disposed || m.realm == nil || m.worker != nil {
 		return nil
 	}
 	w := &Context{
+		hidden:          hidden,
 		docState:        m.docState,
 		ID:              contextSeq.Add(1),
 		page:            m.page,
@@ -102,8 +139,10 @@ func (c *Context) IsolatedWorld(name string) *Context {
 	}
 	m.worlds = append(m.worlds, w)
 	w.installRealm()
-	w.installConfigured()
-	w.page.emit(ContextCreatedEvent{Context: w})
+	if !hidden {
+		w.installConfigured()
+		w.page.emit(ContextCreatedEvent{Context: w})
+	}
 	return w
 }
 
@@ -132,7 +171,9 @@ func (c *Context) disposeWorlds() {
 	c.worlds = nil
 	for _, w := range ws {
 		w.disposeRealm()
-		w.page.emit(ContextDestroyedEvent{Context: w})
+		if !w.hidden {
+			w.page.emit(ContextDestroyedEvent{Context: w})
+		}
 	}
 }
 

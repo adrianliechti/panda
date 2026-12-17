@@ -491,3 +491,70 @@ func TestHostAndOriginChecks(t *testing.T) {
 		t.Error("cross-origin request accepted")
 	}
 }
+
+// TestHelpersInvisible checks that WebDriver commands run none of the
+// page's script: a page that replaces DOM methods and getters sees no call
+// from finding, reading, clicking, typing or taking screenshots.
+func TestHelpersInvisible(t *testing.T) {
+	ws := site(t)
+	d := newDriver(t)
+	d.start(nil)
+	d.ok("POST", d.s("/url"), map[string]any{"url": ws.URL + "/"})
+	d.exec(`window.seen = [];
+		const hook = (o, k) => {
+			const d = Object.getOwnPropertyDescriptor(o, k);
+			if (!d) throw new Error('no ' + k);
+			if (d.get) Object.defineProperty(o, k, {...d, get() { seen.push(k); return d.get.call(this); }});
+			else Object.defineProperty(o, k, {...d, value: function (...a) { seen.push(k); return d.value.apply(this, a); }});
+		};
+		hook(Element.prototype, 'getBoundingClientRect');
+		hook(Element.prototype, 'getClientRects');
+		hook(Element.prototype, 'matches');
+		hook(Element.prototype, 'closest');
+		hook(Element.prototype, 'scrollIntoView');
+		hook(Document.prototype, 'evaluate');
+		hook(Document.prototype, 'activeElement');
+		hook(Document.prototype, 'querySelectorAll');
+		hook(HTMLElement.prototype, 'focus');
+		hook(HTMLElement.prototype, 'isContentEditable');
+		hook(HTMLElement.prototype, 'innerText');
+		hook(HTMLElement.prototype, 'offsetWidth');
+		hook(HTMLInputElement.prototype, 'disabled');
+		hook(HTMLInputElement.prototype, 'select');
+		hook(HTMLOptionElement.prototype, 'selected');
+		hook(CSSStyleDeclaration.prototype, 'getPropertyValue');
+		hook(window, 'getComputedStyle');
+		hook(window, 'scrollX');
+		hook(window, 'scrollY');
+		hook(window, 'innerWidth');
+		hook(window, 'innerHeight');
+		hook(Node.prototype, 'textContent');`)
+
+	btn := d.find("xpath", "//button[@id='btn']")
+	d.find("css selector", "#btn")
+	d.ok("POST", d.s("/elements"), map[string]any{"using": "link text", "value": "Go to second"})
+	d.ok("POST", d.s("/elements"), map[string]any{"using": "partial link text", "value": "second"})
+	d.ok("GET", d.s("/element/"+btn+"/rect"), nil)
+	d.ok("GET", d.s("/element/"+btn+"/css/width"), nil)
+	d.ok("GET", d.s("/element/"+btn+"/text"), nil)
+	d.ok("GET", d.s("/element/"+btn+"/displayed"), nil)
+	d.ok("GET", d.s("/element/"+btn+"/enabled"), nil)
+	d.ok("GET", d.s("/element/"+btn+"/computedrole"), nil)
+	d.ok("GET", d.s("/element/"+btn+"/computedlabel"), nil)
+	d.ok("POST", d.s("/element/"+btn+"/click"), map[string]any{})
+	name := d.find("css selector", "#name")
+	d.ok("POST", d.s("/element/"+name+"/value"), map[string]any{"text": "hi"})
+	d.ok("GET", d.s("/element/active"), nil)
+	d.ok("POST", d.s("/element/"+name+"/clear"), map[string]any{})
+	d.ok("GET", d.s("/element/"+d.find("css selector", "#cb")+"/selected"), nil)
+	d.ok("POST", d.s("/element/"+d.find("css selector", "#sel option[value=b]")+"/click"), map[string]any{})
+	d.ok("POST", d.s("/actions"), map[string]any{"actions": []any{map[string]any{
+		"type": "pointer", "id": "mouse", "parameters": map[string]any{"pointerType": "mouse"},
+		"actions": []any{map[string]any{"type": "pointerMove", "origin": elem(btn), "x": 0, "y": 0}},
+	}}})
+	d.ok("GET", d.s("/element/"+btn+"/screenshot"), nil)
+	d.ok("GET", d.s("/screenshot"), nil)
+	d.ok("GET", d.s("/source"), nil)
+	d.ok("GET", d.s("/window/rect"), nil)
+	eq(t, "page code run by commands", d.exec(`return seen`), []any{})
+}

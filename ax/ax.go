@@ -56,6 +56,7 @@ func (n *Node) Interactive() bool {
 // Builder computes accessibility nodes for one document.
 type Builder struct {
 	c       *browser.Context
+	w       *browser.Context // c's private world, for the builder's scripts
 	focused *html.Node
 	byID    map[string]*html.Node
 	labels  map[*html.Node][]*html.Node // control -> labels
@@ -64,9 +65,12 @@ type Builder struct {
 
 // NewBuilder prepares a builder for the context's current document.
 func NewBuilder(c *browser.Context) *Builder {
-	b := &Builder{c: c, byID: map[string]*html.Node{}, labels: map[*html.Node][]*html.Node{}, built: map[*html.Node]*Node{}}
-	if v, err := c.Evaluate("document.activeElement"); err == nil {
-		b.focused = c.NodeOf(v)
+	// The builder's scripts run in the private world: like Chrome's native
+	// accessibility tree, it calls no getter or method the page replaced.
+	w := c.PrivateWorld()
+	b := &Builder{c: c, w: w, byID: map[string]*html.Node{}, labels: map[*html.Node][]*html.Node{}, built: map[*html.Node]*Node{}}
+	if v, err := w.Evaluate("document.activeElement"); err == nil {
+		b.focused = w.NodeOf(v)
 	}
 	var walk func(n *html.Node)
 	walk = func(n *html.Node) {
@@ -593,7 +597,7 @@ func (b *Builder) focusable(n *html.Node) bool {
 }
 
 func (b *Builder) optionSelected(n *html.Node) bool {
-	v, err := b.c.CallFunction("function () { return this.selected }", b.c.Wrap(n))
+	v, err := b.w.CallFunction("function () { return this.selected }", b.w.Wrap(n))
 	return err == nil && v.Truthy()
 }
 
@@ -624,7 +628,7 @@ func (b *Builder) value(n *html.Node, node *Node) string {
 }
 
 func (b *Builder) selectedLabels(sel *html.Node) string {
-	v, err := b.c.CallFunction("function () { return Array.from(this.selectedOptions, o => o.label || o.text).join(', ') }", b.c.Wrap(sel))
+	v, err := b.w.CallFunction("function () { return Array.from(this.selectedOptions, o => o.label || o.text).join(', ') }", b.w.Wrap(sel))
 	if err != nil {
 		return ""
 	}
@@ -633,8 +637,8 @@ func (b *Builder) selectedLabels(sel *html.Node) string {
 
 // Options returns the option labels of a select element (for summaries).
 func (b *Builder) Options(sel *html.Node, max int) []string {
-	v, err := b.c.CallFunction("function (m) { return Array.from(this.options).slice(0, m).map(o => (o.label || o.text).trim()) }",
-		b.c.Wrap(sel), js.Int(int64(max)))
+	v, err := b.w.CallFunction("function (m) { return Array.from(this.options).slice(0, m).map(o => (o.label || o.text).trim()) }",
+		b.w.Wrap(sel), js.Int(int64(max)))
 	if err != nil {
 		return nil
 	}

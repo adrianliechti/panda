@@ -11,8 +11,6 @@ import (
 	"syscall"
 	"time"
 
-	"panda/js"
-
 	"panda/browser"
 )
 
@@ -101,7 +99,7 @@ func init() {
 		}
 		var ferr error
 		err := r.s.target.page.Do(func(c *browser.Context) {
-			_, ferr = c.CallFunction(`function (h) { document.open(); document.write(h); document.close(); }`, js.Undefined, js.Str(p.HTML))
+			ferr = c.SetDocumentContent(p.HTML)
 		})
 		if err == nil {
 			err = ferr
@@ -340,24 +338,12 @@ func pageLayoutMetrics(r *request) (any, error) {
 }
 
 func viewportOf(t *target) (int, int) {
-	var w, h float64
-	_ = t.page.Do(func(c *browser.Context) {
-		if c == nil {
-			return
-		}
-		v, err := c.Evaluate("[innerWidth, innerHeight]")
-		if err == nil {
-			if o, ok := asObj(v); ok {
-				w = toNum(jsGet(o, "0"))
-				h = toNum(jsGet(o, "1"))
-			}
-		}
-	})
-	if w <= 0 || h <= 0 {
-		o := t.srv.b.Options()
-		return o.ViewportWidth, o.ViewportHeight
+	// native: reading innerWidth/innerHeight would run getters page code can hook
+	if w, h := t.page.Viewport(); w > 0 && h > 0 {
+		return w, h
 	}
-	return int(w), int(h)
+	o := t.srv.b.Options()
+	return o.ViewportWidth, o.ViewportHeight
 }
 
 // pageScreenshot renders the page (panda/paint).

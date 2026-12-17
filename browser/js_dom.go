@@ -1206,27 +1206,7 @@ func (c *Context) installElement(elem *class) {
 	elem.accessor("outerHTML", func(this js.Value) (js.Value, error) {
 		return js.Str(c.OuterHTML(c.thisElement(this))), nil
 	}, func(this js.Value, v js.Value) error {
-		n := c.thisElement(this)
-		parent := n.Parent
-		if parent == nil {
-			return nil
-		}
-		if c.isDocument(parent) {
-			return js.DOMException("NoModificationAllowedError", "Failed to set the 'outerHTML' property on 'Element': This element's parent is of type '#document'.")
-		}
-		ctxNode := parent
-		if c.isFragment(parent) {
-			ctxNode = newElement("body", "")
-		}
-		nodes := c.parseFragment(htmlString(v), ctxNode)
-		f := c.newFragment()
-		for _, x := range nodes {
-			f.AppendChild(x)
-		}
-		next := n.NextSibling
-		c.removeNode(n)
-		c.insertBefore(parent, f, next)
-		return nil
+		return c.setOuterHTML(c.thisElement(this), htmlString(v))
 	})
 	elem.method("getHTML", func(call *js.Call) (js.Value, error) {
 		return js.Str(c.getHTML(c.thisElement(call.This()), call.Arg(0))), nil

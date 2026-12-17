@@ -383,7 +383,7 @@ func (ss *Session) origin(c *browser.Context, src *source, a action) (float64, f
 }
 
 func viewportSize(c *browser.Context) (float64, float64) {
-	v, err := c.Evaluate("[window.innerWidth, window.innerHeight]")
+	v, _, err := helperEval(c, "[window.innerWidth, window.innerHeight]")
 	if err == nil {
 		if f := numbers(v); len(f) == 2 && f[0] > 0 && f[1] > 0 {
 			return f[0], f[1]

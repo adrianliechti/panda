@@ -4,8 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
-	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -276,13 +274,13 @@ func (ss *Session) findIn(c *browser.Context, root *html.Node, l locator) ([]*ht
 		}
 		return out, nil
 	case "xpath":
-		v, err := c.CallFunction(xpathJS, c.Wrap(root), js.Str(l.value))
+		v, w, err := helperCall(c, xpathJS, root, js.Str(l.value))
 		if err != nil {
 			return nil, errorf(errInvalidSelector, "invalid selector: unable to locate an element with the xpath expression %s: %s", l.value, errText(err))
 		}
 		var out []*html.Node
 		for _, item := range arrayItems(v) {
-			n := c.NodeOf(item)
+			n := w.NodeOf(item)
 			if n == nil || n.Type != html.ElementNode {
 				return nil, errorf(errInvalidSelector, "invalid selector: the result of the xpath expression %q is not an element", l.value)
 			}
@@ -375,11 +373,7 @@ func findElementsFromShadow(_ *Server, ss *Session, r *request) (any, error) {
 func activeElement(_ *Server, ss *Session, _ *request) (any, error) {
 	var res any
 	err := ss.inContext(func(c *browser.Context) error {
-		v, err := c.Evaluate("document.activeElement")
-		if err != nil {
-			return asError(err)
-		}
-		n := c.NodeOf(v)
+		n := activeElementOf(c)
 		if n == nil || n.Type != html.ElementNode {
 			return errorf(errNoSuchElement, "no such element: there is no active element")
 		}
@@ -413,7 +407,7 @@ func elementSelected(_ *Server, ss *Session, r *request) (any, error) {
 			t := strings.ToLower(attr(n, "type"))
 			sel = (t == "checkbox" || t == "radio") && c.Checked(n)
 		case isTag(n, "option"):
-			v, err := c.CallFunction(`function () { return !!this.selected; }`, c.Wrap(n))
+			v, _, err := helperCall(c, `function () { return !!this.selected; }`, n)
 			if err != nil {
 				return asError(err)
 			}
@@ -486,7 +480,7 @@ func elementCSS(_ *Server, ss *Session, r *request) (any, error) {
 	name := r.params["name"]
 	res := ""
 	err := ss.withElement(r, func(c *browser.Context, n *html.Node) error {
-		v, err := c.CallFunction(`function (k) { return getComputedStyle(this).getPropertyValue(k); }`, c.Wrap(n), js.Str(name))
+		v, _, err := helperCall(c, `function (k) { return getComputedStyle(this).getPropertyValue(k); }`, n, js.Str(name))
 		if err != nil {
 			return asError(err)
 		}
@@ -540,7 +534,7 @@ const rectJS = `function () {
 func elementRect(_ *Server, ss *Session, r *request) (any, error) {
 	var res any
 	err := ss.withElement(r, func(c *browser.Context, n *html.Node) error {
-		v, err := c.CallFunction(rectJS, c.Wrap(n))
+		v, _, err := helperCall(c, rectJS, n)
 		if err != nil {
 			return asError(err)
 		}
@@ -557,7 +551,7 @@ func elementRect(_ *Server, ss *Session, r *request) (any, error) {
 func elementEnabled(_ *Server, ss *Session, r *request) (any, error) {
 	enabled := true
 	err := ss.withElement(r, func(c *browser.Context, n *html.Node) error {
-		v, err := c.CallFunction(`function () { try { return !this.matches(':disabled'); } catch (e) { return !this.disabled; } }`, c.Wrap(n))
+		v, _, err := helperCall(c, `function () { try { return !this.matches(':disabled'); } catch (e) { return !this.disabled; } }`, n)
 		if err != nil {
 			return asError(err)
 		}
@@ -630,7 +624,7 @@ const centerJS = `function () {
 // inViewCenter scrolls n into view and returns its in-view center point.
 func inViewCenter(c *browser.Context, n *html.Node) (x, y float64, ok bool, err error) {
 	c.ScrollIntoView(n)
-	v, err := c.CallFunction(centerJS, c.Wrap(n))
+	v, _, err := helperCall(c, centerJS, n)
 	if err != nil {
 		return 0, 0, false, asError(err)
 	}
@@ -668,7 +662,7 @@ func elementClick(_ *Server, ss *Session, r *request) (any, error) {
 			if !displayed(c, n) {
 				return errorf(errElementNotInteractable, "element not interactable")
 			}
-			if _, err := c.CallFunction(selectOptionJS, c.Wrap(n)); err != nil {
+			if _, _, err := helperCall(c, selectOptionJS, n); err != nil {
 				return asError(err)
 			}
 			return nil
@@ -743,11 +737,11 @@ func elementClear(_ *Server, ss *Session, r *request) (any, error) {
 		case isTag(n, "textarea"):
 			editable = !hasAttr(n, "readonly")
 		default:
-			v, err := c.CallFunction(`function () { return !!this.isContentEditable; }`, c.Wrap(n))
+			v, _, err := helperCall(c, `function () { return !!this.isContentEditable; }`, n)
 			editable = err == nil && v.Truthy()
 		}
 		if editable && (isTag(n, "input") || isTag(n, "textarea")) {
-			v, err := c.CallFunction(`function () { return !this.matches(':disabled'); }`, c.Wrap(n))
+			v, _, err := helperCall(c, `function () { return !this.matches(':disabled'); }`, n)
 			editable = err == nil && v.Truthy()
 		}
 		if !editable {
@@ -757,7 +751,7 @@ func elementClear(_ *Server, ss *Session, r *request) (any, error) {
 			return errorf(errElementNotInteractable, "element not interactable")
 		}
 		c.ScrollIntoView(n)
-		if _, err := c.CallFunction(clearJS, c.Wrap(n)); err != nil {
+		if _, _, err := helperCall(c, clearJS, n); err != nil {
 			return asError(err)
 		}
 		return nil
@@ -785,7 +779,7 @@ func elementSendKeys(_ *Server, ss *Session, r *request) (any, error) {
 			return ss.setFiles(c, n, text)
 		}
 		editable := false
-		if v, err := c.CallFunction(`function () { return !!this.isContentEditable; }`, c.Wrap(n)); err == nil {
+		if v, _, err := helperCall(c, `function () { return !!this.isContentEditable; }`, n); err == nil {
 			editable = v.Truthy()
 		}
 		if !displayed(c, n) && !editable {
@@ -793,7 +787,7 @@ func elementSendKeys(_ *Server, ss *Session, r *request) (any, error) {
 		}
 		c.ScrollIntoView(n)
 		// focus the element unless it has focus; the caret goes to the end
-		if _, err := c.CallFunction(`function () {
+		if _, _, err := helperCall(c, `function () {
 			if (document.activeElement === this) return;
 			this.focus();
 			try {
@@ -801,7 +795,7 @@ func elementSendKeys(_ *Server, ss *Session, r *request) (any, error) {
 					this.setSelectionRange(this.value.length, this.value.length);
 				}
 			} catch (e) {}
-		}`, c.Wrap(n)); err != nil {
+		}`, n); err != nil {
 			return asError(err)
 		}
 		ss.typeText(c, text)
@@ -828,56 +822,19 @@ func (ss *Session) setFiles(c *browser.Context, n *html.Node, text string) error
 	if len(paths) > 1 && !hasAttr(n, "multiple") {
 		return errorf(errInvalidArgument, "invalid argument: the file input does not accept multiple files")
 	}
-	vm := c.VM()
-	var files []js.Value
+	var files []browser.InputFile
 	for _, p := range paths {
-		data, err := os.ReadFile(p)
+		f, err := browser.ReadInputFile(p)
 		if err != nil {
 			return errorf(errInvalidArgument, "invalid argument: File not found: %s", p)
 		}
-		buf := vm.NewArrayBuffer(data)
-		meta := vm.NewObject()
-		_ = meta.Set("name", js.Str(filepath.Base(p)))
-		_ = meta.Set("type", js.Str(mimeType(p)))
-		_ = meta.Set("data", buf.Value())
-		files = append(files, meta.Value())
+		files = append(files, f)
 	}
-	_, err := c.CallFunction(`function (files, append) {
-		const dt = new DataTransfer();
-		if (append && this.files) for (const f of this.files) dt.items.add(f);
-		for (const f of files) dt.items.add(new File([new Uint8Array(f.data)], f.name, {type: f.type}));
-		this.files = dt.files;
-		this.dispatchEvent(new Event('input', {bubbles: true, composed: true}));
-		this.dispatchEvent(new Event('change', {bubbles: true}));
-	}`, c.Wrap(n), vm.NewArray(files...).Value(), js.Bool(hasAttr(n, "multiple")))
-	if err != nil {
+	// natively, with the trusted events of a user's selection
+	if err := c.SetInputFiles(n, files, hasAttr(n, "multiple")); err != nil {
 		return asError(err)
 	}
 	return nil
-}
-
-func mimeType(p string) string {
-	switch strings.ToLower(filepath.Ext(p)) {
-	case ".txt":
-		return "text/plain"
-	case ".html", ".htm":
-		return "text/html"
-	case ".json":
-		return "application/json"
-	case ".png":
-		return "image/png"
-	case ".jpg", ".jpeg":
-		return "image/jpeg"
-	case ".gif":
-		return "image/gif"
-	case ".svg":
-		return "image/svg+xml"
-	case ".pdf":
-		return "application/pdf"
-	case ".csv":
-		return "text/csv"
-	}
-	return "application/octet-stream"
 }
 
 func pageSource(_ *Server, ss *Session, _ *request) (any, error) {

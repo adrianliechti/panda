@@ -32,6 +32,8 @@ type Context struct {
 	// worldName names an isolated world ("" for the main world), whose
 	// main world is mainWorld (world.go).
 	worldName string
+	// hidden marks the private world (world.go)
+	hidden    bool
 	mainWorld *Context
 	// rejected promises without a handler yet (reported after a checkpoint)
 	pendingRejections map[*js.Object]bool

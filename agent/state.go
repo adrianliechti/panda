@@ -338,7 +338,7 @@ func (w *stateWriter) element(n *ax.Node) {
 }
 
 func (w *stateWriter) optionCount(sel *html.Node) int {
-	v, err := w.c.CallFunction("function () { return this.options.length }", w.c.Wrap(sel))
+	v, err := helperCall(w.c, "function () { return this.options.length }", sel)
 	if err != nil {
 		return 0
 	}

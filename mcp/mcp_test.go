@@ -269,3 +269,76 @@ func TestHTTPSessionsAreIsolated(t *testing.T) {
 		t.Fatalf("cross-origin request got %d, want 403", resp.StatusCode)
 	}
 }
+
+// TestAgentInputTrusted checks that the agent's typing, picking and
+// scrolling fire the trusted events a user's would and call none of the
+// page's script.
+func TestAgentInputTrusted(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprint(w, `<!doctype html><title>Form</title>
+<label>Day <input id="d" type="date"></label>
+<label>Size <select id="s"><option>Small</option><option>Medium</option></select></label>
+<div id="e" contenteditable aria-label="Note">old</div>
+<div style="height:3000px">tall</div>
+<script>
+window.log = [];
+for (const t of ['beforeinput', 'input', 'change', 'wheel'])
+	addEventListener(t, e => log.push(t + ':' + e.isTrusted + ':' + (e.target.id || e.target.localName)), true);
+window.seen = [];
+const hook = (o, k) => {
+	const d = Object.getOwnPropertyDescriptor(o, k);
+	if (d.get) Object.defineProperty(o, k, {...d, get() { seen.push(k); return d.get.call(this); }});
+	else Object.defineProperty(o, k, {...d, value: function (...a) { seen.push(k); return d.value.apply(this, a); }});
+};
+hook(EventTarget.prototype, 'dispatchEvent');
+hook(HTMLElement.prototype, 'focus');
+hook(HTMLSelectElement.prototype, 'options');
+hook(HTMLOptionElement.prototype, 'selected');
+hook(Node.prototype, 'textContent');
+hook(Element.prototype, 'scrollBy');
+hook(Element.prototype, 'clientHeight');
+hook(window, 'scrollBy');
+hook(window, 'innerHeight');
+hook(Document.prototype, 'activeElement');
+</script>`)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	b := browser.New(browser.Options{})
+	defer b.Close()
+	s := agent.New(b, agent.Options{})
+	defer s.Close()
+	ctx := context.Background()
+	if _, err := s.Navigate(ctx, srv.URL+"/", false); err != nil {
+		t.Fatal(err)
+	}
+	state, err := s.State(ctx, agent.StateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Type(ctx, idOf(t, state, `\S+ "Day"`), "2024-05-06", false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Select(ctx, idOf(t, state, `combobox "Size"`), "medium"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Type(ctx, idOf(t, state, `\S+ "Note"`), "new", false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Scroll(ctx, 0, true, 1); err != nil {
+		t.Fatal(err)
+	}
+	out, _, err := s.Eval(ctx, `[document.getElementById('d').value, document.getElementById('s').value, document.getElementById('e').innerHTML, scrollY > 0, log.join(' '), seen.join(' ')]`, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Log(out)
+	for _, want := range []string{`"2024-05-06"`, `"Medium"`, `"new"`, `true`,
+		`"input:true:d change:true:d input:true:s change:true:s beforeinput:true:e input:true:e beforeinput:true:e input:true:e wheel:true:`, `""`} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %s in %s", want, out)
+		}
+	}
+}
