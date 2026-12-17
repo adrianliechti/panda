@@ -634,6 +634,7 @@
   }
   for (const name of ML_KEM) ALG[name] = pqAlg(name, true, true);
   for (const name of HYBRID_KEM) ALG[name] = pqAlg(name, true, false);
+  for (const name of ML_DSA) ALG[name] = pqAlg(name, false, true);
 
   // ---------------------------------------------------------------- modern symmetric algorithms
   // A secret key of the Modern Algorithms draft: raw-secret and jwk only.

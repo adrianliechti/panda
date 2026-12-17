@@ -6,6 +6,7 @@ package browser
 
 import (
 	"bytes"
+	"crypto/mldsa"
 	"crypto/rand"
 	"encoding/asn1"
 
@@ -61,6 +62,46 @@ func init() {
 
 // fromSeed expands a seed, or returns nil if it has no key (a hybrid KEM
 // seed whose group seed holds no valid scalar).
+func init() {
+	for i, params := range []mldsa.Parameters{mldsa.MLDSA44(), mldsa.MLDSA65(), mldsa.MLDSA87()} {
+		params := params
+		priv := func(seed []byte) *mldsa.PrivateKey {
+			k, err := mldsa.NewPrivateKey(params, seed)
+			if err != nil {
+				return nil
+			}
+			return k
+		}
+		pqSchemes[params.String()] = &pqScheme{
+			name: params.String(), seedSize: mldsa.PrivateKeySize,
+			oid: asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 3, 17 + i},
+			// The expanded private key is the seed: the library expands it.
+			expand: func(seed []byte) ([]byte, []byte) {
+				k := priv(seed)
+				if k == nil {
+					return nil, nil
+				}
+				return k.PublicKey().Bytes(), append([]byte(nil), seed...)
+			},
+			checkPub: func(pub []byte) bool {
+				_, err := mldsa.NewPublicKey(params, pub)
+				return err == nil
+			},
+			sign: func(seed, msg, ctx []byte) []byte {
+				sig, err := priv(seed).Sign(nil, msg, &mldsa.Options{Context: string(ctx)})
+				if err != nil {
+					return nil
+				}
+				return sig
+			},
+			verify: func(pub, sig, msg, ctx []byte) bool {
+				pk, err := mldsa.NewPublicKey(params, pub)
+				return err == nil && mldsa.Verify(pk, msg, sig, &mldsa.Options{Context: string(ctx)}) == nil
+			},
+		}
+	}
+}
+
 func (s *pqScheme) fromSeed(seed []byte) *pqKey {
 	pub, priv := s.expand(seed)
 	if pub == nil {
@@ -178,7 +219,7 @@ func (c *Context) installWebCryptoPQ(set func(string, func(*js.Call) (js.Value, 
 					dataErr("Invalid private key.")
 				}
 				k := seedKey(s, both.Seed)
-				if !bytes.Equal(k.priv, both.Expanded) {
+				if s.sign == nil && !bytes.Equal(k.priv, both.Expanded) {
 					dataErr("The expanded key does not match the seed.")
 				}
 				return handle(k), nil
@@ -234,7 +275,11 @@ func (c *Context) installWebCryptoPQ(set func(string, func(*js.Call) (js.Value, 
 	// (key, data, context)
 	set("wcPqSign", func(call *js.Call) (js.Value, error) {
 		k := key(call, 0)
-		return ab(k.s.sign(k.priv, arg(call, 1), arg(call, 2))), nil
+		sig := k.s.sign(k.priv, arg(call, 1), arg(call, 2))
+		if sig == nil {
+			opErr("Signing failed.")
+		}
+		return ab(sig), nil
 	})
 	// (key, signature, data, context)
 	set("wcPqVerify", func(call *js.Call) (js.Value, error) {
