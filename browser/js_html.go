@@ -4,6 +4,7 @@ import (
 	"math"
 	"net/url"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -272,6 +273,51 @@ func (c *Context) installHTMLClasses() {
 		return js.Bool(isTag(n, "img") || (isTag(n, "a") && hasAttr(n, "href"))), nil
 	}, func(this js.Value, v js.Value) error {
 		c.setAttribute(c.thisElement(this), "draggable", strconv.FormatBool(v.Truthy()))
+		return nil
+	})
+	// writingSuggestions: "false" when the attribute is false, or missing
+	// and the parent element's value is "false".
+	he.accessor("writingSuggestions", func(this js.Value) (js.Value, error) {
+		for n := c.thisElement(this); n != nil && n.Type == html.ElementNode; n = n.Parent {
+			if v, ok := getAttr(n, "writingsuggestions"); ok {
+				if strings.EqualFold(v, "false") {
+					return js.Str("false"), nil
+				}
+				break
+			}
+		}
+		return js.Str("true"), nil
+	}, func(this js.Value, v js.Value) error {
+		c.setAttribute(c.thisElement(this), "writingsuggestions", toStr(v))
+		return nil
+	})
+	// autocorrect: the used autocorrection state.
+	he.accessor("autocorrect", func(this js.Value) (js.Value, error) {
+		n := c.thisElement(this)
+		if isTag(n, "input") && slices.Contains([]string{"url", "email", "password"}, inputType(n)) {
+			return js.False, nil
+		}
+		state := func(n *html.Node) (bool, bool) {
+			v, ok := getAttr(n, "autocorrect")
+			return !strings.EqualFold(v, "off"), ok
+		}
+		if on, ok := state(n); ok {
+			return js.Bool(on), nil
+		}
+		if isTag(n, "button", "fieldset", "input", "output", "select", "textarea") {
+			if f := c.formOwner(n); f != nil {
+				if on, ok := state(f); ok {
+					return js.Bool(on), nil
+				}
+			}
+		}
+		return js.True, nil
+	}, func(this js.Value, v js.Value) error {
+		val := "off"
+		if v.Truthy() {
+			val = "on"
+		}
+		c.setAttribute(c.thisElement(this), "autocorrect", val)
 		return nil
 	})
 	he.accessor("spellcheck", func(this js.Value) (js.Value, error) {

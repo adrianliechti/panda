@@ -217,7 +217,7 @@ func (c *Context) radioGroup(n *html.Node) []*html.Node {
 }
 
 func (c *Context) formOwner(n *html.Node) *html.Node {
-	if id, ok := getAttr(n, "form"); ok && (isFormControl(n) || c.isFACE(n)) && c.isConnected(n) {
+	if id, ok := getAttr(n, "form"); ok && (isFormControl(n) || isTag(n, "output", "object") || c.isFACE(n)) && c.isConnected(n) {
 		if f := findFirst(rootOf(n), func(x *html.Node) bool { return attr(x, "id") == id }); f != nil && isTag(f, "form") {
 			return f
 		}
