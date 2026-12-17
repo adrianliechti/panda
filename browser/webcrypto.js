@@ -420,6 +420,7 @@
         throw unsupportedFormat(name, format);
       },
     };
+    A.pubUsages = pubU;
     if (dsa) {
       A.sign = (p, c, data) => N.wcEcSign(p.hash, ownHalf(c, 'private'), data);
       A.verify = (p, c, signature, data) => N.wcEcVerify(p.hash, ownHalf(c, 'public'), signature, data);
@@ -477,6 +478,7 @@
         throw unsupportedFormat(name, format);
       },
     };
+    A.pubUsages = pubU;
     if (oaep) {
       const label = (p) => (p.label === undefined ? null : p.label);
       A.encrypt = (p, c, data) => N.wcRsaOaep(true, c.alg.hash, ownHalf(c, 'public'), label(p), data);
@@ -541,6 +543,7 @@
         throw unsupportedFormat(name, format);
       },
     };
+    A.pubUsages = pubU;
     if (ed) {
       A.sign = (p, c, data) => N.wcEdSign(ownHalf(c, 'private'), data);
       A.verify = (p, c, signature, data) => N.wcEdVerify(ownHalf(c, 'public'), signature, data);
@@ -555,6 +558,159 @@
         throw notSupported(`${name} is not supported.`);
       },
     };
+  }
+
+  // ---------------------------------------------------------------- modern symmetric algorithms
+  // A secret key of the Modern Algorithms draft: raw-secret and jwk only.
+  // spec: { name, allowed, use, sizes (bytes, or null for any), jwkAlg(bits),
+  // alg(bits, p) (the key algorithm) }.
+  function secretKeyAlg(spec) {
+    const { name, allowed, use, sizes } = spec;
+    return {
+      importKey(format, data, p, usages, extractable) {
+        checkUsages(usages, allowed);
+        let bytes;
+        if (format === 'raw-secret') bytes = data;
+        else if (format === 'jwk') {
+          if (data.kty !== 'oct') throw dataErr("The JWK's kty must be 'oct'.");
+          if (data.k === undefined) throw dataErr('The JWK has no k.');
+          bytes = b64d(data.k);
+          if (data.alg !== undefined && data.alg !== spec.jwkAlg(bytes.byteLength * 8)) throw dataErr("The JWK's alg does not match.");
+          jwkChecks(data, usages, extractable, use);
+        } else throw unsupportedFormat(name, format);
+        if (sizes ? !sizes.includes(bytes.byteLength) : bytes.byteLength === 0) throw dataErr(`The ${name} key data is not a valid length.`);
+        return { type: 'secret', alg: spec.alg(bytes.byteLength * 8, p), secret: bytes };
+      },
+      exportKey(format, c) {
+        if (format === 'raw-secret') return c.secret.slice(0);
+        if (format === 'jwk') return jwkOut({ kty: 'oct', k: N.wcB64Encode(c.secret), alg: spec.jwkAlg(c.secret.byteLength * 8) }, c);
+        throw unsupportedFormat(name, format);
+      },
+    };
+  }
+  const AEAD_USAGES = ['encrypt', 'decrypt', 'wrapKey', 'unwrapKey'];
+  const aad = (p) => (p.additionalData === undefined ? null : p.additionalData);
+
+  // AES-OCB
+  const ocbTag = (p) => {
+    const t = p.tagLength === undefined ? 128 : p.tagLength;
+    if (![64, 96, 128].includes(t)) throw opErr('The AES-OCB tag length must be 64, 96 or 128.');
+    return t;
+  };
+  const ocbCheck = (p) => {
+    if (p.iv.byteLength === 0 || p.iv.byteLength > 15) throw opErr('The AES-OCB iv must be 1 to 15 bytes.');
+    return ocbTag(p);
+  };
+  ALG['AES-OCB'] = {
+    ...secretKeyAlg({
+      name: 'AES-OCB', allowed: AEAD_USAGES, use: 'enc', sizes: [16, 24, 32],
+      jwkAlg: (bits) => `A${bits}OCB`, alg: (bits) => ({ name: 'AES-OCB', length: bits }),
+    }),
+    generate(p, extractable, usages) {
+      checkUsages(usages, AEAD_USAGES);
+      ALG['AES-OCB'].keyLength(p);
+      return makeKey({ type: 'secret', extractable, alg: { name: 'AES-OCB', length: p.length }, usages: ordered(usages), secret: N.wcRandom(p.length / 8) });
+    },
+    keyLength(p) {
+      if (![128, 192, 256].includes(p.length)) throw opErr('The AES key length must be 128, 192 or 256 bits.');
+      return p.length;
+    },
+    encrypt: (p, c, bytes) => N.wcAesOcb(true, c.secret, p.iv, aad(p), ocbCheck(p), bytes),
+    decrypt(p, c, bytes) {
+      const tag = ocbCheck(p);
+      if (bytes.byteLength < tag / 8) throw opErr('The AES-OCB ciphertext is shorter than its tag.');
+      return N.wcAesOcb(false, c.secret, p.iv, aad(p), tag, bytes);
+    },
+    checkParams: { encrypt: ocbCheck, decrypt: ocbCheck },
+  };
+
+  // ChaCha20-Poly1305
+  const chachaCheck = (p) => {
+    if (p.iv.byteLength !== 12) throw opErr('The ChaCha20-Poly1305 iv must be 12 bytes.');
+    if (p.tagLength !== undefined && p.tagLength !== 128) throw opErr('The ChaCha20-Poly1305 tag length must be 128.');
+  };
+  ALG['ChaCha20-Poly1305'] = {
+    ...secretKeyAlg({
+      name: 'ChaCha20-Poly1305', allowed: AEAD_USAGES, use: 'enc', sizes: [32],
+      jwkAlg: () => 'C20P', alg: () => ({ name: 'ChaCha20-Poly1305' }),
+    }),
+    generate(p, extractable, usages) {
+      checkUsages(usages, AEAD_USAGES);
+      return makeKey({ type: 'secret', extractable, alg: { name: 'ChaCha20-Poly1305' }, usages: ordered(usages), secret: N.wcRandom(32) });
+    },
+    keyLength: () => 256,
+    encrypt(p, c, bytes) {
+      chachaCheck(p);
+      return N.wcChaChaPoly(true, c.secret, p.iv, aad(p), bytes);
+    },
+    decrypt(p, c, bytes) {
+      chachaCheck(p);
+      if (bytes.byteLength < 16) throw opErr('The ChaCha20-Poly1305 ciphertext is shorter than its tag.');
+      return N.wcChaChaPoly(false, c.secret, p.iv, aad(p), bytes);
+    },
+    checkParams: { encrypt: chachaCheck, decrypt: chachaCheck },
+  };
+
+  // KMAC128, KMAC256
+  for (const name of ['KMAC128', 'KMAC256']) {
+    const defaultLength = name === 'KMAC128' ? 128 : 256;
+    const kmacOut = (p) => {
+      if (p.outputLength % 8) throw opErr('The KMAC output length must be a multiple of 8.');
+      return p.outputLength / 8;
+    };
+    const kmac = (p, c, data) => N.wcKmac(name, c.secret, data, kmacOut(p), p.customization === undefined ? null : p.customization);
+    const base = secretKeyAlg({
+      name, allowed: ['sign', 'verify'], use: 'sig', sizes: null,
+      jwkAlg: () => 'K' + name.slice(4), alg: (bits) => ({ name, length: bits }),
+    });
+    ALG[name] = {
+      ...base,
+      importKey(format, data, p, usages, extractable) {
+        const r = base.importKey(format, data, p, usages, extractable);
+        if (p.length !== undefined) {
+          if (p.length > r.alg.length || p.length <= r.alg.length - 8) throw dataErr('The KMAC key length does not match the key data.');
+          r.alg.length = p.length;
+        }
+        return r;
+      },
+      generate(p, extractable, usages) {
+        checkUsages(usages, ['sign', 'verify']);
+        const length = ALG[name].keyLength(p);
+        const bytes = new Uint8Array(N.wcRandom(Math.ceil(length / 8)));
+        if (length % 8) bytes[bytes.length - 1] &= (0xff << (8 - (length % 8))) & 0xff;
+        return makeKey({ type: 'secret', extractable, alg: { name, length }, usages: ordered(usages), secret: bytes.buffer });
+      },
+      keyLength(p) {
+        const length = p.length === undefined ? defaultLength : p.length;
+        if (length === 0) throw opErr('The KMAC key length must not be zero.');
+        return length;
+      },
+      sign: kmac,
+      verify: (p, c, signature, data) => N.wcEqual(kmac(p, c, data), signature),
+      checkParams: { sign: kmacOut, verify: kmacOut },
+    };
+  }
+
+  // Digests with parameters: cSHAKE, TurboSHAKE, KangarooTwelve.
+  const XOF = {};
+  const xofOut = (p, zeroOk) => {
+    if (p.outputLength % 8) throw opErr('The output length must be a multiple of 8.');
+    if (p.outputLength === 0 && !zeroOk) throw opErr('The output length must not be zero.');
+    return p.outputLength / 8;
+  };
+  const opt = (b) => (b === undefined ? null : b);
+  for (const name of ['cSHAKE128', 'cSHAKE256']) {
+    XOF[name] = (p, data) => N.wcXof(name, data, xofOut(p, true), opt(p.functionName), opt(p.customization));
+  }
+  for (const name of ['TurboSHAKE128', 'TurboSHAKE256']) {
+    XOF[name] = (p, data) => {
+      const d = p.domainSeparation === undefined ? 0x1f : p.domainSeparation;
+      if (d < 0x01 || d > 0x7f) throw opErr('The TurboSHAKE domain separation must be between 0x01 and 0x7F.');
+      return N.wcXof(name, data, xofOut(p, false), d);
+    };
+  }
+  for (const name of ['KT128', 'KT256']) {
+    XOF[name] = (p, data) => N.wcXof(name, data, xofOut(p, false), opt(p.customization));
   }
 
   // ---------------------------------------------------------------- normalization
@@ -579,32 +735,59 @@
     HmacKeyGenParams: [['hash', 'hash', true], ['length', 'ulong', false]],
     HkdfParams: [['hash', 'hash', true], ['info', 'buffer', true], ['salt', 'buffer', true]],
     Pbkdf2Params: [['hash', 'hash', true], ['iterations', 'ulong', true], ['salt', 'buffer', true]],
+    AeadParams: [['additionalData', 'buffer', false], ['iv', 'buffer', true], ['tagLength', 'octet', false]],
+    CShakeParams: [['customization', 'buffer', false], ['functionName', 'buffer', false], ['outputLength', 'ulong', true]],
+    TurboShakeParams: [['domainSeparation', 'octet', false], ['outputLength', 'ulong', true]],
+    KangarooTwelveParams: [['customization', 'buffer', false], ['outputLength', 'ulong', true]],
+    KmacKeyGenParams: [['length', 'ulong', false]],
+    KmacImportParams: [['length', 'ulong', false]],
+    KmacParams: [['customization', 'buffer', false], ['outputLength', 'ulong', true]],
   };
   const each = (names, dict) => Object.fromEntries(names.map((n) => [n, dict]));
   const AES = ['AES-CTR', 'AES-CBC', 'AES-GCM', 'AES-KW'];
   const RSA = ['RSASSA-PKCS1-v1_5', 'RSA-PSS', 'RSA-OAEP'];
-  const CIPHERS = { 'RSA-OAEP': 'RsaOaepParams', 'AES-CTR': 'AesCtrParams', 'AES-CBC': 'AesCbcParams', 'AES-GCM': 'AesGcmParams' };
-  const SIGNERS = { 'RSASSA-PKCS1-v1_5': 'None', 'RSA-PSS': 'RsaPssParams', ECDSA: 'EcdsaParams', Ed25519: 'None', HMAC: 'None' };
+  const KMAC = ['KMAC128', 'KMAC256'];
+  const CIPHERS = {
+    'RSA-OAEP': 'RsaOaepParams', 'AES-CTR': 'AesCtrParams', 'AES-CBC': 'AesCbcParams', 'AES-GCM': 'AesGcmParams',
+    'AES-OCB': 'AeadParams', 'ChaCha20-Poly1305': 'AeadParams',
+  };
+  const SIGNERS = {
+    'RSASSA-PKCS1-v1_5': 'None', 'RSA-PSS': 'RsaPssParams', ECDSA: 'EcdsaParams', Ed25519: 'None', HMAC: 'None',
+    ...each(KMAC, 'KmacParams'),
+  };
   // The registered algorithms of each operation, and their params dictionary.
   const REGISTRY = {
     encrypt: CIPHERS,
     decrypt: CIPHERS,
     sign: SIGNERS,
     verify: SIGNERS,
-    digest: each(['SHA-1', 'SHA-256', 'SHA-384', 'SHA-512'], 'None'),
+    digest: {
+      ...each(['SHA-1', 'SHA-256', 'SHA-384', 'SHA-512', 'SHA3-256', 'SHA3-384', 'SHA3-512'], 'None'),
+      ...each(['cSHAKE128', 'cSHAKE256'], 'CShakeParams'), ...each(['TurboSHAKE128', 'TurboSHAKE256'], 'TurboShakeParams'),
+      ...each(['KT128', 'KT256'], 'KangarooTwelveParams'),
+    },
     deriveBits: { ECDH: 'EcdhKeyDeriveParams', X25519: 'EcdhKeyDeriveParams', HKDF: 'HkdfParams', PBKDF2: 'Pbkdf2Params' },
     wrapKey: { 'AES-KW': 'None' },
     unwrapKey: { 'AES-KW': 'None' },
     generateKey: {
       ...each(RSA, 'RsaHashedKeyGenParams'), ECDSA: 'EcKeyGenParams', ECDH: 'EcKeyGenParams',
       Ed25519: 'None', X25519: 'None', Ed448: 'None', X448: 'None', ...each(AES, 'AesKeyGenParams'), HMAC: 'HmacKeyGenParams',
+      'AES-OCB': 'AesKeyGenParams', 'ChaCha20-Poly1305': 'None', ...each(KMAC, 'KmacKeyGenParams'),
     },
     importKey: {
       ...each(RSA, 'RsaHashedImportParams'), ECDSA: 'EcKeyImportParams', ECDH: 'EcKeyImportParams',
       Ed25519: 'None', X25519: 'None', ...each(AES, 'None'), HMAC: 'HmacImportParams', HKDF: 'None', PBKDF2: 'None',
+      'AES-OCB': 'None', 'ChaCha20-Poly1305': 'None', ...each(KMAC, 'KmacImportParams'),
     },
-    'get key length': { ...each(AES, 'AesDerivedKeyParams'), HMAC: 'HmacImportParams', HKDF: 'None', PBKDF2: 'None' },
+    'get key length': {
+      ...each(AES, 'AesDerivedKeyParams'), HMAC: 'HmacImportParams', HKDF: 'None', PBKDF2: 'None',
+      'AES-OCB': 'AesDerivedKeyParams', 'ChaCha20-Poly1305': 'None', ...each(KMAC, 'KmacImportParams'),
+    },
   };
+  REGISTRY.exportKey = each(Object.keys(ALG).filter((n) => ALG[n].exportKey), 'None');
+  REGISTRY.encapsulate = each(Object.keys(ALG).filter((n) => ALG[n].encapsulate), 'None');
+  REGISTRY.decapsulate = each(Object.keys(ALG).filter((n) => ALG[n].decapsulate), 'None');
+  REGISTRY['get shared key length'] = REGISTRY.encapsulate;
   // ASCII case-insensitive, as the spec matches names (U+212A KELVIN SIGN is not "k").
   const asciiLower = (s) => s.replace(/[A-Z]+/g, (c) => c.toLowerCase());
   function lookup(op, name) {
@@ -655,11 +838,136 @@
     }
     // Once the dictionary is read: copy its buffers, normalize its hash.
     for (const [m, type] of later) {
-      if (type === 'hash') out[m] = normalize('digest', out[m]).name;
+      if (type === 'hash') {
+        out[m] = normalize('digest', out[m]).name;
+        if (!HASH_LEN[out[m]]) throw notSupported(`${out[m]} is not supported as a hash here.`);
+      }
       else if (type === 'bigint') out[m] = new Uint8Array(copyBytes(out[m]));
       else out[m] = copyBytes(out[m]);
     }
     return out;
+  }
+
+  // ---------------------------------------------------------------- supports()
+  // The checks of each operation's steps that come before the key or data is
+  // used ("determine support from operation steps"): each throws when the
+  // operation would fail whatever the key or data.
+  const CHECKS = {};
+  const addCheck = (names, ops, fn) => {
+    for (const n of names) for (const op of ops) (CHECKS[n] || (CHECKS[n] = {}))[op] = fn;
+  };
+  const fail = () => { throw opErr(); };
+  addCheck([...AES, 'AES-OCB'], ['generateKey'], (p) => ALG[p.name].keyLength(p));
+  addCheck(KMAC, ['generateKey'], (p) => ALG[p.name].keyLength(p));
+  addCheck(['HMAC'], ['generateKey'], (p) => { if (p.length === 0 || p.length > 65536) fail(); });
+  addCheck(['HMAC', ...KMAC], ['importKey'], (p) => { if (p.length === 0) fail(); });
+  addCheck(['ECDSA', 'ECDH'], ['generateKey', 'importKey'], (p) => { if (!EC_CURVES.includes(p.namedCurve)) fail(); });
+  addCheck(RSA, ['generateKey'], (p) => {
+    const m = p.modulusLength;
+    if (m < 256 || m > 4096 || m % 8) fail();
+    const e = p.publicExponent;
+    let v = 0;
+    for (const b of e) {
+      v = v * 256 + b;
+      if (v > 0x7fffffff) fail();
+    }
+    if (v < 3 || v % 2 === 0) fail();
+  });
+  addCheck(['Ed448', 'X448'], ['generateKey'], fail);
+  addCheck(['AES-CBC'], ['encrypt', 'decrypt'], (p) => { if (p.iv.byteLength !== 16) fail(); });
+  addCheck(['AES-CTR'], ['encrypt', 'decrypt'], (p) => {
+    if (p.counter.byteLength !== 16 || p.length === 0 || p.length > 128) fail();
+  });
+  addCheck(['AES-GCM'], ['encrypt', 'decrypt'], (p) => {
+    if (p.tagLength !== undefined && ![32, 64, 96, 104, 112, 120, 128].includes(p.tagLength)) fail();
+  });
+  for (const n of ['AES-OCB', 'ChaCha20-Poly1305', ...KMAC]) {
+    for (const [op, fn] of Object.entries(ALG[n].checkParams)) addCheck([n], [op], fn);
+  }
+  const SHARED_BITS = { 'P-256': 256, 'P-384': 384, 'P-521': 528 };
+  addCheck(['ECDH', 'X25519'], ['deriveBits'], (p, length) => {
+    const pub = core(p.public);
+    if (pub.type !== 'public' || pub.alg.name !== p.name) fail();
+    const max = p.name === 'X25519' ? 256 : SHARED_BITS[pub.alg.namedCurve];
+    if (length !== null && length > max) fail();
+  });
+  addCheck(['HKDF', 'PBKDF2'], ['deriveBits'], (p, length) => {
+    if (length === null || length % 8) fail();
+    if (p.name === 'HKDF' && length > 255 * 8 * HASH_LEN[p.hash]) fail();
+    if (p.name === 'PBKDF2' && p.iterations === 0) fail();
+  });
+  for (const n of Object.keys(XOF)) {
+    addCheck([n], ['digest'], (p) => {
+      const zeroOk = n.startsWith('cSHAKE');
+      xofOut(p, zeroOk);
+      if (p.domainSeparation !== undefined && (p.domainSeparation < 1 || p.domainSeparation > 0x7f)) fail();
+    });
+  }
+
+  const OPERATIONS = ['encrypt', 'decrypt', 'sign', 'verify', 'digest', 'generateKey', 'deriveKey', 'deriveBits', 'importKey',
+    'exportKey', 'wrapKey', 'unwrapKey', 'encapsulateKey', 'encapsulateBits', 'decapsulateKey', 'decapsulateBits', 'getPublicKey'];
+  const METHOD = {
+    generateKey: 'generate', importKey: 'importKey', exportKey: 'exportKey', encrypt: 'encrypt', decrypt: 'decrypt',
+    sign: 'sign', verify: 'verify', deriveBits: 'deriveBits', wrapKey: 'wrap', unwrapKey: 'unwrap',
+    encapsulate: 'encapsulate', decapsulate: 'decapsulate', 'get key length': 'keyLength',
+  };
+  const succeeds = (fn) => {
+    try {
+      fn();
+      return true;
+    } catch (e) {
+      return false;
+    }
+  };
+  function determineSupport(op, p, length) {
+    if (op === 'get key length') return succeeds(() => ALG[p.name].keyLength(p));
+    if (op !== 'digest' && !ALG[p.name][METHOD[op]]) return false;
+    const check = CHECKS[p.name] && CHECKS[p.name][op];
+    return !check || succeeds(() => check(p, length));
+  }
+  function checkSupport(op, alg, length) {
+    if (op === 'encapsulateKey' || op === 'encapsulateBits') op = 'encapsulate';
+    else if (op === 'decapsulateKey' || op === 'decapsulateBits') op = 'decapsulate';
+    else if (op === 'deriveKey') op = 'deriveBits';
+    let p;
+    if (op === 'getPublicKey') return succeeds(() => { p = normalize('exportKey', alg); }) && !!ALG[p.name].pubUsages;
+    if (!succeeds(() => { p = normalize(op, alg); })) {
+      if (op === 'wrapKey') return checkSupport('encrypt', alg, length);
+      if (op === 'unwrapKey') return checkSupport('decrypt', alg, length);
+      return false;
+    }
+    return determineSupport(op, p, length);
+  }
+  function supports(operation, algorithm, extra) {
+    const op = domString(operation);
+    const alg = algorithmIdentifier(algorithm);
+    // Overload resolution: a number (or nothing) is the length, an object or
+    // string the additional algorithm.
+    if (extra === undefined || extra === null || typeof extra === 'number' || typeof extra === 'boolean' || typeof extra === 'bigint') {
+      const length = extra === undefined || extra === null ? null : enforceRange(extra, 0xffffffff, 'length');
+      return OPERATIONS.includes(op) && checkSupport(op, alg, length);
+    }
+    const additional = algorithmIdentifier(extra);
+    if (!OPERATIONS.includes(op)) return false;
+    if ((op === 'deriveKey' || op === 'unwrapKey') && !checkSupport('importKey', additional, null)) return false;
+    if (op === 'wrapKey' && !checkSupport('exportKey', additional, null)) return false;
+    if (op === 'encapsulateKey' || op === 'decapsulateKey') {
+      let p, imp;
+      if (!succeeds(() => { p = normalize('get shared key length', alg); })) return false;
+      const bits = ALG[p.name].sharedKeyLength;
+      if (!succeeds(() => { imp = normalize('importKey', additional); })) return false;
+      if (!determineSupport('importKey', imp, null)) return false;
+      if (!succeeds(() => ALG[imp.name].importKey('raw-secret', new ArrayBuffer(bits / 8), imp, [], false))) return false;
+    }
+    let length = null;
+    let target = op;
+    if (op === 'deriveKey') {
+      if (!checkSupport('get key length', additional, null)) return false;
+      const kl = normalize('get key length', additional);
+      length = ALG[kl.name].keyLength(kl);
+      target = 'deriveBits';
+    }
+    return checkSupport(target, alg, length);
   }
 
   // ---------------------------------------------------------------- SubtleCrypto
@@ -731,7 +1039,8 @@
         const alg = algorithmIdentifier(algorithm);
         const d = bufferSource(data, 'data');
         const p = normalize('digest', alg);
-        return N.wcDigest(p.name, copyBytes(d));
+        const bytes = copyBytes(d);
+        return XOF[p.name] ? XOF[p.name](p, bytes) : N.wcDigest(p.name, bytes);
       });
     }
     generateKey(algorithm, extractable, keyUsages) {
@@ -835,6 +1144,82 @@
       });
     }
   }
+  for (const [name, fn] of Object.entries({
+    encapsulateKey(encapsulationAlgorithm, encapsulationKey, sharedKeyAlgorithm, extractable, keyUsages) {
+      return run(() => {
+        const alg = algorithmIdentifier(encapsulationAlgorithm);
+        const k = cryptoKey(encapsulationKey, 'encapsulationKey');
+        const shared = algorithmIdentifier(sharedKeyAlgorithm);
+        const ext = !!extractable;
+        const usages = toUsages(keyUsages);
+        const p = normalize('encapsulate', alg);
+        const imp = normalize('importKey', shared);
+        const c = core(k);
+        checkKey(p, c, 'encapsulateKey');
+        const r = ALG[p.name].encapsulate(p, c);
+        return { sharedKey: importKeyOp('raw-secret', r.sharedKey, imp, ext, usages), ciphertext: r.ciphertext };
+      });
+    },
+    encapsulateBits(encapsulationAlgorithm, encapsulationKey) {
+      return run(() => {
+        const alg = algorithmIdentifier(encapsulationAlgorithm);
+        const k = cryptoKey(encapsulationKey, 'encapsulationKey');
+        const p = normalize('encapsulate', alg);
+        const c = core(k);
+        checkKey(p, c, 'encapsulateBits');
+        const r = ALG[p.name].encapsulate(p, c);
+        return { sharedKey: r.sharedKey, ciphertext: r.ciphertext };
+      });
+    },
+    decapsulateKey(decapsulationAlgorithm, decapsulationKey, ciphertext, sharedKeyAlgorithm, extractable, keyUsages) {
+      return run(() => {
+        const alg = algorithmIdentifier(decapsulationAlgorithm);
+        const k = cryptoKey(decapsulationKey, 'decapsulationKey');
+        const ct = bufferSource(ciphertext, 'ciphertext');
+        const shared = algorithmIdentifier(sharedKeyAlgorithm);
+        const ext = !!extractable;
+        const usages = toUsages(keyUsages);
+        const p = normalize('decapsulate', alg);
+        const imp = normalize('importKey', shared);
+        const bytes = copyBytes(ct);
+        const c = core(k);
+        checkKey(p, c, 'decapsulateKey');
+        const secret = ALG[p.name].decapsulate(p, c, bytes);
+        return importKeyOp('raw-secret', secret, imp, ext, usages);
+      });
+    },
+    decapsulateBits(decapsulationAlgorithm, decapsulationKey, ciphertext) {
+      return run(() => {
+        const alg = algorithmIdentifier(decapsulationAlgorithm);
+        const k = cryptoKey(decapsulationKey, 'decapsulationKey');
+        const ct = bufferSource(ciphertext, 'ciphertext');
+        const p = normalize('decapsulate', alg);
+        const bytes = copyBytes(ct);
+        const c = core(k);
+        checkKey(p, c, 'decapsulateBits');
+        return ALG[p.name].decapsulate(p, c, bytes);
+      });
+    },
+    getPublicKey(key, keyUsages) {
+      return run(() => {
+        const k = cryptoKey(key, 'key');
+        const usages = toUsages(keyUsages);
+        const c = core(k);
+        const A = ALG[c.alg.name];
+        if (!A.pubUsages) throw notSupported(`${c.alg.name} keys have no public key.`);
+        if (c.type !== 'private') throw accessErr('The key is not a private key.');
+        checkUsages(usages, A.pubUsages);
+        const h = A.publicOf ? A.publicOf(c) : N.wcPublicOf(c.h);
+        return makeKey({ type: 'public', extractable: true, alg: c.alg, usages: ordered(usages), h });
+      });
+    },
+  })) define(SubtleCrypto.prototype, name, fn);
+  // static supports(operation, algorithm, optional length or additionalAlgorithm)
+  define(SubtleCrypto, 'supports', function supports_(operation, algorithm) {
+    if (arguments.length < 2) throw new TypeError(`Failed to execute 'supports' on 'SubtleCrypto': 2 arguments required, but only ${arguments.length} present.`);
+    return supports(operation, algorithm, arguments[2]);
+  });
+  Object.defineProperty(SubtleCrypto.supports, 'name', { value: 'supports' });
   tag(SubtleCrypto, 'SubtleCrypto');
   const subtle = Object.create(SubtleCrypto.prototype);
 

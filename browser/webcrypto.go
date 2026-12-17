@@ -613,8 +613,12 @@ func (c *Context) installWebCrypto(n *js.Object) {
 		return ab(b), nil
 	})
 	set("wcDigest", func(call *js.Call) (js.Value, error) {
+		if d := wcSha3(call.String(0), arg(call, 1)); d != nil {
+			return ab(d), nil
+		}
 		return ab(digest(hashOf(call, 0), arg(call, 1))), nil
 	})
+	c.installWebCryptoModern(set, ab)
 	set("wcB64Decode", func(call *js.Call) (js.Value, error) {
 		b, err := wcB64(call.String(0))
 		if err != nil {
@@ -791,6 +795,22 @@ func (c *Context) installWebCrypto(n *js.Object) {
 			opErr(err.Error())
 		}
 		return vm.NewArray(handle(&wcKey{rsaPriv: k}), handle(&wcKey{rsaPub: &k.PublicKey})).Value(), nil
+	})
+	// The public half of a private key.
+	set("wcPublicOf", func(call *js.Call) (js.Value, error) {
+		k := key(call, 0)
+		switch {
+		case k.rsaPriv != nil:
+			return handle(&wcKey{rsaPub: &k.rsaPriv.PublicKey}), nil
+		case k.ecPriv != nil:
+			return handle(&wcKey{ecPub: &k.ecPriv.PublicKey}), nil
+		case k.edPriv != nil:
+			return handle(&wcKey{edPub: k.edPriv.Public().(ed25519.PublicKey)}), nil
+		case k.xPriv != nil:
+			return handle(&wcKey{xPub: k.xPriv.PublicKey()}), nil
+		}
+		opErr("The key has no public half.")
+		return js.Undefined, nil
 	})
 	set("wcRsaInfo", func(call *js.Call) (js.Value, error) {
 		pub := key(call, 0).rsaPublic()
