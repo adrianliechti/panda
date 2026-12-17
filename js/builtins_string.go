@@ -273,21 +273,7 @@ func (r *Runtime) initString() {
 		return Int(int64(s.LastIndexOf(search, start)))
 	})
 	def("isWellFormed", 0, func(s *String, args []Value) Value {
-		u := s.U16()
-		for i := 0; i < len(u); i++ {
-			c := u[i]
-			if c >= 0xd800 && c <= 0xdbff {
-				if i+1 < len(u) && u[i+1] >= 0xdc00 && u[i+1] <= 0xdfff {
-					i++
-					continue
-				}
-				return False
-			}
-			if c >= 0xdc00 && c <= 0xdfff {
-				return False
-			}
-		}
-		return True
+		return Bool(wellFormedU16(s.U16()))
 	})
 	def("toWellFormed", 0, func(s *String, args []Value) Value {
 		u := append([]uint16(nil), s.U16()...)

@@ -702,6 +702,7 @@ func (c *Context) installDOMClasses() {
 	_ = comment
 	pi := c.defineClass("ProcessingInstruction", cdata, nil)
 	pi.getter("target", func(this js.Value) (js.Value, error) { return js.Str(c.piTarget[c.thisNode(this)]), nil })
+	c.installPIAttributes(pi)
 	doctype := c.defineClass("DocumentType", node, nil)
 	document := c.defineClass("Document", node, func(call *js.Call, this *js.Object) (*js.Object, error) {
 		d := &html.Node{Type: html.DocumentNode}
@@ -2213,7 +2214,9 @@ func (c *Context) installDocument(document *class) {
 	})
 	document.method("createProcessingInstruction", func(call *js.Call) (js.Value, error) {
 		target := call.String(0)
-		c.validateName(target)
+		if !isXMLNameString(target, call.Arg(0)) {
+			c.throwDOM("InvalidCharacterError", "The string contains invalid characters.")
+		}
 		data := call.String(1)
 		if strings.Contains(data, "?>") {
 			return js.Undefined, js.DOMException("InvalidCharacterError", "The data provided contains '?>'.")

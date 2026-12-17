@@ -575,6 +575,30 @@ func (v Value) Int() int64 {
 	return int64(v.n)
 }
 
+// WellFormed reports whether v is not a string, or a string without lone
+// surrogates (which String turns into U+FFFD).
+func (v Value) WellFormed() bool {
+	return v.k != KindString || wellFormedU16(v.str().U16())
+}
+
+// wellFormedU16 reports whether u has no lone surrogates.
+func wellFormedU16(u []uint16) bool {
+	for i := 0; i < len(u); i++ {
+		c := u[i]
+		if c >= 0xd800 && c <= 0xdbff {
+			if i+1 < len(u) && u[i+1] >= 0xdc00 && u[i+1] <= 0xdfff {
+				i++
+				continue
+			}
+			return false
+		}
+		if c >= 0xdc00 && c <= 0xdfff {
+			return false
+		}
+	}
+	return true
+}
+
 // String returns a printable form of v without running user code: strings
 // are returned verbatim, other primitives as by ToString, objects as
 // "[object Class]".
