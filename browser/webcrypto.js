@@ -492,15 +492,16 @@
     }
   }
 
-  // Ed25519, X25519
-  for (const name of ['Ed25519', 'X25519']) {
-    const ed = name === 'Ed25519';
+  // Ed25519, X25519, Ed448, X448
+  for (const name of ['Ed25519', 'X25519', 'Ed448', 'X448']) {
+    const ed = name.startsWith('Ed');
+    const c448 = name.endsWith('448');
     const privU = ed ? ['sign'] : ['deriveKey', 'deriveBits'];
     const pubU = ed ? ['verify'] : [];
     const A = ALG[name] = {
       generate(p, extractable, usages) {
         checkUsages(usages, [...privU, ...pubU]);
-        const [priv, pub] = ed ? N.wcEdGenerate() : N.wcXGenerate();
+        const [priv, pub] = c448 ? N.wc448Generate(name) : ed ? N.wcEdGenerate() : N.wcXGenerate();
         return keyPair({ name }, extractable, usages, privU, pubU, priv, pub);
       },
       importKey(format, data, p, usages, extractable) {
@@ -518,7 +519,7 @@
           checkUsages(usages, type === 'private' ? privU : pubU);
           if (data.kty !== 'OKP') throw dataErr("The JWK's kty must be 'OKP'.");
           if (data.crv !== name) throw dataErr("The JWK's crv does not match.");
-          if (ed && data.alg !== undefined && data.alg !== 'Ed25519' && data.alg !== 'EdDSA') throw dataErr("The JWK's alg does not match.");
+          if (ed && data.alg !== undefined && data.alg !== name && data.alg !== 'EdDSA') throw dataErr("The JWK's alg does not match.");
           jwkChecks(data, usages, extractable, ed ? 'sig' : 'enc');
           if (data.x === undefined) throw dataErr('The JWK has no x.');
           h = N.wcImportOkpJwk(name, data.x, type === 'private' ? data.d : undefined);
@@ -536,7 +537,7 @@
         if (format === 'jwk') {
           const m = N.wcExport('jwk', c.h);
           const j = { kty: 'OKP', crv: name, x: m.x };
-          if (ed) j.alg = 'Ed25519';
+          if (ed) j.alg = name;
           if (c.type === 'private') j.d = m.d;
           return jwkOut(j, c);
         }
@@ -545,19 +546,15 @@
     };
     A.pubUsages = pubU;
     if (ed) {
-      A.sign = (p, c, data) => N.wcEdSign(ownHalf(c, 'private'), data);
-      A.verify = (p, c, signature, data) => N.wcEdVerify(ownHalf(c, 'public'), signature, data);
+      // Ed448's context (Ed448Params), at most 255 bytes.
+      const context = (p) => {
+        if (p.context !== undefined && p.context.byteLength > 255) throw opErr('The context must be at most 255 bytes.');
+        return p.context === undefined ? null : p.context;
+      };
+      A.sign = (p, c, data) => N.wcEdSign(ownHalf(c, 'private'), data, context(p));
+      A.verify = (p, c, signature, data) => N.wcEdVerify(ownHalf(c, 'public'), signature, data, context(p));
+      if (c448) A.checkParams = { sign: context, verify: context };
     } else A.deriveBits = sharedBits;
-  }
-
-  // Ed448 and X448 are recognized (their usages are checked) but not implemented.
-  for (const [name, allowed] of [['Ed448', ['sign', 'verify']], ['X448', ['deriveKey', 'deriveBits']]]) {
-    ALG[name] = {
-      generate(p, extractable, usages) {
-        checkUsages(usages, allowed);
-        throw notSupported(`${name} is not supported.`);
-      },
-    };
   }
 
   // ---------------------------------------------------------------- post-quantum algorithms
@@ -821,6 +818,7 @@
     KmacImportParams: [['length', 'ulong', false]],
     KmacParams: [['customization', 'buffer', false], ['outputLength', 'ulong', true]],
     ContextParams: [['context', 'buffer', false]],
+    Ed448Params: [['context', 'buffer', false]],
   };
   const each = (names, dict) => Object.fromEntries(names.map((n) => [n, dict]));
   const AES = ['AES-CTR', 'AES-CBC', 'AES-GCM', 'AES-KW'];
@@ -833,7 +831,7 @@
   };
   const SIGNERS = {
     'RSASSA-PKCS1-v1_5': 'None', 'RSA-PSS': 'RsaPssParams', ECDSA: 'EcdsaParams', Ed25519: 'None', HMAC: 'None',
-    ...each(KMAC, 'KmacParams'), ...each(ML_DSA.filter((n) => ALG[n]), 'ContextParams'),
+    ...each(KMAC, 'KmacParams'), ...each(ML_DSA.filter((n) => ALG[n]), 'ContextParams'), Ed448: 'Ed448Params',
   };
   // The registered algorithms of each operation, and their params dictionary.
   const REGISTRY = {
@@ -846,7 +844,9 @@
       ...each(['cSHAKE128', 'cSHAKE256'], 'CShakeParams'), ...each(['TurboSHAKE128', 'TurboSHAKE256'], 'TurboShakeParams'),
       ...each(['KT128', 'KT256'], 'KangarooTwelveParams'),
     },
-    deriveBits: { ECDH: 'EcdhKeyDeriveParams', X25519: 'EcdhKeyDeriveParams', HKDF: 'HkdfParams', PBKDF2: 'Pbkdf2Params' },
+    deriveBits: {
+      ECDH: 'EcdhKeyDeriveParams', X25519: 'EcdhKeyDeriveParams', X448: 'EcdhKeyDeriveParams', HKDF: 'HkdfParams', PBKDF2: 'Pbkdf2Params',
+    },
     wrapKey: { 'AES-KW': 'None' },
     unwrapKey: { 'AES-KW': 'None' },
     generateKey: {
@@ -857,7 +857,7 @@
     },
     importKey: {
       ...each(RSA, 'RsaHashedImportParams'), ECDSA: 'EcKeyImportParams', ECDH: 'EcKeyImportParams',
-      Ed25519: 'None', X25519: 'None', ...each(AES, 'None'), HMAC: 'HmacImportParams', HKDF: 'None', PBKDF2: 'None',
+      Ed25519: 'None', X25519: 'None', Ed448: 'None', X448: 'None', ...each(AES, 'None'), HMAC: 'HmacImportParams', HKDF: 'None', PBKDF2: 'None',
       'AES-OCB': 'None', 'ChaCha20-Poly1305': 'None', ...each(KMAC, 'KmacImportParams'),
       ...each(PQ_NAMES, 'None'),
     },
@@ -955,7 +955,6 @@
     }
     if (v < 3 || v % 2 === 0) fail();
   });
-  addCheck(['Ed448', 'X448'], ['generateKey'], fail);
   addCheck(['AES-CBC'], ['encrypt', 'decrypt'], (p) => { if (p.iv.byteLength !== 16) fail(); });
   addCheck(['AES-CTR'], ['encrypt', 'decrypt'], (p) => {
     if (p.counter.byteLength !== 16 || p.length === 0 || p.length > 128) fail();
@@ -967,10 +966,10 @@
     for (const [op, fn] of Object.entries(ALG[n].checkParams || {})) addCheck([n], [op], fn);
   }
   const SHARED_BITS = { 'P-256': 256, 'P-384': 384, 'P-521': 528 };
-  addCheck(['ECDH', 'X25519'], ['deriveBits'], (p, length) => {
+  addCheck(['ECDH', 'X25519', 'X448'], ['deriveBits'], (p, length) => {
     const pub = core(p.public);
     if (pub.type !== 'public' || pub.alg.name !== p.name) fail();
-    const max = p.name === 'X25519' ? 256 : SHARED_BITS[pub.alg.namedCurve];
+    const max = p.name === 'X25519' ? 256 : p.name === 'X448' ? 448 : SHARED_BITS[pub.alg.namedCurve];
     if (length !== null && length > max) fail();
   });
   addCheck(['HKDF', 'PBKDF2'], ['deriveBits'], (p, length) => {
