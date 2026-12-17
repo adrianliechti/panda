@@ -23,14 +23,18 @@ import (
 // testdriverVendor replaces WPT's (empty) /resources/testdriver-vendor.js.
 // Commands carry the frame path (child frame indexes from the top-level
 // window) of the browsing context they run in: the element's, the context
-// argument's, or the calling window's. Same-origin child frames queue their
-// commands in the top-level window's queue, which the runner polls.
+// argument's, or the calling window's, and for a context in another
+// top-level window (a popup), the id the script gave that window, which the
+// runner finds among the session's windows. Same-origin child frames and
+// popups queue their commands in the test window's queue, which the runner
+// polls.
 const testdriverVendor = `(function () {
   'use strict';
   const TD = window.test_driver_internal;
   if (!TD) return;
   let hub = null;
   try { if (window.top !== window && window.top.__pandaTD) hub = window.top.__pandaTD; } catch (e) {}
+  try { if (!hub && window.opener && window.opener.top.__pandaTD) hub = window.opener.top.__pandaTD; } catch (e) {}
   if (!hub) {
     const queue = [], pending = new Map();
     let seq = 0;
@@ -62,9 +66,16 @@ const testdriverVendor = `(function () {
   };
   const send = (name, params, win) => new Promise((resolve, reject) => {
     if (typeof win === 'string') throw new Error(name + ': window handles are not supported');
-    const frames = framePath(win || window);
+    win = win || window;
+    const frames = framePath(win);
     if (frames === null) throw new Error(name + ': the browsing context is not in this tab');
-    hub.send({ name, params, frames }, (ok, result) => ok ? resolve(result) : reject(new Error(result)));
+    let id = '';
+    try {
+      if (win.top !== window.top) {
+        id = win.top.__pandaTDWin || (win.top.__pandaTDWin = 'w' + Math.random().toString(36).slice(2));
+      }
+    } catch (e) { throw new Error(name + ': the browsing context is not same-origin'); }
+    hub.send({ name, params, frames, window: id }, (ok, result) => ok ? resolve(result) : reject(new Error(result)));
   });
   TD.in_automation = true;
   TD.click = (element) => send('click', { element }, winOf(element));
@@ -157,6 +168,7 @@ type tdCommand struct {
 	Name   string                     `json:"name"`
 	Params map[string]json.RawMessage `json:"params"`
 	Frames []int                      `json:"frames"`
+	Window string                     `json:"window"` // a top-level window other than the test's
 }
 
 // elementID returns the id of a web element reference.
@@ -171,10 +183,49 @@ func elementID(raw json.RawMessage) (string, error) {
 	return "", fmt.Errorf("not an element")
 }
 
+// switchToWindow makes the window the test's script named id the current
+// one, and returns the handle of the window that was.
+func (w *wdClient) switchToWindow(id string) (string, error) {
+	const wait = 30 * time.Second
+	v, err := w.call(wait, "GET", "/window", nil)
+	if err != nil {
+		return "", err
+	}
+	var orig string
+	_ = json.Unmarshal(v, &orig)
+	if v, err = w.call(wait, "GET", "/window/handles", nil); err != nil {
+		return "", err
+	}
+	var handles []string
+	_ = json.Unmarshal(v, &handles)
+	for _, h := range handles {
+		if h == orig {
+			continue
+		}
+		if _, err := w.call(wait, "POST", "/window", map[string]any{"handle": h}); err != nil {
+			continue
+		}
+		r, err := w.call(wait, "POST", "/execute/sync", map[string]any{"script": "return window.__pandaTDWin || null", "args": []any{}})
+		var got string
+		if err == nil && json.Unmarshal(r, &got) == nil && got == id {
+			return orig, nil
+		}
+	}
+	_, _ = w.call(wait, "POST", "/window", map[string]any{"handle": orig})
+	return "", fmt.Errorf("the window of the browsing context is gone")
+}
+
 // perform runs a testdriver command in the browsing context it names and
 // returns its result.
 func (w *wdClient) perform(cmd tdCommand) (any, error) {
 	const wait = 30 * time.Second
+	if cmd.Window != "" {
+		orig, err := w.switchToWindow(cmd.Window)
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _, _ = w.call(wait, "POST", "/window", map[string]any{"handle": orig}) }()
+	}
 	if _, err := w.call(wait, "POST", "/frame", map[string]any{"id": nil}); err != nil {
 		return nil, err
 	}

@@ -18,6 +18,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -207,7 +208,10 @@ func main() {
 				u = "/" + u
 			}
 			p, _, _ := strings.Cut(u, "?")
-			selected = append(selected, testCase{path: strings.TrimPrefix(p, "/"), url: u})
+			p = strings.TrimPrefix(p, "/")
+			// testdriver.js use, as the manifest would record it
+			src, _ := os.ReadFile(filepath.Join(*dir, filepath.FromSlash(p)))
+			selected = append(selected, testCase{path: p, url: u, testdrive: bytes.Contains(src, []byte("/resources/testdriver.js"))})
 		}
 	}
 	if *limit > 0 && len(selected) > *limit {
