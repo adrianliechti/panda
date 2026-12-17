@@ -778,7 +778,7 @@ func (c *Context) formatConsole(args []js.Value) string {
 	}
 	var parts []string
 	start := 0
-	if s, ok := exportValue(args[0]).(string); ok && strings.Contains(s, "%") && len(args) > 1 {
+	if s, ok := stringOf(args[0]); ok && strings.Contains(s, "%") && len(args) > 1 {
 		var sb strings.Builder
 		ai := 1
 		for i := 0; i < len(s); i++ {
@@ -830,7 +830,7 @@ func (c *Context) FormatValue(v js.Value, depth int) string {
 	}
 	o, ok := asObj(v)
 	if !ok {
-		if s, ok := exportValue(v).(string); ok {
+		if s, ok := stringOf(v); ok {
 			if depth < 2 {
 				return strconv.Quote(s)
 			}

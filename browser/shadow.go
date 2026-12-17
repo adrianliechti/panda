@@ -225,8 +225,8 @@ func (c *Context) getHTML(n *html.Node, opts js.Value) string {
 			serializable = v.Truthy()
 		}
 		if v, ok := asObj(jsGet(o, "shadowRoots")); ok {
-			if arr, ok := exportValue(v.Value()).([]any); ok {
-				for i := range arr {
+			if n, ok := arrayLen(v); ok {
+				for i := range n {
 					if r := c.nodeArg(jsGet(v, itoaPos(i))); r != nil {
 						include[r] = true
 					}

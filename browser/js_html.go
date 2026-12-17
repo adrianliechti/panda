@@ -236,7 +236,7 @@ func (c *Context) installHTMLClasses() {
 		return js.Bool(true), nil
 	}, func(this js.Value, v js.Value) error {
 		n := c.thisElement(this)
-		if s, ok := exportValue(v).(string); ok && strings.EqualFold(s, "until-found") {
+		if s, ok := stringOf(v); ok && strings.EqualFold(s, "until-found") {
 			c.setAttribute(n, "hidden", "until-found")
 		} else if v.Truthy() {
 			c.setAttribute(n, "hidden", "")

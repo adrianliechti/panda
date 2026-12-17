@@ -286,9 +286,9 @@ func (c *Context) faceEntries(n *html.Node) []formEntry {
 		return nil
 	}
 	if o, ok := asObj(st.value); ok {
-		if arr, ok := exportValue(o.Value()).([]any); ok && !c.isBlobLike(o) {
+		if n, ok := arrayLen(o); ok && !c.isBlobLike(o) {
 			var out []formEntry
-			for i := range arr {
+			for i := range n {
 				pair, _ := asObj(jsGet(o, strconv.Itoa(i)))
 				if pair == nil {
 					continue

@@ -306,7 +306,8 @@ func (c *Context) setDocURL(d *html.Node, u js.Value) {
 		return
 	}
 	s := toStr(u)
-	if b, ok := exportValue(u).(bool); ok {
+	if u.Kind() == js.KindBool {
+		b := u.Truthy()
 		if !b {
 			return
 		}

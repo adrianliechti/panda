@@ -800,7 +800,7 @@ func (c *Context) queueJavascriptURL(req *navRequest) {
 		if err != nil || v.IsUndefined() {
 			return js.Undefined, nil
 		}
-		if s, ok := exportValue(v).(string); ok && c.isTopTraversable() && c.page.ctx == c {
+		if s, ok := stringOf(v); ok && c.isTopTraversable() && c.page.ctx == c {
 			u := *c.url
 			c.page.pendingNav = &navRequest{url: &u, content: &s, replace: true, histIndex: -1}
 		}

@@ -307,7 +307,7 @@ func (f *frame) navigate(req *navRequest, initiator *Context) {
 				// A string result becomes the frame's new document, at
 				// the URL of the one it replaces, unless the script
 				// started another navigation.
-				if s, ok := exportValue(v).(string); ok && err == nil && f.ctx == cur && !f.discarded && f.navSeq == seq {
+				if s, ok := stringOf(v); ok && err == nil && f.ctx == cur && !f.discarded && f.navSeq == seq {
 					cu := *cur.url
 					f.navigate(&navRequest{url: &cu, content: &s, replace: true, histIndex: -1}, cur)
 				}
