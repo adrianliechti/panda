@@ -373,7 +373,7 @@ func (c *Context) installLocation() {
 	}
 	def("href", c.href, func(v string) { navigateTo(v, false) })
 	def("origin", func() string { return urlOrigin(c.url) }, nil)
-	for _, part := range []string{"protocol", "host", "hostname", "port", "pathname", "search", "username", "password"} {
+	for _, part := range []string{"protocol", "host", "hostname", "port", "pathname", "search"} {
 		part := part
 		def(part, func() string {
 			if c.url.Scheme == "about" && part == "pathname" {
@@ -398,25 +398,24 @@ func (c *Context) installLocation() {
 		// type can't hold it, so the request says so (navigation.go).
 		locationNavigate(&navRequest{url: &u, method: http.MethodGet, histIndex: -1, initiator: c.incumbent(), emptyFragment: v == ""})
 	})
-	method := func(name string, fn func(call *js.Call) (js.Value, error)) {
-		f := newFn(vm, "", fn).Object()
-		_ = defineData(loc, name, f.Value(), false, false, true)
+	method := func(name string, length int, fn func(call *js.Call) (js.Value, error)) {
+		_ = defineData(loc, name, newFnN(vm, name, length, fn), false, false, true)
 	}
-	method("assign", func(call *js.Call) (js.Value, error) {
+	method("assign", 1, func(call *js.Call) (js.Value, error) {
 		if v, ok := c.forwardThis(call, "assign"); ok { // another window's Location
 			return v, nil
 		}
 		navigateTo(call.String(0), false)
 		return js.Undefined, nil
 	})
-	method("replace", func(call *js.Call) (js.Value, error) {
+	method("replace", 1, func(call *js.Call) (js.Value, error) {
 		if v, ok := c.forwardThis(call, "replace"); ok {
 			return v, nil
 		}
 		navigateTo(call.String(0), true)
 		return js.Undefined, nil
 	})
-	method("reload", func(call *js.Call) (js.Value, error) {
+	method("reload", 0, func(call *js.Call) (js.Value, error) {
 		if v, ok := c.forwardThis(call, "reload"); ok {
 			return v, nil
 		}
@@ -425,10 +424,32 @@ func (c *Context) installLocation() {
 			initiator: c.incumbent(), emptyFragment: c.emptyFragment})
 		return js.Undefined, nil
 	})
-	method("toString", func(call *js.Call) (js.Value, error) { return js.Str(c.url.String()), nil })
-	method("valueOf", func(call *js.Call) (js.Value, error) { return loc.Value(), nil })
-	anc, _ := vm.RunBuiltin("", `(function(){ const l = []; l.contains = () => false; l.item = () => null; return l })()`)
-	_ = defineData(loc, "ancestorOrigins", anc, false, false, true)
+	method("toString", 0, func(call *js.Call) (js.Value, error) { return js.Str(c.url.String()), nil })
+	// valueOf is Object.prototype.valueOf, and @@toPrimitive undefined
+	// (HTML's Location object setup).
+	if op, err := vm.RunBuiltin("", `Object.prototype.valueOf`); err == nil {
+		_ = defineData(loc, "valueOf", op, false, false, false)
+	}
+	if tp, err := vm.RunBuiltin("", `Symbol.toPrimitive`); err == nil {
+		_ = loc.DefineValue(c.rt.SymbolAtom(tp), js.Undefined, 0)
+	}
+	// ancestorOrigins: a DOMStringList of the origins of the containing
+	// browsing contexts (none: frames show their own in theirs).
+	var anc js.Value
+	_ = defineAccessorProp(loc, "ancestorOrigins", newFn(vm, "", func(*js.Call) (js.Value, error) {
+		if anc.IsUndefined() {
+			mk, _ := assertFunction(jsGet(c.native, "stringList"))
+			if mk == nil {
+				return js.Undefined, nil
+			}
+			v, err := mk(js.Undefined, newArray(vm, nil).Value())
+			if err != nil {
+				return js.Undefined, err
+			}
+			anc = v
+		}
+		return anc, nil
+	}), js.Undefined, false, true)
 }
 
 // ---------------------------------------------------------------------------

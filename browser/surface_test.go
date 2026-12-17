@@ -28,6 +28,20 @@ func TestChromeSurface(t *testing.T) {
 		{`(() => { const seen = []; const p = new Proxy({}, { get(t, k) { seen.push(typeof k); } });
 		   try { structuredClone(p); } catch (e) {} return seen.filter(x => x === 'symbol').length; })()`, "0"},
 		{`structuredClone(new DOMRect(1, 2, 3, 4)).width`, "3"},
+		// the same functions as Chrome's: @@iterator is entries, values or
+		// Array.prototype.values; location's members are Chrome's
+		{`FormData.prototype[Symbol.iterator] === FormData.prototype.entries`, "true"},
+		{`NodeList.prototype[Symbol.iterator] === Array.prototype.values && NodeList.prototype.forEach === Array.prototype.forEach`, "true"},
+		{`HTMLFormElement.prototype[Symbol.iterator] === Array.prototype.values`, "true"},
+		{`location.assign.name + location.assign.length + (location.valueOf === Object.prototype.valueOf) + ('username' in location)`, "assign1truefalse"},
+		{`Object.getOwnPropertyDescriptor(window, 'name').set.length`, "1"},
+		// indexed collections iterate, SVG lists too (and take list[i] = item)
+		{`(() => { document.body.innerHTML = '<form><input name=a><select name=s><option>x<option>y</select></form><svg><text x="1 2"/></svg>';
+		   const f = document.forms[0], x = document.querySelector('text').x.baseVal;
+		   const n = document.querySelector('svg').createSVGLength(); n.value = 7; x[1] = n;
+		   return [[...f].length, [...f.s].length, [...x].map(l => l.value).join(' '), document.querySelector('text').getAttribute('x')].join(); })()`, "2,2,1 7,1 7"},
+		{`(() => { try { document.querySelector('text').x.baseVal[5] = 1; } catch (e) { return e.message; } })()`,
+			"Failed to set an indexed property [5] on 'SVGLengthList': parameter 2 is not of type 'SVGLength'."},
 	})
 	// MutationRecord attributes are accessors on its prototype.
 	eval(t, p, `new MutationObserver(rs => window.rec = [Object.getOwnPropertyNames(rs[0]).length, rs[0].type, rs[0].attributeName, rs[0].addedNodes.length].join()).observe(document.body, { attributes: true }); document.body.setAttribute('x', 1)`)

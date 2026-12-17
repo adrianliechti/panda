@@ -1490,7 +1490,7 @@ func (c *Context) crossOriginLocation(f *frame) js.Value {
 		f.requestNavigation(&navRequest{url: u, method: http.MethodGet, referrer: entry.url.String(), replace: replace, histIndex: -1}, entry)
 	}
 	for _, name := range []string{"hash", "host", "hostname", "origin", "pathname", "port", "protocol", "search",
-		"username", "password", "ancestorOrigins", "assign", "reload", "toString", "valueOf"} {
+		"ancestorOrigins", "assign", "reload", "toString", "valueOf"} {
 		name := name
 		_ = defineAccessorProp(l, name, newFn(vm, "", func(*js.Call) (js.Value, error) {
 			deny("read a named property '" + name + "' from")

@@ -219,6 +219,17 @@ func (c *Context) installNetwork() {
 	}))
 	// proxyKind is undefined for an object that is not a Proxy, else "array"
 	// or "object" by its innermost target, found without running traps.
+	// indexedList(proto, length, item, set) is a collection with indexed
+	// properties, which the polyfill's functions provide (the SVG lists).
+	_ = n.Set("indexedList", newFn(vm, "indexedList", func(call *js.Call) (js.Value, error) {
+		proto, length, item, set := call.Arg(0).Object(), call.Arg(1).Object(), call.Arg(2).Object(), call.Arg(3).Object()
+		if proto == nil || length == nil || item == nil || set == nil {
+			return js.Undefined, js.TypeError("indexedList: bad arguments")
+		}
+		l := &jsIndexed{length: length, item: item, set: set}
+		l.o = c.newDynamic(dynKindSetList, l, proto)
+		return l.o.Value(), nil
+	}))
 	_ = n.Set("proxyKind", newFn(vm, "proxyKind", func(call *js.Call) (js.Value, error) {
 		o := call.Arg(0).Object()
 		if o == nil || !o.IsProxy() {

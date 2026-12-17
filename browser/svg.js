@@ -26,8 +26,10 @@
   };
   const KEY = Symbol('svg');
   const guardNew = (k) => { if (k !== KEY) throw new TypeError('Illegal constructor'); };
-  const readOnlyError = () => new DOMException('The object is read-only.', 'NoModificationAllowedError');
-  const indexError = (i, n) => new DOMException(`The index provided (${i}) is greater than or equal to the maximum bound (${n}).`, 'IndexSizeError');
+  // pre is Chrome's "Failed to execute 'm' on 'I': " where it is known.
+  const readOnlyError = (pre = '') => new DOMException(pre + 'This object is read-only.', 'NoModificationAllowedError');
+  const indexError = (i, n, pre = '', what = 'index') =>
+    new DOMException(`${pre}The ${what} provided (${i}) is greater than ${i === n ? 'or equal to ' : ''}the maximum bound (${n}).`, 'IndexSizeError');
   const finite = (v) => {
     const n = Number(v);
     if (!Number.isFinite(n)) throw new TypeError('The provided float value is non-finite.');
@@ -731,6 +733,8 @@
   // A list mirrors an attribute: it is re-parsed into fresh items whenever
   // the attribute changed from outside, and serialized back on mutation.
   const LIST = new WeakMap();
+  const LISTNAME = { point: 'SVGPointList', transform: 'SVGTransformList', length: 'SVGLengthList', number: 'SVGNumberList', string: 'SVGStringList' };
+  const ITEMNAME = { point: 'SVGPoint', transform: 'SVGTransform', length: 'SVGLength', number: 'SVGNumber' };
   const listState = (o) => LIST.get(o) || (() => { throw new TypeError('Illegal invocation'); })();
   const KINDS = {
     point: {
@@ -816,23 +820,29 @@
     setA.call(st.el, st.attr, s);
     st.synced = attr(st.el, st.attr);
   };
-  const listWritable = (st) => {
-    if (st.readOnly) throw readOnlyError();
+  const failed = (st, m) => `Failed to execute '${m}' on '${LISTNAME[st.kind]}': `;
+  // listWritable checks a write by method m, of item v[0] if given (whose
+  // type Chrome's binding checks first).
+  const listWritable = (st, m, ...v) => {
+    if (v.length && st.kind !== 'string' && !KINDS[st.kind].accepts(v[0])) {
+      throw new TypeError(`${failed(st, m)}parameter 1 is not of type '${ITEMNAME[st.kind]}'.`);
+    }
+    if (st.readOnly) throw readOnlyError(failed(st, m));
     syncList(st);
   };
   // prepare returns the item to insert: the object itself, or a copy when it
   // already belongs to a list or is read-only.
-  const prepare = (st, v) => {
+  const prepare = (st, v, m) => {
     const kind = KINDS[st.kind];
     if (st.kind === 'string') return String(v);
-    if (!kind.accepts(v)) throw new TypeError('The provided value is not of the list\'s item type.');
+    if (!kind.accepts(v)) throw new TypeError(`${failed(st, m)}parameter 1 is not of type '${ITEMNAME[st.kind]}'.`);
     const own = ITEM.get(v);
     if ((own && (own.list || own.readOnly)) || !kind.fresh(v)) return kind.copy(v, st);
     return v;
   };
-  const checkIndex = (st, i, max) => {
+  const checkIndex = (st, i, max, m) => {
     i = Number(i) >>> 0;
-    if (i >= max) throw indexError(i, max);
+    if (i >= max) throw indexError(i, max, failed(st, m));
     return i;
   };
   class SVGListBase {
@@ -841,15 +851,15 @@
     get numberOfItems() { return this.length; }
     clear() {
       const st = listState(this);
-      listWritable(st);
+      listWritable(st, 'clear');
       for (const it of st.items) orphan(it);
       st.items = [];
       if (st.kind === 'string') { remA.call(st.el, st.attr); st.synced = null; } else commitList(st);
     }
     initialize(v) {
       const st = listState(this);
-      listWritable(st);
-      const item = prepare(st, v);
+      listWritable(st, 'initialize', v);
+      const item = prepare(st, v, 'initialize');
       for (const it of st.items) orphan(it);
       st.items = [item];
       adopt(st, item);
@@ -859,12 +869,12 @@
     getItem(i) {
       const st = listState(this);
       syncList(st);
-      return st.items[checkIndex(st, i, st.items.length)];
+      return st.items[checkIndex(st, i, st.items.length, 'getItem')];
     }
     insertItemBefore(v, i) {
       const st = listState(this);
-      listWritable(st);
-      const item = prepare(st, v);
+      listWritable(st, 'insertItemBefore', v);
+      const item = prepare(st, v, 'insertItemBefore');
       i = Math.min(Number(i) >>> 0, st.items.length);
       st.items.splice(i, 0, item);
       adopt(st, item);
@@ -873,9 +883,9 @@
     }
     replaceItem(v, i) {
       const st = listState(this);
-      listWritable(st);
-      i = checkIndex(st, i, st.items.length);
-      const item = prepare(st, v);
+      listWritable(st, 'replaceItem', v);
+      i = checkIndex(st, i, st.items.length, 'replaceItem');
+      const item = prepare(st, v, 'replaceItem');
       orphan(st.items[i]);
       st.items[i] = item;
       adopt(st, item);
@@ -884,8 +894,8 @@
     }
     removeItem(i) {
       const st = listState(this);
-      listWritable(st);
-      i = checkIndex(st, i, st.items.length);
+      listWritable(st, 'removeItem');
+      i = checkIndex(st, i, st.items.length, 'removeItem');
       const [item] = st.items.splice(i, 1);
       orphan(item);
       commitList(st);
@@ -893,8 +903,8 @@
     }
     appendItem(v) {
       const st = listState(this);
-      listWritable(st);
-      const item = prepare(st, v);
+      listWritable(st, 'appendItem', v);
+      const item = prepare(st, v, 'appendItem');
       st.items.push(item);
       adopt(st, item);
       commitList(st);
@@ -920,7 +930,7 @@
   });
   method(SVGTransformList.prototype, 'consolidate', function () {
     const st = listState(this);
-    listWritable(st);
+    listWritable(st, 'consolidate');
     if (st.items.length === 0) return null;
     let m = [1, 0, 0, 1, 0, 0];
     for (const t of st.items) m = mul(m, M2D.map((k) => TR.get(t).matrix[k]));
@@ -931,7 +941,25 @@
     commitList(st);
     return item;
   });
-  const newList = (cls, st) => { const o = new cls(KEY); LIST.set(o, st); return o; };
+  // A list has indexed properties: list[i] is getItem(i), and setting it
+  // replaces the item.
+  const { replaceItem } = SVGListBase.prototype;
+  const listLength = (o) => { const st = listState(o); syncList(st); return st.items.length; };
+  const listItem = (o, i) => listState(o).items[i];
+  const listSet = (o, i, v) => {
+    const st = listState(o);
+    const pre = `Failed to set an indexed property [${i}] on '${LISTNAME[st.kind]}': `;
+    if (st.kind !== 'string' && !KINDS[st.kind].accepts(v)) throw new TypeError(pre + `parameter 2 is not of type '${ITEMNAME[st.kind]}'.`);
+    if (st.readOnly) throw new DOMException(pre + 'This object is read-only.', 'NoModificationAllowedError');
+    syncList(st);
+    if (i >= st.items.length) throw new DOMException(pre + `The index provided (${i}) is greater than the maximum bound (${st.items.length}).`, 'IndexSizeError');
+    replaceItem.call(o, v, i);
+  };
+  const newList = (cls, st) => {
+    const o = N.indexedList(cls.prototype, listLength, listItem, listSet);
+    LIST.set(o, st);
+    return o;
+  };
   const LISTCLS = { point: SVGPointList, transform: SVGTransformList, length: SVGLengthList, number: SVGNumberList, string: SVGStringList };
   const list = (el, name, kind, opts, readOnly) => cached(el, `list:${name}:${readOnly ? 'anim' : 'base'}`, () =>
     newList(LISTCLS[kind], Object.assign({ el, attr: name, kind, readOnly: !!readOnly }, opts)));
@@ -1402,11 +1430,11 @@
     }
     return out;
   };
-  const glyphAt = (el, i) => {
+  const glyphAt = (el, i, m) => {
     const glyphs = ownedGlyphs(el);
     const n = glyphs.reduce((k, g) => k + g.units, 0);
     i = Number(i) >>> 0;
-    if (i >= n) throw indexError(i, n);
+    if (i >= n) throw indexError(i, n, `Failed to execute '${m}' on 'SVGTextContentElement': `, 'charnum');
     return glyphsInRange(glyphs, i, i + 1)[0];
   };
 
@@ -1568,13 +1596,13 @@
       const n = glyphs.reduce((k, g) => k + g.units, 0);
       from = Number(from) >>> 0;
       count = Number(count) >>> 0;
-      if (from >= n) throw indexError(from, n);
+      if (from >= n) throw indexError(from, n, 'Failed to execute \'getSubStringLength\' on \'SVGTextContentElement\': ', 'charnum');
       return glyphsInRange(glyphs, from, Math.min(n, from + count)).reduce((k, g) => k + g.adv, 0);
     });
-    method(TC, 'getStartPositionOfChar', function (i) { const g = glyphAt(this, i); return new DOMPoint(g.x, g.y); });
-    method(TC, 'getEndPositionOfChar', function (i) { const g = glyphAt(this, i); return new DOMPoint(g.x + g.adv, g.y); });
-    method(TC, 'getExtentOfChar', function (i) { const g = glyphAt(this, i); return newRect(g.x, g.y - 0.8 * g.fs, g.adv, g.fs); });
-    method(TC, 'getRotationOfChar', function (i) { glyphAt(this, i); return 0; });
+    method(TC, 'getStartPositionOfChar', function (i) { const g = glyphAt(this, i, 'getStartPositionOfChar'); return new DOMPoint(g.x, g.y); });
+    method(TC, 'getEndPositionOfChar', function (i) { const g = glyphAt(this, i, 'getEndPositionOfChar'); return new DOMPoint(g.x + g.adv, g.y); });
+    method(TC, 'getExtentOfChar', function (i) { const g = glyphAt(this, i, 'getExtentOfChar'); return newRect(g.x, g.y - 0.8 * g.fs, g.adv, g.fs); });
+    method(TC, 'getRotationOfChar', function (i) { glyphAt(this, i, 'getRotationOfChar'); return 0; });
     method(TC, 'getCharNumAtPosition', function (p) {
       const x = Number(p && p.x), y = Number(p && p.y);
       let i = 0;
@@ -1584,7 +1612,7 @@
       }
       return -1;
     });
-    method(TC, 'selectSubString', function (i) { glyphAt(this, i); });
+    method(TC, 'selectSubString', function (i) { glyphAt(this, i, 'selectSubString'); });
   }
   const TP = P('SVGTextPositioningElement');
   if (TP) {

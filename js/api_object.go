@@ -673,8 +673,12 @@ func (r *Runtime) ownKeyName(key Atom) string {
 // lazy builtin if it is one); ok is false for an accessor or a missing
 // property. It runs no script.
 func (o *Object) OwnData(name string) (v Value, ok bool) {
+	return o.OwnDataAtom(o.shape.rt.atoms.internGo(name))
+}
+
+// OwnDataAtom is OwnData for a key given as an atom (a symbol's too).
+func (o *Object) OwnDataAtom(key Atom) (v Value, ok bool) {
 	r := o.shape.rt
-	key := r.atoms.internGo(name)
 	i := o.shape.find(key)
 	if i < 0 || o.shape.entries[i].flags&propAccessor != 0 {
 		return Undefined, false

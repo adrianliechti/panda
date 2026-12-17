@@ -29,6 +29,9 @@ type surfaceKey struct {
 	// length is a method's length, or the value of a constructor's
 	// "length"; -1 when the key has none.
 	length int
+	// same names the key (or "Array.prototype." and a key) whose function
+	// this method is too (@@iterator is entries, values or Array's).
+	same string
 }
 
 // surfaceObject is an object of chromesurface.txt: its path ("window",
@@ -49,6 +52,7 @@ var chromeSurface = sync.OnceValue(func() []surfaceObject {
 		so := surfaceObject{path: f[0], rank: make(map[string]int, len(f)-1)}
 		for _, t := range f[1:] {
 			k := surfaceKey{enum: true, length: -1}
+			t, k.same, _ = strings.Cut(t, "=")
 			if strings.HasPrefix(t, "-") {
 				k.enum = false
 				t = t[1:]
@@ -83,6 +87,11 @@ func (c *Context) conformSurface(enumerable func(key string, v js.Value, cur boo
 			continue
 		}
 		done[o] = true
+		for i := range so.keys {
+			if k := &so.keys[i]; k.same != "" {
+				c.sameFunction(o, k)
+			}
+		}
 		var fallback func(string, js.Value, bool) bool
 		if so.path == "window" {
 			fallback = enumerable
@@ -96,6 +105,63 @@ func (c *Context) conformSurface(enumerable func(key string, v js.Value, cur boo
 			return js.KeyShape{Rank: i, Enum: k.enum, Length: k.length}, true
 		}, fallback)
 	}
+}
+
+// sameFunction makes o's method k the function Chrome has there too: that
+// of another key of o, or of Array.prototype. It defines k when o lacks it
+// (an indexed interface's @@iterator), not over an accessor.
+func (c *Context) sameFunction(o *js.Object, k *surfaceKey) {
+	key, ok := c.surfaceAtom(k.name)
+	if !ok {
+		return
+	}
+	cur, has := o.OwnDataAtom(key)
+	if has && cur.Object() == nil {
+		return
+	}
+	if !has {
+		if accessor, _ := o.HasOwn(key); accessor {
+			return
+		}
+	}
+	holder, name := o, k.same
+	if rest, isArray := strings.CutPrefix(k.same, "Array.prototype."); isArray {
+		holder, name = c.surfaceTarget("Array.prototype"), rest
+		if holder == nil {
+			return
+		}
+	}
+	tkey, ok := c.surfaceAtom(name)
+	if !ok {
+		return
+	}
+	fn, ok := holder.OwnDataAtom(tkey)
+	if !ok || fn.Object() == nil || !fn.Object().IsFunction() || has && fn.Object() == cur.Object() {
+		return
+	}
+	flags := js.Writable | js.Configurable
+	if k.enum {
+		flags |= js.Enumerable
+	}
+	_ = o.DefineValue(key, fn, flags)
+}
+
+// surfaceAtom is the key a name of chromesurface.txt stands for; a
+// symbol's ("@Symbol.iterator") is a well-known symbol's.
+func (c *Context) surfaceAtom(name string) (js.Atom, bool) {
+	desc, isSym := strings.CutPrefix(name, "@Symbol.")
+	if !isSym {
+		return c.rt.Atom(name), true
+	}
+	sym, ok := c.window.OwnData("Symbol")
+	if !ok || sym.Object() == nil {
+		return 0, false
+	}
+	v, ok := sym.Object().OwnData(desc)
+	if !ok || !v.IsSymbol() {
+		return 0, false
+	}
+	return c.rt.SymbolAtom(v), true
 }
 
 // surfaceTarget resolves a path of chromesurface.txt in c's realm, nil
