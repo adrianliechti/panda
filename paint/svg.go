@@ -142,6 +142,24 @@ func (s *SVG) IntrinsicSize() (float64, float64) {
 	return w, h
 }
 
+// NaturalSize returns the natural width and height of the SVG as an image
+// (0: none), which only its root's width and height attributes give, and
+// its natural aspect ratio: theirs, else its viewBox's (0: none). Layout
+// sizes an image without both from the ratio and its container, where
+// IntrinsicSize gives a size to render at.
+func (s *SVG) NaturalSize() (w, h, ratio float64) {
+	w, _ = svgLen(svgAttr(s.Root, "width"))
+	h, _ = svgLen(svgAttr(s.Root, "height"))
+	w, h = math.Max(0, w), math.Max(0, h)
+	if w > 0 && h > 0 {
+		return w, h, w / h
+	}
+	if vb, ok := svgViewBox(svgAttr(s.Root, "viewBox")); ok {
+		ratio = vb[2] / vb[3]
+	}
+	return w, h, ratio
+}
+
 // ColorModel, Bounds and At make an SVG an image.Image at its intrinsic
 // size; Render renders it at any size.
 func (s *SVG) ColorModel() color.Model { return color.RGBAModel }
@@ -1001,10 +1019,12 @@ type pathTok struct {
 }
 
 // pathTokens splits path data into commands and numbers ("1.5.5" is two
-// numbers, flags may be written without separators).
+// numbers; the flags of an arc are one character each, so they may be
+// written without separators: "a1 1 0 001.03 1.71").
 func pathTokens(d string) []pathTok {
 	var out []pathTok
 	i := 0
+	arc, arg := false, 0 // in an arc command, at its arg-th number
 	for i < len(d) {
 		ch := d[i]
 		switch {
@@ -1012,6 +1032,11 @@ func pathTokens(d string) []pathTok {
 			i++
 		case strings.IndexByte("MmLlHhVvCcSsQqTtAaZz", ch) >= 0:
 			out = append(out, pathTok{cmd: ch})
+			arc, arg = ch == 'a' || ch == 'A', 0
+			i++
+		case arc && (arg%7 == 3 || arg%7 == 4) && (ch == '0' || ch == '1'):
+			out = append(out, pathTok{num: float64(ch - '0')})
+			arg++
 			i++
 		default:
 			j := i
@@ -1050,6 +1075,7 @@ func pathTokens(d string) []pathTok {
 			f, err := strconv.ParseFloat(d[i:j], 64)
 			if err == nil {
 				out = append(out, pathTok{num: f})
+				arg++
 			}
 			i = j
 		}

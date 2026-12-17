@@ -109,6 +109,8 @@ type Box struct {
 	hasInsets bool
 	// used track sizes of a grid container
 	gridCols, gridRows []float64
+	// what a subgrid takes from its parent grid (gridSetup)
+	sub *subgrid
 	// ellipsisLine is 1 + the index of the line that ends with an
 	// ellipsis because a line clamp ends there (0: none)
 	ellipsisLine int
@@ -116,6 +118,7 @@ type Box struct {
 	baseline    float64 // distance from the border-box top to the box's baseline
 	hasBaseline bool
 	hDef        bool // its height was definite when it was laid out
+	cleared     bool // it has clearance (set by its parent's layout)
 	fixed       bool // position: fixed, or inside one
 	text        *textData
 
@@ -336,7 +339,8 @@ func (b *Box) add(c *Box) {
 }
 
 func (b *Box) isFloat() bool {
-	return b.Style.Float != FloatNone && !b.Style.isOutOfFlow() && b.Parent != nil && !b.inFlexOrGrid()
+	// (a text run has its element's style)
+	return b.Style.Float != FloatNone && b.kind != kText && !b.Style.isOutOfFlow() && b.Parent != nil && !b.inFlexOrGrid()
 }
 
 func (b *Box) isOutOfFlow() bool { return b.Style.isOutOfFlow() }

@@ -218,6 +218,15 @@ func (c *Context) installElementInternals(he *class) {
 
 // hasCustomState reports whether n's ElementInternals states contain name
 // (the :state() pseudo-class).
+// installCustomStateNatives adds N.customStatesChanged, which a
+// CustomStateSet calls when its states change: :state() reads them.
+func (c *Context) installCustomStateNatives(n *js.Object) {
+	_ = n.Set("customStatesChanged", newFn(c.realm, "customStatesChanged", func(*js.Call) (js.Value, error) {
+		c.elemStateVersion++ // cssElemStateFingerprint
+		return js.Undefined, nil
+	}))
+}
+
 func (c *Context) hasCustomState(n *html.Node, name string) bool {
 	st := c.ce.internals[n]
 	if st == nil || st.states == nil {

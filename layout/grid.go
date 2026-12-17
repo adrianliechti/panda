@@ -2,24 +2,26 @@ package layout
 
 import (
 	"math"
+	"slices"
 	"sort"
-	"strings"
 )
 
-// Grid layout (css-grid-1, basics): explicit tracks with repeat() (counts,
+// Grid layout (css-grid-2): explicit tracks with repeat() (counts,
 // auto-fill, auto-fit), line names and template areas, line-based and
 // automatic placement (sparse, row or column flow), implicit tracks, the
-// track sizing algorithm for fixed, fr, auto, min-/max-content and minmax()
-// tracks (simplified for spanning items), gaps, justify/align-content and
+// track sizing algorithm for fixed, fr, auto, min-/max-content, fit-content()
+// and minmax() tracks, subgrids, gaps, justify/align-content and
 // justify/align-self.
 
 type gridItem struct {
 	b                  *Box
-	c0, c1, r0, r1     int // track ranges [c0, c1) and [r0, r1)
-	cmin, cmax         float64
-	rh                 float64
+	c0, c1, r0, r1     int      // track ranges [c0, c1) and [r0, r1)
+	rows               contribs // on the row axis
 	jalign, aalign     Align
 	fixedCol, fixedRow bool
+	// an item of a subgrid sizing the parent's tracks: the subgrid's edges
+	// as an extra margin (sizingItems)
+	edge float64
 }
 
 type track struct {
@@ -78,9 +80,10 @@ func expandTracks(list []TrackEntry, avail, gap float64) ([]TrackSize, lineNames
 				}
 				out = append(out, s)
 			}
-		}
-		if len(e.Names) > len(e.Sizes) {
-			addNames(e.Names[len(e.Sizes)], len(out))
+			// the names after a repetition's last track
+			if len(e.Names) > len(e.Sizes) {
+				addNames(e.Names[len(e.Sizes)], len(out))
+			}
 		}
 	}
 	return out, names, autoRepeatAt
@@ -116,6 +119,19 @@ func (lc *lctx) gridSetup(b *Box, cw, ch float64) (cols, rows []TrackSize, items
 	}
 	cols, cnames, _ := expandTracks(st.GridTemplateColumns, cw, colGap)
 	rows, rnames, _ := expandTracks(st.GridTemplateRows, ch, rowGap)
+	sg := b.sub
+	if sg != nil && sg.n[0] > 0 {
+		cols, cnames = sg.tracks(0, st.GridTemplateColumns)
+		if st.ColumnGap.IsAuto() {
+			colGap = sg.gap[0]
+		}
+	}
+	if sg != nil && sg.n[1] > 0 {
+		rows, rnames = sg.tracks(1, st.GridTemplateRows)
+		if st.RowGap.IsAuto() {
+			rowGap = sg.gap[1]
+		}
+	}
 	// template areas: name-start/name-end lines
 	if len(st.GridAreas) > 0 {
 		nr := len(st.GridAreas)
@@ -282,6 +298,22 @@ func (lc *lctx) gridSetup(b *Box, cw, ch float64) (cols, rows []TrackSize, items
 		}
 		mark(it)
 	}
+	// a subgrid has no implicit tracks in the axes it subgrids: its items
+	// are clamped into its grid (css-grid-2 §9)
+	if sg != nil && sg.n[0] > 0 {
+		cols, ncols = cols[:sg.n[0]], sg.n[0]
+		for _, it := range items {
+			it.c1 = minInt(it.c1, ncols)
+			it.c0 = minInt(it.c0, it.c1-1)
+		}
+	}
+	if sg != nil && sg.n[1] > 0 {
+		rows, nrows = rows[:sg.n[1]], sg.n[1]
+		for _, it := range items {
+			it.r1 = minInt(it.r1, nrows)
+			it.r0 = minInt(it.r0, it.r1-1)
+		}
+	}
 	// implicit tracks
 	autoTrack := func(list []TrackSize, i int) TrackSize {
 		if len(list) == 0 {
@@ -296,23 +328,191 @@ func (lc *lctx) gridSetup(b *Box, cw, ch float64) (cols, rows []TrackSize, items
 		rows = append(rows, autoTrack(st.GridAutoRows, i))
 	}
 	for _, it := range items {
-		it.jalign = gridSelf(it.b, it.b.Style.JustifySelf, st.JustifyItems)
-		it.aalign = gridSelf(it.b, it.b.Style.AlignSelf, st.AlignItems)
+		it.jalign = gridSelf(it.b, st, true)
+		it.aalign = gridSelf(it.b, st, false)
+		// a subgrid spans its area, stretched in the axes it subgrids
+		ist := it.b.Style
+		if it.b.kind != kGrid || !ist.SubgridColumns && !ist.SubgridRows {
+			continue
+		}
+		s := &subgrid{}
+		if ist.SubgridColumns {
+			s.n[0], s.names[0], s.gap[0] = it.c1-it.c0, cnames.slice(it.c0, it.c1), colGap
+			it.jalign = AlignStretch
+		}
+		if ist.SubgridRows {
+			s.n[1], s.names[1], s.gap[1] = it.r1-it.r0, rnames.slice(it.r0, it.r1), rowGap
+			it.aalign = AlignStretch
+		}
+		it.b.sub = s
 	}
 	return
 }
 
-func gridSelf(b *Box, self, items Align) Align {
-	a := self
-	if a == AlignAuto {
-		a = items
+// subgrid is what a subgrid takes from its parent grid in the axes it
+// subgrids (css-grid-2 §9), columns first: as many tracks as it spans,
+// their line names and gap, and their sizes once the parent sized them.
+type subgrid struct {
+	n     [2]int // 0: the axis is not subgridded
+	names [2]lineNames
+	gap   [2]float64
+	sizes [2][]float64
+	rows  []*gridItem // the items sizing its rows, measured (layoutGrid)
+}
+
+// sizingItems returns the items that size a grid's tracks on an axis (0:
+// columns) from its items: a subgrid in that axis gives way to its own
+// (css-grid-2 §9), which span the parent's tracks, with the subgrid's
+// margin, border and padding at its edges, and half the difference of a
+// gap of its own at its inner lines, as extra margin. base resolves their
+// percentages.
+func (lc *lctx) sizingItems(items []*gridItem, axis int, base float64) []*gridItem {
+	var out []*gridItem
+	for _, it := range items {
+		sg := it.b.sub
+		if sg == nil || sg.n[axis] == 0 {
+			out = append(out, it)
+			continue
+		}
+		st := it.b.Style
+		s, e, own, off := Left, Right, st.ColumnGap, it.c0
+		inner := sg.rows
+		if axis == 0 {
+			_, _, inner, _, _ = lc.gridSetup(it.b, -1, -1)
+			inner = lc.sizingItems(inner, 0, base)
+		} else {
+			s, e, own, off = Top, Bottom, st.RowGap, it.r0
+		}
+		edge := func(side int) float64 {
+			return st.Margin[side].Or(base, 0) + st.Border[side] + st.Padding[side].Or(base, 0)
+		}
+		d := 0.0
+		if !own.IsAuto() {
+			d = (own.Or(base, 0) - sg.gap[axis]) / 2
+		}
+		for _, g := range inner {
+			v := *g
+			l0, l1 := &v.c0, &v.c1
+			if axis == 1 {
+				l0, l1 = &v.r0, &v.r1
+			}
+			if *l0 == 0 {
+				v.edge += edge(s)
+			} else {
+				v.edge += d
+			}
+			if *l1 == sg.n[axis] {
+				v.edge += edge(e)
+			} else {
+				v.edge += d
+			}
+			*l0, *l1 = *l0+off, *l1+off
+			out = append(out, &v)
+		}
+	}
+	return out
+}
+
+// plus returns c with an extra margin e.
+func (c contribs) plus(e float64) contribs {
+	c.minimum, c.minContent, c.maxContent = c.minimum+e, c.minContent+e, c.maxContent+e
+	return c
+}
+
+// tracks returns a subgrid's tracks on an axis, auto until sized, and the
+// names of their lines: its parent's, and those it lists itself.
+func (sg *subgrid) tracks(axis int, own []TrackEntry) ([]TrackSize, lineNames) {
+	ts := make([]TrackSize, sg.n[axis])
+	for i := range ts {
+		ts[i] = TrackSize{Min: TrackBreadth{Kind: TrackAuto}, Max: TrackBreadth{Kind: TrackAuto}}
+	}
+	names := sg.names[axis].slice(0, sg.n[axis])
+	for line, e := range own {
+		for _, ns := range e.Names {
+			for _, nm := range ns {
+				names[nm] = append(names[nm], line)
+				slices.Sort(names[nm])
+			}
+		}
+	}
+	return ts, names
+}
+
+// subTracks returns the sizes of a subgrid's tracks on an axis from its
+// parent's: its margin, border and padding come off its first and last
+// tracks, and a gap of its own takes half the difference off the tracks
+// beside it.
+func (b *Box) subTracks(axis int, gap float64) []float64 {
+	sg := b.sub
+	out := append([]float64(nil), sg.sizes[axis]...)
+	s, e := Left, Right
+	if axis == 1 {
+		s, e = Top, Bottom
+	}
+	out[0] -= b.Margin[s] + b.Border[s] + b.Padding[s]
+	out[len(out)-1] -= b.Margin[e] + b.Border[e] + b.Padding[e]
+	d := (sg.gap[axis] - gap) / 2
+	for i := range out {
+		if i > 0 {
+			out[i] += d
+		}
+		if i < len(out)-1 {
+			out[i] += d
+		}
+		out[i] = math.Max(0, out[i])
+	}
+	return out
+}
+
+// slice returns the names of lines a to b, numbered from a.
+func (ln lineNames) slice(a, b int) lineNames {
+	out := lineNames{}
+	for nm, ls := range ln {
+		for _, l := range ls {
+			if l >= a && l <= b {
+				out[nm] = append(out[nm], l-a)
+			}
+		}
+	}
+	return out
+}
+
+// gridSelf returns the justify-self (inline) or align-self alignment of a
+// child of the grid container cst. normal stretches, but a replaced element
+// keeps its natural size, and a box with a preferred aspect ratio is sized
+// as a block (css-grid-2 §6.2): its width fills the area unless its height
+// is given or stretched (then the ratio gives it), and the ratio gives its
+// height, which stretches though (as in Chrome) for an auto width aligned
+// otherwise.
+func gridSelf(b *Box, cst *Style, inline bool) Align {
+	st := b.Style
+	self := func(a, items Align) Align {
+		if a == AlignAuto {
+			return items
+		}
+		return a
+	}
+	a := self(st.AlignSelf, cst.AlignItems)
+	if inline {
+		a = self(st.JustifySelf, cst.JustifyItems)
 	}
 	switch a {
 	case AlignNormal:
-		if b.kind == kReplaced || b.Style.AspectRatio > 0 {
+		switch {
+		case b.kind == kReplaced:
 			return AlignStart
+		case st.AspectRatio <= 0:
+			return AlignStretch
+		case inline:
+			if !st.Height.IsAuto() || self(st.AlignSelf, cst.AlignItems) == AlignStretch {
+				return AlignStart
+			}
+			return AlignStretch
 		}
-		return AlignStretch
+		if j := self(st.JustifySelf, cst.JustifyItems); j != AlignNormal && j != AlignStretch && st.Width.IsAuto() {
+			return AlignStretch
+		}
+		return AlignStart
 	case AlignLeft:
 		return AlignStart
 	case AlignRight:
@@ -340,9 +540,11 @@ func resolveLines(s, e GridLine, explicit int, names lineNames) (int, int, bool)
 			if len(ls) == 0 {
 				return 0, false
 			}
-			idx := 0
+			idx := 0 // the Nth line of the name, or the Nth from the end
 			if g.Line > 0 {
 				idx = g.Line - 1
+			} else if g.Line < 0 {
+				idx = max(0, len(ls)+g.Line)
 			}
 			if idx >= len(ls) {
 				idx = len(ls) - 1
@@ -396,39 +598,76 @@ func resolveLines(s, e GridLine, explicit int, names lineNames) (int, int, bool)
 	return 0, span, false
 }
 
+// contribs are a grid item's outer size contributions on an axis
+// (css-grid-2 §12.5).
+type contribs struct {
+	minimum, minContent, maxContent float64
+	// autoMin: the minimum contribution is the automatic minimum size,
+	// which depends on the tracks the item spans (sizeTracks); minimum is
+	// then its size for a zero minimum
+	autoMin bool
+}
+
+// gridContribs returns an item's contributions on an axis from its outer
+// min- and max-content contributions, bp being its border and padding and
+// m its margins on the axis. Its minimum contribution is the size its
+// min-width (min-height) gives as its preferred size if that is auto or a
+// percentage (of the grid area, unknown here: resolved against 0), else its
+// min-content contribution.
+func gridContribs(st *Style, cols bool, mn, mx, bp, m float64) contribs {
+	pref, minSz := st.Width, st.MinWidth
+	if !cols {
+		pref, minSz = st.Height, st.MinHeight
+	}
+	c := contribs{minimum: mn, minContent: mn, maxContent: mx}
+	if (pref.IsAuto() || pref.HasPct()) && (minSz.IsAuto() || minSz.Fixed()) {
+		v := minSz.Or(0, 0)
+		if st.BoxSizing == BorderBox {
+			v = math.Max(v, bp)
+		} else {
+			v += bp
+		}
+		c.minimum = v + m
+		// a scroll container's automatic minimum size is 0 (§6.6)
+		c.autoMin = minSz.IsAuto() && !st.isScrollContainer()
+	}
+	return c
+}
+
+// The steps of resolving intrinsic track sizes for a group of items
+// (css-grid-2 §12.5 step 3): the sizes they grow, of which tracks, by which
+// contributions.
+const (
+	phIntrinsicMin  = iota // base sizes of intrinsic minimums, by minimum contributions
+	phContentMin           // of min-/max-content minimums, by min-content contributions
+	phMaxContentMin        // of max-content minimums, by max-content contributions
+	phIntrinsicMax         // growth limits of intrinsic maximums, by min-content contributions
+	phMaxContentMax        // of auto and max-content maximums, by max-content contributions
+)
+
 // sizeTracks runs the track sizing algorithm on one axis. contrib gives an
-// item's min- and max-content contributions (margin box) on the axis;
-// avail < 0 is an indefinite size.
+// item's contributions on the axis; avail < 0 is an indefinite size.
 func sizeTracks(sizes []TrackSize, items []*gridItem, axisCols bool, avail, gap float64, stretch bool,
-	contrib func(*gridItem) (float64, float64)) []float64 {
+	contrib func(*gridItem) contribs) []float64 {
 	n := len(sizes)
 	tr := make([]track, n)
 	for i, s := range sizes {
 		t := &tr[i]
 		t.size = s
-		switch s.Min.Kind {
-		case TrackLength:
-			t.base = s.Min.Len.Or(avail, 0)
-		}
-		switch s.Max.Kind {
-		case TrackLength:
-			t.limit = s.Max.Len.Or(avail, 0)
-			if s.Min.Kind != TrackLength && t.base > t.limit {
-				t.base = t.limit
-			}
-		case TrackFr:
-			t.flex = s.Max.Fr
-			t.limit = math.Inf(1)
-		default:
-			t.limit = 0
-		}
-		if s.Max.Kind == TrackLength && !s.Max.Len.Fixed() {
-			t.limit = math.Inf(1)
-		}
 		if s.Min.Kind == TrackLength && s.Max.Kind == TrackLength && avail < 0 && (s.Max.Len.HasPct() || s.Min.Len.HasPct()) {
 			// a percentage of an indefinite size: auto
-			t.base, t.limit = 0, 0
-			tr[i].size = TrackSize{Min: TrackBreadth{Kind: TrackAuto}, Max: TrackBreadth{Kind: TrackAuto}}
+			t.size = TrackSize{Min: TrackBreadth{Kind: TrackAuto}, Max: TrackBreadth{Kind: TrackAuto}}
+		}
+		if t.size.Min.Kind == TrackLength {
+			t.base = s.Min.Len.Or(avail, 0)
+		}
+		// intrinsic and flexible maximums: an infinite growth limit
+		t.limit = math.Inf(1)
+		if t.size.Max.Kind == TrackLength && s.Max.Len.Fixed() {
+			t.limit = math.Max(t.base, s.Max.Len.Or(avail, 0))
+		}
+		if s.Max.Kind == TrackFr {
+			t.flex = s.Max.Fr
 		}
 	}
 	span := func(it *gridItem) (int, int) {
@@ -445,90 +684,230 @@ func sizeTracks(sizes []TrackSize, items []*gridItem, axisCols bool, avail, gap 
 		k := t.size.Max.Kind
 		return k == TrackAuto || k == TrackMinContent || k == TrackMaxContent || k == TrackFitContent
 	}
-	// sort items by span, single spans first
-	sorted := append([]*gridItem(nil), items...)
-	sort.SliceStable(sorted, func(i, j int) bool {
-		a0, a1 := span(sorted[i])
-		b0, b1 := span(sorted[j])
-		return a1-a0 < b1-b0
-	})
-	for _, it := range sorted {
-		s0, s1 := span(it)
-		if s1 > n {
-			s1 = n
+	maxContentMax := func(t *track) bool {
+		k := t.size.Max.Kind
+		return k == TrackAuto || k == TrackMaxContent || k == TrackFitContent
+	}
+	fitArg := func(t *track) float64 {
+		if t.size.Max.Kind == TrackFitContent {
+			return t.size.Max.Len.Or(avail, math.Inf(1))
 		}
+		return math.Inf(1)
+	}
+	// the items in the order of §12.5: those crossing no flexible track by
+	// their span (step 3), then those crossing one (step 4)
+	type sizing struct {
+		s0, s1 int
+		c      contribs
+		flex   bool // crosses a flexible track
+	}
+	var all []sizing
+	for _, it := range items {
+		s0, s1 := span(it)
+		s1 = minInt(s1, n)
 		if s0 >= s1 {
 			continue
 		}
-		mn, mx := contrib(it)
-		hasFlex := false
+		g := sizing{s0: s0, s1: s1, c: contrib(it)}
+		auto, fixed, area := false, true, gap*float64(s1-s0-1)
 		for i := s0; i < s1; i++ {
-			if tr[i].flex > 0 {
-				hasFlex = true
+			t := &tr[i]
+			g.flex = g.flex || t.size.Max.Kind == TrackFr
+			auto = auto || t.size.Min.Kind == TrackAuto
+			if t.size.Max.Kind == TrackLength && !math.IsInf(t.limit, 1) {
+				area += t.limit
+			} else {
+				fixed = false
 			}
 		}
-		if s1-s0 == 1 {
-			t := &tr[s0]
-			switch t.size.Min.Kind {
-			case TrackAuto, TrackMinContent, TrackFitContent:
-				t.base = math.Max(t.base, mn)
-			case TrackMaxContent:
-				t.base = math.Max(t.base, mx)
+		// the automatic minimum size (§6.6): content-based if the item spans
+		// an auto minimum, but not several tracks one of them flexible, and
+		// at most an area of fixed maximums
+		if g.c.autoMin && auto && !(g.flex && s1-s0 > 1) {
+			mc := g.c.minContent
+			if fixed {
+				mc = math.Min(mc, area)
 			}
-			switch t.size.Max.Kind {
-			case TrackAuto, TrackMaxContent:
-				t.limit = math.Max(t.limit, mx)
-			case TrackMinContent:
-				t.limit = math.Max(t.limit, mn)
-			case TrackFitContent:
-				t.limit = math.Max(t.limit, math.Min(mx, math.Max(mn, t.size.Max.Len.Or(avail, mx))))
-			case TrackFr:
-				t.limit = math.Inf(1)
-			}
-			continue
+			g.c.minimum = math.Max(g.c.minimum, mc)
 		}
-		if hasFlex {
-			// spanning flexible tracks: raise the intrinsic minimums
-			cur := gap * float64(s1-s0-1)
-			var targets []int
-			for i := s0; i < s1; i++ {
-				cur += tr[i].base
-				if intrinsicMin(&tr[i]) {
-					targets = append(targets, i)
-				}
-			}
-			if extra := mn - cur; extra > 0 && len(targets) > 0 {
-				for _, i := range targets {
-					tr[i].base += extra / float64(len(targets))
-				}
-			}
-			continue
+		all = append(all, g)
+	}
+	sort.SliceStable(all, func(i, j int) bool {
+		a, b := all[i], all[j]
+		if a.flex != b.flex {
+			return b.flex
 		}
-		cur, curL := gap*float64(s1-s0-1), gap*float64(s1-s0-1)
-		var mins, maxs []int
-		for i := s0; i < s1; i++ {
-			cur += tr[i].base
-			curL += math.Max(tr[i].base, tr[i].limit)
-			if intrinsicMin(&tr[i]) {
-				mins = append(mins, i)
-			}
-			if intrinsicMax(&tr[i]) {
-				maxs = append(maxs, i)
+		return a.s1-a.s0 < b.s1-b.s0
+	})
+	// share splits space among tracks: equally, or for flexible tracks by
+	// their flex factors (a sum below 1 shares the rest equally)
+	share := func(ts []int, space float64, byFlex bool, out []float64) {
+		sum := 0.0
+		if byFlex {
+			for _, i := range ts {
+				sum += tr[i].flex
 			}
 		}
-		if extra := mn - cur; extra > 0 && len(mins) > 0 {
-			for _, i := range mins {
-				tr[i].base += extra / float64(len(mins))
-			}
-		}
-		if extra := mx - curL; extra > 0 && len(maxs) > 0 {
-			for _, i := range maxs {
-				tr[i].limit = math.Max(tr[i].base, tr[i].limit) + extra/float64(len(maxs))
+		for _, i := range ts {
+			if sum >= 1 {
+				out[i] = space * tr[i].flex / sum
+			} else {
+				out[i] = space*tr[i].flex + space*(1-sum)/float64(len(ts))
 			}
 		}
 	}
+	planned, inc, sh := make([]float64, n), make([]float64, n), make([]float64, n)
+	touched := make([]bool, n)
+	growable := make([]bool, n) // growth limits made finite by phIntrinsicMax
+	// accommodate runs a step of §12.5 for a group of items: for items
+	// crossing flexible tracks, only those grow, by their flex factors. Each
+	// item's extra space goes to the affected tracks up to their limits,
+	// then beyond; a track grows by the most an item needs (§12.5.1).
+	accommodate := func(group []sizing, ph int) {
+		flex := group[0].flex
+		affected := func(t *track) bool {
+			if flex && t.size.Max.Kind != TrackFr {
+				return false
+			}
+			switch k := t.size.Min.Kind; ph {
+			case phIntrinsicMin:
+				return intrinsicMin(t)
+			case phContentMin:
+				return k == TrackMinContent || k == TrackMaxContent
+			case phMaxContentMin:
+				return k == TrackMaxContent
+			case phIntrinsicMax:
+				return intrinsicMax(t)
+			}
+			return maxContentMax(t)
+		}
+		// the size the step grows (an infinite growth limit: the base size)
+		size := func(t *track) float64 {
+			if ph <= phMaxContentMin || math.IsInf(t.limit, 1) {
+				return t.base
+			}
+			return t.limit
+		}
+		// the size up to which a track grows before the space goes
+		// beyond the limits, and then: a fit-content() track counts as
+		// max-content up to its argument
+		limit := func(i int) float64 {
+			t := &tr[i]
+			switch {
+			case ph <= phMaxContentMin:
+				return math.Min(t.limit, fitArg(t))
+			case math.IsInf(t.limit, 1) || growable[i]:
+				return fitArg(t)
+			}
+			return t.limit
+		}
+		beyondLimit := func(i int) float64 {
+			if ph == phMaxContentMin || ph == phMaxContentMax {
+				return fitArg(&tr[i])
+			}
+			return math.Inf(1)
+		}
+		beyond := func(t *track) bool {
+			switch ph {
+			case phIntrinsicMin, phContentMin:
+				return intrinsicMax(t)
+			case phMaxContentMin:
+				return maxContentMax(t)
+			}
+			return true
+		}
+		var ts, live, bs []int
+		// fill spreads space over the increases of tracks ts, each up to
+		// lim, and returns what is left
+		fill := func(ts []int, space float64, lim func(int) float64) float64 {
+			live = append(live[:0], ts...)
+			for space > 1e-9 && len(live) > 0 {
+				share(live, space, flex, sh)
+				next := live[:0]
+				for _, i := range live {
+					room := lim(i) - size(&tr[i]) - inc[i]
+					d := math.Max(0, math.Min(sh[i], room))
+					inc[i] += d
+					space -= d
+					if room-d > 1e-9 {
+						next = append(next, i)
+					}
+				}
+				live = next
+			}
+			return space
+		}
+		clear(planned)
+		clear(touched)
+		for _, g := range group {
+			space := g.c.maxContent
+			switch ph {
+			case phIntrinsicMin:
+				space = g.c.minimum
+			case phContentMin, phIntrinsicMax:
+				space = g.c.minContent
+			}
+			space -= gap * float64(g.s1-g.s0-1)
+			ts = ts[:0]
+			for i := g.s0; i < g.s1; i++ {
+				space -= size(&tr[i])
+				if affected(&tr[i]) {
+					ts = append(ts, i)
+					touched[i] = true
+					inc[i] = 0
+				}
+			}
+			if space = fill(ts, space, limit); space > 1e-9 {
+				bs = bs[:0]
+				for _, i := range ts {
+					if beyond(&tr[i]) {
+						bs = append(bs, i)
+					}
+				}
+				if len(bs) == 0 && ph < phIntrinsicMax {
+					bs = append(bs, ts...)
+				}
+				fill(bs, space, beyondLimit)
+			}
+			for _, i := range ts {
+				planned[i] = math.Max(planned[i], inc[i])
+			}
+		}
+		for i := range tr {
+			t := &tr[i]
+			switch {
+			case !touched[i]:
+			case ph <= phMaxContentMin:
+				t.base += planned[i]
+			case math.IsInf(t.limit, 1):
+				t.limit = t.base + planned[i]
+				growable[i] = ph == phIntrinsicMax
+			default:
+				t.limit += planned[i]
+			}
+			if ph == phMaxContentMin && t.limit < t.base {
+				t.limit = t.base
+			}
+		}
+	}
+	for g0 := 0; g0 < len(all); {
+		g1 := g0 + 1
+		for g1 < len(all) && all[g1].flex == all[g0].flex && (all[g0].flex || all[g1].s1-all[g1].s0 == all[g0].s1-all[g0].s0) {
+			g1++
+		}
+		last := phMaxContentMax
+		if all[g0].flex {
+			last = phMaxContentMin // flexible maximums have no intrinsic limit
+		}
+		for ph := phIntrinsicMin; ph <= last; ph++ {
+			accommodate(all[g0:g1], ph)
+		}
+		clear(growable)
+		g0 = g1
+	}
+	// growth limits still infinite (no items; flexible tracks): the base
 	for i := range tr {
-		if tr[i].limit < tr[i].base {
+		if math.IsInf(tr[i].limit, 1) {
 			tr[i].limit = tr[i].base
 		}
 	}
@@ -546,7 +925,7 @@ func sizeTracks(sizes []TrackSize, items []*gridItem, axisCols bool, avail, gap 
 		for iter := 0; iter < 10 && freeSp > 0.001; iter++ {
 			var grow []int
 			for i := range tr {
-				if tr[i].flex == 0 && tr[i].limit > tr[i].base && !math.IsInf(tr[i].limit, 1) {
+				if tr[i].limit > tr[i].base {
 					grow = append(grow, i)
 				}
 			}
@@ -562,9 +941,7 @@ func sizeTracks(sizes []TrackSize, items []*gridItem, axisCols bool, avail, gap 
 		}
 	} else {
 		for i := range tr {
-			if tr[i].flex == 0 && !math.IsInf(tr[i].limit, 1) {
-				tr[i].base = tr[i].limit
-			}
+			tr[i].base = tr[i].limit
 		}
 	}
 	// flexible tracks
@@ -605,11 +982,9 @@ func sizeTracks(sizes []TrackSize, items []*gridItem, axisCols bool, avail, gap 
 				}
 			}
 		} else {
-			for _, it := range items {
-				s0, s1 := span(it)
-				_, mx := contrib(it)
-				sf, fixed := 0.0, gap*float64(s1-s0-1)
-				for i := s0; i < s1 && i < n; i++ {
+			for _, g := range all {
+				sf, fixed := 0.0, gap*float64(g.s1-g.s0-1)
+				for i := g.s0; i < g.s1; i++ {
 					if tr[i].flex > 0 {
 						sf += tr[i].flex
 					} else {
@@ -617,7 +992,7 @@ func sizeTracks(sizes []TrackSize, items []*gridItem, axisCols bool, avail, gap 
 					}
 				}
 				if sf > 0 {
-					fr = math.Max(fr, (mx-fixed)/math.Max(sf, 1))
+					fr = math.Max(fr, (g.c.maxContent-fixed)/math.Max(sf, 1))
 				}
 			}
 			for i := range tr {
@@ -663,28 +1038,39 @@ func (lc *lctx) layoutGrid(b *Box, c cons) {
 		ch = math.Max(0, defH-b.bpV())
 	}
 	ox, oy := b.Border[Left]+b.Padding[Left], b.Border[Top]+b.Padding[Top]
-	for _, x := range b.Children {
-		if x.isOutOfFlow() {
-			x.static = staticPos{x: ox, y: oy, set: true}
-		}
-	}
 	colsT, rowsT, items, colGap, rowGap := lc.gridSetup(b, cw, ch)
+	sg := b.sub
 	for _, it := range items {
 		it.b.edges(cw)
+		if it.b.sub != nil {
+			// a subgrid's layouts depend on b's tracks: lay it out anew
+			it.b.laidOut, it.b.earlier = false, nil
+		}
 	}
-	stretchCols := st.JustifyContent == AlignNormal || st.JustifyContent == AlignStretch
-	cols := sizeTracks(colsT, items, true, cw, colGap, stretchCols, func(it *gridItem) (float64, float64) {
-		mn, mx := lc.intrinsic(it.b)
-		m := it.b.mH()
-		if it.b.kind == kReplaced && !it.b.Style.Width.Fixed() {
-			w := lc.measure(it.b, cons{cbW: cw, cbH: -1, w: -1, h: -1, shrink: true, availW: cw}).w
-			mn, mx = w, w
+	var cols []float64
+	if sg != nil && sg.sizes[0] != nil {
+		cols = b.subTracks(0, colGap)
+	} else {
+		sizing := lc.sizingItems(items, 0, cw)
+		for _, it := range sizing {
+			it.b.edges(cw) // a subgrid's items too
 		}
-		if it.b.Style.isScrollContainer() && it.b.Style.MinWidth.IsAuto() {
-			mn = 0
+		stretchCols := st.JustifyContent == AlignNormal || st.JustifyContent == AlignStretch
+		cols = sizeTracks(colsT, sizing, true, cw, colGap, stretchCols, func(it *gridItem) contribs {
+			mn, mx := lc.intrinsic(it.b)
+			m := it.b.mH() + it.edge
+			if it.b.kind == kReplaced && !it.b.Style.Width.Fixed() {
+				w := lc.measure(it.b, cons{cbW: cw, cbH: -1, w: -1, h: -1, shrink: true, availW: cw}).w
+				mn, mx = w, w
+			}
+			return gridContribs(it.b.Style, true, mn+m, mx+m, it.b.bpH(), m)
+		})
+	}
+	for _, it := range items {
+		if s := it.b.sub; s != nil && s.n[0] > 0 {
+			s.sizes[0] = cols[it.c0:minInt(it.c1, len(cols))]
 		}
-		return mn + m, mx + m
-	})
+	}
 	colPos := trackPositions(cols, colGap, cw, st.JustifyContent)
 	areaW := func(it *gridItem) float64 {
 		c1 := minInt(it.c1, len(cols))
@@ -697,6 +1083,9 @@ func (lc *lctx) layoutGrid(b *Box, c cons) {
 	// item widths, then heights
 	itemW := func(it *gridItem) (float64, bool) {
 		aw := areaW(it)
+		if s := it.b.sub; s != nil && s.n[0] > 0 {
+			return math.Max(0, aw-it.b.mH()), true
+		}
 		if it.jalign == AlignStretch && it.b.Style.Width.IsAuto() && !it.b.Style.Margin[Left].IsAuto() && !it.b.Style.Margin[Right].IsAuto() {
 			return it.b.clampW(math.Max(0, aw-it.b.mH()), aw), true
 		}
@@ -706,12 +1095,20 @@ func (lc *lctx) layoutGrid(b *Box, c cons) {
 		aw := areaW(it)
 		w, _ := itemW(it)
 		r := lc.measure(it.b, cons{cbW: aw, cbH: -1, w: w, h: -1, shrink: w < 0, availW: aw})
-		it.rh = r.h + r.margin[Top] + r.margin[Bottom]
+		m := r.margin[Top] + r.margin[Bottom]
+		it.rows = gridContribs(it.b.Style, false, r.h+m, r.h+m, r.padding[Top]+r.padding[Bottom]+it.b.Border[Top]+it.b.Border[Bottom], m)
 	}
-	stretchRows := st.AlignContent == AlignNormal || st.AlignContent == AlignStretch
-	rows := sizeTracks(rowsT, items, false, ch, rowGap, stretchRows, func(it *gridItem) (float64, float64) {
-		return it.rh, it.rh
-	})
+	var rows []float64
+	if sg != nil && sg.sizes[1] != nil {
+		rows = b.subTracks(1, rowGap)
+	} else {
+		sizing := lc.sizingItems(items, 1, cw)
+		if sg != nil && sg.n[1] > 0 {
+			sg.rows = sizing // for the parent's rows
+		}
+		stretchRows := st.AlignContent == AlignNormal || st.AlignContent == AlignStretch
+		rows = sizeTracks(rowsT, sizing, false, ch, rowGap, stretchRows, func(it *gridItem) contribs { return it.rows.plus(it.edge) })
+	}
 	b.gridCols, b.gridRows = cols, rows
 	sumRows := rowGap * float64(maxInt(len(rows)-1, 0))
 	for _, r := range rows {
@@ -726,7 +1123,7 @@ func (lc *lctx) layoutGrid(b *Box, c cons) {
 	rowPos := trackPositions(rows, rowGap, b.H-b.bpV(), st.AlignContent)
 	b.hasBaseline, b.hasFirstBL = false, false
 	for _, it := range items {
-		c1, r1 := minInt(it.c1, len(cols)), minInt(it.r1, len(rows))
+		r1 := minInt(it.r1, len(rows))
 		ax, ay := colPos[it.c0], rowPos[it.r0]
 		aw := areaW(it)
 		ah := rowGap * float64(r1-it.r0-1)
@@ -738,6 +1135,13 @@ func (lc *lctx) layoutGrid(b *Box, c cons) {
 		var h float64 = -1
 		if it.aalign == AlignStretch && it.b.Style.Height.IsAuto() && !it.b.Style.Margin[Top].IsAuto() && !it.b.Style.Margin[Bottom].IsAuto() {
 			h = it.b.clampH(math.Max(0, ah-it.b.mV()), ah)
+		}
+		if s := it.b.sub; s != nil && s.n[1] > 0 {
+			s.sizes[1] = rows[it.r0:r1]
+			h = math.Max(0, ah-it.b.mV())
+		}
+		if w < 0 {
+			w = ratioW(it.b, h, aw, ah)
 		}
 		lc.layout(it.b, cons{cbW: aw, cbH: ah, w: w, h: h, shrink: w < 0, availW: aw}, nil, 0, 0)
 		ib := it.b
@@ -766,7 +1170,6 @@ func (lc *lctx) layoutGrid(b *Box, c cons) {
 			y += fy / 2
 		}
 		ib.x, ib.y = ox+x, oy+y
-		_ = c1
 		if !b.hasFirstBL && it.r0 == 0 {
 			if v, ok := flexItemBaseline(ib); ok {
 				b.firstBL = ib.y + v
@@ -777,6 +1180,41 @@ func (lc *lctx) layoutGrid(b *Box, c cons) {
 			b.baseline, b.hasBaseline = b.firstBL, true
 		}
 	}
+	// abs-pos children: aligned as in a grid area, the content box, but
+	// the padding box when the grid is their containing block (css-grid-2
+	// §10.1, auto lines)
+	for _, x := range b.Children {
+		if x.isOutOfFlow() {
+			sp := staticPos{x: ox, y: oy, set: true, w: cw, h: b.H - b.bpV(),
+				fx: alignFrac(gridSelf(x, st, true)), fy: alignFrac(gridSelf(x, st, false))}
+			if x.Style.Position == PositionAbsolute && (st.isPositioned() || st.Transform != nil) {
+				sp.x, sp.y = b.Border[Left], b.Border[Top]
+				sp.w, sp.h = b.W-b.Border[Left]-b.Border[Right], b.H-b.Border[Top]-b.Border[Bottom]
+			}
+			x.static = sp
+		}
+	}
+}
+
+// ratioW returns the border-box width an auto-width box with a preferred
+// aspect ratio takes from a stretched height h or its own definite height
+// in a containing block of cbW x cbH, or -1.
+func ratioW(b *Box, h, cbW, cbH float64) float64 {
+	st := b.Style
+	if st.AspectRatio <= 0 || b.kind == kReplaced || !st.Width.IsAuto() {
+		return -1
+	}
+	if h < 0 {
+		v, ok := b.specH(cbH)
+		if !ok {
+			return -1
+		}
+		h = b.clampH(v, cbH)
+	}
+	if st.BoxSizing == BorderBox {
+		return b.clampW(h*st.AspectRatio, cbW)
+	}
+	return b.clampW(math.Max(0, h-b.bpV())*st.AspectRatio+b.bpH(), cbW)
 }
 
 func minInt(a, b int) int {
@@ -810,10 +1248,13 @@ func trackPositions(sizes []float64, gap, avail float64, a Align) []float64 {
 // gridIntrinsic returns a grid container's min- and max-content widths.
 func (lc *lctx) gridIntrinsic(b *Box) (float64, float64) {
 	colsT, _, items, colGap, _ := lc.gridSetup(b, -1, -1)
-	contrib := func(it *gridItem) (float64, float64) {
+	items = lc.sizingItems(items, 0, -1)
+	// under a min- or max-content constraint, min-content contributions
+	// stand for the minimum ones (css-grid-2 §12.5)
+	contrib := func(it *gridItem) contribs {
 		mn, mx := lc.intrinsic(it.b)
-		m := fixedM(it.b.Style)
-		return mn + m, mx + m
+		m := fixedM(it.b.Style) + it.edge
+		return contribs{minimum: mn + m, minContent: mn + m, maxContent: mx + m}
 	}
 	sum := func(s []float64) float64 {
 		t := colGap * float64(maxInt(len(s)-1, 0))
@@ -823,10 +1264,10 @@ func (lc *lctx) gridIntrinsic(b *Box) (float64, float64) {
 		return t
 	}
 	mx := sum(sizeTracks(colsT, items, true, -1, colGap, false, contrib))
-	mn := sum(sizeTracks(colsT, items, true, -1, colGap, false, func(it *gridItem) (float64, float64) {
-		a, _ := contrib(it)
-		return a, a
+	mn := sum(sizeTracks(colsT, items, true, -1, colGap, false, func(it *gridItem) contribs {
+		c := contrib(it)
+		c.maxContent = c.minContent
+		return c
 	}))
-	_ = strings.TrimSpace
 	return math.Min(mn, mx), mx
 }

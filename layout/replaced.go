@@ -15,15 +15,15 @@ import (
 
 // natural returns the natural content size of a replaced element; hasW
 // and hasH say which dimensions it has, ratio its aspect ratio (0: none).
-func (lc *lctx) natural(b *Box, cbW float64) (w, h float64, hasW, hasH bool, ratio float64) {
+func (lc *lctx) natural(b *Box) (w, h float64, hasW, hasH bool, ratio float64) {
 	st := b.Style
 	n := b.Node
 	if st.HasNatural {
 		w, h = st.NaturalW, st.NaturalH
-		if h > 0 {
-			ratio = w / h
-		}
-		return w, h, true, true, ratio
+		return w, h, w > 0, h > 0, st.NaturalRatio
+	}
+	if st.ContentImage != "" {
+		return 0, 0, true, true, 0 // until its image loads
 	}
 	attrPx := func(k string) (float64, bool) {
 		v := strings.TrimSpace(attr(n, k))
@@ -68,10 +68,12 @@ func (lc *lctx) natural(b *Box, cbW float64) (w, h float64, hasW, hasH bool, rat
 	}
 	switch n.Data {
 	case "img":
+		// no image yet: the size of its attributes, whose ratio is the
+		// aspect-ratio they map to (or a <picture> source's)
 		aw, okW := attrPx("width")
 		ah, okH := attrPx("height")
 		if okW && okH {
-			return aw, ah, true, true, ratioOf(aw, ah)
+			return aw, ah, true, true, 0
 		}
 		if alt := attr(n, "alt"); alt != "" {
 			m := lc.metrics(st)
@@ -95,7 +97,8 @@ func (lc *lctx) natural(b *Box, cbW float64) (w, h float64, hasW, hasH bool, rat
 		}
 		return aw, ah, true, true, ratioOf(aw, ah)
 	case "video":
-		return 300, 150, true, true, 2
+		// no video data: the default object size, no ratio (Chrome)
+		return 300, 150, true, true, 0
 	case "audio":
 		return 300, 54, true, true, 0
 	case "iframe", "embed", "object", "frame":
@@ -285,22 +288,116 @@ func controlBaseline(b *Box) bool {
 	return false
 }
 
-func (lc *lctx) replacedIntrinsicW(b *Box) float64 {
-	nw, _, hasW, _, ratio := lc.natural(b, -1)
-	if ratio <= 0 && b.Style.AspectRatio > 0 {
-		ratio = b.Style.AspectRatio
+// sizing returns the natural size and the aspect ratio a replaced box
+// sizes by: its aspect-ratio, unless that is "auto && <ratio>" and the box
+// has a natural ratio. A ratio of its own goes with the natural width,
+// not height (an 80x40 image with aspect-ratio: 1/1 is 80x80).
+func (lc *lctx) sizing(b *Box) (nw, nh float64, hasW, hasH bool, ratio float64) {
+	nw, nh, hasW, hasH, ratio = lc.natural(b)
+	if ar := b.Style.AspectRatio; ar > 0 && !(b.Style.AspectRatioAuto && ratio > 0) {
+		ratio, hasH = ar, hasH && !hasW
 	}
+	return nw, nh, hasW, hasH, ratio
+}
+
+// autoSize returns the content size of a replaced box with auto width and
+// height, before min and max sizes (CSS 2.1 §10.3.2, §10.6.2); ok is false
+// for one with a ratio and no natural size, whose width comes from its
+// containing block.
+func autoSize(nw, nh float64, hasW, hasH bool, ratio float64) (w, h float64, ok bool) {
+	switch {
+	case hasW && hasH:
+		return nw, nh, true
+	case hasW && ratio > 0:
+		return nw, nw / ratio, true
+	case hasH && ratio > 0:
+		return nh * ratio, nh, true
+	case ratio > 0:
+		return 0, 0, false
+	}
+	w, h = 300, 150
+	if hasW {
+		w = nw
+	}
+	if hasH {
+		h = nh
+	}
+	return w, h, true
+}
+
+// constrain applies min and max sizes to the auto size w x h of a replaced
+// box with a ratio, keeping the ratio as far as they allow (the table of
+// CSS 2.1 §10.4).
+func constrain(w, h, minW, maxW, minH, maxH float64) (float64, float64) {
+	maxW, maxH = math.Max(minW, maxW), math.Max(minH, maxH)
+	switch {
+	case w > maxW && h > maxH:
+		if maxW*h <= maxH*w {
+			return maxW, math.Max(minH, maxW*h/w)
+		}
+		return math.Max(minW, maxH*w/h), maxH
+	case w < minW && h < minH:
+		if minW*h <= minH*w {
+			return math.Min(maxW, minH*w/h), minH
+		}
+		return minW, math.Min(maxH, minW*h/w)
+	case w < minW && h > maxH:
+		return minW, maxH
+	case w > maxW && h < minH:
+		return maxW, minH
+	case w > maxW:
+		return maxW, math.Max(minH, maxW*h/w)
+	case w < minW:
+		return minW, math.Min(maxH, minW*h/w)
+	case h > maxH:
+		return math.Max(minW, maxH*w/h), maxH
+	case h < minH:
+		return math.Min(maxW, minH*w/h), minH
+	}
+	return w, h
+}
+
+// replacedIntrinsicW returns the content width of a replaced box with an
+// auto width: the width a definite height gives through its ratio, else
+// its auto size's, with the min and max sizes of a known length applied
+// (an 80x40 image with max-height: 20px is 40 wide). One with a ratio and
+// no natural size has none (0), as in Chrome.
+func (lc *lctx) replacedIntrinsicW(b *Box) float64 {
+	st := b.Style
+	nw, nh, hasW, hasH, ratio := lc.sizing(b)
 	// a definite height and a ratio give the width (CSS 2.1 §10.3.2)
 	if h, ok := lc.replacedDefiniteH(b); ok && ratio > 0 {
 		return h * ratio
 	}
-	if hasW {
-		return nw
-	}
-	if ratio > 0 {
+	w, h, ok := autoSize(nw, nh, hasW, hasH, ratio)
+	if !ok {
 		return 0
 	}
-	return 300
+	if ratio > 0 {
+		minW, maxW := fixedLimits(st.MinWidth, st.MaxWidth, fixedBP(st), st.BoxSizing)
+		minH, maxH := fixedLimits(st.MinHeight, st.MaxHeight, fixedBPV(st), st.BoxSizing)
+		w, _ = constrain(w, h, minW, maxW, minH, maxH)
+	}
+	return w
+}
+
+// fixedLimits returns the content-box min and max sizes of the lengths
+// min and max, percentages left out.
+func fixedLimits(min, max Length, bp float64, bs BoxSizing) (lo, hi float64) {
+	toContent := func(v float64) float64 {
+		if bs == BorderBox {
+			return math.Max(0, v-bp)
+		}
+		return v
+	}
+	hi = math.Inf(1)
+	if v, ok := min.Resolve(-1); ok {
+		lo = toContent(v)
+	}
+	if v, ok := max.Resolve(-1); ok {
+		hi = toContent(v)
+	}
+	return lo, hi
 }
 
 // replacedDefiniteH returns the content height of a replaced box when it
@@ -309,14 +406,11 @@ func (lc *lctx) replacedIntrinsicW(b *Box) float64 {
 // min- and max-height.
 func (lc *lctx) replacedDefiniteH(b *Box) (float64, bool) {
 	st := b.Style
-	bpV := func(s *Style) float64 {
-		return s.Border[Top] + s.Border[Bottom] + s.Padding[Top].Or(0, 0) + s.Padding[Bottom].Or(0, 0)
-	}
 	cbH := -1.0
 	if p := b.Parent; p != nil && p.Style != nil && st.Height.HasPct() {
 		if ph, ok := p.Style.Height.Resolve(-1); ok {
 			if p.Style.BoxSizing == BorderBox {
-				ph -= bpV(p.Style)
+				ph -= fixedBPV(p.Style)
 			}
 			cbH = math.Max(0, ph)
 		}
@@ -326,11 +420,11 @@ func (lc *lctx) replacedDefiniteH(b *Box) (float64, bool) {
 		return 0, false
 	}
 	if st.BoxSizing == BorderBox {
-		h -= bpV(st)
+		h -= fixedBPV(st)
 	}
 	toContent := func(v float64) float64 {
 		if st.BoxSizing == BorderBox {
-			return v - bpV(st)
+			return v - fixedBPV(st)
 		}
 		return v
 	}
@@ -343,13 +437,17 @@ func (lc *lctx) replacedDefiniteH(b *Box) (float64, bool) {
 	return math.Max(0, h), true
 }
 
+// limits returns b's content-box min- and max-width and -height in a
+// containing block of cbW x cbH: what clampW and clampH apply.
+func (b *Box) limits(cbW, cbH float64) (minW, maxW, minH, maxH float64) {
+	bpH, bpV := b.bpH(), b.bpV()
+	return b.clampW(0, cbW) - bpH, b.clampW(math.Inf(1), cbW) - bpH,
+		b.clampH(0, cbH) - bpV, b.clampH(math.Inf(1), cbH) - bpV
+}
+
 func (lc *lctx) layoutReplaced(b *Box, c cons) {
 	st := b.Style
-	nw, nh, hasW, hasH, ratio := lc.natural(b, c.cbW)
-	if st.AspectRatio > 0 {
-		ratio = st.AspectRatio
-	}
-	var cw, ch float64
+	nw, nh, hasW, hasH, ratio := lc.sizing(b)
 	w, wok := b.specW(c.cbW)
 	h, hok := b.specH(c.cbH)
 	if c.w >= 0 {
@@ -358,15 +456,18 @@ func (lc *lctx) layoutReplaced(b *Box, c cons) {
 	if c.h >= 0 {
 		h, hok = c.h, true
 	}
-	if wok {
-		cw = w - b.bpH()
-	}
-	if hok {
-		ch = h - b.bpV()
-	}
+	bpH, bpV := b.bpH(), b.bpV()
+	clampW := func(cw float64) float64 { return b.clampW(math.Max(0, cw)+bpH, c.cbW) - bpH }
+	clampH := func(ch float64) float64 { return b.clampH(math.Max(0, ch)+bpV, c.cbH) - bpV }
+	// a specified size is clamped by its min and max; an auto one follows
+	// the other's used size through the ratio, then is clamped itself
+	// (CSS 2.1 §10.3.2, §10.6.2)
+	var cw, ch float64
 	switch {
 	case wok && hok:
+		cw, ch = clampW(w-bpH), clampH(h-bpV)
 	case wok:
+		cw = clampW(w - bpH)
 		switch {
 		case ratio > 0:
 			ch = cw / ratio
@@ -375,7 +476,9 @@ func (lc *lctx) layoutReplaced(b *Box, c cons) {
 		default:
 			ch = 150
 		}
+		ch = clampH(ch)
 	case hok:
+		ch = clampH(h - bpV)
 		switch {
 		case ratio > 0:
 			cw = ch * ratio
@@ -384,15 +487,11 @@ func (lc *lctx) layoutReplaced(b *Box, c cons) {
 		default:
 			cw = 300
 		}
+		cw = clampW(cw)
 	default:
-		switch {
-		case hasW && hasH:
-			cw, ch = nw, nh
-		case hasW && ratio > 0:
-			cw, ch = nw, nw/ratio
-		case hasH && ratio > 0:
-			cw, ch = nh*ratio, nh
-		case ratio > 0:
+		var ok bool
+		if cw, ch, ok = autoSize(nw, nh, hasW, hasH, ratio); !ok {
+			// only a ratio: as wide as a block in the containing block
 			avail := c.cbW
 			if c.shrink && c.availW > 0 {
 				avail = c.availW
@@ -400,27 +499,17 @@ func (lc *lctx) layoutReplaced(b *Box, c cons) {
 			if avail < 0 {
 				avail = 300
 			}
-			cw = math.Max(0, avail-b.mH()-b.bpH())
+			cw = math.Max(0, avail-b.mH()-bpH)
 			ch = cw / ratio
-		default:
-			cw, ch = nw, nh
-			if !hasW {
-				cw = 300
-			}
-			if !hasH {
-				ch = 150
-			}
+		}
+		if ratio > 0 {
+			minW, maxW, minH, maxH := b.limits(c.cbW, c.cbH)
+			cw, ch = constrain(cw, ch, minW, maxW, minH, maxH)
+		} else {
+			cw, ch = clampW(cw), clampH(ch)
 		}
 	}
-	bw := b.clampW(math.Max(0, cw)+b.bpH(), c.cbW)
-	bh := b.clampH(math.Max(0, ch)+b.bpV(), c.cbH)
-	// an auto size follows the other one's used (clamped) size
-	if !hok && ratio > 0 && bw != cw+b.bpH() && st.MaxHeight.Kind == LengthNone && st.MinHeight.Kind != LengthFixed {
-		bh = b.clampH((bw-b.bpH())/ratio+b.bpV(), c.cbH)
-	} else if !wok && hok && ratio > 0 && bh != ch+b.bpV() && st.MaxWidth.Kind == LengthNone && st.MinWidth.Kind != LengthFixed {
-		bw = b.clampW((bh-b.bpV())*ratio+b.bpH(), c.cbW)
-	}
-	b.W, b.H = bw, bh
+	b.W, b.H = cw+bpH, ch+bpV
 	if !b.inlineLevel && c.w < 0 && c.cbW >= 0 && !c.shrink {
 		ml, mr := st.Margin[Left].IsAuto(), st.Margin[Right].IsAuto()
 		free := c.cbW - b.W - b.mH()

@@ -73,6 +73,7 @@ func (c *Context) popoverShowing(n *html.Node) bool {
 
 func (c *Context) popoverSetHidden(n *html.Node, st *popoverState) {
 	st.showing = false
+	c.elemStateVersion++
 	st.invoker = nil
 	for i, p := range c.sel.autoPopovers {
 		if p == n {
@@ -171,6 +172,7 @@ func (c *Context) showPopover(n *html.Node, throw bool, invoker *html.Node) {
 		c.sel.autoPopovers = append(c.sel.autoPopovers, n)
 	}
 	st.showing = true
+	c.elemStateVersion++
 	st.invoker = invoker
 	c.queuePopoverToggle(n, "closed", "open")
 }

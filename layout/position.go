@@ -34,7 +34,7 @@ func (lc *lctx) cbRect(b *Box) (Rect, bool) {
 		return Rect{0, 0, lc.vw, lc.vh}, true
 	}
 	for p := b.Parent; p != nil; p = p.Parent {
-		if p.Style.isPositioned() || p.Style.Transform != nil {
+		if p.Style.containsAbs() {
 			r := p.PaddingBox()
 			if p.IsInline() {
 				r = p.BorderBox()
@@ -92,7 +92,7 @@ func (lc *lctx) placeAbs(b *Box) {
 	var cbBox *Box
 	if b.Style.Position != PositionFixed {
 		for p := b.Parent; p != nil; p = p.Parent {
-			if p.Style.isPositioned() || p.Style.Transform != nil {
+			if p.Style.containsAbs() {
 				cbBox = p
 				break
 			}
@@ -127,7 +127,7 @@ func (lc *lctx) placeAbs(b *Box) {
 	case okR:
 		x = cr.X + cbW - right - b.Margin[Right] - b.W
 	default:
-		x = sx + b.Margin[Left]
+		x = sx + b.static.fx*(b.static.w-b.W-b.mH()) + b.Margin[Left]
 	}
 	switch {
 	case okT && okB && st.Margin[Top].IsAuto() && st.Margin[Bottom].IsAuto():
@@ -144,7 +144,7 @@ func (lc *lctx) placeAbs(b *Box) {
 	case okB:
 		y = cr.Y + cbH - bottom - b.Margin[Bottom] - b.H
 	default:
-		y = sy + b.Margin[Top]
+		y = sy + b.static.fy*(b.static.h-b.H-b.mV()) + b.Margin[Top]
 	}
 	b.x, b.y = x-cx, y-cy
 	b.insets = [4]float64{
@@ -202,13 +202,12 @@ func (lc *lctx) overflow(b *Box) (float64, float64) {
 	}
 	b.ScrollW = math.Max(pb.W, ex-pb.X)
 	b.ScrollH = math.Max(pb.H, ey-pb.Y)
-	if b.Style.clips() {
-		if b.Style.OverflowX != OverflowVisible {
-			ex = x1
-		}
-		if b.Style.OverflowY != OverflowVisible {
-			ey = y1
-		}
+	cx, cy := b.Style.clipsAxes()
+	if cx {
+		ex = x1
+	}
+	if cy {
+		ey = y1
 	}
 	return math.Max(x1, ex), math.Max(y1, ey)
 }

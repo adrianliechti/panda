@@ -142,7 +142,9 @@ func (lc *lctx) trimTextBox(b *Box, contentH float64) float64 {
 		ln := b.Lines[0]
 		top = ln.rb - ln.ry - over
 	}
-	if st.TextBoxTrim&TrimEnd != 0 {
+	// Chrome leaves the end of a line clamp's content that ends right at
+	// the clamp (more lines are clamped, fewer end the block: both trim)
+	if st.TextBoxTrim&TrimEnd != 0 && len(b.Lines) != st.LineClamp {
 		under := m.desc
 		if st.TextBoxUnder == EdgeAlphabetic {
 			under = 0
@@ -245,10 +247,11 @@ func (lc *lctx) topStrut(b *Box, cbW float64) strut {
 }
 
 // collapsesThrough reports whether b's top and bottom margins are
-// adjoining: an empty block with no height.
+// adjoining: an empty block with no height and no clearance (Chrome: a
+// box with clearance ends where the floats it clears do).
 func (lc *lctx) collapsesThrough(b *Box, cbW float64) bool {
 	st := b.Style
-	if b.bfcRoot || b.kind != kBlock || b.inlineLevel {
+	if b.bfcRoot || b.kind != kBlock || b.inlineLevel || b.cleared {
 		return false
 	}
 	if st.Border[Top] != 0 || st.Border[Bottom] != 0 || st.Padding[Top].Or(cbW, 0) != 0 || st.Padding[Bottom].Or(cbW, 0) != 0 {
@@ -257,17 +260,26 @@ func (lc *lctx) collapsesThrough(b *Box, cbW float64) bool {
 	if h, ok := st.Height.Resolve(-1); ok && h != 0 || st.Height.HasPct() {
 		return false
 	}
-	if h, ok := st.MinHeight.Resolve(-1); ok && h > 0 {
-		return false
+	if h, ok := st.MinHeight.Resolve(-1); ok && h > 0 || st.AspectRatio > 0 && st.Height.IsAuto() {
+		return false // (an aspect-ratio derives a height from the width)
 	}
 	if b.inlineFC {
 		return !hasLineContent(b)
 	}
+	var sides Clear // the sides of the floats so far (ClearBoth is ClearLeft|ClearRight)
 	for _, ch := range b.Children {
+		switch {
+		case ch.isFloat() && ch.Style.Float == FloatLeft:
+			sides |= ClearLeft
+		case ch.isFloat():
+			sides |= ClearRight
+		}
 		if !ch.inFlow() {
 			continue
 		}
-		if !lc.collapsesThrough(ch, cbW) {
+		// (before it is laid out, a child clearing an earlier float is
+		// taken to get clearance)
+		if ch.Style.Clear&sides != 0 || !lc.collapsesThrough(ch, cbW) {
 			return false
 		}
 	}
@@ -312,8 +324,8 @@ func (lc *lctx) layoutBlockChildren(b *Box, cw, cbH float64, f *floats, cx, cy f
 	for _, ch := range b.Children {
 		if ch.isOutOfFlow() {
 			ch.static = staticPos{x: ox, y: oy + y + pending.sum(), set: true}
-			if ch.inlineLevel && ch.Style.Display.IsInlineLevel() {
-				ch.static.y = oy + y + pending.sum()
+			if ch.Style.Display.IsInlineLevel() {
+				ch.static.x += alignShift(b.Style, cw) // on an empty line
 			}
 			continue
 		}
@@ -331,10 +343,12 @@ func (lc *lctx) layoutBlockChildren(b *Box, cw, cbH float64, f *floats, cx, cy f
 			s.addStrut(ts)
 			off = y + s.sum()
 		}
+		ch.cleared = false
 		if ch.Style.Clear != ClearNone {
 			if cl, ok := f.clearY(ch.Style.Clear); ok && cy+off < cl {
 				off = cl - cy
 				pending = strut{}
+				ch.cleared = true
 			}
 		}
 		chc := cons{cbW: cw, cbH: cbH, w: -1, h: -1}

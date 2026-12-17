@@ -863,7 +863,8 @@ func cssNormalizeAny(name string, vals []cssValue) (string, bool) {
 		return cssLowerIdents(vals), true
 	case "font", "background", "border", "border-top", "border-right", "border-bottom", "border-left", "outline",
 		"flex", "flex-flow", "list-style", "column-rule", "columns", "text-decoration", "border-radius",
-		"border-block", "border-inline", "border-block-start", "border-block-end", "border-inline-start", "border-inline-end":
+		"border-block", "border-inline", "border-block-start", "border-block-end", "border-inline-start", "border-inline-end",
+		"all":
 		if _, ok := cssExpandWhole(name, vals, nil); !ok {
 			return "", false
 		}

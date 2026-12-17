@@ -105,7 +105,7 @@ func (bd *builder) newBox(n *html.Node, st *Style, parent *Box) *Box {
 		disp = blockified(disp)
 	}
 	switch {
-	case isReplacedTag(n):
+	case isReplacedTag(n) || st.ContentImage != "":
 		b.kind = kReplaced
 		b.inlineLevel = disp.IsInlineLevel()
 		if disp.isTablePart() || disp == DisplayFlex || disp == DisplayGrid || disp == DisplayTable {
@@ -153,7 +153,7 @@ func (bd *builder) newBox(n *html.Node, st *Style, parent *Box) *Box {
 		}
 	}
 	b.bfcRoot = b.kind != kBlock && b.kind != kInline || b.inlineLevel || st.Float != FloatNone ||
-		st.isOutOfFlow() || st.Display == DisplayFlowRoot || st.clips() || disp == DisplayTableCaption ||
+		st.isOutOfFlow() || st.Display == DisplayFlowRoot || st.clips() || st.Contain != 0 || disp == DisplayTableCaption ||
 		b.kind == kCell || (parent != nil && (parent.kind == kFlex || parent.kind == kGrid)) ||
 		b.kind == kBlock && isTag(n, "button") // a button lays out its content on its own
 	if b.kind == kInline {
@@ -261,9 +261,13 @@ func (bd *builder) pseudo(b *Box, n *html.Node, which string) {
 		pb.kind, pb.inlineLevel, pb.bfcRoot = kFlex, disp == DisplayInlineFlex, true
 	case DisplayGrid, DisplayInlineGrid:
 		pb.kind, pb.inlineLevel, pb.bfcRoot = kGrid, disp == DisplayInlineGrid, true
+	case DisplayTable, DisplayInlineTable:
+		// (the clearfix's ::after { display: table }: an empty table
+		// never collapses through)
+		pb.kind, pb.inlineLevel, pb.bfcRoot = kTable, disp == DisplayInlineTable, true
 	default:
 		pb.kind = kBlock
-		pb.bfcRoot = st.isOutOfFlow() || st.Float != FloatNone || st.clips() || b.kind == kFlex || b.kind == kGrid
+		pb.bfcRoot = st.isOutOfFlow() || st.Float != FloatNone || st.clips() || st.Contain != 0 || b.kind == kFlex || b.kind == kGrid
 	}
 	if st.Content != "" {
 		pb.add(&Box{Style: st, kind: kText, inlineLevel: true, text: &textData{generated: st.Content}})

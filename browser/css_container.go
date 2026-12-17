@@ -21,8 +21,7 @@ type cssCQ struct {
 	// content-box sizes of query containers in the last layout
 	sizes map[*html.Node][2]float64
 	// the containers styles read since their sizes last changed
-	used    map[*html.Node]bool
-	version int
+	used map[*html.Node]bool
 	// nearest query container of an element (cssNearestContainer)
 	nearest map[*html.Node]*html.Node
 }
@@ -237,8 +236,9 @@ func (c *Context) cssNearestContainer(n *html.Node) *html.Node {
 }
 
 // cssUpdateContainerSizes records the sizes tree gives the containers
-// styles read and reports whether any changed: the styles that read them
-// are stale.
+// styles read and reports whether any changed: the styles below them are
+// dropped (like Blink, which restyles a container's subtree after its
+// layout, not the document).
 func (c *Context) cssUpdateContainerSizes(tree *layout.Tree) bool {
 	st := c.cssState()
 	if len(st.cq.used) == 0 {
@@ -247,7 +247,7 @@ func (c *Context) cssUpdateContainerSizes(tree *layout.Tree) bool {
 	if st.cq.sizes == nil {
 		st.cq.sizes = map[*html.Node][2]float64{}
 	}
-	changed := false
+	var changed []*html.Node
 	for n := range st.cq.used {
 		if !c.isConnected(n) {
 			delete(st.cq.used, n)
@@ -261,11 +261,45 @@ func (c *Context) cssUpdateContainerSizes(tree *layout.Tree) bool {
 		}
 		if old, ok := st.cq.sizes[n]; !ok || math.Abs(old[0]-size[0]) > 0.01 || math.Abs(old[1]-size[1]) > 0.01 {
 			st.cq.sizes[n] = size
-			changed = true
+			changed = append(changed, n)
 		}
 	}
-	if changed {
-		st.cq.version++
+	for _, n := range changed {
+		c.cssDropContainer(st, n)
 	}
-	return changed
+	if len(changed) > 0 {
+		st.share = nil // keyed by the container, not its size
+	}
+	return len(changed) > 0
+}
+
+// cssDropContainer forgets the styles of the elements that may query
+// container n, not keeping them for reuse: their values may read its size
+// (cq units). A container in a shadow tree may be the one of elements
+// slotted into it: the styles of its outermost host's tree go.
+func (c *Context) cssDropContainer(st *cssState, n *html.Node) {
+	for {
+		h := c.shadowHosts[rootOf(n)]
+		if h == nil {
+			break
+		}
+		n = h
+	}
+	var walk func(e *html.Node)
+	walk = func(e *html.Node) {
+		if e.Type == html.ElementNode {
+			delete(st.styles, e)
+			delete(st.pseudoStyles, e)
+			delete(st.staleStyles, e)
+			delete(st.stalePseudo, e)
+			delete(st.matchKept, e)
+			if sr := c.shadowRoots[e]; sr != nil {
+				walk(sr)
+			}
+		}
+		for ch := e.FirstChild; ch != nil; ch = ch.NextSibling {
+			walk(ch)
+		}
+	}
+	walk(n)
 }

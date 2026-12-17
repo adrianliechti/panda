@@ -616,10 +616,11 @@
     if (s !== 'finished') return true;
     return a.effect.getComputedTiming().progress !== null;
   };
-  const animationsFor = (pred) => [...allAnimations].filter((a) => a.effect && a.effect.target && relevant(a) && pred(a.effect.target));
+  const animationsFor = (pred) => [...allAnimations].filter((a) => a.effect && a.effect.target && relevant(a) && pred(a.effect.target, a.effect.pseudoElement));
   define(Element.prototype, 'getAnimations', function getAnimations(opts) {
+    // a pseudo-element's animations are in the element's subtree (Chrome)
     const el = this; const subtree = !!(opts && opts.subtree);
-    return animationsFor((t) => t === el || (subtree && el.contains(t)));
+    return animationsFor((t, pseudo) => (t === el && !pseudo) || (subtree && el.contains(t)));
   });
   define(Document.prototype, 'getAnimations', function getAnimations() {
     const doc = this;
