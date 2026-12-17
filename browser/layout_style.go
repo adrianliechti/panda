@@ -744,7 +744,11 @@ func (s *lyStyler) replaced(st *layout.Style, n *html.Node) {
 				}
 			}
 			st.ControlText = v
-		case "checkbox", "radio", "range", "color", "file", "hidden", "image":
+		case "image":
+			if w, h, ok := c.inputImageSize(n); ok && w > 0 && h > 0 {
+				st.HasNatural, st.NaturalW, st.NaturalH = true, w, h
+			}
+		case "checkbox", "radio", "range", "color", "file", "hidden":
 		default:
 			v := c.controlValue(n)
 			if v == "" {

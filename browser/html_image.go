@@ -677,6 +677,10 @@ func (c *Context) imgMutation(rec *mutationRecord) {
 			case "src", "srcset", "sizes", "crossorigin", "referrerpolicy":
 				c.updateImage(t, true)
 			}
+		case "input":
+			if rec.attrName == "src" || rec.attrName == "type" {
+				c.updateInputImage(t)
+			}
 		case "source":
 			switch rec.attrName {
 			case "srcset", "sizes", "media", "type", "width", "height":
@@ -733,7 +737,7 @@ func (c *Context) imgInserted(parent *html.Node, added []*html.Node) {
 	for _, m := range added {
 		// The parser inserts elements before their children: a childless
 		// element other than an img needs no walk.
-		if m.Type == html.ElementNode && (m.FirstChild != nil || isHTMLTag(m, "img")) {
+		if m.Type == html.ElementNode && (m.FirstChild != nil || isHTMLTag(m, "img") || isImageInput(m)) {
 			need = true
 			break
 		}
@@ -755,6 +759,12 @@ func (c *Context) imgInserted(parent *html.Node, added []*html.Node) {
 			if hs.img[n] != nil {
 				c.updateImage(n, false)
 			} else if hasAttr(n, "src") || hasAttr(n, "srcset") {
+				c.updateImage(n, true)
+			}
+		} else if isImageInput(n) {
+			if hs.img[n] != nil {
+				c.updateImage(n, false)
+			} else if hasAttr(n, "src") {
 				c.updateImage(n, true)
 			}
 		}

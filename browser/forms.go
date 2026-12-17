@@ -989,8 +989,7 @@ func (c *Context) installFormElements() {
 	c.reflectInt(input, "maxLength", "maxlength", -1, true)
 	c.reflectInt(input, "minLength", "minlength", -1, true)
 	c.reflectULong(input, "size", "size", 20, true)
-	c.reflectULong(input, "width", "width", 0, false)
-	c.reflectULong(input, "height", "height", 0, false)
+	c.installInputImageSize(input) // width, height (html_input_image.go)
 	input.getter("list", func(this js.Value) (js.Value, error) {
 		n := c.thisElement(this)
 		id := attr(n, "list")
