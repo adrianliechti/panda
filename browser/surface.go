@@ -1,0 +1,132 @@
+package browser
+
+import (
+	_ "embed"
+	"strconv"
+	"strings"
+	"sync"
+
+	"panda/js"
+)
+
+// Chrome's surface. Scripts that fingerprint the browser read the shape of
+// the platform objects: the order of their own keys
+// (Object.getOwnPropertyNames(Node.prototype), Object.keys(window)), which
+// are enumerable (for-in over an element) and the length of each method.
+// chromesurface.txt, generated from Chrome by tools/chromesurface, has
+// them for every interface object, prototype and namespace panda has too,
+// and for the window; conformSurface gives panda's objects that shape once
+// their realm is set up. (The ECMAScript builtins get V8's order in the
+// engine: js/v8order.go.)
+
+//go:embed chromesurface.txt
+var chromeSurfaceText string
+
+// surfaceKey is an own key of an object as Chrome has it.
+type surfaceKey struct {
+	name string
+	enum bool
+	// length is a method's length, or the value of a constructor's
+	// "length"; -1 when the key has none.
+	length int
+}
+
+// surfaceObject is an object of chromesurface.txt: its path ("window",
+// "Node.prototype", "Intl.Collator") and own keys in order.
+type surfaceObject struct {
+	path string
+	keys []surfaceKey
+	rank map[string]int
+}
+
+var chromeSurface = sync.OnceValue(func() []surfaceObject {
+	var out []surfaceObject
+	for line := range strings.SplitSeq(chromeSurfaceText, "\n") {
+		if line == "" || line[0] == '#' {
+			continue
+		}
+		f := strings.Fields(line)
+		so := surfaceObject{path: f[0], rank: make(map[string]int, len(f)-1)}
+		for _, t := range f[1:] {
+			k := surfaceKey{enum: true, length: -1}
+			if strings.HasPrefix(t, "-") {
+				k.enum = false
+				t = t[1:]
+			}
+			if i := strings.LastIndexByte(t, ':'); i > 0 {
+				if n, err := strconv.Atoi(t[i+1:]); err == nil {
+					k.length = n
+					t = t[:i]
+				}
+			}
+			k.name = t
+			if _, dup := so.rank[t]; !dup {
+				so.rank[t] = len(so.keys)
+				so.keys = append(so.keys, k)
+			}
+		}
+		out = append(out, so)
+	}
+	return out
+})
+
+// conformSurface gives the objects of c's realm in chromesurface.txt
+// Chrome's key order, enumerable attributes and method lengths. Keys
+// Chrome lacks follow its keys in their order; enumerable(key, v, cur)
+// decides their attribute on the window.
+func (c *Context) conformSurface(enumerable func(key string, v js.Value, cur bool) bool) {
+	done := make(map[*js.Object]bool, len(chromeSurface())) // an object under two names takes the first's shape
+	for i := range chromeSurface() {
+		so := &chromeSurface()[i]
+		o := c.surfaceTarget(so.path)
+		if o == nil || done[o] {
+			continue
+		}
+		done[o] = true
+		var fallback func(string, js.Value, bool) bool
+		if so.path == "window" {
+			fallback = enumerable
+		}
+		o.Conform(func(key string) (js.KeyShape, bool) {
+			i, ok := so.rank[key]
+			if !ok {
+				return js.KeyShape{}, false
+			}
+			k := &so.keys[i]
+			return js.KeyShape{Rank: i, Enum: k.enum, Length: k.length}, true
+		}, fallback)
+	}
+}
+
+// surfaceTarget resolves a path of chromesurface.txt in c's realm, nil
+// when c has no such object. It runs no script: interface objects,
+// prototypes and namespaces are data properties.
+func (c *Context) surfaceTarget(path string) *js.Object {
+	switch path {
+	case "window":
+		if c.worker != nil {
+			return nil
+		}
+		return c.window
+	case "document", "location":
+		if c.worker != nil {
+			return nil
+		}
+		v, err := c.window.Get(path)
+		if err != nil {
+			return nil
+		}
+		return v.Object()
+	}
+	o := c.window
+	for p := range strings.SplitSeq(path, ".") {
+		v, ok := o.OwnData(p)
+		if !ok {
+			return nil
+		}
+		if o = v.Object(); o == nil {
+			return nil
+		}
+	}
+	return o
+}

@@ -1260,7 +1260,7 @@ func (r *Runtime) ordinaryOwnPropertyKeys(o *Object) []Atom {
 		if e.key.isIndex() {
 			continue
 		}
-		if s := r.atoms.entry(e.key).sym; s != nil && !s.private {
+		if s := r.atoms.entry(e.key).sym; s != nil && !s.private && !s.hidden {
 			keys = append(keys, e.key)
 		}
 	}

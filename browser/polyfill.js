@@ -75,13 +75,13 @@
   }
 
   // ---------------------------------------------------------------- DOMException
-  const cloneSym = Symbol('panda.clone');
-  const transferSym = Symbol('panda.transfer');
-  const detachedSym = Symbol('panda.detached');
+  const cloneSym = N.hiddenSymbol('clone');
+  const transferSym = N.hiddenSymbol('transfer');
+  const detachedSym = N.hiddenSymbol('detached');
   N.cloneSym = cloneSym; N.transferSym = transferSym; N.detachedSym = detachedSym;
   // Crossing realms (worker.js): [N.realmCloneSym]() returns { type, data }
   // (data structured-cloneable); N.realmDecoders[type](data) rebuilds it.
-  N.realmCloneSym = Symbol('panda.realmClone'); N.realmDecoders = {};
+  N.realmCloneSym = N.hiddenSymbol('realmClone'); N.realmDecoders = {};
   // DOMException is the engine's; serializable through cloneSym.
   const DOMException = globalThis.DOMException;
   Object.defineProperty(DOMException.prototype, cloneSym, {
@@ -137,6 +137,7 @@
     const seenT = new Set();
     const foreignT = new Set(); // another realm's transferables, which that realm moves
     for (const t of list) {
+      if (N.proxyKind(t)) throw new DOMException('Value at index of transfer list is not a transferable object.', 'DataCloneError');
       if (!(t instanceof ArrayBuffer) && !(t && typeof t[transferSym] === 'function')) {
         if (t === null || typeof t !== 'object' || N.foreignBrand(t) === undefined || N.foreignNative(t, 'transferState') === undefined) throw new DOMException('Value at index of transfer list is not a transferable object.', 'DataCloneError');
         foreignT.add(t);
@@ -157,6 +158,9 @@
       }
       if (typeof v === 'function') throw cloneError(Function.prototype.toString.call(v).slice(0, 40));
       if (seen.has(v)) return seen.get(v);
+      // A proxy is not cloned, and its handler does not hear of it.
+      const pk = N.proxyKind(v);
+      if (pk) throw cloneError(pk === 'array' ? '[object Object]' : '#<Object>');
       if (placeholders.has(v)) {
         const ph = placeholders.get(v);
         const holder = {};

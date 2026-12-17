@@ -1,7 +1,7 @@
 package js
 
 import (
-	"math"
+	"slices"
 	"sort"
 
 	"panda/js/parser"
@@ -497,18 +497,18 @@ func (o *Object) Elements() ([]Value, error) {
 	return out, nil
 }
 
-// SetEnumerable sets the enumerable attribute of each own string-keyed
-// property of o to what want returns for it, given its key, its current
-// attribute and, for a data property already built, its value (Undefined
-// otherwise). Changes are made in place. It serves host setup: WebIDL makes
-// the members of a [Global] interface enumerable own properties of the
-// global object, and its interface objects not.
+// SetEnumerable sets the enumerable attribute of each own property of o
+// to what want returns for it, given its key (a symbol as "@" and its
+// description), its current attribute and, for a data property already
+// built, its value (Undefined otherwise). It serves host setup: WebIDL
+// makes the members of a [Global] interface enumerable own properties of
+// the global object, and its interface objects not. An object that is not
+// in dictionary mode keeps a shared shape.
 func (o *Object) SetEnumerable(want func(key string, v Value, enumerable bool) bool) {
 	r := o.shape.rt
-	changed := false
-	for i := 0; i < len(o.shape.entries); i++ {
-		e := o.shape.entries[i]
-		if e.key.isIndex() || r.atoms.isSymbol(e.key) {
+	var flags []propFlags
+	for i, e := range o.shape.entries {
+		if e.key.isIndex() {
 			continue
 		}
 		v := Undefined
@@ -516,42 +516,205 @@ func (o *Object) SetEnumerable(want func(key string, v Value, enumerable bool) b
 			v = o.slots[i]
 		}
 		cur := e.flags&propEnumerable != 0
-		if want(r.atoms.goString(e.key), v, cur) == cur {
+		if want(r.ownKeyName(e.key), v, cur) == cur {
 			continue
 		}
-		if !changed {
-			r.makeDict(o)
-			changed = true
+		if flags == nil {
+			flags = make([]propFlags, len(o.shape.entries))
+			for j, e := range o.shape.entries {
+				flags[j] = e.flags
+			}
 		}
-		o.shape.entries[i].flags ^= propEnumerable
+		flags[i] ^= propEnumerable
 	}
-	if changed {
-		r.protoChanged(o)
+	if flags == nil {
+		return
+	}
+	if o.shape.dict {
+		for i := range flags {
+			o.shape.entries[i].flags = flags[i]
+		}
+	} else {
+		s := r.rootShape
+		for i, e := range o.shape.entries {
+			s = s.withProp(e.key, flags[i])
+		}
+		o.shape = s
+	}
+	r.protoChanged(o)
+}
+
+// KeyShape is the shape Conform gives an own property: its place among
+// the object's keys, whether it is enumerable and, for a method (a data
+// property holding a function), the function's length; a constructor's
+// own "length" takes Length as its value. Length -1 keeps the length.
+type KeyShape struct {
+	Rank   int
+	Enum   bool
+	Length int
+}
+
+// Conform gives o's own properties the shape lookup reports for them, in
+// one pass: their order (by Rank; keys lookup does not know follow in
+// their order, index keys stay first and symbols last), enumerable
+// attributes and method lengths. For keys lookup does not know, enum, if
+// not nil, decides the attribute of string keys. Keys are named as for
+// SortOwn. It serves host setup, like SortOwn and SetEnumerable; a
+// changed object is left in dictionary mode.
+func (o *Object) Conform(lookup func(key string) (KeyShape, bool), enum func(key string, v Value, enumerable bool) bool) {
+	r := o.shape.rt
+	old := o.shape
+	n := len(old.entries)
+	items := r.conformBuf[:0]
+	changed := false
+	for i, e := range old.entries {
+		it := conformItem{idx: i, flags: e.flags}
+		if !e.key.isIndex() {
+			it.class = 1
+			if r.atoms.isSymbol(e.key) {
+				it.class = 2
+			}
+			name := r.ownKeyName(e.key)
+			v := Undefined
+			if e.flags&propAccessor == 0 && o.slots[i].k != kindLazy {
+				v = o.slots[i]
+			}
+			cur := e.flags&propEnumerable != 0
+			if ks, ok := lookup(name); !ok {
+				it.rank = n + i
+				if enum != nil && it.class == 1 && enum(name, v, cur) != cur {
+					it.flags ^= propEnumerable
+					changed = true
+				}
+			} else {
+				it.rank = ks.Rank
+				if ks.Enum != cur {
+					it.flags ^= propEnumerable
+					changed = true
+				}
+				if ks.Length >= 0 {
+					conformLength(o, e.key, v, ks.Length, o.slots[i:i+1])
+				}
+			}
+		}
+		items = append(items, it)
+	}
+	r.conformBuf = items
+	slices.SortStableFunc(items, func(a, b conformItem) int {
+		if a.class != b.class {
+			return a.class - b.class
+		}
+		return a.rank - b.rank
+	})
+	for i := range items {
+		if items[i].idx != i {
+			changed = true
+			break
+		}
+	}
+	if !changed {
+		return
+	}
+	entries := make([]shapeEntry, n, n+4)
+	slots := make([]Value, len(o.slots))
+	copy(slots, o.slots)
+	for i, it := range items {
+		entries[i] = shapeEntry{old.entries[it.idx].key, it.flags}
+		slots[i] = o.slots[it.idx]
+	}
+	s := old
+	if !s.dict {
+		s = &Shape{rt: r, dict: true, hasIndex: old.hasIndex}
+	}
+	s.entries = entries
+	s.index = nil // find builds it when needed
+	o.shape = s
+	o.slots = slots
+	r.protoChanged(o)
+}
+
+// conformItem is an own property as Conform sorts it.
+type conformItem struct {
+	class, rank, idx int
+	flags            propFlags
+}
+
+// conformLength gives the method held by o's own data property key (v,
+// stored in slot) the length n; a constructor's own "length" takes n as
+// its value.
+func conformLength(o *Object, key Atom, v Value, n int, slot []Value) {
+	if key == atomLength && o.flags&objCallable != 0 && v.k == KindNumber {
+		slot[0] = Int(int64(n))
+		return
+	}
+	if v.k != KindObject || v.obj().flags&objCallable == 0 {
+		return
+	}
+	f := v.obj()
+	if j := f.shape.find(atomLength); j >= 0 && f.shape.entries[j].flags&propAccessor == 0 &&
+		f.slots[j].k == KindNumber && f.slots[j].n != float64(n) {
+		f.slots[j] = Int(int64(n))
 	}
 }
 
-// SortOwn reorders o's own string-keyed properties by rank (stable; lower
-// first), which [[OwnPropertyKeys]] and so Object.keys follow. Index keys
-// stay first and symbols last, as the ordinary order has them. It serves
-// host setup, giving a global object its members in the order a browser
-// defines them.
+// ownKeyName is key as SortOwn and SetEnumerable name it: a symbol as "@"
+// and its description.
+func (r *Runtime) ownKeyName(key Atom) string {
+	if r.atoms.isSymbol(key) {
+		if s := r.atoms.entry(key).sym; s != nil && s.desc != nil {
+			return "@" + s.desc.String()
+		}
+		return "@"
+	}
+	return r.atoms.goString(key)
+}
+
+// OwnData returns the value of o's own data property name (building a
+// lazy builtin if it is one); ok is false for an accessor or a missing
+// property. It runs no script.
+func (o *Object) OwnData(name string) (v Value, ok bool) {
+	r := o.shape.rt
+	key := r.atoms.internGo(name)
+	i := o.shape.find(key)
+	if i < 0 || o.shape.entries[i].flags&propAccessor != 0 {
+		return Undefined, false
+	}
+	if v, i = r.resolveSlot(o, key, i); i < 0 {
+		return Undefined, false
+	}
+	return v, true
+}
+
+// SortOwn reorders o's own properties by rank (stable; lower first), which
+// [[OwnPropertyKeys]] and so Object.keys follow. Index keys stay first and
+// symbols last, as the ordinary order has them; symbols are ranked among
+// themselves by "@" and their description ("@Symbol.iterator"). It serves
+// host setup, giving objects their members in the order a browser defines
+// them. An object that is not in dictionary mode keeps a shared shape.
 func (o *Object) SortOwn(rank func(key string) int) {
 	r := o.shape.rt
 	n := len(o.shape.entries)
-	ranks := make([]int, n)
+	type sortKey struct{ class, rank int }
+	keys := make([]sortKey, n)
 	perm := make([]int, n)
 	for i, e := range o.shape.entries {
 		perm[i] = i
 		switch {
 		case e.key.isIndex():
-			ranks[i] = math.MinInt
+			keys[i] = sortKey{0, 0}
 		case r.atoms.isSymbol(e.key):
-			ranks[i] = math.MaxInt
+			keys[i] = sortKey{2, rank(r.ownKeyName(e.key))}
 		default:
-			ranks[i] = rank(r.atoms.goString(e.key))
+			keys[i] = sortKey{1, rank(r.atoms.goString(e.key))}
 		}
 	}
-	sort.SliceStable(perm, func(a, b int) bool { return ranks[perm[a]] < ranks[perm[b]] })
+	sort.SliceStable(perm, func(a, b int) bool {
+		ka, kb := keys[perm[a]], keys[perm[b]]
+		if ka.class != kb.class {
+			return ka.class < kb.class
+		}
+		return ka.rank < kb.rank
+	})
 	moved := false
 	for i, j := range perm {
 		if i != j {
@@ -562,19 +725,28 @@ func (o *Object) SortOwn(rank func(key string) int) {
 	if !moved {
 		return
 	}
-	r.makeDict(o)
-	s := o.shape
-	entries := make([]shapeEntry, n, cap(s.entries))
+	old := o.shape
 	slots := make([]Value, len(o.slots))
 	copy(slots, o.slots)
 	for i, j := range perm {
-		entries[i] = s.entries[j]
 		slots[i] = o.slots[j]
 	}
-	s.entries = entries
-	o.slots = slots
-	if s.index != nil {
-		s.buildIndex()
+	if old.dict {
+		entries := make([]shapeEntry, n, cap(old.entries))
+		for i, j := range perm {
+			entries[i] = old.entries[j]
+		}
+		old.entries = entries
+		if old.index != nil {
+			old.buildIndex()
+		}
+	} else {
+		s := r.rootShape
+		for _, j := range perm {
+			s = s.withProp(old.entries[j].key, old.entries[j].flags)
+		}
+		o.shape = s
 	}
+	o.slots = slots
 	r.protoChanged(o)
 }

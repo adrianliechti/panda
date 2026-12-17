@@ -13,7 +13,10 @@
     Object.defineProperty(obj, name, { get, set, configurable: true, enumerable: true });
   const illegal = () => { throw new TypeError('Illegal constructor'); };
   // Instances are created internally by passing this key to the constructor.
-  const KEY = Symbol('internal');
+  const KEY = N.hiddenSymbol('internal');
+  // Methods the animation classes call on each other, out of pages' sight.
+  const HID = {};
+  for (const k of ['origin', 'setTiming', 'activeDuration', 'endTime', 'frames', 'timingChanged', 'sync']) HID[k] = N.hiddenSymbol(k);
   const fire = (target, ev) => N.dispatchTrusted(target, ev);
   // Event handler IDL attributes (onfoo): the handler takes its place among
   // the listeners when first set, as the HTML spec requires.
@@ -78,7 +81,7 @@
       const now = typeof N.animNow === 'function' ? N.animNow() : nowMs();
       return Math.round((now - this.#origin) * 1000) / 1000;
     }
-    __origin() { return this.#origin; }
+    [HID.origin]() { return this.#origin; }
   }
   tag(DocumentTimeline, 'DocumentTimeline');
   const timelineFor = (doc) => {
@@ -143,22 +146,22 @@
   class AnimationEffect {
     #timing = Object.assign({}, timingDefaults);
     constructor() { if (new.target === AnimationEffect) illegal(); }
-    __setTiming(t) { this.#timing = t; }
+    [HID.setTiming](t) { this.#timing = t; }
     getTiming() { return Object.assign({}, this.#timing); }
-    updateTiming(t = {}) { this.#timing = normalizeTiming(this.#timing, t); const a = effectAnimation.get(this); if (a) a.__timingChanged(); }
-    __activeDuration() {
+    updateTiming(t = {}) { this.#timing = normalizeTiming(this.#timing, t); const a = effectAnimation.get(this); if (a) a[HID.timingChanged](); }
+    [HID.activeDuration]() {
       const t = this.#timing; const d = t.duration === 'auto' ? 0 : t.duration;
       if (d === 0 || t.iterations === 0) return 0;
       return d * t.iterations;
     }
-    __endTime() { const t = this.#timing; return Math.max(t.delay + this.__activeDuration() + t.endDelay, 0); }
+    [HID.endTime]() { const t = this.#timing; return Math.max(t.delay + this[HID.activeDuration]() + t.endDelay, 0); }
     getComputedTiming() {
       const t = this.#timing;
       const a = effectAnimation.get(this);
       const local = a ? a.currentTime : null;
       const duration = t.duration === 'auto' ? 0 : t.duration;
-      const active = this.__activeDuration();
-      const out = Object.assign({}, t, { duration, fill: t.fill === 'auto' ? 'none' : t.fill, endTime: this.__endTime(), activeDuration: active, localTime: local, progress: null, currentIteration: null });
+      const active = this[HID.activeDuration]();
+      const out = Object.assign({}, t, { duration, fill: t.fill === 'auto' ? 'none' : t.fill, endTime: this[HID.endTime](), activeDuration: active, localTime: local, progress: null, currentIteration: null });
       if (local !== null) {
         const before = Math.max(Math.min(t.delay, out.endTime), 0);
         const after = Math.max(Math.min(t.delay + active, out.endTime), 0);
@@ -203,13 +206,13 @@
       if (target instanceof KeyframeEffect) {
         const src = target;
         this.#target = src.target; this.#keyframes = src.getKeyframes(); this.#pseudo = src.pseudoElement; this.#composite = src.composite;
-        this.__setTiming(normalizeTiming(timingDefaults, src.getTiming()));
+        this[HID.setTiming](normalizeTiming(timingDefaults, src.getTiming()));
         return;
       }
       if (target !== null && !(target instanceof Element)) throw new TypeError("Failed to construct 'KeyframeEffect': parameter 1 is not of type 'Element'.");
       this.#target = target;
       this.setKeyframes(keyframes);
-      this.__setTiming(normalizeTiming(timingDefaults, options));
+      this[HID.setTiming](normalizeTiming(timingDefaults, options));
       if (isObj(options)) {
         if (options.pseudoElement !== undefined && options.pseudoElement !== null) this.#pseudo = String(options.pseudoElement);
         if (options.composite !== undefined) this.#composite = String(options.composite);
@@ -220,8 +223,8 @@
     set target(v) { this.#target = v === null || v === undefined ? null : v; this.#changed(); }
     get pseudoElement() { return this.#pseudo; }
     set pseudoElement(v) { this.#pseudo = v === null ? null : String(v); this.#changed(); }
-    #changed() { const a = effectAnimation.get(this); if (a) a.__sync(); }
-    __frames() { return this.#keyframes; }
+    #changed() { const a = effectAnimation.get(this); if (a) a[HID.sync](); }
+    [HID.frames]() { return this.#keyframes; }
     get composite() { return this.#composite; }
     set composite(v) { this.#composite = String(v); }
     get iterationComposite() { return this.#iterationComposite; }
@@ -328,7 +331,7 @@
       const prev = this.currentTime;
       this.#rate = r;
       if (prev !== null) this.currentTime = prev;
-      else this.__sync();
+      else this[HID.sync]();
     }
     get startTime() { return this.#startTime; }
     set startTime(v) {
@@ -369,7 +372,7 @@
       return 'running';
     }
     #effRate() { return this.#pendingRate !== null ? this.#pendingRate : this.#rate; }
-    #end() { return this.#effect ? this.#effect.__endTime() : 0; }
+    #end() { return this.#effect ? this.#effect[HID.endTime]() : 0; }
     #timelineTime() { return this.#timeline ? this.#timeline.currentTime : null; }
     #unheldTime() {
       const tt = this.#timelineTime();
@@ -440,7 +443,7 @@
         }
       }
       this.#previousTime = this.currentTime;
-      this.__sync();
+      this[HID.sync]();
       const finishedNow = this.playState === 'finished';
       if (finishedNow && !this.#finished.settled) {
         const notify = () => {
@@ -535,7 +538,7 @@
       clearTimeout(this.#finishTimer);
       this.#holdTime = null; this.#startTime = null;
       allAnimations.delete(this);
-      this.__sync();
+      this[HID.sync]();
     }
     reverse() {
       const tt = this.#timelineTime();
@@ -544,14 +547,14 @@
       this.#pendingRate = -original;
       try { this.#play(true); } catch (e) { this.#pendingRate = null; this.#rate = original; throw e; }
       if (!this.pending) this.#applyPendingRate();
-      this.__sync();
+      this[HID.sync]();
     }
     updatePlaybackRate(rate) {
       rate = Number(rate);
       const state = this.playState;
       this.#pendingRate = rate;
       if (this.pending) return;
-      if (state === 'idle' || state === 'paused') { this.#applyPendingRate(); this.__sync(); } else if (state === 'finished') {
+      if (state === 'idle' || state === 'paused') { this.#applyPendingRate(); this[HID.sync](); } else if (state === 'finished') {
         const tt = this.#timelineTime();
         const unconstrained = tt !== null && this.#startTime !== null ? (tt - this.#startTime) * this.#rate : null;
         this.#applyPendingRate();
@@ -566,15 +569,15 @@
       if (!target) return;
       if (!target.isConnected) throw domErr("Failed to execute 'commitStyles' on 'Animation': Target element is not rendered.", 'InvalidStateError');
       if (typeof N.animValues !== 'function') return;
-      this.__sync(true);
+      this[HID.sync](true);
       const values = N.animValues(this);
-      this.__sync();
+      this[HID.sync]();
       for (const [name, value] of values) target.style.setProperty(name, value);
     }
-    __timingChanged() { this.#updateFinished(false, false); }
-    // __sync hands the effect's current keyframes, timing and play state
+    [HID.timingChanged]() { this.#updateFinished(false, false); }
+    // [HID.sync] hands the effect's current keyframes, timing and play state
     // to the style engine, which samples it whenever styles are read.
-    __sync(keep) {
+    [HID.sync](keep) {
       if (typeof N.animSync !== 'function') return;
       const e = this.#effect;
       const target = e instanceof KeyframeEffect ? e.target : null;
@@ -589,10 +592,10 @@
       let start = null; let hold = this.#holdTime;
       const tl = this.#timeline;
       if (hold === null && this.#startTime !== null) {
-        if (tl instanceof DocumentTimeline) start = this.#startTime + tl.__origin();
+        if (tl instanceof DocumentTimeline) start = this.#startTime + tl[HID.origin]();
         else hold = this.currentTime;
       }
-      N.animSync(this, target, e.pseudoElement, framesForEngine(e.__frames()), timing, start, hold, this.#rate);
+      N.animSync(this, target, e.pseudoElement, framesForEngine(e[HID.frames]()), timing, start, hold, this.#rate);
     }
   }
   tag(Animation, 'Animation');

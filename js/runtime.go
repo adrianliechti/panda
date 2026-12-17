@@ -158,9 +158,11 @@ type Runtime struct {
 	atoms     *atomTable
 	tz        *time.Location // the local time zone of Date (nil: time.Local)
 	rootShape *Shape
-	fnShape2  *Shape
-	checkFn   func() // r.checkInterrupt, allocated once
-	fnShape3  *Shape
+	// conformBuf is Object.Conform's scratch space.
+	conformBuf []conformItem
+	fnShape2   *Shape
+	checkFn    func() // r.checkInterrupt, allocated once
+	fnShape3   *Shape
 
 	strUndefined, strNull, strTrue, strFalse               *String
 	strObject, strBoolean, strNumber, strString, strSymbol *String

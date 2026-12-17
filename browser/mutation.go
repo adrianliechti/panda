@@ -16,6 +16,8 @@ type mutationRecord struct {
 	prev, next     *html.Node
 	attrName       string
 	oldValue       *string
+	// the record's NodeLists, made when the record reaches script
+	addedList, removedList js.Value
 }
 
 type observerOptions struct {
@@ -152,35 +154,56 @@ func (c *Context) deliverMutations() {
 	c.fireSlotChanges(slots)
 }
 
+// recordsToJS makes MutationRecord objects of recs; their attributes are
+// accessors on MutationRecord.prototype reading the record.
 func (c *Context) recordsToJS(recs []mutationRecord) js.Value {
 	items := make([]js.Value, len(recs))
 	cl := c.classes["MutationRecord"]
-	for i, r := range recs {
-		o := cl.instance()
-		_ = o.Set("type", js.Str(r.typ))
-		_ = o.Set("target", c.wrap(r.target))
-		_ = o.Set("addedNodes", c.nodeList(r.added))
-		_ = o.Set("removedNodes", c.nodeList(r.removed))
-		_ = o.Set("previousSibling", c.wrap(r.prev))
-		_ = o.Set("nextSibling", c.wrap(r.next))
-		if r.attrName != "" {
-			_ = o.Set("attributeName", js.Str(r.attrName))
-		} else {
-			_ = o.Set("attributeName", js.Null)
-		}
-		_ = o.Set("attributeNamespace", js.Null)
-		if r.oldValue != nil {
-			_ = o.Set("oldValue", js.Str(*r.oldValue))
-		} else {
-			_ = o.Set("oldValue", js.Null)
-		}
-		items[i] = o.Value()
+	for i := range recs {
+		r := recs[i]
+		r.addedList = c.nodeList(r.added)
+		r.removedList = c.nodeList(r.removed)
+		items[i] = c.realm.NewInstance(cl.js, &r).Value()
 	}
 	return c.array(items).Value()
 }
 
+// installMutationRecord defines MutationRecord's attributes.
+func (c *Context) installMutationRecord() {
+	cl := c.defineClass("MutationRecord", nil, nil)
+	rec := func(this js.Value) *mutationRecord {
+		if o := this.Object(); o != nil {
+			if r, ok := o.Host().(*mutationRecord); ok {
+				return r
+			}
+		}
+		c.throwType("Illegal invocation")
+		return nil
+	}
+	str := func(s *string) js.Value {
+		if s == nil {
+			return js.Null
+		}
+		return js.Str(*s)
+	}
+	cl.getter("type", func(this js.Value) (js.Value, error) { return js.Str(rec(this).typ), nil })
+	cl.getter("target", func(this js.Value) (js.Value, error) { return c.wrap(rec(this).target), nil })
+	cl.getter("addedNodes", func(this js.Value) (js.Value, error) { return rec(this).addedList, nil })
+	cl.getter("removedNodes", func(this js.Value) (js.Value, error) { return rec(this).removedList, nil })
+	cl.getter("previousSibling", func(this js.Value) (js.Value, error) { return c.wrap(rec(this).prev), nil })
+	cl.getter("nextSibling", func(this js.Value) (js.Value, error) { return c.wrap(rec(this).next), nil })
+	cl.getter("attributeName", func(this js.Value) (js.Value, error) {
+		if r := rec(this); r.attrName != "" {
+			return js.Str(r.attrName), nil
+		}
+		return js.Null, nil
+	})
+	cl.getter("attributeNamespace", func(this js.Value) (js.Value, error) { rec(this); return js.Null, nil })
+	cl.getter("oldValue", func(this js.Value) (js.Value, error) { return str(rec(this).oldValue), nil })
+}
+
 func (c *Context) installMutationObserver() {
-	c.defineClass("MutationRecord", nil, nil)
+	c.installMutationRecord()
 	var mos map[*js.Object]*mutationObserver = map[*js.Object]*mutationObserver{}
 	cl := c.defineClass("MutationObserver", nil, func(call *js.Call, this *js.Object) (*js.Object, error) {
 		fn, ok := assertFunction(call.Arg(0))

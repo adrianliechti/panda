@@ -520,7 +520,13 @@ func (r *Runtime) initRegExp() {
 			hideFrame(proto.slots[i].obj(), frameUnderNative)
 		}
 	}
-	// snapshot for the fast paths (fastRegExp)
+	r.snapshotRegExp()
+}
+
+// snapshotRegExp records the pristine RegExp.prototype and constructor
+// for the fast paths (fastRegExp).
+func (r *Runtime) snapshotRegExp() {
+	proto, ctor := r.regexpProto, r.regexpCtor
 	r.regexpInstShape = r.rootShape.withProp(atomLastIndex, propWritable)
 	r.regexpProtoShape = proto.shape
 	r.regexpProtoSlots = append([]Value(nil), proto.slots...)

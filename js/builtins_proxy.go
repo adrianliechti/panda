@@ -26,6 +26,16 @@ func (r *Runtime) proxyTrap(pd proxyData, name string) Value {
 	return r.getMethod(objVal(pd.handler), r.atoms.internGo(name))
 }
 
+// hiddenKey reports whether key is a hidden symbol (Realm.NewHiddenSymbol),
+// which a proxy neither forwards to its handler nor to its target.
+func (r *Runtime) hiddenKey(key Atom) bool {
+	if key.isIndex() || key&atomLocalBit == 0 {
+		return false
+	}
+	s := r.atoms.entry(key).sym
+	return s != nil && s.hidden
+}
+
 func (r *Runtime) proxyDepth() {
 	if len(r.frames) > r.maxDepth {
 		panic(r.newRangeError("Maximum call stack size exceeded"))
@@ -111,6 +121,9 @@ func (proxyExotic) preventExtensions(r *Runtime, o *Object) bool {
 
 // §10.5.5 [[GetOwnProperty]]
 func (proxyExotic) getOwnProperty(r *Runtime, o *Object, key Atom) (PropertyDescriptor, bool) {
+	if r.hiddenKey(key) {
+		return PropertyDescriptor{}, false
+	}
 	pd := r.proxyCheck(o)
 	trap := r.proxyTrap(pd, "getOwnPropertyDescriptor")
 	if trap.k == KindUndefined {
@@ -174,6 +187,9 @@ func completePropertyDescriptor(d *PropertyDescriptor) {
 
 // §10.5.6 [[DefineOwnProperty]]
 func (proxyExotic) defineOwnProperty(r *Runtime, o *Object, key Atom, d *PropertyDescriptor) bool {
+	if r.hiddenKey(key) {
+		return false
+	}
 	pd := r.proxyCheck(o)
 	trap := r.proxyTrap(pd, "defineProperty")
 	if trap.k == KindUndefined {
@@ -209,6 +225,9 @@ func (proxyExotic) defineOwnProperty(r *Runtime, o *Object, key Atom, d *Propert
 
 // §10.5.7 [[HasProperty]]
 func (proxyExotic) hasProperty(r *Runtime, o *Object, key Atom) bool {
+	if r.hiddenKey(key) {
+		return false
+	}
 	pd := r.proxyCheck(o)
 	trap := r.proxyTrap(pd, "has")
 	if trap.k == KindUndefined {
@@ -230,6 +249,9 @@ func (proxyExotic) hasProperty(r *Runtime, o *Object, key Atom) bool {
 
 // §10.5.8 [[Get]]
 func (proxyExotic) get(r *Runtime, o *Object, key Atom, receiver Value) Value {
+	if r.hiddenKey(key) {
+		return Undefined
+	}
 	pd := r.proxyCheck(o)
 	trap := r.proxyTrap(pd, "get")
 	if trap.k == KindUndefined {
@@ -249,6 +271,9 @@ func (proxyExotic) get(r *Runtime, o *Object, key Atom, receiver Value) Value {
 
 // §10.5.9 [[Set]]
 func (proxyExotic) set(r *Runtime, o *Object, key Atom, v, receiver Value) bool {
+	if r.hiddenKey(key) {
+		return false
+	}
 	pd := r.proxyCheck(o)
 	trap := r.proxyTrap(pd, "set")
 	if trap.k == KindUndefined {
@@ -270,6 +295,9 @@ func (proxyExotic) set(r *Runtime, o *Object, key Atom, v, receiver Value) bool 
 
 // §10.5.10 [[Delete]]
 func (proxyExotic) deleteProperty(r *Runtime, o *Object, key Atom) bool {
+	if r.hiddenKey(key) {
+		return true
+	}
 	pd := r.proxyCheck(o)
 	trap := r.proxyTrap(pd, "deleteProperty")
 	if trap.k == KindUndefined {

@@ -232,6 +232,19 @@ func (re *Realm) NewSymbol(desc string) Value {
 	return symVal(re.rt.atoms.newSymbol(NewString(desc)))
 }
 
+// NewHiddenSymbol creates a symbol for the host's own properties, like
+// V8's private symbols: properties keyed by it are found on an object and
+// its prototype chain as usual, but no [[OwnPropertyKeys]] lists them
+// (Reflect.ownKeys, Object.getOwnPropertySymbols) and a proxy reached by
+// a lookup with it answers that it has no such property without calling
+// its handler, so script can neither see the symbol nor learn that it was
+// used.
+func (re *Realm) NewHiddenSymbol(desc string) Value {
+	s := re.rt.atoms.newSymbol(NewString(desc))
+	s.hidden = true
+	return symVal(s)
+}
+
 // NewPromise creates a pending promise and its resolving functions. Calling
 // resolve or reject more than once has no effect. resolve follows thenables
 // (the adoption runs as a job).

@@ -166,6 +166,17 @@ the browser the User-Agent claims, Chrome by default. After the polyfills,
   order, interface objects and ECMAScript globals are not enumerable, and
   `SharedArrayBuffer` exists only in cross-origin isolated realms
   (COOP/COEP).
+- `conformSurface` (surface.go) gives every interface object, prototype
+  and namespace Chrome's shape from `chromesurface.txt`: its own keys in
+  Chrome's order, Chrome's enumerable attributes (operations and
+  attributes are, `constructor` is not) and Chrome's method lengths. The
+  engine gives its builtins V8's order the same way (`js/v8order.txt`).
+  `tools/chromesurface` regenerates both tables from Chrome.
+- The polyfills' internals stay out of sight: their hooks on platform
+  prototypes (structured clone, transfer) are keyed by hidden symbols
+  (`Realm.NewHiddenSymbol`), which no key list shows and no proxy trap
+  sees, and their state lives in private fields and host data, not in
+  own properties (TreeWalker, NodeIterator, MutationRecord).
 - The device profile (automation_profile.go) derives from the User-Agent
   the navigator, screen, client hints, media features (hover, pointer,
   resolution, color-gamut), plugins and `window.chrome`.

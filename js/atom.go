@@ -174,6 +174,7 @@ type Symbol struct {
 	atom    Atom
 	key     *String // registry key for Symbol.for symbols
 	private bool    // private name (#x)
+	hidden  bool    // host-internal key: not listed, never shown to proxy traps
 	// private methods / accessors attached to a private name (only on the
 	// name's value, never on the atom table's Symbol: newPrivateSymbol)
 	privMethod *Object

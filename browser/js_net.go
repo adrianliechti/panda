@@ -212,6 +212,30 @@ func (c *Context) installNetwork() {
 		return js.Undefined, nil
 	}))
 	_ = n.Set("isNode", newFn(vm, "isNode", func(call *js.Call) (js.Value, error) { return js.Bool(c.nodeArg(call.Arg(0)) != nil), nil }))
+	// hiddenSymbol keys the polyfills' internal hooks (structured clone,
+	// transfer) on platform prototypes without pages seeing them.
+	_ = n.Set("hiddenSymbol", newFn(vm, "hiddenSymbol", func(call *js.Call) (js.Value, error) {
+		return c.realm.NewHiddenSymbol(call.Arg(0).String()), nil
+	}))
+	// proxyKind is undefined for an object that is not a Proxy, else "array"
+	// or "object" by its innermost target, found without running traps.
+	_ = n.Set("proxyKind", newFn(vm, "proxyKind", func(call *js.Call) (js.Value, error) {
+		o := call.Arg(0).Object()
+		if o == nil || !o.IsProxy() {
+			return js.Undefined, nil
+		}
+		for o.IsProxy() {
+			t, _, ok := o.ProxyTarget()
+			if !ok || t == nil {
+				return js.Str("object"), nil
+			}
+			o = t
+		}
+		if o.IsArray() {
+			return js.Str("array"), nil
+		}
+		return js.Str("object"), nil
+	}))
 	_ = n.Set("textOf", newFn(vm, "textOf", func(call *js.Call) (js.Value, error) {
 		nd := c.nodeArg(call.Arg(0))
 		if nd == nil {
