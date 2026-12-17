@@ -140,10 +140,13 @@ func (c *Context) installWindow() {
 		if !ok {
 			return js.Undefined, js.TypeError("Failed to execute 'requestAnimationFrame' on 'Window': The callback provided as parameter 1 is not a function.")
 		}
-		wrapped := newFn(vm, "", func(*js.Call) (js.Value, error) {
-			return js.Undefined, nil
-		})
+		var id int
+		var wrapped js.Value
 		wrapped = newFn(vm, "", func(*js.Call) (js.Value, error) {
+			if c.renderBlocked() { // render_blocking.go
+				c.rearmTimer(id, wrapped, 16*time.Millisecond)
+				return js.Undefined, nil
+			}
 			c.focusFixup() // the rendering update's focus fixup rule (html_dialog.go)
 			v, err := cb(w.Value(), js.Number(c.now()))
 			if err != nil {
@@ -151,7 +154,8 @@ func (c *Context) installWindow() {
 			}
 			return v, nil
 		})
-		return js.Int(int64(c.addTimer(wrapped, 16*time.Millisecond, false, nil))), nil
+		id = c.addTimer(wrapped, 16*time.Millisecond, false, nil)
+		return js.Int(int64(id)), nil
 	}))
 	_ = w.Set("cancelAnimationFrame", newFn(vm, "cancelAnimationFrame", clear))
 	_ = w.Set("requestIdleCallback", newFn(vm, "requestIdleCallback", func(call *js.Call) (js.Value, error) {

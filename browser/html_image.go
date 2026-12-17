@@ -13,12 +13,10 @@ import (
 	"context"
 	"encoding/binary"
 	"math"
-	"net/http"
 	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
-	"time"
 
 	"golang.org/x/net/html"
 	"panda/js"
@@ -526,11 +524,11 @@ func (c *Context) imgFetch(n *html.Node, gen int, u *url.URL) {
 	}
 	delayed := c.delayLoad()
 	p.requestStarted()
-	referrer, loaderID, docURL := c.url.String(), c.loaderID, c.url
-	timeout := p.b.opts.NavigationTimeout
-	if timeout <= 0 {
-		timeout = 30 * time.Second
-	}
+	req := c.imgRequest(u)
+	pre := c.imgPreloads[u.String()] // the speculative parser's download
+	delete(c.imgPreloads, u.String())
+	c.noteFetched(u.String())
+	timeout := p.resourceTimeout()
 	go func() {
 		ok, w, h := false, 0, 0
 		var data []byte
@@ -556,8 +554,18 @@ func (c *Context) imgFetch(n *html.Node, gen int, u *url.URL) {
 			case <-ctx.Done():
 			}
 		}()
-		res, err := p.doRequest(ctx, resourceRequest{url: u, typ: "Image", loaderID: loaderID, referrer: referrer,
-			dest: "image", mode: "no-cors", initiator: docURL, headers: http.Header{"Accept": {"image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"}}})
+		var res *resourceResponse
+		var err error
+		if pre != nil {
+			select {
+			case <-pre.done:
+				res, err = pre.res, pre.err
+			case <-ctx.Done():
+				return
+			}
+		} else {
+			res, err = p.doRequest(ctx, req)
+		}
 		if err != nil || res.status == 0 || res.status >= 400 {
 			return
 		}

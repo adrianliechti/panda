@@ -399,6 +399,16 @@ func (c *Context) moveFromOtherRealm(n *html.Node) func() {
 	if n.Parent != nil {
 		c.callIn(src, func() { src.removeNode(n) })
 	}
+	// A script keeps its "already started" flag: inserting it here does
+	// not prepare it again.
+	mark := func(x *html.Node) bool {
+		if src.startedScripts[x] {
+			c.startedScripts[x] = true
+		}
+		return true
+	}
+	mark(n)
+	walkDescendants(n, mark)
 	return func() { c.callIn(src, func() { src.dropOtherDocSheets(n) }) }
 }
 

@@ -1,0 +1,125 @@
+package browser
+
+import (
+	"net/url"
+	"strings"
+
+	"golang.org/x/net/html"
+)
+
+// renderBlockTimeout bounds, in milliseconds after the time origin, how
+// long a document stays render-blocked.
+const renderBlockTimeout = 10000
+
+// renderBlocked reports whether the document is render-blocked (the HTML
+// standard's term), which holds back its rendering opportunities: the
+// animation frame callbacks. A document is render-blocked while its parser
+// has not reached <body>, and while the parser has yet to reach the target
+// of a connected <link rel=expect blocking=render> (a target that is not an
+// element, such as "#top", blocks until parsing ends), for at most
+// renderBlockTimeout. Other render-blocking resources (style sheets and
+// scripts) are not tracked.
+func (c *Context) renderBlocked() bool {
+	if c.mainParser == nil || c.disposed || c.now() > renderBlockTimeout {
+		return false
+	}
+	if docBody(c.doc) == nil {
+		return true
+	}
+	if c.renderBlockVer == c.treeVersion && c.renderBlockSet {
+		return c.renderBlockVal
+	}
+	c.renderBlockVer, c.renderBlockSet = c.treeVersion, true
+	c.renderBlockVal = c.expectBlocks(c.doc)
+	return c.renderBlockVal
+}
+
+// expectBlocks reports whether a render-blocking <link rel=expect> in root's
+// shadow-including tree still waits for its target.
+func (c *Context) expectBlocks(root *html.Node) bool {
+	blocked := false
+	var visit func(n *html.Node) bool
+	visit = func(n *html.Node) bool {
+		if blocked {
+			return false
+		}
+		if n.Type != html.ElementNode {
+			return true
+		}
+		if isTag(n, "link") && c.expectWaits(n) {
+			blocked = true
+			return false
+		}
+		if sr := c.shadowRoots[n]; sr != nil {
+			walkDescendants(sr, visit)
+		}
+		return true
+	}
+	walkDescendants(root, visit)
+	return blocked
+}
+
+// expectWaits reports whether link n is a render-blocking expect link whose
+// target the document does not have yet.
+func (c *Context) expectWaits(n *html.Node) bool {
+	if !hasToken(attr(n, "rel"), "expect") || !hasToken(attr(n, "blocking"), "render") {
+		return false
+	}
+	if m, ok := getAttr(n, "media"); ok && !c.cssMediaTextMatches(m) {
+		return false
+	}
+	href, ok := getAttr(n, "href")
+	if !ok {
+		return false
+	}
+	u, err := c.resolve(href)
+	// (net/url drops an empty fragment: the attribute tells "#" apart)
+	if err != nil || !strings.Contains(href, "#") || !sameDocURL(u, c.url) {
+		return false
+	}
+	frag := u.Fragment
+	if frag == "" || strings.EqualFold(frag, "top") {
+		return true // not an element: blocks until parsing ends
+	}
+	return c.indicatedElement(frag) == nil
+}
+
+// indicatedElement returns the element of the document tree that fragment
+// frag indicates: the first with that id, else the first <a> with that name.
+func (c *Context) indicatedElement(frag string) *html.Node {
+	var byName *html.Node
+	found := findFirst(c.doc, func(e *html.Node) bool {
+		if v, ok := getAttr(e, "id"); ok && v == frag {
+			return true
+		}
+		if byName == nil && isTag(e, "a") && attr(e, "name") == frag {
+			byName = e
+		}
+		return false
+	})
+	if found != nil {
+		return found
+	}
+	return byName
+}
+
+// sameDocURL reports whether a and b differ at most in their fragment.
+func sameDocURL(a, b *url.URL) bool {
+	if b == nil {
+		return false
+	}
+	x, y := *a, *b
+	x.Fragment, x.RawFragment, y.Fragment, y.RawFragment = "", "", "", ""
+	return x.String() == y.String()
+}
+
+// hasToken reports whether the space-separated list s contains tok (ASCII
+// case-insensitively).
+func hasToken(s, tok string) bool {
+	for _, t := range strings.Fields(s) {
+		if strings.EqualFold(t, tok) {
+			return true
+		}
+	}
+	return false
+}

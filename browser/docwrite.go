@@ -22,18 +22,22 @@ type scriptParser struct {
 func (c *Context) documentOpen(d *html.Node) {
 	if d == c.doc {
 		c.checkDynamicMarkup("open")
+		if c.xmlDocs[d] {
+			c.throwDOM("InvalidStateError", "Failed to execute 'open' on 'Document': Only HTML documents support open().")
+		}
 	}
 	if d != c.doc || c.disposed {
 		return
 	}
 	// A script run by an active parser: open() does nothing.
-	if (c.parsing && c.scriptParser == nil) || (c.scriptParser != nil && c.scriptParser.lp.scriptDepth > 0) {
+	if (c.mainParser != nil && c.mainParser.scriptDepth > 0) || (c.scriptParser != nil && c.scriptParser.lp.scriptDepth > 0) {
 		return
 	}
 	if c.scriptParser != nil {
 		return // already open
 	}
-	c.parseGen++ // aborts the running parser's remaining steps
+	c.abortParser() // the parser of the source, waiting for a script
+	c.parseGen++    // aborts the parser's remaining steps
 	if c.iframeLoadInProgress {
 		c.muteIframeLoad = true
 	}
@@ -45,7 +49,9 @@ func (c *Context) documentOpen(d *html.Node) {
 	// script-created parser attaches them.
 	lp.ps = htmlparse.NewParser(lp.hooks(), !c.page.scriptsOff())
 	lp.real[lp.ps.Document()] = c.doc
-	c.scriptParser = &scriptParser{lp: lp}
+	s := &scriptParser{lp: lp}
+	lp.onDone = func() { c.maybeFinishScriptParser(s) } // after waiting for a script
+	c.scriptParser = s
 }
 
 // eraseListeners removes the event listeners and handlers of the window,
@@ -85,6 +91,9 @@ func (c *Context) maybeFinishScriptParser(s *scriptParser) {
 func (c *Context) documentClose(d *html.Node) {
 	if d == c.doc {
 		c.checkDynamicMarkup("close")
+		if c.xmlDocs[d] {
+			c.throwDOM("InvalidStateError", "Failed to execute 'close' on 'Document': Only HTML documents support close().")
+		}
 	}
 	s := c.scriptParser
 	if d != c.doc || s == nil || s.closed {
