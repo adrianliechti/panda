@@ -54,6 +54,16 @@ page, an HTML event loop, ES modules). It is documented in [doc.go](doc.go)
   AggregateError and SuppressedError, `cause`), DisposableStack,
   AsyncDisposableStack, globalThis, URI functions, `structuredClone`-ready
   hooks, `queueMicrotask`, `atob`/`btoa`, DOMException.
+- Date's local time zone is per runtime (`Runtime.SetTimeZone`, default
+  `time.Local`). `Date.prototype.toString` names the zone the way V8 does
+  ("GMT+0200 (Central European Summer Time)"), and zone IDs come out in
+  ICU's spelling (`Asia/Calcutta`; `TimeZoneID`, `CanonicalTimeZone`).
+- Embedder scripts: `CompileBuiltin` and `Realm.RunBuiltin` run platform
+  code written in JS. Its functions print as `function x() { [native code] }`
+  and its frames are left out of stack traces. `Realm.NameBuiltins` gives
+  anonymous built-in functions on the global object the names V8 shows
+  ("x", "get x"), and takes `prototype` and [[Construct]] from built-in
+  methods.
 - RegExp: all flags including `d`, `s`, `u`, `v` (set notation and string
   properties), `y`; named groups (duplicates in different alternatives),
   lookbehind, modifiers `(?i:...)`, Unicode property escapes (all of
@@ -65,12 +75,34 @@ page, an HTML event loop, ES modules). It is documented in [doc.go](doc.go)
   HTML comment syntax, `escape`/`unescape`, string HTML methods.
 - Errors follow V8:
   - `stack` is formatted as `"TypeError: msg\n    at fn (url:line:col)"`.
-    Method frames read `Type.method`, constructor frames `new C`, top-level
-    code and anonymous functions show just the location, builtins show
-    `(<anonymous>)`, and embedder (Web API) frames are omitted.
+    Method frames read `Type.method` (`[as key]` when called under another
+    key), constructor frames `new C`, top-level code shows just the
+    location, builtins show `(<anonymous>)`, and embedder (Web API) frames
+    are omitted, as are `call`, `apply` and `Reflect.apply`/`construct`.
+  - Positions are V8's: a call sits at the callee's last name (or its `(`),
+    a property access at its name, a setter call at its `=`.
+  - Anonymous functions are named as V8 infers them (`a.b = function ()
+    {}` prints `a.b`; `parser/infer.go`), following V8's lazy compilation:
+    only functions it compiles eagerly, such as `(function () {})()`, see
+    the names around them.
+  - Eval and `new Function` frames read `eval (eval at caller
+    (file:line:col), <anonymous>:line:col)`; `//# sourceURL=` names a
+    script, and unnamed scripts print `<anonymous>`.
+  - Async frames follow the awaiting functions (`at async f`,
+    `at async Promise.all (index n)`).
   - Messages use Chrome's wording: "Cannot read properties of undefined
     (reading 'x')", "o.f is not a function" (the callee as V8's
     CallPrinter renders it), "x is not iterable".
+  - Syntax errors carry V8's messages and positions ("Unexpected
+    identifier 'b'", "missing ) after argument list", "Unexpected strict
+    mode reserved word", at the token V8 blames), and so do RegExp errors
+    ("Invalid regular expression: /(/: Unterminated group") and JSON.parse
+    errors ("Expected ',' or '}' after property value in JSON at position
+    7 (line 1 column 8)", "Unexpected token 'x', "...x..." is not valid
+    JSON"). A script that does not compile keeps where the error is
+    internally (`Exception.SyntaxLocation`); the error has no `fileName`
+    or `lineNumber` property, as in V8. `syntax_v8_test.go` holds Chrome's
+    output for these.
   - `Error.captureStackTrace`, `Error.prepareStackTrace` (CallSite objects)
     and `Error.stackTraceLimit` are supported.
   - Error constructors omit their own frames.
@@ -128,15 +160,15 @@ The QuickJS-ng test files in `testdata/quickjs` run as subtests of
 | null_or_undefined.js | 0 | 1 |
 | test_base64.js | 1 | 0 |
 | test_bigint.js | 4 | 0 |
-| test_builtin.js | 26 | 4 |
+| test_builtin.js | 24 | 6 |
 | test_closure.js | 7 | 0 |
 | test_domexception.js | 4 | 0 |
 | test_language.js | 27 | 1 |
 | test_loop.js | 17 | 0 |
 | test_queue_microtask.js | 4 | 0 |
-| **Total** | **93** | **7** |
+| **Total** | **91** | **9** |
 
-Four failures are deliberate, because panda follows V8 (what pages see in
+Six failures are deliberate, because panda follows V8 (what pages see in
 Chrome) where QuickJS has its own conventions:
 
 - `null_or_undefined.js` expects QuickJS's wording "cannot read property
@@ -145,6 +177,17 @@ Chrome) where QuickJS has its own conventions:
   `test_exception_prepare_stack` and `test_exception_stack_size_limit`
   expect the position of `throw new Error()` at `Error`. V8, and panda,
   report the `new` token.
+- `test_builtin.js` / `test_function` expects QuickJS's multi-line
+  `function () {\n    [native code]\n}`. panda prints V8's one line,
+  `function max() { [native code] }`, with the function's name. Functions
+  of the embedder's own scripts (`CompileBuiltin`, `RunBuiltin`) read as
+  native too, and their frames stay out of stack traces.
+- `test_builtin.js` / `test_number` expects QuickJS's digits for
+  `(1.3).toString(7)`. panda gives V8's, `1.204620462046204621`.
+
+One assertion of `test_builtin.js` / `test_regexp` is changed to V8's
+message for `/[a-]/v` ("Invalid regular expression: /[a-]/v: Invalid
+character in character class"), so the rest of that test still runs.
 
 The other three:
 

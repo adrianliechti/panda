@@ -22,12 +22,12 @@ import (
 )
 
 type options struct {
-	selector, waitFor, until, userAgent, viewport, logLevel, cpuProfile string
-	out                                                                 string
-	links, images, verbose, noJS, full                                  bool
-	wait, timeout                                                       time.Duration
-	max, quality                                                        int
-	scale                                                               float64
+	selector, waitFor, until, userAgent, timeZone, viewport, logLevel, cpuProfile string
+	out                                                                           string
+	links, images, verbose, noJS, full                                            bool
+	wait, timeout                                                                 time.Duration
+	max, quality                                                                  int
+	scale                                                                         float64
 }
 
 // runPage runs a page command (markdown, text, html, state, eval,
@@ -104,6 +104,7 @@ func newFlags(o *options) *flag.FlagSet {
 	fs.BoolVar(&o.noJS, "no-js", false, "do not run the page's JavaScript (fastest for server-rendered pages)")
 	fs.DurationVar(&o.timeout, "timeout", 30*time.Second, "navigation and wait timeout")
 	fs.StringVar(&o.userAgent, "user-agent", "", "user agent (default: panda.UserAgent, Chrome on macOS)")
+	fs.StringVar(&o.timeZone, "timezone", "", "time zone, an IANA name such as Europe/Zurich (default: the system's)")
 	fs.StringVar(&o.viewport, "viewport", "1440x900", "viewport size WxH")
 	fs.BoolVar(&o.verbose, "v", false, "print what happened (navigation, dialogs, page errors) to stderr")
 	fs.StringVar(&o.logLevel, "log", "error", "browser log level (stderr): debug, info, warn, error")
@@ -140,8 +141,12 @@ func run(ctx context.Context, cmd string, pos []string, o options) (string, erro
 	if err != nil {
 		return "", fmt.Errorf("bad -viewport: %v", err)
 	}
+	if err := browser.CheckTimeZone(o.timeZone); err != nil {
+		return "", fmt.Errorf("bad -timezone: %v", err)
+	}
 	b := browser.New(browser.Options{
 		UserAgent:         o.userAgent,
+		TimeZone:          o.timeZone,
 		NavigationTimeout: o.timeout,
 		ViewportWidth:     w,
 		ViewportHeight:    h,

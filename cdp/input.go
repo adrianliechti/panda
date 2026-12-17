@@ -44,12 +44,14 @@ var buttonIndex = map[string]int{"none": 0, "left": 0, "middle": 1, "right": 2, 
 
 func inputMouse(r *request) (any, error) {
 	var p struct {
-		Type       string
-		X, Y       float64
-		Modifiers  int
-		Button     string
-		Buttons    *int
-		ClickCount int
+		Type           string
+		X, Y           float64
+		Modifiers      int
+		Button         string
+		Buttons        *int
+		ClickCount     int
+		Force          float64
+		DeltaX, DeltaY float64
 	}
 	if err := r.decode(&p); err != nil {
 		return nil, err
@@ -59,11 +61,14 @@ func inputMouse(r *request) (any, error) {
 	default:
 		return nil, invalidParams("Invalid parameters: type")
 	}
-	m := browser.MouseInit{X: p.X, Y: p.Y, Button: buttonIndex[p.Button], ClickCount: p.ClickCount, Modifiers: p.Modifiers}
-	if p.Buttons != nil {
+	m := browser.MouseInit{X: p.X, Y: p.Y, Button: buttonIndex[p.Button], ClickCount: p.ClickCount, Modifiers: p.Modifiers,
+		Force: p.Force, DeltaX: p.DeltaX, DeltaY: p.DeltaY}
+	switch {
+	case p.Buttons != nil:
 		m.Buttons = *p.Buttons
-	} else if p.Type == "mousePressed" {
-		m.Buttons = 1 << m.Button
+	case p.Type == "mousePressed", p.Type == "mouseMoved" && p.Button != "" && p.Button != "none":
+		// as Chrome: the button named is the one held down
+		m.Buttons = browser.ButtonBit(m.Button)
 	}
 	return r.s.onPage(func(c *browser.Context) (any, error) {
 		c.MouseEvent(p.Type, m)

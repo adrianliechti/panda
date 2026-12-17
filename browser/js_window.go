@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
 	"sort"
@@ -23,40 +24,39 @@ func (c *Context) installWindow() {
 	win := c.defineClass("Window", et, nil)
 	_ = w.SetPrototype(win.proto)
 	c.installWindowNamed()
-	c.defineHandlerProps(win.proto, windowHandlerNames()) // js_events.go
+	// [Global]: the window's members are its own properties, its
+	// prototype keeps only constants (window_surface.go). A worker realm
+	// reshapes its global from Window.prototype's (worker.js).
+	if c.worker != nil {
+		c.defineHandlerProps(win.proto, windowHandlerNames()) // js_events.go
+	} else {
+		c.defineHandlerProps(w, windowHandlerNames())
+	}
+	for _, o := range []*js.Object{win.proto, win.ctor} {
+		_ = defineData(o, "TEMPORARY", js.Int(0), false, false, true)
+		_ = defineData(o, "PERSISTENT", js.Int(1), false, false, true)
+	}
 
-	self := func(name string) {
-		_ = defineAccessorProp(w, name, newFn(vm, "", func(*js.Call) (js.Value, error) { return w.Value(), nil }), js.Undefined, true, true)
+	// [LegacyUnforgeable] attributes are not configurable (top, location:
+	// installFrameWindow, below).
+	unforgeable := func(name string, get func() js.Value) {
+		_ = defineAccessorProp(w, name, newFn(vm, "", func(*js.Call) (js.Value, error) { return get(), nil }), js.Undefined, false, true)
 	}
-	for _, name := range []string{"window", "top"} {
-		self(name)
-	}
+	unforgeable("window", func() js.Value { return w.Value() })
 	ro := func(name string, get func() js.Value) {
 		_ = defineAccessorProp(w, name, newFn(vm, "", func(*js.Call) (js.Value, error) { return get(), nil }), js.Undefined, true, true)
 	}
-	rw := func(name string, get func() js.Value) {
-		// Replaceable attribute: reading uses get until a script assigns.
-		var override js.Value
-		_ = defineAccessorProp(w, name, newFn(vm, "", func(*js.Call) (js.Value, error) {
-			if !override.IsUndefined() {
-				return override, nil
-			}
-			return get(), nil
-		}), newFn(vm, "", func(call *js.Call) (js.Value, error) { override = call.Arg(0); return js.Undefined, nil }), true, true)
-	}
-	for _, name := range []string{"self", "parent", "frames"} { // [Replaceable]
+	rw := func(name string, get func() js.Value) { c.defineReplaceable(w, name, get) }
+	for _, name := range []string{"self", "frames"} {
 		rw(name, func() js.Value { return w.Value() })
 	}
-	ro("document", func() js.Value { return c.wrap(c.doc) })
-	ro("frameElement", func() js.Value { return js.Null })
-	rw("opener", func() js.Value { return js.Null })
-	ro("closed", func() js.Value { return js.Bool(false) })
-	rw("length", func() js.Value { return js.Int(0) })
-	ro("origin", func() js.Value { return js.Str(c.origin()) })
+	unforgeable("document", func() js.Value { return c.wrap(c.doc) })
+	// parent, frameElement, opener, closed, length and name: installFrameWindow
+	rw("origin", func() js.Value { return js.Str(c.origin()) })
 	ro("isSecureContext", func() js.Value {
 		return js.Bool(c.url.Scheme == "https" || c.url.Hostname() == "localhost" || c.url.Hostname() == "127.0.0.1" || c.url.Scheme == "file")
 	})
-	ro("crossOriginIsolated", func() js.Value { return js.Bool(false) })
+	ro("crossOriginIsolated", func() js.Value { return js.Bool(c.isolated) })
 	// the viewport follows resizes (Page.SetViewport)
 	rw("innerWidth", func() js.Value { w, _ := c.viewport(); return js.Number(w) })
 	rw("innerHeight", func() js.Value { _, h := c.viewport(); return js.Number(h) })
@@ -68,8 +68,6 @@ func (c *Context) installWindow() {
 		rw(name, func() js.Value { return js.Number(v) })
 	}
 	rw("devicePixelRatio", func() js.Value { return js.Number(c.page.profile().DevicePixelRatio) })
-	nameVal := ""
-	_ = defineAccessorProp(w, "name", newFn(vm, "", func(*js.Call) (js.Value, error) { return js.Str(nameVal), nil }), newFn(vm, "", func(call *js.Call) (js.Value, error) { nameVal = call.String(0); return js.Undefined, nil }), true, true)
 	status := ""
 	_ = defineAccessorProp(w, "status", newFn(vm, "", func(*js.Call) (js.Value, error) { return js.Str(status), nil }), newFn(vm, "", func(call *js.Call) (js.Value, error) { status = call.String(0); return js.Undefined, nil }), true, true)
 
@@ -82,7 +80,7 @@ func (c *Context) installWindow() {
 	ro("history", func() js.Value { return c.history.Value() })
 	nav := c.installNavigator()
 	ro("navigator", func() js.Value { return nav.Value() })
-	ro("clientInformation", func() js.Value { return nav.Value() })
+	rw("clientInformation", func() js.Value { return nav.Value() })
 	screen := c.installScreen()
 	rw("screen", func() js.Value { return screen.Value() })
 	ro("customElements", func() js.Value { return c.customRegistry.Value() })
@@ -323,6 +321,17 @@ func (c *Context) installWindow() {
 	c.installFrameWindow()
 }
 
+// defineReplaceable defines the global object w's [Replaceable] readonly
+// attribute name: get answers until a script assigns it, and assigning
+// replaces the accessor with a data property (WebIDL).
+func (c *Context) defineReplaceable(w *js.Object, name string, get func() js.Value) {
+	vm := c.realm
+	_ = defineAccessorProp(w, name, newFn(vm, "", func(*js.Call) (js.Value, error) { return get(), nil }),
+		newFn(vm, "", func(call *js.Call) (js.Value, error) {
+			return js.Undefined, defineData(w, name, call.Arg(0), true, true, true)
+		}), true, true)
+}
+
 // ---------------------------------------------------------------------------
 // Location
 
@@ -361,7 +370,7 @@ func (c *Context) installLocation() {
 	}
 	def("href", c.href, func(v string) { navigateTo(v, false) })
 	def("origin", func() string { return urlOrigin(c.url) }, nil)
-	for _, part := range []string{"protocol", "host", "hostname", "port", "pathname", "search", "username", "password"} {
+	for _, part := range []string{"protocol", "host", "hostname", "port", "pathname", "search"} {
 		part := part
 		def(part, func() string {
 			if c.url.Scheme == "about" && part == "pathname" {
@@ -386,25 +395,24 @@ func (c *Context) installLocation() {
 		// type can't hold it, so the request says so (navigation.go).
 		locationNavigate(&navRequest{url: &u, method: http.MethodGet, histIndex: -1, initiator: c.incumbent(), emptyFragment: v == ""})
 	})
-	method := func(name string, fn func(call *js.Call) (js.Value, error)) {
-		f := newFn(vm, "", fn).Object()
-		_ = defineData(loc, name, f.Value(), false, false, true)
+	method := func(name string, length int, fn func(call *js.Call) (js.Value, error)) {
+		_ = defineData(loc, name, newFnN(vm, name, length, fn), false, false, true)
 	}
-	method("assign", func(call *js.Call) (js.Value, error) {
+	method("assign", 1, func(call *js.Call) (js.Value, error) {
 		if v, ok := c.forwardThis(call, "assign"); ok { // another window's Location
 			return v, nil
 		}
 		navigateTo(call.String(0), false)
 		return js.Undefined, nil
 	})
-	method("replace", func(call *js.Call) (js.Value, error) {
+	method("replace", 1, func(call *js.Call) (js.Value, error) {
 		if v, ok := c.forwardThis(call, "replace"); ok {
 			return v, nil
 		}
 		navigateTo(call.String(0), true)
 		return js.Undefined, nil
 	})
-	method("reload", func(call *js.Call) (js.Value, error) {
+	method("reload", 0, func(call *js.Call) (js.Value, error) {
 		if v, ok := c.forwardThis(call, "reload"); ok {
 			return v, nil
 		}
@@ -413,10 +421,32 @@ func (c *Context) installLocation() {
 			initiator: c.incumbent(), emptyFragment: c.emptyFragment})
 		return js.Undefined, nil
 	})
-	method("toString", func(call *js.Call) (js.Value, error) { return js.Str(c.url.String()), nil })
-	method("valueOf", func(call *js.Call) (js.Value, error) { return loc.Value(), nil })
-	anc, _ := vm.RunScript("", `(function(){ const l = []; l.contains = () => false; l.item = () => null; return l })()`)
-	_ = defineData(loc, "ancestorOrigins", anc, false, false, true)
+	method("toString", 0, func(call *js.Call) (js.Value, error) { return js.Str(c.url.String()), nil })
+	// valueOf is Object.prototype.valueOf, and @@toPrimitive undefined
+	// (HTML's Location object setup).
+	if op, err := vm.RunBuiltin("", `Object.prototype.valueOf`); err == nil {
+		_ = defineData(loc, "valueOf", op, false, false, false)
+	}
+	if tp, err := vm.RunBuiltin("", `Symbol.toPrimitive`); err == nil {
+		_ = loc.DefineValue(c.rt.SymbolAtom(tp), js.Undefined, 0)
+	}
+	// ancestorOrigins: a DOMStringList of the origins of the containing
+	// browsing contexts (none: frames show their own in theirs).
+	var anc js.Value
+	_ = defineAccessorProp(loc, "ancestorOrigins", newFn(vm, "", func(*js.Call) (js.Value, error) {
+		if anc.IsUndefined() {
+			mk, _ := assertFunction(jsGet(c.native, "stringList"))
+			if mk == nil {
+				return js.Undefined, nil
+			}
+			v, err := mk(js.Undefined, newArray(vm, nil).Value())
+			if err != nil {
+				return js.Undefined, err
+			}
+			anc = v
+		}
+		return anc, nil
+	}), js.Undefined, false, true)
 }
 
 // ---------------------------------------------------------------------------
@@ -536,7 +566,7 @@ func (c *Context) installScreen() *js.Object {
 		v := v
 		cl.getter(k, func(js.Value) (js.Value, error) { return js.Number(v), nil })
 	}
-	orient, _ := vm.RunScript("", `({type: "landscape-primary", angle: 0, addEventListener(){}, removeEventListener(){}, lock(){ return Promise.resolve() }, unlock(){}})`)
+	orient, _ := vm.RunBuiltin("", `({type: "landscape-primary", angle: 0, addEventListener(){}, removeEventListener(){}, lock(){ return Promise.resolve() }, unlock(){}})`)
 	cl.getter("orientation", func(js.Value) (js.Value, error) { return orient, nil })
 	return s
 }
@@ -705,14 +735,15 @@ func (c *Context) installConsole() {
 		}
 		return js.Undefined, nil
 	}))
-	_ = console.Set("group", newFn(vm, "group", func(call *js.Call) (js.Value, error) {
-		if call.Len() > 0 {
-			emit("startGroup", call.Args())
-		}
-		group++
-		return js.Undefined, nil
-	}))
-	_ = console.Set("groupCollapsed", jsGet(console, "group"))
+	for _, name := range []string{"group", "groupCollapsed"} {
+		_ = console.Set(name, newFn(vm, name, func(call *js.Call) (js.Value, error) {
+			if call.Len() > 0 {
+				emit("startGroup", call.Args())
+			}
+			group++
+			return js.Undefined, nil
+		}))
+	}
 	_ = console.Set("groupEnd", newFn(vm, "groupEnd", func(call *js.Call) (js.Value, error) {
 		if group > 0 {
 			group--
@@ -761,7 +792,7 @@ func (c *Context) formatConsole(args []js.Value) string {
 	}
 	var parts []string
 	start := 0
-	if s, ok := exportValue(args[0]).(string); ok && strings.Contains(s, "%") && len(args) > 1 {
+	if s, ok := args[0].AsString(); ok && strings.Contains(s, "%") && len(args) > 1 {
 		var sb strings.Builder
 		ai := 1
 		for i := 0; i < len(s); i++ {
@@ -772,9 +803,13 @@ func (c *Context) formatConsole(args []js.Value) string {
 						switch s[i+1] {
 						case 'c':
 						case 'd', 'i':
-							sb.WriteString(strconv.FormatInt(toInt(args[ai]), 10))
+							if n := consoleNumber(args[ai]); n != n || math.IsInf(n, 0) {
+								sb.WriteString(formatNumber(n))
+							} else {
+								sb.WriteString(strconv.FormatFloat(math.Trunc(n), 'f', -1, 64))
+							}
 						case 'f':
-							sb.WriteString(formatNumber(toNum(args[ai])))
+							sb.WriteString(formatNumber(consoleNumber(args[ai])))
 						default:
 							sb.WriteString(c.FormatValue(args[ai], 1))
 						}
@@ -803,7 +838,18 @@ func (c *Context) formatConsole(args []js.Value) string {
 	return strings.Join(parts, " ")
 }
 
-// FormatValue renders a value for logs (depth limits nesting).
+// consoleNumber converts a %d/%i/%f argument without running script: an
+// object is NaN rather than its valueOf.
+func consoleNumber(v js.Value) float64 {
+	if _, ok := asObj(v); ok {
+		return math.NaN()
+	}
+	return toNum(v)
+}
+
+// FormatValue renders a value for logs (depth limits nesting). It runs no
+// page script (no getter, Proxy trap, toString or valueOf), so logging a
+// value is invisible to the page, as it is in Chrome.
 func (c *Context) FormatValue(v js.Value, depth int) string {
 	switch {
 	case v.IsUndefined():
@@ -813,7 +859,7 @@ func (c *Context) FormatValue(v js.Value, depth int) string {
 	}
 	o, ok := asObj(v)
 	if !ok {
-		if s, ok := exportValue(v).(string); ok {
+		if s, ok := v.AsString(); ok {
 			if depth < 2 {
 				return strconv.Quote(s)
 			}
@@ -837,48 +883,69 @@ func (c *Context) FormatValue(v js.Value, depth int) string {
 		}
 		return nodeName(n)
 	}
-	if _, isFn := assertFunction(o.Value()); isFn {
-		name := jsGet(o, "name")
-		if !name.IsUndefined() && toStr(name) != "" {
-			return "ƒ " + toStr(name) + "()"
+	if o.IsCallable() {
+		if name, acc, ok := o.PeekOwn("name"); ok && !acc {
+			if s, ok := name.AsString(); ok && s != "" {
+				return "ƒ " + s + "()"
+			}
 		}
 		return "ƒ ()"
 	}
-	if o.ClassName() == "Error" {
-		if st := jsGet(o, "stack"); !st.IsUndefined() {
-			return toStr(st)
+	if target, _, ok := o.ProxyTarget(); ok {
+		if target == nil {
+			return "Proxy"
 		}
-		return toStr(o.Value())
+		return "Proxy(" + target.ConstructorName() + ")"
 	}
-	if depth <= 0 {
-		if o.ClassName() == "Array" {
-			return "[...]"
+	n, _ := o.PeekLength()
+	switch o.ClassName() {
+	case "Error":
+		return o.ErrorDescription()
+	case "Date":
+		t, _ := o.DateValue()
+		return o.Runtime().DateString(t)
+	case "RegExp":
+		src, flags, _ := o.RegExpSource()
+		return "/" + src + "/" + flags
+	case "Promise":
+		return "Promise"
+	case "Map", "Set":
+		return fmt.Sprintf("%s(%d)", o.ClassName(), n)
+	}
+	field := func(key string) string {
+		v, acc, ok := o.PeekOwn(key)
+		switch {
+		case !ok:
+			return "empty"
+		case acc:
+			return "(...)"
 		}
-		return "{...}"
+		return c.FormatValue(v, depth-1)
 	}
 	if o.ClassName() == "Array" {
-		l := int(toInt(jsGet(o, "length")))
-		items := make([]string, 0, min(l, 100))
-		for i := 0; i < l && i < 100; i++ {
-			items = append(items, c.FormatValue(jsGet(o, strconv.Itoa(i)), depth-1))
+		if depth <= 0 {
+			return "[...]"
 		}
-		if l > 100 {
-			items = append(items, fmt.Sprintf("... %d more", l-100))
+		items := make([]string, 0, min(n, 100))
+		for i := 0; i < n && i < 100; i++ {
+			items = append(items, field(strconv.Itoa(i)))
+		}
+		if n > 100 {
+			items = append(items, fmt.Sprintf("... %d more", n-100))
 		}
 		return "[" + strings.Join(items, ", ") + "]"
 	}
-	switch o.ClassName() {
-	case "Date", "RegExp", "Promise", "Map", "Set":
-		return toStr(o.Value())
+	if depth <= 0 {
+		return "{...}"
 	}
-	keys := keysOf(o)
+	keys := o.PeekKeys()
 	items := make([]string, 0, len(keys))
 	for i, k := range keys {
 		if i >= 50 {
 			items = append(items, "...")
 			break
 		}
-		items = append(items, k+": "+c.FormatValue(jsGet(o, k), depth-1))
+		items = append(items, k+": "+field(k))
 	}
 	return "{" + strings.Join(items, ", ") + "}"
 }
@@ -891,7 +958,7 @@ func (c *Context) installPerformance() {
 	et := c.classes["EventTarget"]
 	cl := c.defineClass("Performance", et, nil)
 	perf := cl.instance()
-	origin := float64(c.timeOrigin.UnixMicro()) / 1000
+	origin := float64(c.timeOrigin.UnixMicro()/100) / 10 // coarsened like now()
 	cl.method("now", func(*js.Call) (js.Value, error) { return js.Number(c.now()), nil })
 	cl.getter("timeOrigin", func(js.Value) (js.Value, error) { return js.Number(origin), nil })
 	cl.method("toJSON", func(*js.Call) (js.Value, error) {
@@ -899,7 +966,7 @@ func (c *Context) installPerformance() {
 		_ = o.Set("timeOrigin", js.Number(origin))
 		return o.Value(), nil
 	})
-	_ = defineData(c.window, "performance", perf.Value(), true, true, false)
+	c.defineReplaceable(c.window, "performance", func() js.Value { return perf.Value() })
 	c.performance = perf
 }
 

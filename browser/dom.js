@@ -7,36 +7,55 @@
   const tag = (cls, name) =>
     Object.defineProperty(cls.prototype, Symbol.toStringTag, { value: name, configurable: true });
   // ---------------------------------------------------------------- traversal
-  const NodeFilter = {
+  // NodeFilter is a callback interface's interface object: a function that
+  // holds the constants, read-only.
+  const NodeFilter = N.callbackInterface('NodeFilter');
+  for (const [k, v] of Object.entries({
     FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3,
     SHOW_ALL: 0xFFFFFFFF, SHOW_ELEMENT: 0x1, SHOW_ATTRIBUTE: 0x2, SHOW_TEXT: 0x4, SHOW_CDATA_SECTION: 0x8,
     SHOW_ENTITY_REFERENCE: 0x10, SHOW_ENTITY: 0x20, SHOW_PROCESSING_INSTRUCTION: 0x40, SHOW_COMMENT: 0x80,
     SHOW_DOCUMENT: 0x100, SHOW_DOCUMENT_TYPE: 0x200, SHOW_DOCUMENT_FRAGMENT: 0x400, SHOW_NOTATION: 0x800,
-  };
+  })) Object.defineProperty(NodeFilter, k, { value: v, enumerable: true });
   defineGlobal('NodeFilter', NodeFilter);
-  const acceptNode = (w, node) => {
-    if (w.__active) throw new DOMException('Recursive filter invocation', 'InvalidStateError');
+  // TreeWalker and NodeIterator keep their state in a record (#s) that
+  // filtering shares: root, whatToShow, filter and the active flag.
+  const TOKEN = N.hiddenSymbol('traversal');
+  const acceptNode = (s, node) => {
+    if (s.active) throw new DOMException('Recursive filter invocation', 'InvalidStateError');
     const bit = 1 << (node.nodeType - 1);
-    if (!(w.whatToShow & bit)) return NodeFilter.FILTER_SKIP;
-    const f = w.filter;
+    if (!(s.whatToShow & bit)) return NodeFilter.FILTER_SKIP;
+    const f = s.filter;
     if (!f) return NodeFilter.FILTER_ACCEPT;
-    w.__active = true;
-    try { return typeof f === 'function' ? f(node) : f.acceptNode(node); } finally { w.__active = false; }
+    s.active = true;
+    try { return (+(typeof f === 'function' ? f(node) : f.acceptNode(node))) & 0xFFFF; } finally { s.active = false; }
+  };
+  const traversalState = (token, root, whatToShow, filter) => {
+    if (token !== TOKEN) throw new TypeError('Illegal constructor');
+    return { root, whatToShow: whatToShow === undefined ? 0xFFFFFFFF : whatToShow >>> 0, filter: filter === undefined ? null : filter, active: false };
   };
   class TreeWalker {
-    constructor(root, whatToShow = 0xFFFFFFFF, filter = null) { this.root = root; this.whatToShow = whatToShow >>> 0; this.filter = filter; this.currentNode = root; define(this, '__active', false); }
-    parentNode() { let n = this.currentNode; while (n && n !== this.root) { n = n.parentNode; if (n && acceptNode(this, n) === 1) return (this.currentNode = n); } return null; }
+    #s; #cur;
+    constructor() { this.#s = traversalState(...arguments); this.#cur = this.#s.root; }
+    get root() { return this.#s.root; }
+    get whatToShow() { return this.#s.whatToShow; }
+    get filter() { return this.#s.filter; }
+    get currentNode() { return this.#cur; }
+    set currentNode(n) {
+      if (!(n instanceof Node)) throw new TypeError("Failed to set the 'currentNode' property on 'TreeWalker': The provided value is not of type 'Node'.");
+      this.#cur = n;
+    }
+    parentNode() { let n = this.#cur; while (n && n !== this.#s.root) { n = n.parentNode; if (n && acceptNode(this.#s, n) === 1) return (this.#cur = n); } return null; }
     #child(first) {
-      let n = first ? this.currentNode.firstChild : this.currentNode.lastChild;
+      let n = first ? this.#cur.firstChild : this.#cur.lastChild;
       while (n) {
-        const r = acceptNode(this, n);
-        if (r === 1) return (this.currentNode = n);
+        const r = acceptNode(this.#s, n);
+        if (r === 1) return (this.#cur = n);
         if (r === 3) { const c = first ? n.firstChild : n.lastChild; if (c) { n = c; continue; } }
         while (n) {
           const s = first ? n.nextSibling : n.previousSibling;
           if (s) { n = s; break; }
           const p = n.parentNode;
-          if (!p || p === this.root || p === this.currentNode) return null;
+          if (!p || p === this.#s.root || p === this.#cur) return null;
           n = p;
         }
       }
@@ -45,82 +64,88 @@
     firstChild() { return this.#child(true); }
     lastChild() { return this.#child(false); }
     #sibling(next) {
-      let n = this.currentNode;
-      if (n === this.root) return null;
+      let n = this.#cur;
+      if (n === this.#s.root) return null;
       for (;;) {
         let s = next ? n.nextSibling : n.previousSibling;
         while (s) {
           n = s;
-          const r = acceptNode(this, n);
-          if (r === 1) return (this.currentNode = n);
+          const r = acceptNode(this.#s, n);
+          if (r === 1) return (this.#cur = n);
           s = next ? n.firstChild : n.lastChild;
           if (r === 2 || !s) s = next ? n.nextSibling : n.previousSibling;
         }
         n = n.parentNode;
-        if (!n || n === this.root) return null;
-        if (acceptNode(this, n) === 1) return null;
+        if (!n || n === this.#s.root) return null;
+        if (acceptNode(this.#s, n) === 1) return null;
       }
     }
     nextSibling() { return this.#sibling(true); }
     previousSibling() { return this.#sibling(false); }
     previousNode() {
-      let n = this.currentNode;
-      while (n !== this.root) {
+      let n = this.#cur;
+      while (n !== this.#s.root) {
         let s = n.previousSibling;
         while (s) {
           n = s;
-          let r = acceptNode(this, n);
-          while (r !== 2 && n.lastChild) { n = n.lastChild; r = acceptNode(this, n); }
-          if (r === 1) return (this.currentNode = n);
+          let r = acceptNode(this.#s, n);
+          while (r !== 2 && n.lastChild) { n = n.lastChild; r = acceptNode(this.#s, n); }
+          if (r === 1) return (this.#cur = n);
           s = n.previousSibling;
         }
-        if (n === this.root || !n.parentNode) return null;
+        if (n === this.#s.root || !n.parentNode) return null;
         n = n.parentNode;
-        if (acceptNode(this, n) === 1) return (this.currentNode = n);
+        if (acceptNode(this.#s, n) === 1) return (this.#cur = n);
       }
       return null;
     }
     nextNode() {
-      let n = this.currentNode, r = 1;
+      let n = this.#cur, r = 1;
       for (;;) {
-        while (r !== 2 && n.firstChild) { n = n.firstChild; r = acceptNode(this, n); if (r === 1) return (this.currentNode = n); }
+        while (r !== 2 && n.firstChild) { n = n.firstChild; r = acceptNode(this.#s, n); if (r === 1) return (this.#cur = n); }
         let s = null, t = n;
         while (t) {
-          if (t === this.root) return null;
+          if (t === this.#s.root) return null;
           s = t.nextSibling;
           if (s) break;
           t = t.parentNode;
         }
         if (!s) return null;
-        n = s; r = acceptNode(this, n);
-        if (r === 1) return (this.currentNode = n);
+        n = s; r = acceptNode(this.#s, n);
+        if (r === 1) return (this.#cur = n);
       }
     }
   }
   defineGlobal('TreeWalker', TreeWalker);
   class NodeIterator {
-    constructor(root, whatToShow = 0xFFFFFFFF, filter = null) { this.root = root; this.whatToShow = whatToShow >>> 0; this.filter = filter; this.referenceNode = root; this.pointerBeforeReferenceNode = true; define(this, '__active', false); }
-    #following(n) { if (n.firstChild) return n.firstChild; while (n && n !== this.root) { if (n.nextSibling) return n.nextSibling; n = n.parentNode; } return null; }
-    #preceding(n) { if (n === this.root) return null; let p = n.previousSibling; if (!p) return n.parentNode; while (p.lastChild) p = p.lastChild; return p; }
+    #s; #ref; #before = true;
+    constructor() { this.#s = traversalState(...arguments); this.#ref = this.#s.root; }
+    get root() { return this.#s.root; }
+    get referenceNode() { return this.#ref; }
+    get pointerBeforeReferenceNode() { return this.#before; }
+    get whatToShow() { return this.#s.whatToShow; }
+    get filter() { return this.#s.filter; }
+    #following(n) { if (n.firstChild) return n.firstChild; while (n && n !== this.#s.root) { if (n.nextSibling) return n.nextSibling; n = n.parentNode; } return null; }
+    #preceding(n) { if (n === this.#s.root) return null; let p = n.previousSibling; if (!p) return n.parentNode; while (p.lastChild) p = p.lastChild; return p; }
     nextNode() {
-      let n = this.referenceNode, before = this.pointerBeforeReferenceNode;
+      let n = this.#ref, before = this.#before;
       for (;;) {
         if (!before) { n = this.#following(n); if (!n) return null; } else before = false;
-        if (acceptNode(this, n) === 1) { this.referenceNode = n; this.pointerBeforeReferenceNode = false; return n; }
+        if (acceptNode(this.#s, n) === 1) { this.#ref = n; this.#before = false; return n; }
       }
     }
     previousNode() {
-      let n = this.referenceNode, before = this.pointerBeforeReferenceNode;
+      let n = this.#ref, before = this.#before;
       for (;;) {
         if (before) { n = this.#preceding(n); if (!n) return null; } else before = true;
-        if (acceptNode(this, n) === 1) { this.referenceNode = n; this.pointerBeforeReferenceNode = true; return n; }
+        if (acceptNode(this.#s, n) === 1) { this.#ref = n; this.#before = true; return n; }
       }
     }
     detach() {}
   }
   defineGlobal('NodeIterator', NodeIterator);
-  define(Document.prototype, 'createTreeWalker', function (root, what, filter) { if (!(root instanceof Node)) throw new TypeError("Failed to execute 'createTreeWalker' on 'Document': parameter 1 is not of type 'Node'."); return new TreeWalker(root, what, filter); });
-  define(Document.prototype, 'createNodeIterator', function (root, what, filter) { if (!(root instanceof Node)) throw new TypeError("Failed to execute 'createNodeIterator' on 'Document': parameter 1 is not of type 'Node'."); return new NodeIterator(root, what, filter); });
+  define(Document.prototype, 'createTreeWalker', function (root, what, filter) { if (!(root instanceof Node)) throw new TypeError("Failed to execute 'createTreeWalker' on 'Document': parameter 1 is not of type 'Node'."); return new TreeWalker(TOKEN, root, what, filter); });
+  define(Document.prototype, 'createNodeIterator', function (root, what, filter) { if (!(root instanceof Node)) throw new TypeError("Failed to execute 'createNodeIterator' on 'Document': parameter 1 is not of type 'Node'."); return new NodeIterator(TOKEN, root, what, filter); });
 
   // ---------------------------------------------------------------- DOMParser, XMLSerializer, DOMImplementation
   class DOMParser {
@@ -168,19 +193,35 @@
   define(DOMImplementation.prototype, 'hasFeature', function () { return true; });
 
   // ---------------------------------------------------------------- CustomStateSet
+  // ElementInternals.states: a setlike of strings (no Set: its members
+  // stand for one kept out of sight). N.customStateHas answers :state()
+  // without the page's code.
   {
-    let allow = false;
-    class CustomStateSet extends Set {
-      constructor() {
-        if (!allow) throw new TypeError('Illegal constructor');
-        super();
+    const TOKEN = N.hiddenSymbol('customStateSet');
+    const sets = new WeakMap();
+    const setOf = (o) => { const s = sets.get(o); if (!s) throw new TypeError('Illegal invocation'); return s; };
+    const S = Set.prototype;
+    const { add, clear, delete: del, entries, forEach, has, keys, values } = S;
+    const size = Object.getOwnPropertyDescriptor(S, 'size').get;
+    class CustomStateSet {
+      constructor(t) { if (t !== TOKEN) throw new TypeError('Illegal constructor'); sets.set(this, new Set()); }
+      get size() { return size.call(setOf(this)); }
+      add(value) { add.call(setOf(this), String(value)); }
+      clear() { clear.call(setOf(this)); }
+      delete(value) { return del.call(setOf(this), String(value)); }
+      entries() { return entries.call(setOf(this)); }
+      forEach(callback) {
+        const s = setOf(this), thisArg = arguments[1];
+        if (typeof callback !== 'function') throw new TypeError("Failed to execute 'forEach' on 'CustomStateSet': The callback provided as parameter 1 is not a function.");
+        forEach.call(s, (v) => { callback.call(thisArg, v, v, this); });
       }
+      has(value) { return has.call(setOf(this), String(value)); }
+      keys() { return keys.call(setOf(this)); }
+      values() { return values.call(setOf(this)); }
     }
     tag(CustomStateSet, 'CustomStateSet');
     defineGlobal('CustomStateSet', CustomStateSet);
-    N.newCustomStateSet = () => {
-      allow = true;
-      try { return new CustomStateSet(); } finally { allow = false; }
-    };
+    N.newCustomStateSet = () => new CustomStateSet(TOKEN);
+    N.customStateHas = (o, name) => { const s = sets.get(o); return !!s && has.call(s, name); };
   }
 })

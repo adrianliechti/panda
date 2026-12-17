@@ -108,15 +108,17 @@ func (r *Runtime) initLegacyRegExp(ctor *Object) {
 		}
 		return part(l, l.caps[1], l.s.Len())
 	}
+	// V8 gives the statics other than input a setter that does nothing.
+	noop := func(r *Runtime, this Value, args []Value) Value { return Undefined }
 	for _, p := range []struct {
 		names    [2]string
 		get, set nativeFn
 	}{
 		{[2]string{"input", "$_"}, input, setInput},
-		{[2]string{"lastMatch", "$&"}, lastMatch, nil},
-		{[2]string{"lastParen", "$+"}, lastParen, nil},
-		{[2]string{"leftContext", "$`"}, left, nil},
-		{[2]string{"rightContext", "$'"}, right, nil},
+		{[2]string{"lastMatch", "$&"}, lastMatch, noop},
+		{[2]string{"lastParen", "$+"}, lastParen, noop},
+		{[2]string{"leftContext", "$`"}, left, noop},
+		{[2]string{"rightContext", "$'"}, right, noop},
 	} {
 		for _, name := range p.names {
 			r.defineGetter(ctor, r.atoms.internGo(name), name, p.get, p.set)
@@ -127,7 +129,7 @@ func (r *Runtime) initLegacyRegExp(ctor *Object) {
 		name := "$" + string(rune('0'+i))
 		r.defineGetter(ctor, r.atoms.internGo(name), name, func(r *Runtime, this Value, args []Value) Value {
 			return group(check(this), n)
-		}, nil)
+		}, noop)
 	}
 }
 
@@ -174,6 +176,23 @@ func (r *Runtime) compileRegExp(pattern *String, flags string) *regexp.Regexp {
 	return re
 }
 
+// regexpErrorMessage is V8's message for a pattern syntax error.
+func regexpErrorMessage(pattern *String, flags string, err error) string {
+	return "Invalid regular expression: /" + pattern.String() + "/" + flags + ": " + err.Error()
+}
+
+// canonicalRegExpFlags orders flags as the RegExp constructor's errors
+// show them.
+func canonicalRegExpFlags(flags string) string {
+	var b []byte
+	for _, c := range "dgimsuvy" {
+		if strings.ContainsRune(flags, c) {
+			b = append(b, byte(c))
+		}
+	}
+	return string(b)
+}
+
 // cachedRegExp compiles a regular expression through the process-wide
 // cache; on error it returns nil and the SyntaxError message. The compiler
 // uses it for the early errors of regular expression literals.
@@ -184,14 +203,10 @@ func cachedRegExp(pattern *String, flags string) (*regexp.Regexp, string) {
 	}
 	re, err := regexp.Compile(pattern.U16(), flags)
 	if err != nil {
-		msg := err.Error()
-		if strings.Contains(msg, "flags") {
-			return nil, "invalid regular expression flags"
+		if _, ferr := regexp.ParseFlags(flags); ferr != nil {
+			return nil, "Invalid flags supplied to RegExp constructor '" + flags + "'"
 		}
-		if !strings.Contains(msg, "regular expression") {
-			msg += " in regular expression"
-		}
-		return nil, msg
+		return nil, regexpErrorMessage(pattern, canonicalRegExpFlags(flags), err)
 	}
 	if regexpCacheCount.Load() < regexpCacheMax {
 		if _, loaded := regexpCache.LoadOrStore(key, re); !loaded {
@@ -501,7 +516,19 @@ func (r *Runtime) initRegExp() {
 		}
 		return r.regexpSplit(this.obj(), r.toString(arg(args, 0)), arg(args, 1))
 	})
-	// snapshot for the fast paths (fastRegExp)
+	// V8 shows String.prototype.replace, not the @@replace it calls.
+	for _, sym := range []Atom{symMatch, symMatchAll, symReplace, symSearch, symSplit} {
+		if i := proto.shape.find(sym); i >= 0 && proto.slots[i].k == KindObject {
+			hideFrame(proto.slots[i].obj(), frameUnderNative)
+		}
+	}
+	r.snapshotRegExp()
+}
+
+// snapshotRegExp records the pristine RegExp.prototype and constructor
+// for the fast paths (fastRegExp).
+func (r *Runtime) snapshotRegExp() {
+	proto, ctor := r.regexpProto, r.regexpCtor
 	r.regexpInstShape = r.rootShape.withProp(atomLastIndex, propWritable)
 	r.regexpProtoShape = proto.shape
 	r.regexpProtoSlots = append([]Value(nil), proto.slots...)

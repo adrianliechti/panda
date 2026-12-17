@@ -185,8 +185,15 @@ type Token struct {
 	// Escaped reports that an identifier/keyword contained unicode escapes.
 	Escaped bool
 	// OctalEscape reports a legacy octal escape (or \8 \9) in a string or a
-	// legacy octal number literal; illegal in strict mode.
+	// legacy octal number literal; illegal in strict mode, where OctalMsg
+	// at OctalAt is the error.
 	OctalEscape bool
+	OctalAt     int
+	OctalMsg    string
+	// EscapeErr is the error of the first invalid escape in a template
+	// (an error unless the template is tagged), at EscapeAt.
+	EscapeErr string
+	EscapeAt  int
 	// TplTail reports that a Template token ends with '`' (no substitution
 	// follows). CookedOK is false when the cooked value is undefined
 	// (invalid escape in a tagged template).

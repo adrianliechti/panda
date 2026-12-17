@@ -140,7 +140,7 @@ func TestHostClass(t *testing.T) {
 		{`Node.ELEMENT_NODE + Node.prototype.ELEMENT_NODE`, "2"},
 		{`Node.prototype.appendChild.length + ":" + Node.prototype.appendChild.name`, "1:appendChild"},
 		{`Object.getOwnPropertyDescriptor(Node.prototype, "textContent").get.name`, "get textContent"},
-		{`try { new Node() } catch (e) { e instanceof TypeError && e.message }`, "Illegal constructor"},
+		{`try { new Node() } catch (e) { e instanceof TypeError && e.message }`, "Failed to construct 'Node': Illegal constructor"},
 		{`try { Element() } catch (e) { e instanceof TypeError }`, "true"},
 		{`var e = new Element("span"); e.tagName`, "SPAN"},
 		{`body.appendChild(new Element("p")); body.childCount`, "1"},

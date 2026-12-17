@@ -92,8 +92,8 @@ func (p *painter) drawFitted(dst *image.RGBA, img image.Image, r frect, st *layo
 		}
 	}
 	px, py := st.ObjectPosition[0], st.ObjectPosition[1]
-	x := r.x0 + px.Px*p.s + px.Pct/100*(r.w()-w)
-	y := r.y0 + py.Px*p.s + py.Pct/100*(r.h()-h)
+	x := r.x0 + offset(px, (r.w()-w)/p.s)*p.s
+	y := r.y0 + offset(py, (r.h()-h)/p.s)*p.s
 	clip := r.snap().Intersect(dst.Bounds())
 	if clip.Empty() {
 		return

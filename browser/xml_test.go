@@ -15,12 +15,12 @@ func xmlTestParse(src string) (*html.Node, map[*html.Node]bool, map[*html.Node]s
 }
 
 func xmlTestContext() *Context {
-	return &Context{
+	return &Context{docState: &docState{
 		cdata:           map[*html.Node]bool{},
 		piTarget:        map[*html.Node]string{},
 		fragments:       map[*html.Node]bool{},
 		templateContent: map[*html.Node]*html.Node{},
-	}
+	}}
 }
 
 func TestXMLWellFormedness(t *testing.T) {

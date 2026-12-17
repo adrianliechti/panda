@@ -76,7 +76,7 @@ func (c *Context) legacyFactory(name string, proto *js.Object, build func(call *
 		return c.wrap(build(call)), nil
 	})
 	// A script function, so that calling it without new can be detected.
-	mk, err := vm.RunScript("", `(function (make, msg) {
+	mk, err := vm.RunBuiltin("", `(function (make, msg) {
 		return function `+name+`(...args) {
 			if (new.target === undefined) throw new TypeError(msg);
 			return make(...args);

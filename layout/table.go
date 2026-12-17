@@ -461,9 +461,13 @@ func (lc *lctx) tableDistribute(g *tgrid, cols, mins, maxs []float64, avail floa
 			continue
 		}
 		any = true
-		if w.Pct > 0 {
+		p := w.Pct
+		if w.Calc != nil && avail > 0 {
+			p = w.Calc.Eval(avail) / avail * 100 // its share of the table
+		}
+		if p > 0 {
 			kind[c.col] = cPct
-			pct[c.col] = math.Max(pct[c.col], w.Pct)
+			pct[c.col] = math.Max(pct[c.col], p)
 		} else if kind[c.col] == cAuto {
 			kind[c.col] = cFixed
 		}

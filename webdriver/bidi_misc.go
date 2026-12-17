@@ -48,7 +48,7 @@ func (ss *Session) onConsole(ps *pageState, e browser.ConsoleEvent) {
 	if b == nil || e.Context.Disposed() {
 		return
 	}
-	re := ss.realmOf(e.Context, "", b)
+	re := ss.realmOfWorld(e.Context, b)
 	args := []any{}
 	for _, a := range e.Args {
 		v, err := ss.serialize(e.Context, re, a, serOpts{maxDom: 0, maxObj: 1, shadow: "none"}, "none")
@@ -87,7 +87,7 @@ func (ss *Session) onException(ps *pageState, e browser.ExceptionEvent) {
 	}
 	src := map[string]any{"context": b.id}
 	if !e.Context.Disposed() {
-		src["realm"] = ss.realmOf(e.Context, "", b).id
+		src["realm"] = ss.realmOfWorld(e.Context, b).id
 	}
 	ss.emit("log.entryAdded", b.id, map[string]any{
 		"type":       "javascript",
@@ -693,11 +693,16 @@ func init() {
 			if len(files) > 1 && !hasAttr(n, "multiple") {
 				return errorf("unable to set file input", "unable to set file input: the input does not accept multiple files")
 			}
-			if len(files) == 0 {
-				_, err := c.CallFunction(clearJS, c.Wrap(n))
-				return asError(err)
+			// the selection replaces the input's files (none clears it)
+			sel := make([]browser.InputFile, 0, len(files))
+			for _, p := range files {
+				f, err := browser.ReadInputFile(p)
+				if err != nil {
+					return errorf(errInvalidArgument, "invalid argument: File not found: %s", p)
+				}
+				sel = append(sel, f)
 			}
-			return ss.setFiles(c, n, strings.Join(files, "\n"))
+			return asError(c.SetInputFiles(n, sel, false))
 		})
 	}
 }
@@ -746,7 +751,30 @@ func init() {
 		}
 		return nil, nil
 	}
-	for _, m := range []string{"emulation.setGeolocationOverride", "emulation.setLocaleOverride", "emulation.setTimezoneOverride",
+	bidiHandlers["emulation.setTimezoneOverride"] = func(ss *Session, r *bidiRequest) (any, error) {
+		var tz *string // required, null resets
+		if _, ok := r.params["timezone"]; !ok {
+			return nil, errorf(errInvalidArgument, "missing parameter %q", "timezone")
+		}
+		if err := r.decode("timezone", &tz, false); err != nil {
+			return nil, err
+		}
+		pages, err := ss.pagesFor(r)
+		if err != nil {
+			return nil, err
+		}
+		name := ""
+		if tz != nil {
+			name = *tz
+		}
+		for _, ps := range pages {
+			if err := ps.page.SetTimeZone(name); err != nil {
+				return nil, errorf(errInvalidArgument, "invalid argument: invalid timezone %q", name)
+			}
+		}
+		return nil, nil
+	}
+	for _, m := range []string{"emulation.setGeolocationOverride", "emulation.setLocaleOverride",
 		"emulation.setNetworkConditions", "emulation.setTouchOverride",
 		"emulation.setForcedColorsModeThemeOverride", "emulation.setScreenSettingsOverride", "permissions.setPermission"} {
 		bidiHandlers[m] = func(ss *Session, r *bidiRequest) (any, error) {

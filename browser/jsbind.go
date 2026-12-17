@@ -57,8 +57,37 @@ func defineData(o *js.Object, name string, v js.Value, writable, configurable, e
 func defineDataAtom(o *js.Object, key js.Atom, v js.Value, writable, configurable, enumerable bool) error {
 	return jsport.DefineDataAtom(o, key, v, writable, configurable, enumerable)
 }
+
+// defineAccessorProp defines an accessor property. Anonymous accessor
+// functions take WebIDL's names ("get x", "set x"), and a setter its one
+// argument.
 func defineAccessorProp(o *js.Object, name string, getter, setter js.Value, configurable, enumerable bool) error {
+	idlAccessorFn(getter, "get "+name, 0)
+	idlAccessorFn(setter, "set "+name, 1)
 	return jsport.DefineAccessorProp(o, name, getter, setter, configurable, enumerable)
+}
+
+// idlAccessorFn names an anonymous accessor function name and raises a
+// length of 0 to length.
+func idlAccessorFn(v js.Value, name string, length int) {
+	f := v.Object()
+	if f == nil || !f.IsFunction() {
+		return
+	}
+	rt := f.Runtime()
+	if n, ok := f.OwnData("name"); ok && n.IsString() && n.String() == "" {
+		_ = f.DefineValue(rt.Atom("name"), js.Str(name), js.Configurable)
+	}
+	if l, ok := f.OwnData("length"); ok && length > 0 && l.IsNumber() && l.Float() == 0 {
+		_ = f.DefineValue(rt.Atom("length"), js.Int(int64(length)), js.Configurable)
+	}
+}
+
+// newFnN is newFn with the function's length.
+func newFnN(re *js.Realm, name string, length int, f js.Func) js.Value {
+	v := newFn(re, name, f)
+	_ = v.Object().DefineValue(re.Runtime().Atom("length"), js.Int(int64(length)), js.Configurable)
+	return v
 }
 func sameObj(v js.Value, o *js.Object) bool { return jsport.SameObj(v, o) }
 func isNullish(v js.Value) bool             { return jsport.IsNullish(v) }

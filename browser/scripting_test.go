@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -97,5 +98,36 @@ func TestScriptsDisabledAndFreeze(t *testing.T) {
 	p2.Do(func(c *Context) {})
 	if d := time.Since(start); d > 50*time.Millisecond {
 		t.Errorf("second Do after Freeze waited %v: timers still run", d)
+	}
+}
+
+// A script that does not compile reports its SyntaxError where in the script
+// the error is, with the context of the DOM call that ran it, as Chrome does.
+func TestInsertedScriptSyntaxError(t *testing.T) {
+	_, p := newTestPage(t)
+	if err := p.SetContent(context.Background(), `<!doctype html><div id=d></div><script>
+		const R = [];
+		addEventListener('error', e => R.push([e.message, e.filename === location.href, e.lineno, e.colno,
+			e.error.message, e.error.stack.split('\n')[0], Object.getOwnPropertyNames(e.error).join()].join(' | ')));
+		const mk = t => { const s = document.createElement('script'); s.text = t; return s; };
+		const d = document.getElementById('d');
+		d.append(mk('a b'));
+		d.appendChild(mk('\n  a b'));
+		{ const s = document.createElement('script'); d.append(s); s.text = 'a b'; }
+		{ const s = document.createElement('script'); d.append(s); s.textContent = 'a b'; }
+		document.write('<script>a b<\/script>');
+	</script>`); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"Uncaught SyntaxError: Failed to execute 'append' on 'Element': Unexpected identifier 'b' | true | 1 | 3 | Failed to execute 'append' on 'Element': Unexpected identifier 'b' | SyntaxError: Unexpected identifier 'b' | stack,message",
+		"Uncaught SyntaxError: Failed to execute 'appendChild' on 'Node': Unexpected identifier 'b' | true | 2 | 5 | Failed to execute 'appendChild' on 'Node': Unexpected identifier 'b' | SyntaxError: Unexpected identifier 'b' | stack,message",
+		"Uncaught SyntaxError: Failed to set the 'text' property on 'HTMLScriptElement': Unexpected identifier 'b' | true | 1 | 3 | Failed to set the 'text' property on 'HTMLScriptElement': Unexpected identifier 'b' | SyntaxError: Unexpected identifier 'b' | stack,message",
+		"Uncaught SyntaxError: Failed to set the 'textContent' property on 'HTMLScriptElement': Unexpected identifier 'b' | true | 1 | 3 | Failed to set the 'textContent' property on 'HTMLScriptElement': Unexpected identifier 'b' | SyntaxError: Unexpected identifier 'b' | stack,message",
+		"Uncaught SyntaxError: Failed to execute 'write' on 'Document': Unexpected identifier 'b' | true | 1 | 3 | Failed to execute 'write' on 'Document': Unexpected identifier 'b' | SyntaxError: Unexpected identifier 'b' | stack,message",
+	}
+	got := eval(t, p, `R.join('\n')`)
+	if w := strings.Join(want, "\n"); got != w {
+		t.Errorf("error events:\n%s\nwant\n%s", got, w)
 	}
 }

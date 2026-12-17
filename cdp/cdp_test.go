@@ -10,6 +10,7 @@ import (
 	pngpkg "image/png"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -181,6 +182,61 @@ func TestCDPFlow(t *testing.T) {
 	cq := c.call(sid, "DOM.getContentQuads", map[string]any{"nodeId": q["nodeId"]})
 	if qs := cq["quads"].([]any); len(qs) != 1 || len(qs[0].([]any)) != 8 {
 		t.Fatalf("content quads: %v", cq)
+	}
+
+	// DOM edits are native: a page that wraps the DOM's methods sees none
+	// of them run; a file selection fires trusted events
+	file := t.TempDir() + "/a.txt"
+	if err := os.WriteFile(file, []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	c.call(sid, "Runtime.evaluate", map[string]any{"expression": `window.hooked = [];
+		for (const [o, k] of [[Element.prototype, 'setAttribute'], [Element.prototype, 'removeAttribute'], [EventTarget.prototype, 'dispatchEvent'], [window, 'File'], [window, 'DataTransfer']]) {
+			const f = o[k]; o[k] = function () { hooked.push(k); return f.apply(this, arguments); };
+		}
+		document.body.insertAdjacentHTML('beforeend', '<input type=file id=f>');
+		f.addEventListener('change', (e) => { window.changed = e.isTrusted + ',' + e.target.files[0].name + ',' + e.target.files[0].size; });`})
+	c.call(sid, "DOM.setAttributeValue", map[string]any{"nodeId": q["nodeId"], "name": "data-x", "value": "1"})
+	c.call(sid, "DOM.setAttributeValue", map[string]any{"nodeId": q["nodeId"], "name": "data-y", "value": "2"})
+	c.call(sid, "DOM.removeAttribute", map[string]any{"nodeId": q["nodeId"], "name": "data-y"})
+	fi := c.call(sid, "DOM.querySelector", map[string]any{"nodeId": root, "selector": "#f"})
+	c.call(sid, "DOM.setFileInputFiles", map[string]any{"nodeId": fi["nodeId"], "files": []string{file}})
+	ev = c.call(sid, "Runtime.evaluate", map[string]any{"expression": `[hooked.length, document.querySelector('button').outerHTML, window.changed, Object.getOwnPropertyNames(f).length].join('|')`, "returnByValue": true})
+	if v := ev["result"].(map[string]any)["value"]; v != `0|<button aria-label="Go" data-x="1">x</button>|true,a.txt,5|0` {
+		t.Fatalf("native edits: %v", v)
+	}
+
+	// an XPath search and Page.setDocumentContent run none of the page's
+	// script either, and the private world they use is never announced
+	announced := func() (names []string) {
+		for {
+			select {
+			case m := <-c.events:
+				if m["method"] == "Runtime.executionContextCreated" {
+					ctx, _ := m["params"].(map[string]any)["context"].(map[string]any)
+					names = append(names, fmt.Sprint(ctx["name"]))
+				}
+			default:
+				return names
+			}
+		}
+	}
+	announced()
+	c.call(sid, "Runtime.evaluate", map[string]any{"expression": `window.hooked = [];
+		for (const [o, k] of [[Document.prototype, 'evaluate'], [Document.prototype, 'open'], [Document.prototype, 'write'], [Document.prototype, 'close'], [XPathResult.prototype, 'snapshotItem']]) {
+			const f = o[k]; o[k] = function () { hooked.push(k); return f.apply(this, arguments); };
+		}`})
+	sr := c.call(sid, "DOM.performSearch", map[string]any{"query": "//button[@aria-label='Go']"})
+	if sr["resultCount"] != float64(1) {
+		t.Fatalf("XPath search: %v", sr)
+	}
+	c.call(sid, "Page.setDocumentContent", map[string]any{"frameId": tid, "html": `<!doctype html><title>T</title><h1>Hi</h1><button aria-label="Go">x</button>`})
+	ev = c.call(sid, "Runtime.evaluate", map[string]any{"expression": `[hooked.length, document.body.innerHTML].join('|')`, "returnByValue": true})
+	if v := ev["result"].(map[string]any)["value"]; v != `0|<h1>Hi</h1><button aria-label="Go">x</button>` {
+		t.Fatalf("search and document content: %v", v)
+	}
+	if names := announced(); len(names) != 0 {
+		t.Fatalf("contexts announced: %q", names)
 	}
 
 	// screenshots and metrics

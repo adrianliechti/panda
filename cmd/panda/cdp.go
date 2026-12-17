@@ -28,6 +28,7 @@ func runCDP(args []string) {
 	}
 	addr := fs.String("addr", "127.0.0.1:9222", "listen address (host:port)")
 	ua := fs.String("user-agent", "", "user agent (default: panda.UserAgent, Chrome on macOS)")
+	tz := fs.String("timezone", "", "time zone, an IANA name such as Europe/Zurich (default: the system's)")
 	viewport := fs.String("viewport", "1920x1080", "viewport size WxH")
 	navTimeout := fs.Duration("nav-timeout", 30*time.Second, "navigation and request timeout")
 	scriptTimeout := fs.Duration("script-timeout", 10*time.Second, "max run time of one script task")
@@ -37,6 +38,9 @@ func runCDP(args []string) {
 	fs.Var(&origins, "allow-origin", "allow WebSocket connections with this Origin header (repeatable, * for any)")
 	fs.Var(&hosts, "allow-host", "accept this Host header in addition to IPs and localhost (repeatable)")
 	_ = fs.Parse(args)
+	if err := browser.CheckTimeZone(*tz); err != nil {
+		fatalf("bad -timezone: %v", err)
+	}
 
 	logger := newLogger(*logLevel)
 	w, h, err := parseSize(*viewport)
@@ -45,6 +49,7 @@ func runCDP(args []string) {
 	}
 	b := browser.New(browser.Options{
 		UserAgent:         *ua,
+		TimeZone:          *tz,
 		NavigationTimeout: *navTimeout,
 		ScriptTimeout:     *scriptTimeout,
 		ViewportWidth:     w,

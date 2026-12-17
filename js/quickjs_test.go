@@ -73,6 +73,7 @@ func firstLine(s string) string {
 
 func newTestRuntime(dir string) *Runtime {
 	r := New()
+	r.addSourcePositions()
 	r.SetModuleLoader(func(spec, referrer string) (string, string, error) {
 		p := spec
 		if strings.HasPrefix(spec, "./") || strings.HasPrefix(spec, "../") {

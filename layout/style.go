@@ -2,6 +2,7 @@ package layout
 
 import (
 	"image/color"
+	"math"
 
 	"golang.org/x/net/html"
 
@@ -90,10 +91,22 @@ const (
 )
 
 // Length is a computed length: a px value plus a percentage (calc() of the
-// two included), or a keyword.
+// two included), a calculation of a percentage (Calc), or a keyword.
 type Length struct {
 	Px, Pct float64
 	Kind    LengthKind
+	// Calc, when set, is a math function Px + Pct can't express (min(),
+	// max(), clamp() ... of a percentage): Resolve evaluates it, and Px and
+	// Pct are 0.
+	Calc *Calc
+}
+
+// Calc is a length calculated from its percentage basis.
+type Calc struct {
+	// Eval returns the length in px for a basis (>= 0).
+	Eval func(base float64) float64
+	// Text is the computed value it was made from.
+	Text string
 }
 
 // Px returns a length of v px.
@@ -117,13 +130,23 @@ func (l Length) IsAuto() bool { return l.Kind == LengthAuto }
 func (l Length) Fixed() bool { return l.Kind == LengthFixed }
 
 // HasPct reports whether l depends on a percentage base.
-func (l Length) HasPct() bool { return l.Kind == LengthFixed && l.Pct != 0 }
+func (l Length) HasPct() bool { return l.Kind == LengthFixed && (l.Pct != 0 || l.Calc != nil) }
 
 // Resolve returns l against a percentage base; ok is false for keywords and
 // for percentages of an unknown (negative) base.
 func (l Length) Resolve(base float64) (float64, bool) {
 	if l.Kind != LengthFixed {
 		return 0, false
+	}
+	if l.Calc != nil {
+		if base < 0 {
+			return 0, false
+		}
+		v := l.Calc.Eval(base)
+		if math.IsNaN(v) {
+			v = 0
+		}
+		return v, true
 	}
 	if l.Pct == 0 {
 		return l.Px, true
@@ -458,19 +481,61 @@ const (
 	AreaContent
 )
 
-// Gradient is a linear (Angle in degrees, CSS convention: 180 = to bottom)
-// or radial gradient.
+// Gradient is a linear (Angle in degrees, CSS convention: 180 = to
+// bottom), radial or conic (Angle: the from angle) gradient.
 type Gradient struct {
 	Radial    bool
+	Conic     bool
 	Repeating bool
 	Angle     float64
-	Stops     []GradientStop
+	// ToX, ToY: a linear gradient toward a corner (-1 or 1 each), whose
+	// angle depends on the box's aspect ratio.
+	ToX, ToY int8
+	// Center is the radial or conic center (HasCenter false: the middle).
+	Center    [2]Length
+	HasCenter bool
+	// Radial gradients: a circle or an ellipse, sized by a keyword or
+	// by explicit radii.
+	Circle bool
+	Size   RadialSize
+	RX, RY Length
+	Stops  []GradientStop
 }
 
-// GradientStop is a color stop at a position (0-1), Pos < 0: unspecified.
+// RadialSize is the size of a radial gradient's ending shape.
+type RadialSize uint8
+
+const (
+	FarthestCorner RadialSize = iota
+	ClosestSide
+	ClosestCorner
+	FarthestSide
+	ExplicitSize
+)
+
+// GradientStop is a color stop at a position (0-1, of 360deg for conic
+// gradients), Pos < 0: unspecified; IsPx: at Px CSS px along the gradient
+// line (resolved when painting).
 type GradientStop struct {
 	Color color.NRGBA
 	Pos   float64
+	Px    float64
+	IsPx  bool
+}
+
+// Shadow is a box-shadow or text-shadow layer, in CSS px.
+type Shadow struct {
+	X, Y, Blur, Spread float64
+	Color              color.NRGBA
+	Inset              bool
+}
+
+// Outline is the outline property: drawn outside the border box, grown
+// by Offset, taking no space.
+type Outline struct {
+	Width, Offset float64
+	Style         BorderStyle
+	Color         color.NRGBA
 }
 
 // Corner is a border radius (horizontal and vertical).
@@ -533,9 +598,15 @@ type Style struct {
 	RTL           bool
 	PointerEvents bool // false: pointer-events: none
 
+	// TextShadow are the text-shadow layers, the first on top.
+	TextShadow []Shadow
+
 	// Background
 	BgColor  color.NRGBA
 	BgLayers []BackgroundLayer
+	// BoxShadow are the box-shadow layers, the first on top.
+	BoxShadow []Shadow
+	Outline   Outline
 
 	// Lists
 	ListStyleType     string // disc, circle, square, decimal, none, ...
@@ -626,11 +697,13 @@ const (
 )
 
 // Transform is a 2D affine transform (CSS matrix(a, b, c, d, e, f)) applied
-// around the box's center.
+// around the transform origin.
 type Transform struct {
 	A, B, C, D, E, F float64
-	// Translation percentages, of the border box size.
-	PctX, PctY float64
+	// Translation percentages, of the border box size: PctX and PctXY
+	// are the x and y translation per percent of the width, PctYX and
+	// PctY per percent of the height (a rotation turns one into both).
+	PctX, PctY, PctXY, PctYX float64
 	// Origin is the transform origin (zero: the center).
 	Origin [2]Length
 }
@@ -703,10 +776,21 @@ func Inherit(parent *Style) *Style {
 	s.BorderSpacingY = parent.BorderSpacingY
 	s.CaptionBottom = parent.CaptionBottom
 	s.IconFont = parent.IconFont
+	s.TextShadow = parent.TextShadow
 	return s
 }
 
 func (s *Style) isPositioned() bool { return s.Position != PositionStatic }
+
+// HasRadius reports whether a border radius is set.
+func (s *Style) HasRadius() bool {
+	for _, c := range s.Radius {
+		if c.X.Px > 0 || c.X.Pct > 0 || c.Y.Px > 0 || c.Y.Pct > 0 {
+			return true
+		}
+	}
+	return false
+}
 
 func (s *Style) isOutOfFlow() bool {
 	return s.Position == PositionAbsolute || s.Position == PositionFixed

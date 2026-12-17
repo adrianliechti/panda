@@ -18,7 +18,7 @@ import (
 var execSeq atomic.Int64
 
 // execContext is a CDP execution context: the main world or an isolated
-// world of one document. Isolated worlds share the document's JS realm.
+// world of one document (a browser.Context of its own, with its own realm).
 type execContext struct {
 	id     int64
 	unique string
@@ -54,7 +54,6 @@ type target struct {
 	sessions   map[*Session]bool
 	execs      map[int64]*execContext
 	byCtx      map[*browser.Context][]*execContext
-	worlds     []string
 	objects    map[string]*objRef
 	groups     map[string][]string
 	objSeq     int64
@@ -211,12 +210,10 @@ func (t *target) contextCreated(c *browser.Context) {
 	_ = vm
 	t.mu.Lock()
 	t.helpers[c] = h
-	worlds := append([]string{""}, t.worlds...)
 	t.mu.Unlock()
-	for _, w := range worlds {
-		ec := t.newExec(c, w)
-		t.announceExec(ec)
-	}
+	// An isolated world is a context of its own (browser.Context.IsolatedWorld);
+	// the page creates the worlds asked for after the main one.
+	t.announceExec(t.newExec(c, c.WorldName()))
 }
 
 func (t *target) newExec(c *browser.Context, world string) *execContext {
@@ -226,17 +223,6 @@ func (t *target) newExec(c *browser.Context, world string) *execContext {
 	t.byCtx[c] = append(t.byCtx[c], ec)
 	t.mu.Unlock()
 	return ec
-}
-
-func (t *target) addWorld(name string) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	for _, w := range t.worlds {
-		if w == name {
-			return
-		}
-	}
-	t.worlds = append(t.worlds, name)
 }
 
 func (t *target) execDescription(ec *execContext) map[string]any {
@@ -284,14 +270,17 @@ func (t *target) contextDestroyed(c *browser.Context) {
 	}
 }
 
-// defaultExec returns the main-world context of c.
+// defaultExec returns the main-world context of c's document.
 func (t *target) defaultExec(c *browser.Context) *execContext {
+	return t.execOf(c.MainWorld())
+}
+
+// execOf returns the execution context of the world c.
+func (t *target) execOf(c *browser.Context) *execContext {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	for _, ec := range t.byCtx[c] {
-		if ec.world == "" {
-			return ec
-		}
+	if ecs := t.byCtx[c]; len(ecs) > 0 {
+		return ecs[0]
 	}
 	return nil
 }
@@ -495,7 +484,7 @@ func (t *target) onEvent(ev browser.Event) {
 	case browser.DialogEvent:
 		t.dialogEvent(e)
 	case browser.BindingCalledEvent:
-		if ec := t.defaultExec(e.Context); ec != nil {
+		if ec := t.execOf(e.Context); ec != nil {
 			t.emit("Runtime", "Runtime.bindingCalled", map[string]any{"name": e.Name, "payload": e.Payload, "executionContextId": ec.id})
 		}
 	case browser.WindowOpenEvent:
@@ -505,7 +494,7 @@ func (t *target) onEvent(ev browser.Event) {
 }
 
 func (t *target) consoleEvent(e browser.ConsoleEvent) {
-	ec := t.defaultExec(e.Context)
+	ec := t.execOf(e.Context)
 	if ec == nil {
 		return
 	}
@@ -536,7 +525,7 @@ func (t *target) exceptionEvent(e browser.ExceptionEvent) {
 	if e.Context == nil {
 		return
 	}
-	ec := t.defaultExec(e.Context)
+	ec := t.execOf(e.Context)
 	if ec == nil {
 		return
 	}

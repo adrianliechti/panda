@@ -1311,16 +1311,17 @@ func (c *Context) installFormElements() {
 		c.resetForm(c.thisElement(call.This()))
 		return js.Undefined, nil
 	})
-	form.method("checkValidity", func(call *js.Call) (js.Value, error) {
-		ok := true
-		for _, n := range c.listedElements(c.thisElement(call.This())) {
-			if !c.checkValidity(n) {
-				ok = false
+	for _, name := range []string{"checkValidity", "reportValidity"} {
+		form.method(name, func(call *js.Call) (js.Value, error) {
+			ok := true
+			for _, n := range c.listedElements(c.thisElement(call.This())) {
+				if !c.checkValidity(n) {
+					ok = false
+				}
 			}
-		}
-		return js.Bool(ok), nil
-	})
-	_ = form.proto.Set("reportValidity", jsGet(form.proto, "checkValidity"))
+			return js.Bool(ok), nil
+		})
+	}
 
 	// <label>
 	label := c.classes["HTMLLabelElement"]

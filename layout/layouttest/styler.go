@@ -436,6 +436,23 @@ func (s *Styler) length(v string, fs float64) (layout.Length, bool) {
 		}
 		return total, true
 	}
+	if name, args, ok := strings.Cut(v, "("); ok && (name == "min" || name == "max") && strings.HasSuffix(args, ")") {
+		// min()/max() of two lengths: a Calc length resolved against the
+		// percentage basis at layout time.
+		a, b, ok := strings.Cut(args[:len(args)-1], ",")
+		la, oka := s.length(a, fs)
+		lb, okb := s.length(b, fs)
+		if !ok || !oka || !okb || la.Calc != nil || lb.Calc != nil {
+			return layout.Length{}, false
+		}
+		pick := math.Min
+		if name == "max" {
+			pick = math.Max
+		}
+		return layout.Length{Calc: &layout.Calc{Text: v, Eval: func(base float64) float64 {
+			return pick(la.Px+la.Pct*base/100, lb.Px+lb.Pct*base/100)
+		}}}, true
+	}
 	units := []struct {
 		suf string
 		f   func(float64) layout.Length

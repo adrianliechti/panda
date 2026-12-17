@@ -99,30 +99,68 @@
 
   // ---------------------------------------------------------------- FontFace / FontFaceSet
   const faceToken = Symbol('face');
+  // A face's descriptors are attributes of FontFace.prototype, kept in
+  // faceDescriptors (width is stretch's newer name).
+  const FACE_DEFAULTS = { ascentOverride: 'normal', descentOverride: 'normal', display: 'auto', featureSettings: 'normal',
+    lineGapOverride: 'normal', sizeAdjust: '100%', stretch: 'normal', style: 'normal', unicodeRange: 'U+0-10FFFF',
+    variant: 'normal', variationSettings: 'normal', weight: 'normal' };
+  const faceDescriptors = new WeakMap();
+  // A font's first bytes: TrueType, OpenType, a collection, WOFF, WOFF2.
+  const FONT_SIGNATURES = ['\0\x01\0\0', 'OTTO', 'true', 'typ1', 'ttcf', 'wOFF', 'wOF2'];
+  const isFontData = (src) => {
+    const b = src instanceof ArrayBuffer ? new Uint8Array(src, 0, Math.min(4, src.byteLength))
+      : ArrayBuffer.isView(src) ? new Uint8Array(src.buffer, src.byteOffset, Math.min(4, src.byteLength)) : null;
+    return !!b && b.length === 4 && FONT_SIGNATURES.includes(String.fromCharCode(b[0], b[1], b[2], b[3]));
+  };
   class FontFace {
-    #family; #status = 'loaded'; #loaded;
+    #family; #state;
+    // A url() or local() source loads on load() (panda fetches no fonts:
+    // it pretends they load); a buffer is parsed at once. The stand-ins
+    // of FontFaceSet.load are made loaded (arguments[3]).
     constructor(family, source, descriptors) {
       if (arguments.length < 2) throw new TypeError("Failed to construct 'FontFace': 2 arguments required, but only " + arguments.length + ' present.');
       this.#family = String(family);
-      const d = descriptors || {};
-      this.style = d.style !== undefined ? String(d.style) : 'normal';
-      this.weight = d.weight !== undefined ? String(d.weight) : 'normal';
-      this.stretch = d.stretch !== undefined ? String(d.stretch) : 'normal';
-      this.unicodeRange = d.unicodeRange !== undefined ? String(d.unicodeRange) : 'U+0-10FFFF';
-      this.variant = d.variant !== undefined ? String(d.variant) : 'normal';
-      this.featureSettings = d.featureSettings !== undefined ? String(d.featureSettings) : 'normal';
-      this.variationSettings = d.variationSettings !== undefined ? String(d.variationSettings) : 'normal';
-      this.display = d.display !== undefined ? String(d.display) : 'auto';
-      this.ascentOverride = 'normal';
-      this.descentOverride = 'normal';
-      this.lineGapOverride = 'normal';
-      this.#loaded = Promise.resolve(this);
+      const d = Object.assign({}, FACE_DEFAULTS);
+      if (descriptors !== undefined && descriptors !== null) {
+        for (const k of Object.keys(FACE_DEFAULTS)) { const v = descriptors[k]; if (v !== undefined) d[k] = String(v); }
+      }
+      faceDescriptors.set(this, d);
+      let resolve, reject;
+      const loaded = new Promise((res, rej) => { resolve = res; reject = rej; });
+      this.#state = { status: 'unloaded', loaded, resolve };
+      if (arguments[3] === faceToken) {
+        this.#state.status = 'loaded';
+        resolve(this);
+      } else if (typeof source !== 'string') {
+        if (isFontData(source)) {
+          this.#state.status = 'loaded';
+          resolve(this);
+        } else {
+          this.#state.status = 'error';
+          loaded.catch(() => {});
+          reject(new DOMException('Invalid font data in ArrayBuffer.', 'SyntaxError'));
+        }
+      }
     }
     get family() { return this.#family; }
     set family(v) { this.#family = String(v); }
-    get status() { return this.#status; }
-    get loaded() { return this.#loaded; }
-    load() { return this.#loaded; }
+    get status() { return this.#state.status; }
+    get loaded() { return this.#state.loaded; }
+    load() {
+      const st = this.#state;
+      if (st.status === 'unloaded') {
+        st.status = 'loading';
+        Promise.resolve().then(() => { st.status = 'loaded'; st.resolve(this); });
+      }
+      return st.loaded;
+    }
+  }
+  for (const [name, key] of [...Object.keys(FACE_DEFAULTS).map((k) => [k, k]), ['width', 'stretch']]) {
+    const desc = (o) => { const d = faceDescriptors.get(o); if (!d) throw new TypeError('Illegal invocation'); return d; };
+    Object.defineProperty(FontFace.prototype, name, Object.assign(Object.getOwnPropertyDescriptor({
+      get [name]() { return desc(this)[key]; },
+      set [name](v) { desc(this)[key] = String(v); },
+    }, name), { enumerable: true }));
   }
   tag(FontFace, 'FontFace');
   defineGlobal('FontFace', FontFace);
@@ -173,7 +211,7 @@
         const own = [...this.#faces].filter((f) => f.family.toLowerCase() === key);
         if (own.length) { out.push(...own); continue; }
         let s = this.#standIns.get(key);
-        if (!s) { s = new FontFace(fam, 'local(' + fam + ')'); this.#standIns.set(key, s); }
+        if (!s) { s = new FontFace(fam, 'local(' + fam + ')', undefined, faceToken); this.#standIns.set(key, s); }
         out.push(s);
       }
       return Promise.resolve(out);

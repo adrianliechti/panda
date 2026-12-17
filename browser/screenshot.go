@@ -500,6 +500,7 @@ func (c *Context) inlineSVG(n *html.Node) image.Image {
 			}
 			return lyColor(c.cssGet(c.cssStyleOf(e, ""), "color"))
 		},
+		ParseColor: cssParseColorNRGBA,
 	}
 }
 
@@ -509,6 +510,7 @@ func renderSVGDocument(b []byte) image.Image {
 		return nil
 	}
 	if s := paint.ParseSVG(b); s != nil {
+		s.ParseColor = cssParseColorNRGBA
 		return s
 	}
 	return nil

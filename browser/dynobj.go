@@ -48,6 +48,7 @@ const (
 	dynKindNamed   = dynOverride | dynWritable                             // document and window named properties
 	dynKindMap     = dynSetNamed | dynOverride | dynEnumerable             // DOMStringMap
 	dynKindStorage = dynSetNamed | dynEnumerable                           // Storage
+	dynKindSetList = dynIndexed | dynSetItem                               // SVG lists (jsIndexed)
 )
 
 var dynClasses struct {
@@ -180,6 +181,60 @@ func (c *Context) newDynamic(k dynKind, d dynamicObject, proto *js.Object) *js.O
 	o := c.realm.NewInstance(dynClass(k), d)
 	_ = o.SetPrototype(proto)
 	return o
+}
+
+// jsIndexed is an indexed collection a polyfill defines (the SVG lists):
+// length(o), item(o, i) and set(o, i, v) are its functions, where o is the
+// collection.
+type jsIndexed struct {
+	o                 *js.Object
+	length, item, set *js.Object
+}
+
+func (l *jsIndexed) call(f *js.Object, args ...js.Value) js.Value {
+	v, err := f.Call(js.Undefined, append([]js.Value{l.o.Value()}, args...)...)
+	if err != nil {
+		throwErr(err)
+	}
+	return v
+}
+
+func (l *jsIndexed) index(key string) (int, bool) {
+	i, err := strconv.Atoi(key)
+	if err != nil || i < 0 || strconv.Itoa(i) != key || i >= l.dynLen() {
+		return 0, false
+	}
+	return i, true
+}
+
+func (l *jsIndexed) dynLen() int { return int(toInt(l.call(l.length))) }
+
+func (l *jsIndexed) Get(key string) js.Value {
+	if i, ok := l.index(key); ok {
+		return l.call(l.item, js.Int(int64(i)))
+	}
+	return js.Undefined
+}
+
+func (l *jsIndexed) Has(key string) bool { _, ok := l.index(key); return ok }
+
+func (l *jsIndexed) Set(key string, v js.Value) bool {
+	i, err := strconv.Atoi(key)
+	if err != nil || i < 0 || strconv.Itoa(i) != key {
+		return false
+	}
+	l.call(l.set, js.Int(int64(i)), v)
+	return true
+}
+
+func (l *jsIndexed) Delete(string) bool { return false }
+
+func (l *jsIndexed) Keys() []string {
+	keys := make([]string, l.dynLen())
+	for i := range keys {
+		keys[i] = strconv.Itoa(i)
+	}
+	return keys
 }
 
 func (l *listObject) dynLen() int        { return len(l.items()) }

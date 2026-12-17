@@ -223,11 +223,11 @@ func (c *Context) hasCustomState(n *html.Node, name string) bool {
 	if st == nil || st.states == nil {
 		return false
 	}
-	has, ok := assertFunction(jsGet(st.states, "has"))
+	has, ok := assertFunction(jsGet(c.native, "customStateHas"))
 	if !ok {
 		return false
 	}
-	v, err := has(st.states.Value(), js.Str(name))
+	v, err := has(js.Undefined, st.states.Value(), js.Str(name))
 	return err == nil && v.Truthy()
 }
 

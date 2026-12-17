@@ -1,6 +1,8 @@
 package browser
 
 import (
+	"math"
+
 	"golang.org/x/net/html"
 	"panda/js"
 )
@@ -18,10 +20,11 @@ type touchRealm struct {
 	iterate    callable // JS: iterable -> array, or null
 }
 
-var touchFields = []eventField{fld("altitudeAngle", 'd', 0), fld("azimuthAngle", 'd', 0), fld("clientX", 'd', 0),
+// touchFields are Chrome's Touch members (it has no altitudeAngle,
+// azimuthAngle or touchType).
+var touchFields = []eventField{fld("clientX", 'd', 0),
 	fld("clientY", 'd', 0), fld("force", 'f', 0), fld("pageX", 'd', 0), fld("pageY", 'd', 0), fld("radiusX", 'f', 0),
-	fld("radiusY", 'f', 0), fld("rotationAngle", 'f', 0), fld("screenX", 'd', 0), fld("screenY", 'd', 0),
-	fld("touchType", 't', "direct")}
+	fld("radiusY", 'f', 0), fld("rotationAngle", 'f', 0), fld("screenX", 'd', 0), fld("screenY", 'd', 0)}
 
 func (c *Context) touchState() *touchRealm {
 	if c.evr.touch == nil {
@@ -36,7 +39,7 @@ func (c *Context) touchState() *touchRealm {
 func (c *Context) iterableToArray(v js.Value) ([]js.Value, bool) {
 	ts := c.touchState()
 	if ts.iterate == nil {
-		f, err := c.realm.RunScript("", `(function (v) {
+		f, err := c.realm.RunBuiltin("", `(function (v) {
   if (v === null || (typeof v !== 'object' && typeof v !== 'function') || typeof v[Symbol.iterator] !== 'function') return null;
   return Array.from(v);
 })`)
@@ -179,7 +182,7 @@ func (c *Context) installEventExtras() {
 		return js.Null, nil
 	})
 	if vals, ok := asObj(jsGet(jsGet(jsGet(c.realm.Global(), "Array").Object(), "prototype").Object(), "values")); ok {
-		_ = defineDataAtom(tl.proto, js.SymbolIterator, vals.Value(), true, false, true)
+		_ = defineDataAtom(tl.proto, js.SymbolIterator, vals.Value(), true, true, false)
 	}
 
 	// TouchEvent lists
@@ -258,6 +261,16 @@ func (c *Context) constructEventExtras(class string, es *eventState, init *js.Ob
 	switch {
 	case eventIsA(class, "MouseEvent"):
 		c.deriveMouseCoords(es)
+		if class == "WheelEvent" {
+			// Chrome's legacy wheelDeltaX/Y default to the deltas,
+			// truncated
+			for _, a := range []string{"X", "Y"} {
+				if toNum(es.fields["wheelDelta"+a]) == 0 {
+					d := math.Trunc(toNum(es.fields["delta"+a]))
+					es.fields["wheelDelta"+a] = js.Int(int64(toInt32(js.Number(d))))
+				}
+			}
+		}
 	case class == "PromiseRejectionEvent":
 		p := get("promise")
 		if p.IsUndefined() {

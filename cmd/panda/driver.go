@@ -44,6 +44,7 @@ flags:`)
 	urlBase := fs.String("url-base", "", "path prefix of every endpoint, e.g. /wd/hub")
 	maxSessions := fs.Int("max-sessions", 0, "maximum number of concurrent sessions (0: no limit)")
 	ua := fs.String("user-agent", "", "default user agent (default: panda.UserAgent, Chrome on macOS)")
+	tz := fs.String("timezone", "", "time zone, an IANA name such as Europe/Zurich (default: the system's)")
 	viewport := fs.String("viewport", "1920x1080", "default viewport (window) size WxH")
 	navTimeout := fs.Duration("nav-timeout", 60*time.Second, "network timeout of a request")
 	scriptTimeout := fs.Duration("script-timeout", 30*time.Second, "max run time of one synchronous script task")
@@ -53,6 +54,9 @@ flags:`)
 	fs.Var(&origins, "allow-origin", "accept requests with this Origin header (repeatable, * for any)")
 	fs.Var(&hosts, "allow-host", "accept this Host header in addition to IPs and localhost (repeatable)")
 	_ = fs.Parse(args)
+	if err := browser.CheckTimeZone(*tz); err != nil {
+		fatalf("bad -timezone: %v", err)
+	}
 
 	logger := newLogger(*logLevel)
 	w, h, err := parseSize(*viewport)
@@ -81,6 +85,7 @@ flags:`)
 	srv := webdriver.NewServer(webdriver.Options{
 		Browser: browser.Options{
 			UserAgent:         *ua,
+			TimeZone:          *tz,
 			NavigationTimeout: *navTimeout,
 			ScriptTimeout:     *scriptTimeout,
 			ViewportWidth:     w,

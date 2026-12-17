@@ -266,11 +266,7 @@ func (ss *Session) typeText(c *browser.Context, text string) {
 // activationTarget reports whether the focused element is activated by
 // the space key rather than receiving a space.
 func activationTarget(c *browser.Context) bool {
-	v, err := c.Evaluate("document.activeElement")
-	if err != nil {
-		return false
-	}
-	n := c.NodeOf(v)
+	n := activeElementOf(c)
 	if n == nil || n.Type != html.ElementNode {
 		return false
 	}
@@ -291,7 +287,7 @@ func activationTarget(c *browser.Context) bool {
 func (ss *Session) editingCommand(c *browser.Context, key string) {
 	switch key {
 	case "a":
-		_, _ = c.Evaluate(`(() => {
+		_, _, _ = helperEval(c, `(() => {
 			const e = document.activeElement;
 			if (e && typeof e.select === 'function') { e.select(); return; }
 			const s = window.getSelection && getSelection();
@@ -302,7 +298,7 @@ func (ss *Session) editingCommand(c *browser.Context, key string) {
 			s.addRange(r);
 		})()`)
 	case "c", "x":
-		v, err := c.Evaluate(`(() => {
+		v, _, err := helperEval(c, `(() => {
 			const e = document.activeElement;
 			try {
 				if (e && typeof e.value === 'string' && typeof e.selectionStart === 'number') {

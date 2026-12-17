@@ -68,7 +68,7 @@ func (r *Runtime) evalCall(fr *frame, this, fn Value, args []Value, scopeIdx int
 	}
 	src := x.str().WTF8()
 	prog, err := parser.Parse(src, parser.Options{
-		File:               "<input>",
+		File:               "",
 		Strict:             es.strict,
 		AllowNewTarget:     es.allowNewTarget,
 		AllowSuperProperty: es.allowSuperProp,
@@ -79,7 +79,7 @@ func (r *Runtime) evalCall(fr *frame, this, fn Value, args []Value, scopeIdx int
 		panic(r.syntaxErrorFrom(err))
 	}
 	ctx := &evalContext{scope: es, cells: cells, direct: true}
-	fc, err := r.compile(prog, &sourceInfo{file: "<input>", src: src}, progEval, ctx)
+	fc, err := r.compile(prog, r.evalSource(src, prog, fr, false), progEval, ctx)
 	if err != nil {
 		panic(r.syntaxErrorFrom(err))
 	}
@@ -96,26 +96,83 @@ func (r *Runtime) indirectEval(x Value) Value {
 		return x
 	}
 	src := x.str().WTF8()
-	prog, err := parser.Parse(src, parser.Options{File: "<input>"})
+	prog, err := parser.Parse(src, parser.Options{})
 	if err != nil {
 		panic(r.syntaxErrorFrom(err))
 	}
-	fc, err := r.compile(prog, &sourceInfo{file: "<input>", src: src}, progEval, nil)
+	fc, err := r.compile(prog, r.evalSource(src, prog, r.scriptFrame(), false), progEval, nil)
 	if err != nil {
 		panic(r.syntaxErrorFrom(err))
 	}
 	return r.runProgramCode(fc, r.globalThis())
 }
 
+// scriptFrame returns the innermost frame running script code (not a
+// builtin's), the one V8 credits with an indirect eval or a Function
+// constructor call.
+func (r *Runtime) scriptFrame() *frame {
+	for i := len(r.frames) - 1; i >= 0; i-- {
+		if fr := r.frames[i]; fr.code != nil && fr.code.source != nil && !fr.code.source.builtin {
+			return fr
+		}
+	}
+	return nil
+}
+
+// evalSource describes code that the script running in caller compiles
+// with eval or the Function constructor: V8 names it by its sourceURL, or
+// else by where it came from, as in "eval at f (url:1:2)".
+func (r *Runtime) evalSource(src string, prog *parser.Program, caller *frame, dynFn bool) *sourceInfo {
+	si := &sourceInfo{src: src, eval: true, dynFn: dynFn, sourceURL: prog.SourceURL}
+	if caller == nil {
+		si.origin = "eval at <anonymous>"
+		return si
+	}
+	cs := caller.code.source
+	si.referrer = cs.importReferrer()
+	name := ""
+	if !caller.code.isProgram {
+		name = caller.code.debugName()
+	}
+	if name == "" {
+		name = "<anonymous>"
+	}
+	where := cs.evalOrigin()
+	if !cs.eval {
+		l, c := cs.ownPosition(caller.code.offset(caller.pc))
+		where = cs.file + ":" + itoa(l) + ":" + itoa(c)
+	}
+	si.origin = "eval at " + name + " (" + where + ")"
+	return si
+}
+
 // compileScript parses and compiles a script.
 func (r *Runtime) compileScript(name, src string, strict bool) (*funcCode, error) {
-	prog, err := parser.Parse(src, parser.Options{File: name, Strict: strict})
+	return r.compileSource(&sourceInfo{file: name, src: src}, strict)
+}
+
+// compileScriptAt compiles a script that starts lineOff lines and colOff
+// columns into its resource.
+func (r *Runtime) compileScriptAt(name, src string, lineOff, colOff int, strict bool) (*funcCode, error) {
+	si := &sourceInfo{file: name, src: src, lineOff: lineOff, colOff: colOff, colLine: 1}
+	return r.compileSource(si, strict)
+}
+
+// compileSource compiles the script si describes.
+func (r *Runtime) compileSource(si *sourceInfo, strict bool) (*funcCode, error) {
+	prog, err := parser.Parse(si.src, parser.Options{File: si.file, Strict: strict})
 	if err != nil {
-		return nil, r.syntaxErrorFrom(err)
+		if se, ok := err.(*parser.SyntaxError); ok && se.Line > 0 {
+			c := *se
+			c.Line, c.Column = si.inResource(se.Line, se.Column)
+			err = &c
+		}
+		return nil, r.syntaxError(err, true)
 	}
-	fc, err := r.compile(prog, &sourceInfo{file: name, src: src}, progScript, nil)
+	si.sourceURL = prog.SourceURL
+	fc, err := r.compile(prog, si, progScript, nil)
 	if err != nil {
-		return nil, r.syntaxErrorFrom(err)
+		return nil, r.syntaxError(err, true)
 	}
 	return fc, nil
 }

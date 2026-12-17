@@ -42,6 +42,7 @@ func (r *Runtime) initBuiltins() {
 	r.registerLazy(lazyTyped)
 	r.registerLazy(lazyDisposable)
 	r.initIteratorHelpers()
+	r.orderBuiltins(-1) // v8order.go
 }
 
 // ---------------------------------------------------------------------------
@@ -219,7 +220,7 @@ func (r *Runtime) initObject() {
 		d, ok := r.getOwnProperty(r.toObject(this), k)
 		return Bool(ok && d.Enumerable)
 	})
-	r.defineFunc(op, "toString", 0, func(r *Runtime, this Value, args []Value) Value {
+	r.objectProtoToString = r.defineFunc(op, "toString", 0, func(r *Runtime, this Value, args []Value) Value {
 		return strVal(r.objectToString(this))
 	})
 	r.defineFunc(op, "toLocaleString", 0, func(r *Runtime, this Value, args []Value) Value {

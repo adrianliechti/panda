@@ -168,13 +168,13 @@ func (c *Context) startFetch(u *url.URL) *scriptFetch {
 	f := &scriptFetch{done: make(chan struct{}), url: u, reqURL: u.String()}
 	p := c.page
 	p.requestStarted()
-	referrer := c.url.String()
+	referrer, docURL := c.url.String(), c.url
 	ctx, untrack := c.stoppableLoad() // window.stop() aborts it (navigation.go)
 	go func() {
 		defer close(f.done)
 		defer p.post(func() { untrack(); p.requestFinished() })
 		res, err := p.doRequest(ctx, resourceRequest{url: u, typ: "Script", loaderID: c.loaderID, referrer: referrer,
-			headers: http.Header{"Accept": {"*/*"}}})
+			dest: "script", initiator: docURL, headers: http.Header{"Accept": {"*/*"}}})
 		if err != nil {
 			f.err = err
 			return
@@ -813,6 +813,7 @@ func (c *Context) executeScript(r *scriptRun) {
 	}
 	n := r.n
 	var code, name string
+	var line, col int
 	var srcURL *url.URL
 	if r.external {
 		<-r.fetch.done
@@ -823,12 +824,13 @@ func (c *Context) executeScript(r *scriptRun) {
 		}
 		code, name, srcURL = c.externalScriptText(r), r.fetch.url.String(), r.fetch.url // encoding.go
 	} else {
-		code, name, srcURL = r.source, c.url.String(), c.url
-		if m := sourceURLRe.FindAllStringSubmatch(code, -1); m != nil {
-			// //# sourceURL names the script; positions are its own.
-			name = m[len(m)-1][1]
-		} else if r.kind == scriptClassic {
-			code = c.positioned(n, code)
+		code, srcURL = r.source, c.url
+		if p, ok := c.scriptPos[n]; ok {
+			// A script of the document's source is named after it and
+			// placed where it stands; one the page inserted or wrote is
+			// unnamed (<anonymous> in stack traces), as in Chrome. A
+			// //# sourceURL= comment renames either (the engine sees it).
+			name, line, col = c.url.String(), p[0], p[1]
 		}
 	}
 	prev := c.currentScript
@@ -841,7 +843,7 @@ func (c *Context) executeScript(r *scriptRun) {
 		if c.shadowHosts[c.shadowIncludingRootOnly(n)] != nil {
 			c.currentScript = nil
 		}
-		c.runScriptSource(code, name)
+		c.runScriptAt(code, name, line, col)
 	} else if !r.external && !moduleSyntaxRe.MatchString(code) {
 		// An inline module without imports, exports or await runs like a
 		// strict script in its own scope (keeping document positions).
@@ -850,7 +852,7 @@ func (c *Context) executeScript(r *scriptRun) {
 		if !sourceURLRe.MatchString(code) {
 			p = c.positioned(n, code)
 		}
-		c.runScriptSource("(function () {'use strict';"+p+"\n}).call(undefined)", name)
+		c.runScriptSource("(function () {'use strict';"+p+"\n}).call(undefined)", c.url.String())
 	} else {
 		c.currentScript = nil
 		c.runModule(code, srcURL, !r.external)
@@ -989,13 +991,14 @@ func (c *Context) importMap(spec string) string {
 
 // scriptPositions maps the inline scripts of a parsed document to the line
 // and (UTF-16) column where their text starts in the markup, so errors in
-// them report document positions.
-func scriptPositions(body []byte, doc *html.Node) map[*html.Node][2]int {
+// them report document positions. Elements with event handler attributes
+// map to where their start tag ends, where Chrome places handler code.
+func scriptPositions(body []byte, doc *html.Node) (scripts, handlers map[*html.Node][2]int) {
 	type tok struct {
 		line, col int
 		text      string
 	}
-	var toks []tok
+	var toks, htoks []tok // htoks: tag name and first on* attribute
 	z := html.NewTokenizer(bytes.NewReader(body))
 	off, line, lineStart := 0, 1, 0
 	advance := func(to int) {
@@ -1020,24 +1023,52 @@ func scriptPositions(body []byte, doc *html.Node) map[*html.Node][2]int {
 			toks = append(toks, tok{line, col, string(z.Raw())})
 		}
 		inScript = false
-		if tt == html.StartTagToken {
-			if name, _ := z.TagName(); string(name) == "script" {
+		var handler string
+		if tt == html.StartTagToken || tt == html.SelfClosingTagToken {
+			name, more := z.TagName()
+			if tt == html.StartTagToken && string(name) == "script" {
 				inScript = true
+			}
+			for more {
+				var k, v []byte
+				k, v, more = z.TagAttr()
+				if len(k) > 2 && k[0] == 'o' && k[1] == 'n' {
+					handler = string(name) + "\x00" + string(k) + "\x00" + string(v)
+					break
+				}
 			}
 		}
 		advance(off + raw)
+		if handler != "" {
+			htoks = append(htoks, tok{line, utf16Len(string(body[lineStart:off])) + 1, handler})
+		}
 	}
-	out := map[*html.Node][2]int{}
-	j := 0
+	scripts, handlers = map[*html.Node][2]int{}, map[*html.Node][2]int{}
+	j, h := 0, 0
 	var walk func(n *html.Node)
 	walk = func(n *html.Node) {
 		for ch := n.FirstChild; ch != nil; ch = ch.NextSibling {
+			if ch.Type == html.ElementNode && h < len(htoks) {
+				for _, a := range ch.Attr {
+					if a.Namespace == "" && len(a.Key) > 2 && strings.HasPrefix(a.Key, "on") {
+						want := ch.Data + "\x00" + a.Key + "\x00" + a.Val
+						for k := h; k < len(htoks) && k < h+8; k++ {
+							if htoks[k].text == want {
+								handlers[ch] = [2]int{htoks[k].line, htoks[k].col}
+								h = k + 1
+								break
+							}
+						}
+						break
+					}
+				}
+			}
 			if isTag(ch, "script") {
 				text := childText(ch)
 				if text != "" {
 					for k := j; k < len(toks) && k < j+8; k++ {
 						if toks[k].text == text {
-							out[ch] = [2]int{toks[k].line, toks[k].col}
+							scripts[ch] = [2]int{toks[k].line, toks[k].col}
 							j = k + 1
 							break
 						}
@@ -1049,7 +1080,7 @@ func scriptPositions(body []byte, doc *html.Node) map[*html.Node][2]int {
 		}
 	}
 	walk(doc)
-	return out
+	return scripts, handlers
 }
 
 // positioned pads an inline script's source so that positions in it are

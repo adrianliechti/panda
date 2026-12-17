@@ -133,8 +133,11 @@ throw through `*hostThrow`. Use them only inside bindings, or defer
 
 - **Classic page scripts** run with `Realm.RunScript`. They are compiled per
   runtime, so page code does not intern names in the process-global atom
-  table. The browser's own polyfills are compiled once with `js.Compile`
-  (`polyfillPrograms`) and run in every realm.
+  table. The browser's own polyfills are compiled once with
+  `js.CompileBuiltin` (`polyfillPrograms`) and run in every realm; internal
+  snippets run with `Realm.RunBuiltin`. Either way their functions print as
+  native code and their frames stay out of `Error.stack`, as Chrome's
+  platform code does.
 - **ES modules** are native.
   - `runModule` calls `Realm.LoadModule`.
   - The runtime's `ModuleFetcher` is `Page.fetchModule`. It resolves the
@@ -149,6 +152,140 @@ throw through `*hostThrow`. Use them only inside bindings, or defer
     unique.
 - Error messages keep Chromium's wording: the class layer, `v8Message`,
   and the engine's own messages.
+
+## What pages see
+
+Scripts that fingerprint the browser compare the surface pages see with
+the browser the User-Agent claims, Chrome by default. After the polyfills,
+`Context.install` evens out what is left:
+
+- `Realm.NameBuiltins` gives anonymous natives V8's names ("x",
+  "get x") and takes `prototype` and [[Construct]] from built-in methods.
+- `arrangeGlobal` (window_surface.go) gives the window the shape of a
+  [Global] interface: members are enumerable own properties in Chrome's
+  order, interface objects and ECMAScript globals are not enumerable, and
+  `SharedArrayBuffer` exists only in cross-origin isolated realms
+  (COOP/COEP).
+- `conformSurface` (surface.go) gives every interface object, prototype
+  and namespace Chrome's shape from `chromesurface.txt`: its own keys in
+  Chrome's order, Chrome's enumerable attributes (operations and
+  attributes are, `constructor` is not) and Chrome's method lengths. The
+  engine gives its builtins V8's order the same way (`js/v8order.txt`).
+  The table also records Chrome's shared functions (`@@iterator` is
+  `entries`, `values` or `Array.prototype.values`), which conformSurface
+  applies, defining the members panda lacked. `tools/chromesurface`
+  regenerates both tables from Chrome.
+- The window's attributes follow WebIDL: `[LegacyUnforgeable]` ones
+  (window, top, document, location) are not configurable, and assigning a
+  `[Replaceable]` one replaces it with a data property
+  (`Context.defineReplaceable`).
+- Errors read as Chrome's: an "Illegal constructor" TypeError thrown by the
+  polyfills is renamed by the engine to "Failed to construct 'X': ..." for
+  the built-in class constructed, host classes say the same, and the
+  engine's own messages follow V8's ("Method Date.prototype.x called on
+  incompatible receiver #<Foo>", rendered without running page code).
+  Called without new, an interface object throws Blink's TypeError:
+  "Illegal constructor" for an interface without a constructor, else
+  "Please use the 'new' operator"; `chromesurface.txt` marks which
+  (`!illegal`, `!new`) and conformSurface sets it
+  (`Object.SetInterfaceCall`).
+- SVG presentation attributes (fill, stroke-width, font-size...) and the
+  geometry attributes of shapes (x, width, r...) are in the cascade, at
+  author level before every author rule (css_hints.go), so computed
+  styles and `isPointInFill`/`isPointInStroke` see them. SVGPoint and
+  SVGMatrix are interfaces of their own, as in Chrome, not DOMPoint and
+  DOMMatrix.
+- The polyfills' internals stay out of sight: their hooks on platform
+  prototypes (structured clone, transfer) are keyed by hidden symbols
+  (`Realm.NewHiddenSymbol`), which no key list shows and no proxy trap
+  sees, and their state lives in private fields and host data, not in
+  own properties (TreeWalker, NodeIterator, MutationRecord).
+- The device profile (automation_profile.go) derives from the User-Agent
+  the navigator, screen, client hints, media features (hover, pointer,
+  resolution, color-gamut), plugins and `window.chrome`.
+- The time zone (timezone.go) is per page: `Options.TimeZone`,
+  `Page.SetTimeZone`, CDP `Emulation.setTimezoneOverride`, BiDi
+  `emulation.setTimezoneOverride`.
+- Requests carry what Chrome sends: client hints, fetch metadata
+  (fetch_metadata.go) and per-destination Accept headers.
+- `performance.now()` is coarsened to 100 µs.
+
+`fingerprint_test.go` and `fetch_metadata_test.go` check these against
+Chrome's values.
+
+Automation clients are not visible either:
+
+- Isolated worlds (world.go): a document's Context holds the document's
+  state in an embedded `*docState`, shared by its main world and the
+  isolated worlds automation clients create (CDP `Page.createIsolatedWorld`
+  and `worldName`, `Runtime.addBinding`'s `executionContextName`, BiDi
+  sandboxes). Each world is a Context with its own realm, built-ins, DOM
+  interfaces and wrappers. A listener of any world hears events of all,
+  with an Event object of its own world, and values handed out by shared
+  state (an event's target, a mutation record's nodes) are converted to the
+  receiving world (`Context.own`). `Page.AddWorldInitScript` and
+  `Page.AddWorldBinding` set up a world in every new document.
+- The front-ends' own helper scripts run in a private world
+  (`Context.PrivateWorld`): an element's rectangle, an XPath or
+  accessibility lookup, the active element, clearing a control. It is an
+  isolated world that no client lists or hears of (no
+  `ContextCreatedEvent`, not in `IsolatedWorlds`) and that runs none of the
+  scripts and bindings clients add. A page that wraps
+  `getBoundingClientRect`, `document.evaluate` or the `activeElement`
+  getter sees none of these calls, as no page sees Chrome's native code.
+  Scripts the client sends (CDP `Runtime.evaluate`, WebDriver Execute
+  Script, BiDi `script.evaluate`) and WebDriver's Get Element Property stay
+  in the page's world.
+- DOM edits are native (automation_edit.go): CDP `DOM.setAttributeValue`,
+  `removeAttribute`, `setNodeValue`, `setOuterHTML`, `removeNode`,
+  `setAttributesAsText`, `setFileInputFiles` and `Page.setDocumentContent`,
+  and WebDriver's and BiDi's file selection call no method, getter or
+  constructor of the page. The page sees only what the edit causes:
+  mutation records, custom element reactions and the trusted events Chrome
+  fires (a file selection's `input` and `change`). The agent's input
+  (`CommitValue`, `PickOption`, `ClearEditable`, `Wheel`) fires the trusted
+  events of a user's pick, delete or wheel turn.
+- Logging and serializing values run no page code: the console text, CDP
+  RemoteObjects and BiDi remote values use the js package's inspection API
+  (`PeekOwn`, `PeekKeys`, `ProxyTarget`, ...) instead of getters, Proxy
+  traps and `toString`. BiDi reads ordinary objects' properties with
+  [[Get]], as the spec and Chrome do.
+- Dispatched input looks like a user's (input_mouse.go). CDP
+  `Input.dispatchMouseEvent`, WebDriver actions and BiDi
+  `input.performActions` drive one mouse. It produces Chrome's event
+  sequence: `pointerrawupdate`, then the pointer boundary events, then the
+  mouse ones (`relatedTarget` set; enter and leave only where someone
+  listens for them), then `pointermove` and `mousemove`.
+  - Attribute values follow Chrome:
+    - `screenX/Y` include the window's place and its frame;
+    - `offsetX/Y` are relative to the padding edge;
+    - `layerX/Y` are relative to the enclosing layer;
+    - `movementX/Y` are the distance from the last position;
+    - the "no button" value is -1, which `MouseEvent.button` shows as 0;
+    - pointer events have detail 0, `persistentDeviceId` 1 and the
+      driver's force as pressure;
+    - `click`, `auxclick` and `contextmenu` are non-primary PointerEvents
+      in whole pixels;
+    - `sourceCapabilities` is the window's `InputDeviceCapabilities` on
+      mouse, keyboard and input-caused focus events, and null on pointer
+      events.
+  - Pointer capture retargets the pointer (`gotpointercapture` and
+    `lostpointercapture`). A canceled `pointerdown` suppresses the
+    compatibility mouse events and focus.
+  - A release without a click count clicks nothing.
+  - Wheel events carry Chrome's `wheelDelta`. They are cancelable only
+    when a listener is not passive; scroll-blocking listeners on the
+    window, document, root and body are passive by default. A wheel that
+    is not canceled scrolls.
+  - Activations without a pointer have `pointerId` -1 and no position.
+    This covers `click()`, Enter (on keypress), Space (on keyup) and
+    implicit submission. A label forwards its click's pointer and position.
+  - Tab past either end leaves the page and comes back, as in headless
+    Chrome.
+
+`world_test.go`, `input_mouse_test.go`, `cdp/serialize_test.go`,
+`webdriver/bidi_serialize_test.go`, `TestCDPFlow`, `TestHelpersInvisible`
+and `TestAgentInputTrusted` check this.
 
 ## tools/gojaport
 
