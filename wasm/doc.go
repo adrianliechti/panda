@@ -29,14 +29,15 @@
 // frames, in code that runs on a stack of its own and leaves for the host
 // through the thread's state block, with a word that says why and from
 // where (exitWord). It compiles a large module in pieces on all CPUs and
-// joins them. It calls compiled functions directly,
-// those of other instances too, checks every access of the memory, and
-// leaves for the host to call anything else, for the rare instructions
-// (vectors, atomics, tables, bulk memory but memory.copy and fill on
-// x86-64), to throw and to trap. The host finds the frames of compiled code
-// from their return addresses, to unwind exceptions through them. Where
-// code cannot be compiled, or Interpret is set (SCOUT_WASM_INTERPRET), the
-// interpreter runs it.
+// joins them. It calls compiled functions directly, those of other
+// instances too, checks every access of the memory, and has the vector
+// instructions as SSE (up to 4.2) and NEON (native_simd_*.go). It leaves
+// for the host to call anything else, for the rare instructions (atomics,
+// tables, bulk memory but memory.copy and fill on x86-64), to throw and to
+// trap. The host finds the frames of compiled code from their return
+// addresses, to unwind exceptions through them. Where code cannot be
+// compiled, or Interpret is set (SCOUT_WASM_INTERPRET), the interpreter
+// runs it.
 //
 // # Running
 //

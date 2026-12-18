@@ -18,7 +18,7 @@ import (
 // and write its result there. R12 is the thread's state block, R15 the
 // instance's context, R13 the memory's descriptor and R14 its base, which
 // the code loads again after every call. RAX, RCX, RDX, RSI, RDI, R8 to R11
-// and XMM0 to XMM2 are scratch.
+// and XMM0 to XMM7 are scratch.
 //
 // Every access of the memory is checked: its end against the length in
 // the descriptor, which for a shared memory another goroutine may change.
@@ -114,6 +114,7 @@ type gen struct {
 	calls []struct{ at, fn int } // calls of the module's functions
 	pool  []struct{ at, k int }  // RIP operands of the pool
 	exits []int                  // RIP operands of the exit slot
+	vpool []vpoolRef             // RIP operands of vector constants
 	sites []nsite
 }
 
@@ -158,7 +159,7 @@ func genModule(m *Module, exitAddr uintptr) (nc *nativeCode, err error) {
 		if errs[k] != nil {
 			return nil, errs[k]
 		}
-		total += len(pg.b) + 16
+		total += len(pg.b) + 16 + 16*len(pg.vpool)
 	}
 	g.b = append(make([]byte, 0, total), g.b...)
 	for k, pg := range gens {
@@ -185,6 +186,10 @@ func genModule(m *Module, exitAddr uintptr) (nc *nativeCode, err error) {
 		for _, at := range pg.exits {
 			g.exits = append(g.exits, at+base)
 		}
+		for _, v := range pg.vpool {
+			v.at += base
+			g.vpool = append(g.vpool, v)
+		}
 	}
 	for g.pos()%8 != 0 {
 		g.raw(0xcc)
@@ -192,6 +197,21 @@ func genModule(m *Module, exitAddr uintptr) (nc *nativeCode, err error) {
 	poolAt := g.pos()
 	for _, v := range poolValues {
 		g.b = binary.LittleEndian.AppendUint64(g.b, math.Float64bits(v))
+	}
+	// the vector constants, each once
+	for g.pos()%16 != 0 {
+		g.raw(0xcc)
+	}
+	vAt := map[[2]uint64]int{}
+	for _, v := range g.vpool {
+		at, ok := vAt[v.v]
+		if !ok {
+			at = g.pos()
+			vAt[v.v] = at
+			g.b = binary.LittleEndian.AppendUint64(g.b, v.v[0])
+			g.b = binary.LittleEndian.AppendUint64(g.b, v.v[1])
+		}
+		g.put32(v.at, at-v.at-4)
 	}
 	for _, t := range g.traps {
 		g.bind(t.at, trapAt[t.code])
@@ -503,8 +523,12 @@ func (g *gen) instr(pc int, in *instr) {
 		if !g.numeric(in) {
 			g.exitTo(exitRare, pc)
 		}
+	case op >= opSIMD && op < opSIMD+0x100:
+		if !g.simd(in) {
+			g.exitTo(exitRare, pc)
+		}
 	default:
-		// tables, bulk memory, memory.grow, ref.func, vectors, atomics
+		// tables, bulk memory, memory.grow, ref.func, atomics
 		g.exitTo(exitRare, pc)
 	}
 }

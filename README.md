@@ -298,9 +298,9 @@ go run ./tools/pagecompare -snapshot -font Arial https://www.blick.ch/
 - A minimal `Intl`: dates format in English, German, French and Italian
   (other locales as en-US), numbers as en-US. No Temporal.
 - WebAssembly's machine code is plain: each instruction keeps its values
-  in memory, not in registers, and vectors and atomics go through Go. On
-  other systems, or with `SCOUT_WASM_INTERPRET=1`, it is interpreted, about
-  ten times slower. No GC, typed function references, memory64, multiple
+  in memory, not in registers, and atomics go through Go. On other
+  systems, or with `SCOUT_WASM_INTERPRET=1`, it is interpreted, about ten
+  times slower. No GC, typed function references, memory64, multiple
   memories or relaxed SIMD. Workers share the page's event loop, so
   `memory.atomic.wait` cannot block.
 - No audio or video decoding.

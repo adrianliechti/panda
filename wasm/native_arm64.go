@@ -16,7 +16,7 @@ import (
 // instruction loads its operands from the frame (X23 + 8*slot) to
 // registers, computes and stores its result. X19 is the thread's state
 // block, X20 the instance's context, X21 the memory's descriptor and X22
-// its base. X0 to X17 and V0 to V2, V16 are scratch; X18 and X28 (g) are
+// its base. X0 to X17 and V0 to V3, V16 are scratch; X18 and X28 (g) are
 // never touched. The encodings follow roomette's
 // (internal/kernel/machine_arm64.go).
 //
@@ -606,6 +606,10 @@ func (g *agen) instr(pc int, in *instr) {
 		if !g.numeric(in) {
 			g.exitTo(exitRare, pc)
 		}
+	case op >= opSIMD && op < opSIMD+0x100:
+		if !g.simd(in) {
+			g.exitTo(exitRare, pc)
+		}
 	default:
 		g.exitTo(exitRare, pc)
 	}
@@ -664,19 +668,7 @@ func (g *agen) fnType(in *instr) *FuncType {
 // access compiles a load or a store: the address in X1, checked.
 func (g *agen) access(in *instr, op byte) {
 	sizes := [...]uint64{4, 8, 4, 8, 1, 1, 2, 2, 1, 1, 2, 2, 4, 4, 4, 8, 4, 8, 1, 2, 1, 2, 4}
-	size := sizes[op-0x28]
-	g.ld(x0, in.b)
-	g.movR(false, x0, x0)
-	if in.imm < 4096 {
-		g.emit(0x91000000 | uint32(in.imm)<<10 | x0<<5 | x1) // add x1, x0, #off
-	} else {
-		g.movImm(x1, in.imm)
-		g.emit(0x8b000000 | x0<<16 | x1<<5 | x1) // add x1, x1, x0
-	}
-	g.emit(0x91000000 | uint32(size)<<10 | x1<<5 | x2) // add x2, x1, #size
-	g.ldr(x3, xMemD, 8)
-	g.cmp(true, x2, x3)
-	g.trapIf(aHI, TrapMemoryOutOfBounds)
+	g.ea(in.b, in.imm, sizes[op-0x28])
 	// size<<30, opc<<22 of the register-offset forms
 	kinds := [...]uint32{
 		2<<30 | 1<<22, 3<<30 | 1<<22, 2<<30 | 1<<22, 3<<30 | 1<<22,
