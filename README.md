@@ -13,11 +13,15 @@ or as a Go library.
 - **Its own JavaScript engine.** [`scout/js`](js/README.md) compiles source
   to bytecode and interprets it. It supports ES2023+ and modules, and passes
   99.2% of test262 (excluding `intl402` and Temporal).
+- **Its own WebAssembly runtime.** [`scout/wasm`](wasm) validates modules
+  and compiles them to bytecode for an interpreter. It has WebAssembly 2.0
+  with SIMD, threads, tail calls, extended constants and exception handling
+  (both proposals), and suspends for JS Promise Integration.
 - **DOM and Web APIs.** HTML parsing, the CSS cascade and selectors, events,
   forms, shadow DOM and custom elements, mutation and intersection observers,
-  `fetch`, XHR, WebSocket, workers and service workers, WebAssembly (with
-  JS Promise Integration), IndexedDB, the origin private file system, Web
-  Crypto, XPath, the Navigation API, cookies and storage.
+  `fetch`, XHR, WebSocket, workers and service workers, WebAssembly,
+  IndexedDB, the origin private file system, Web Crypto, XPath, the
+  Navigation API, cookies and storage.
 - **Layout and painting.** An approximate CSS layout engine (block, inline,
   flex, grid, tables, positioning, transforms) gives elements real geometry
   for hit testing and renders screenshots.
@@ -213,6 +217,7 @@ adds nothing to scout's dependencies.
 |---|---|
 | [`browser`](browser) | pages, DOM, CSS, JavaScript bindings, networking, event loop ([ENGINE.md](browser/ENGINE.md)) |
 | [`js`](js) | the JavaScript engine ([README](js/README.md)) |
+| [`wasm`](wasm) | the WebAssembly runtime: decoder, validator, compiler and interpreter |
 | [`layout`](layout) | approximate CSS layout: box tree, line boxes, hit testing |
 | [`paint`](paint) | renders a laid-out document to an image |
 | [`agent`](agent) | the agent API: page state with `[id]`s, actions with outcomes, tabs |
@@ -236,6 +241,20 @@ go run ./js/test262 -dir /path/to/test262      # ECMAScript conformance
 go run ./cmd/lptest -dir /path/to/lightpanda   # Lightpanda's web API tests
 go run ./cmd/wpttest -dir /path/to/wpt         # web-platform-tests
 ```
+
+The WebAssembly specification tests run from directories of
+[`wast2json`](https://github.com/WebAssembly/wabt) output, listed in
+`WASM_SPECTEST`. wazero's module has them converted:
+
+```sh
+dir=$(go mod download -json github.com/tetratelabs/wazero@v1.12.0 | jq -r .Dir)/internal/integration_test/spectest
+WASM_SPECTEST=$dir/v2/testdata:$dir/threads/testdata:$dir/tail-call/testdata:$dir/extended-const/testdata:$dir/exception-handling/testdata \
+  go test ./wasm -run TestSpec
+```
+
+These pass but for 10 commands of the exception tests that need typed
+references (the GC proposal). The legacy exception tests of the
+specification's `test/legacy/exceptions` pass too.
 
 [`cmd/wpttest`](cmd/wpttest) runs the
 [web-platform-tests](https://web-platform-tests.org) testharness.js tests
@@ -275,8 +294,11 @@ go run ./tools/pagecompare -snapshot -font Arial https://www.blick.ch/
 - Layout is approximate, so screenshots will not match Chrome's pixel for
   pixel.
 - A minimal `Intl`: dates format in English, German, French and Italian
-  (other locales as en-US), numbers as en-US. No Temporal, and no
-  WebAssembly.
+  (other locales as en-US), numbers as en-US. No Temporal.
+- WebAssembly is interpreted: compute-heavy modules run several times
+  slower than in a browser's compiler. No GC, typed function references,
+  memory64, multiple memories or relaxed SIMD. Workers share the page's
+  event loop, so `memory.atomic.wait` cannot block.
 - No audio or video decoding.
 
 ## License

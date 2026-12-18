@@ -1,8 +1,9 @@
 (function (N) {
   'use strict';
-  // The WebAssembly namespace (wasm.go runs the modules). Values cross to
-  // the runtime as plain values: i32, f32 and f64 as numbers, i64 as
-  // decimal strings, externrefs and funcrefs as handles (0: null).
+  // The WebAssembly namespace (wasm.go runs the modules on scout/wasm).
+  // Values cross to the runtime as plain values: i32, f32 and f64 as
+  // numbers, i64 as decimal strings, externrefs and funcrefs as handles
+  // (0: null).
   if (typeof N.wasmCompile !== 'function') return;
   const G = globalThis;
   const native = (fn) => fn; // builtin code: its functions read as native
@@ -48,7 +49,14 @@
   const RuntimeError = makeError('RuntimeError');
   const SuspendError = makeError('SuspendError');
   const errors = { CompileError, LinkError, RuntimeError, SuspendError, TypeError, RangeError };
-  N.wasmError = (kind, message) => new (errors[kind] || TypeError)(message);
+  // the RuntimeErrors of traps, which WebAssembly code cannot catch when
+  // they come back to it through JavaScript
+  const UNCATCHABLE = new WeakSet();
+  N.wasmError = (kind, message) => {
+    const e = new (errors[kind] || TypeError)(message);
+    if (kind === 'RuntimeError') UNCATCHABLE.add(e);
+    return e;
+  };
 
   // ---------------------------------------------------------------- values
   const I32 = 0x7f, I64 = 0x7e, F32 = 0x7d, F64 = 0x7c, V128 = 0x7b, FUNCREF = 0x70, EXTERNREF = 0x6f;
@@ -64,6 +72,7 @@
     if (id === undefined) { id = N.wasmExternNew(v); map.set(v, id); }
     return id;
   };
+  N.wasmExternOf = externOf;
   // ToWebAssemblyValue
   const toRaw = (v, t) => {
     switch (t) {
@@ -213,7 +222,8 @@
           return N.wasmGlobalNew(t, false, toRaw(v, t));
         }
         default:
-          throw link('tag import requires a WebAssembly.Tag');
+          if (!isObject(v) || !TAG.has(v)) throw link('tag import requires a WebAssembly.Tag');
+          return TAG.get(v).h;
       }
     });
     const handles = N.wasmInstantiate(h, args, api);
@@ -226,7 +236,7 @@
         case 'memory': v = memoryFor(eh); break;
         case 'table': v = tableFor(eh); break;
         case 'global': v = globalFor(eh); break;
-        default: v = Object.create(Tag.prototype); TAG.set(v, { params: [] });
+        default: v = tagFor(eh);
       }
       Object.defineProperty(exports, name, { value: v, writable: false, enumerable: true, configurable: false });
     });
@@ -401,9 +411,19 @@
   tag(Global, 'WebAssembly.Global');
 
   // ---------------------------------------------------------------- Tag, Exception
-  // Exceptions are made and inspected from JavaScript; wasm code does not
-  // throw them to JavaScript here.
-  const TAG = new WeakMap(); // Tag -> { params }
+  // A WebAssembly.Exception thrown into code is its tag's exception there;
+  // one that code throws comes out as a WebAssembly.Exception (wasm.go).
+  const TAG = new WeakMap(); // Tag -> { params, h }
+  const tags = new Map(); // handle -> Tag
+  const tagFor = (h) => {
+    let t = tags.get(h);
+    if (!t) {
+      t = Object.create(Tag.prototype);
+      TAG.set(t, { params: Array.from(N.wasmTagParams(h), (c) => c.charCodeAt(0)), h });
+      tags.set(h, t);
+    }
+    return t;
+  };
   const Tag = ctor(function Tag(type) {
     needNew(new.target, 'Tag');
     if (!isObject(type)) throw new TypeError('WebAssembly.Tag(): Argument 0 must be a tag type');
@@ -414,7 +434,9 @@
       if (t === undefined) throw new TypeError('WebAssembly.Tag(): Argument 0 parameter type at index #0 must be a value type');
       return t;
     });
-    TAG.set(this, { params });
+    const h = N.wasmTagNew(String.fromCharCode(...params));
+    TAG.set(this, { params, h });
+    tags.set(h, this);
   }, 1);
   tag(Tag, 'WebAssembly.Tag');
   const EXC = new WeakMap(); // Exception -> { tag, values, stack }
@@ -452,8 +474,25 @@
   });
   Object.defineProperty(Exception.prototype.getArg, 'length', { value: 2 });
   tag(Exception, 'WebAssembly.Exception');
-  const JSTag = Object.create(Tag.prototype);
-  TAG.set(JSTag, { params: [EXTERNREF] });
+  const JSTag = tagFor(N.wasmJSTag());
+  // what wasm.go needs of a thrown value: 'trap' for a trap's error, the
+  // tag's handle and the raw values of a WebAssembly.Exception, or null
+  N.wasmExceptionInfo = (v) => {
+    if (!isObject(v)) return null;
+    if (UNCATCHABLE.has(v)) return 'trap';
+    const e = EXC.get(v);
+    if (e === undefined) return null;
+    const t = TAG.get(e.tag);
+    return [t.h, e.values.map((x, i) => toRaw(x, t.params[i]))];
+  };
+  // the WebAssembly.Exception of an exception that code threw
+  N.wasmExceptionNew = (h, raw) => {
+    const tag = tagFor(h);
+    const t = TAG.get(tag);
+    const e = Object.create(Exception.prototype);
+    EXC.set(e, { tag, values: t.params.map((p, i) => fromRaw(raw[i], p)), stack: undefined });
+    return e;
+  };
 
   // ---------------------------------------------------------------- JS Promise Integration
   // A Suspending import that returns a promise suspends the promising call

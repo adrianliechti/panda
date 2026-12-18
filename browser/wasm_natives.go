@@ -1,10 +1,10 @@
 package browser
 
 import (
-	"context"
 	"strconv"
 
 	"scout/js"
+	"scout/wasm"
 )
 
 // installWasmNatives adds the helpers wasm.js builds the WebAssembly
@@ -15,17 +15,16 @@ func (c *Context) installWasmNatives(n *js.Object) {
 	set := func(name string, f js.Func) { _ = n.Set(name, newFn(vm, name, f)) }
 	store := func() *wasmStore { return b.wasmStore() }
 	handle := func(v js.Value) int64 { return int64(toNum(v)) }
+	num := func(x int64) js.Value { return js.Number(float64(x)) }
 	// fail throws err: a JavaScript exception as it is, a wasmError as the
 	// realm's error of its kind (prefixed by the API that failed)
 	fail := func(err error, api string) (js.Value, error) {
 		if we, ok := err.(*wasmError); ok && api != "" && (we.kind == "CompileError" || we.kind == "LinkError") {
 			err = &wasmError{we.kind, api + ": " + we.msg}
 		}
-		if _, ok := err.(*wasmError); ok {
-			return js.Undefined, c.wasmJSError(err)
-		}
-		return js.Undefined, err
+		return js.Undefined, c.wasmJSErr(err)
 	}
+	illegal := func() (js.Value, error) { return js.Undefined, js.TypeError("Illegal invocation") }
 	bytesArg := func(v js.Value) []byte {
 		o, ok := asObj(v)
 		if !ok {
@@ -34,7 +33,7 @@ func (c *Context) installWasmNatives(n *js.Object) {
 		data, _ := o.Bytes()
 		return append([]byte(nil), data...)
 	}
-	strs := func(vals ...any) js.Value {
+	list := func(vals ...any) js.Value {
 		out := make([]js.Value, len(vals))
 		for i, x := range vals {
 			switch x := x.(type) {
@@ -60,7 +59,7 @@ func (c *Context) installWasmNatives(n *js.Object) {
 		if err != nil {
 			return fail(err, call.String(1))
 		}
-		return js.Number(float64(h)), nil
+		return num(h), nil
 	})
 	set("wasmCompileAsync", func(call *js.Call) (js.Value, error) {
 		bin, api := bytesArg(call.Arg(0)), call.String(1)
@@ -78,30 +77,24 @@ func (c *Context) installWasmNatives(n *js.Object) {
 					reject(c.wasmErrorValue(err))
 					return
 				}
-				resolve(js.Number(float64(h)))
+				resolve(num(h))
 			})
 		}()
 		return p.Value(), nil
 	})
 	set("wasmValidate", func(call *js.Call) (js.Value, error) {
-		ctx := context.Background()
-		cm, err := store().rt.CompileModule(ctx, bytesArg(call.Arg(0)))
-		if err != nil {
-			return js.Bool(false), nil
-		}
-		cm.Close(ctx)
-		return js.Bool(true), nil
+		return js.Bool(wasm.Validate(bytesArg(call.Arg(0))) == nil), nil
 	})
-	module := func(v js.Value) *wasmModule { m, _ := store().get(handle(v)).(*wasmModule); return m }
+	module := func(v js.Value) *wasm.Module { m, _ := store().get(handle(v)).(*wasm.Module); return m }
 	// wasmModuleImports(h) -> [[module, name, kind, valtype, mutable]]
 	set("wasmModuleImports", func(call *js.Call) (js.Value, error) {
 		m := module(call.Arg(0))
 		if m == nil {
-			return js.Undefined, js.TypeError("Illegal invocation")
+			return illegal()
 		}
 		var out []js.Value
-		for _, im := range m.info.imports {
-			out = append(out, strs(im.module, im.name, wasmKindNames[im.kind], int(im.global.val), im.global.mutable))
+		for _, im := range m.Imports {
+			out = append(out, list(im.Module, im.Name, im.Kind.String(), int(im.Global.Type), im.Global.Mutable))
 		}
 		return newArray(vm, out).Value(), nil
 	})
@@ -109,24 +102,24 @@ func (c *Context) installWasmNatives(n *js.Object) {
 	set("wasmModuleExports", func(call *js.Call) (js.Value, error) {
 		m := module(call.Arg(0))
 		if m == nil {
-			return js.Undefined, js.TypeError("Illegal invocation")
+			return illegal()
 		}
 		var out []js.Value
-		for _, ex := range m.info.exports {
-			out = append(out, strs(ex.name, wasmKindNames[ex.kind]))
+		for _, ex := range m.Exports {
+			out = append(out, list(ex.Name, ex.Kind.String()))
 		}
 		return newArray(vm, out).Value(), nil
 	})
 	set("wasmCustomSections", func(call *js.Call) (js.Value, error) {
 		m := module(call.Arg(0))
 		if m == nil {
-			return js.Undefined, js.TypeError("Illegal invocation")
+			return illegal()
 		}
 		name := call.String(1)
 		var out []js.Value
-		for _, cs := range m.info.customs {
-			if cs.name == name {
-				out = append(out, vm.NewArrayBuffer(append([]byte(nil), cs.data...)).Value())
+		for _, cs := range m.Customs {
+			if cs.Name == name {
+				out = append(out, vm.NewArrayBuffer(append([]byte(nil), cs.Data...)).Value())
 			}
 		}
 		return newArray(vm, out).Value(), nil
@@ -137,12 +130,12 @@ func (c *Context) installWasmNatives(n *js.Object) {
 		s := store()
 		m := module(call.Arg(0))
 		if m == nil {
-			return js.Undefined, js.TypeError("Illegal invocation")
+			return illegal()
 		}
-		list, _ := asObj(call.Arg(1))
-		args := make([]wasmImportArg, len(m.info.imports))
+		lst, _ := asObj(call.Arg(1))
+		args := make([]wasmImportArg, len(m.Imports))
 		for i := range args {
-			v := jsGet(list, strconv.Itoa(i))
+			v := jsGet(lst, strconv.Itoa(i))
 			if _, ok := assertFunction(v); ok {
 				args[i].fn = v
 			} else if o, ok := asObj(v); ok {
@@ -151,59 +144,54 @@ func (c *Context) installWasmNatives(n *js.Object) {
 				args[i].handle = handle(v)
 			}
 		}
-		_, handles, err := c.wasmInstantiate(s, m, args)
+		handles, err := c.wasmInstantiate(s, m, args)
 		if err != nil {
 			return fail(err, call.String(2))
 		}
 		out := make([]js.Value, len(handles))
 		for i, h := range handles {
-			out[i] = js.Number(float64(h))
+			out[i] = num(h)
 		}
 		return newArray(vm, out).Value(), nil
 	})
 
 	// Functions: wasmFuncInfo(h) -> [index, params, results]
-	fnOf := func(v js.Value) *wasmFunc { f, _ := store().get(handle(v)).(*wasmFunc); return f }
+	fnOf := func(v js.Value) *wasm.Func { f, _ := store().get(handle(v)).(*wasm.Func); return f }
 	set("wasmFuncInfo", func(call *js.Call) (js.Value, error) {
 		f := fnOf(call.Arg(0))
 		if f == nil {
 			return js.Null, nil
 		}
-		return strs(int(f.index), string(f.typ.params), string(f.typ.results)), nil
+		ft := f.Type()
+		return list(store().funcName(f), typeString(ft.Params), typeString(ft.Results)), nil
 	})
-	set("wasmCall", func(call *js.Call) (js.Value, error) {
-		s := store()
-		f := fnOf(call.Arg(0))
-		if f == nil {
-			return js.Undefined, js.TypeError("Illegal invocation")
-		}
+	rawArgs := func(f *wasm.Func, v js.Value) []js.Value {
 		var args []js.Value
-		if o, ok := asObj(call.Arg(1)); ok {
-			for i := range f.typ.params {
+		if o, ok := asObj(v); ok {
+			for i := range f.Type().Params {
 				args = append(args, jsGet(o, strconv.Itoa(i)))
 			}
 		}
-		res, err := c.wasmCall(s, f, args)
+		return args
+	}
+	set("wasmCall", func(call *js.Call) (js.Value, error) {
+		f := fnOf(call.Arg(0))
+		if f == nil {
+			return illegal()
+		}
+		res, err := c.wasmCall(store(), f, rawArgs(f, call.Arg(1)))
 		if err != nil {
 			return fail(err, "")
 		}
 		return newArray(vm, res).Value(), nil
 	})
-
 	// wasmCallPromising(h, args) -> a promise of the raw results
 	set("wasmCallPromising", func(call *js.Call) (js.Value, error) {
-		s := store()
 		f := fnOf(call.Arg(0))
 		if f == nil {
-			return js.Undefined, js.TypeError("Illegal invocation")
+			return illegal()
 		}
-		var args []js.Value
-		if o, ok := asObj(call.Arg(1)); ok {
-			for i := range f.typ.params {
-				args = append(args, jsGet(o, strconv.Itoa(i)))
-			}
-		}
-		v, err := c.wasmCallPromising(s, f, args)
+		v, err := c.wasmCallPromising(store(), f, rawArgs(f, call.Arg(1)))
 		if err != nil {
 			return fail(err, "")
 		}
@@ -228,37 +216,37 @@ func (c *Context) installWasmNatives(n *js.Object) {
 	})
 
 	// Memories
-	memOf := func(v js.Value) *wasmMem { m, _ := store().get(handle(v)).(*wasmMem); return m }
+	memOf := func(v js.Value) *wasm.Memory { m, _ := store().get(handle(v)).(*wasm.Memory); return m }
 	// wasmMemNew(initial, maximum (-1: none), shared)
 	set("wasmMemNew", func(call *js.Call) (js.Value, error) {
 		s := store()
-		l := wasmLimits{min: uint64(toNum(call.Arg(0))), shared: call.Arg(2).Truthy()}
+		l := wasm.Limits{Min: uint64(toNum(call.Arg(0))), Shared: call.Arg(2).Truthy()}
 		if mx := toNum(call.Arg(1)); mx >= 0 {
-			l.hasMax, l.max = true, uint64(mx)
+			l.HasMax, l.Max = true, uint64(mx)
 		}
-		mod, err := s.instantiate(context.Background(), "m", wasmMemoryModule(l))
+		mem, err := wasm.NewMemory(l)
 		if err != nil {
 			return fail(&wasmError{"RangeError", "WebAssembly.Memory(): could not allocate memory"}, "")
 		}
-		if !l.shared {
-			c.wasm.modules = append(c.wasm.modules, mod)
+		if l.Shared {
+			return num(s.handle(mem)), nil // other agents may use it
 		}
-		return js.Number(float64(s.memHandle(mod.ExportedMemory("m"), mod, "m", l.shared))), nil
+		return num(c.wasmOwn(s, mem)), nil
 	})
 	set("wasmMemBuffer", func(call *js.Call) (js.Value, error) {
 		m := memOf(call.Arg(0))
 		if m == nil {
-			return js.Undefined, js.TypeError("Illegal invocation")
+			return illegal()
 		}
-		return c.wasmMemoryBuffer(handle(call.Arg(0)), m).Value(), nil
+		return c.wasmMemoryBuffer(m).Value(), nil
 	})
 	// wasmMemGrow(h, delta) -> the previous size in pages, or -1
 	set("wasmMemGrow", func(call *js.Call) (js.Value, error) {
 		m := memOf(call.Arg(0))
 		if m == nil {
-			return js.Undefined, js.TypeError("Illegal invocation")
+			return illegal()
 		}
-		prev, ok := m.mem.Grow(uint32(toNum(call.Arg(1))))
+		prev, ok := m.Grow(uint64(toNum(call.Arg(1))))
 		c.wasmRefreshBuffers()
 		if !ok {
 			return js.Number(-1), nil
@@ -267,170 +255,113 @@ func (c *Context) installWasmNatives(n *js.Object) {
 	})
 	set("wasmMemShared", func(call *js.Call) (js.Value, error) {
 		m := memOf(call.Arg(0))
-		return js.Bool(m != nil && m.shared), nil
+		return js.Bool(m != nil && m.Shared()), nil
 	})
 
 	// Tables
-	tableOf := func(v js.Value) *wasmTable { t, _ := store().get(handle(v)).(*wasmTable); return t }
-	helper := func(t *wasmTable) (*wasmTable, error) {
-		if t.helper == nil {
-			m, err := store().instantiate(context.Background(), "x", wasmTableHelper(t.owner.Name(), t.name, t.typ))
-			if err != nil {
-				return nil, err
-			}
-			t.helper = m
-			c.wasm.modules = append(c.wasm.modules, m)
-		}
-		return t, nil
-	}
-	tcall := func(t *wasmTable, name string, args ...uint64) ([]uint64, error) {
-		if _, err := helper(t); err != nil {
-			return nil, err
-		}
-		res, err := t.helper.ExportedFunction(name).Call(context.Background(), args...)
-		if err != nil {
-			return nil, c.wasmCallErr(err)
-		}
-		return res, nil
-	}
+	tableOf := func(v js.Value) *wasm.Table { t, _ := store().get(handle(v)).(*wasm.Table); return t }
 	// wasmTableNew(elem, initial, maximum (-1: none), init)
 	set("wasmTableNew", func(call *js.Call) (js.Value, error) {
 		s := store()
-		tt := wasmTableType{elem: byte(toNum(call.Arg(0))), limits: wasmLimits{min: uint64(toNum(call.Arg(1)))}}
+		tt := wasm.TableType{Elem: wasm.ValType(toNum(call.Arg(0))), Limits: wasm.Limits{Min: uint64(toNum(call.Arg(1)))}}
 		if mx := toNum(call.Arg(2)); mx >= 0 {
-			tt.limits.hasMax, tt.limits.max = true, uint64(mx)
+			tt.HasMax, tt.Max = true, uint64(mx)
 		}
-		mod, err := s.instantiate(context.Background(), "t", wasmTableModule(tt))
+		init, err := c.wasmBits(s, tt.Elem, call.Arg(3))
+		if err != nil {
+			return fail(err, "")
+		}
+		t, err := wasm.NewTable(tt, init)
 		if err != nil {
 			return fail(&wasmError{"RangeError", "WebAssembly.Table(): could not allocate table"}, "")
 		}
-		c.wasm.modules = append(c.wasm.modules, mod)
-		t := &wasmTable{owner: mod, name: "t", typ: tt}
-		if init := call.Arg(3); !init.IsNull() && !init.IsUndefined() && toNum(init) != 0 {
-			bits, err := c.wasmBits(s, tt.elem, init)
-			if err != nil {
-				return fail(err, "")
-			}
-			for i := uint64(0); i < tt.limits.min; i++ {
-				if _, err := tcall(t, "set", i, bits); err != nil {
-					return fail(err, "")
-				}
-			}
-		}
-		return js.Number(float64(s.add(t))), nil
+		return num(c.wasmOwn(s, t)), nil
 	})
 	set("wasmTableType", func(call *js.Call) (js.Value, error) {
 		t := tableOf(call.Arg(0))
 		if t == nil {
-			return js.Undefined, js.TypeError("Illegal invocation")
+			return illegal()
 		}
-		return js.Number(float64(t.typ.elem)), nil
+		return js.Number(float64(t.Type().Elem)), nil
 	})
 	set("wasmTableSize", func(call *js.Call) (js.Value, error) {
 		t := tableOf(call.Arg(0))
 		if t == nil {
-			return js.Undefined, js.TypeError("Illegal invocation")
+			return illegal()
 		}
-		res, err := tcall(t, "size")
-		if err != nil {
-			return fail(err, "")
-		}
-		return js.Number(float64(uint32(res[0]))), nil
+		return js.Number(float64(t.Size())), nil
 	})
 	set("wasmTableGet", func(call *js.Call) (js.Value, error) {
-		s := store()
 		t := tableOf(call.Arg(0))
 		if t == nil {
-			return js.Undefined, js.TypeError("Illegal invocation")
+			return illegal()
 		}
-		res, err := tcall(t, "get", uint64(uint32(toNum(call.Arg(1)))))
-		if err != nil {
-			return fail(err, "")
+		bits, ok := t.Get(uint32(toNum(call.Arg(1))))
+		if !ok {
+			return fail(&wasmError{"RangeError", "WebAssembly.Table.get(): invalid address"}, "")
 		}
-		v, err := c.wasmRaw(s, t.typ.elem, res[0])
+		v, err := c.wasmRaw(store(), t.Type().Elem, bits)
 		if err != nil {
 			return fail(err, "")
 		}
 		return v, nil
 	})
 	set("wasmTableSet", func(call *js.Call) (js.Value, error) {
-		s := store()
 		t := tableOf(call.Arg(0))
 		if t == nil {
-			return js.Undefined, js.TypeError("Illegal invocation")
+			return illegal()
 		}
-		bits, err := c.wasmBits(s, t.typ.elem, call.Arg(2))
+		bits, err := c.wasmBits(store(), t.Type().Elem, call.Arg(2))
 		if err != nil {
 			return fail(err, "")
 		}
-		if _, err := tcall(t, "set", uint64(uint32(toNum(call.Arg(1)))), bits); err != nil {
-			return fail(err, "")
+		if !t.Set(uint32(toNum(call.Arg(1))), bits) {
+			return fail(&wasmError{"RangeError", "WebAssembly.Table.set(): invalid address"}, "")
 		}
 		return js.Undefined, nil
 	})
 	// wasmTableGrow(h, delta, init) -> the previous size, or -1
 	set("wasmTableGrow", func(call *js.Call) (js.Value, error) {
-		s := store()
 		t := tableOf(call.Arg(0))
 		if t == nil {
-			return js.Undefined, js.TypeError("Illegal invocation")
+			return illegal()
 		}
-		bits, err := c.wasmBits(s, t.typ.elem, call.Arg(2))
+		bits, err := c.wasmBits(store(), t.Type().Elem, call.Arg(2))
 		if err != nil {
 			return fail(err, "")
 		}
-		res, err := tcall(t, "grow", uint64(uint32(toNum(call.Arg(1)))), bits)
-		if err != nil {
-			return fail(err, "")
+		prev, ok := t.Grow(uint32(toNum(call.Arg(1))), bits)
+		if !ok {
+			return js.Number(-1), nil
 		}
-		return js.Number(float64(int32(uint32(res[0])))), nil
+		return js.Number(float64(prev)), nil
 	})
 
 	// Globals
-	globalOf := func(v js.Value) *wasmGlobal { g, _ := store().get(handle(v)).(*wasmGlobal); return g }
+	globalOf := func(v js.Value) *wasm.Global { g, _ := store().get(handle(v)).(*wasm.Global); return g }
 	// wasmGlobalNew(valtype, mutable, raw)
 	set("wasmGlobalNew", func(call *js.Call) (js.Value, error) {
 		s := store()
-		gt := wasmGlobalType{val: byte(toNum(call.Arg(0))), mutable: call.Arg(1).Truthy()}
-		bits, err := c.wasmBits(s, gt.val, call.Arg(2))
+		gt := wasm.GlobalType{Type: wasm.ValType(toNum(call.Arg(0))), Mutable: call.Arg(1).Truthy()}
+		bits, err := c.wasmBits(s, gt.Type, call.Arg(2))
 		if err != nil {
 			return fail(err, "")
 		}
-		def := gt
-		ref := gt.val == wasmFuncref || gt.val == wasmExternref
-		if ref && bits != 0 {
-			def.mutable = true // a reference is set after (constants are null)
-		}
-		init := bits
-		if ref {
-			init = 0
-		}
-		mod, err := s.instantiate(context.Background(), "g", wasmGlobalModule(def, init))
-		if err != nil {
-			return fail(err, "")
-		}
-		c.wasm.modules = append(c.wasm.modules, mod)
-		g := mod.ExportedGlobal("g")
-		if ref && bits != 0 {
-			if mg, ok := g.(interface{ Set(uint64) }); ok {
-				mg.Set(bits)
-			}
-		}
-		return js.Number(float64(s.add(&wasmGlobal{owner: mod, name: "g", typ: gt, g: g}))), nil
+		return num(c.wasmOwn(s, wasm.NewGlobal(gt, bits))), nil
 	})
 	set("wasmGlobalType", func(call *js.Call) (js.Value, error) {
 		g := globalOf(call.Arg(0))
 		if g == nil {
-			return js.Undefined, js.TypeError("Illegal invocation")
+			return illegal()
 		}
-		return strs(int(g.typ.val), g.typ.mutable), nil
+		return list(int(g.Type().Type), g.Type().Mutable), nil
 	})
 	set("wasmGlobalGet", func(call *js.Call) (js.Value, error) {
 		g := globalOf(call.Arg(0))
 		if g == nil {
-			return js.Undefined, js.TypeError("Illegal invocation")
+			return illegal()
 		}
-		v, err := c.wasmRaw(store(), g.typ.val, g.g.Get())
+		v, err := c.wasmRaw(store(), g.Type().Type, g.Get())
 		if err != nil {
 			return fail(err, "")
 		}
@@ -439,15 +370,29 @@ func (c *Context) installWasmNatives(n *js.Object) {
 	set("wasmGlobalSet", func(call *js.Call) (js.Value, error) {
 		g := globalOf(call.Arg(0))
 		if g == nil {
-			return js.Undefined, js.TypeError("Illegal invocation")
+			return illegal()
 		}
-		bits, err := c.wasmBits(store(), g.typ.val, call.Arg(1))
+		bits, err := c.wasmBits(store(), g.Type().Type, call.Arg(1))
 		if err != nil {
 			return fail(err, "")
 		}
-		if mg, ok := g.g.(interface{ Set(uint64) }); ok {
-			mg.Set(bits)
-		}
+		g.Set(bits)
 		return js.Undefined, nil
+	})
+
+	// Tags: wasmTagNew(params) -> h; wasmTagParams(h) -> params
+	set("wasmTagNew", func(call *js.Call) (js.Value, error) {
+		return num(c.wasmOwn(store(), wasm.NewTag(typesOf(call.String(0))))), nil
+	})
+	set("wasmTagParams", func(call *js.Call) (js.Value, error) {
+		t, _ := store().get(handle(call.Arg(0))).(*wasm.Tag)
+		if t == nil {
+			return illegal()
+		}
+		return js.Str(typeString(t.Params())), nil
+	})
+	set("wasmJSTag", func(call *js.Call) (js.Value, error) {
+		s := store()
+		return num(s.handle(s.jsTag)), nil
 	})
 }
