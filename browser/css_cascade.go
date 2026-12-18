@@ -73,6 +73,10 @@ type cssState struct {
 	formState  bool // a compiled selector reads form state (cssFormFingerprint)
 	layoutSize int  // elements in the last layout (layout.go)
 	pinned     bool // validated for a layout pass (layout.go)
+	// the elements whose styles were dropped since the last layout began
+	// (all: every one may have), which a restyle styles again (lyRestyle)
+	dropped    []*html.Node
+	droppedAll bool
 	candBuf    []int
 
 	ruleSeq    int
@@ -396,8 +400,9 @@ type cssScope struct {
 	animIdx    []int    // entries whose block declares animations (css_anim.go)
 	anim       cssIndex // of those
 	features   cssFeatures
-	containers bool     // container-type or @container rules (css_container.go)
-	refs       *cssRefs // names its selectors use (css_invalidate.go)
+	states     []cssStateDep // compounds with element states (css_invalidate.go)
+	containers bool          // container-type or @container rules (css_container.go)
+	refs       *cssRefs      // names its selectors use (css_invalidate.go)
 	hasAnchors []cssHasAnchor
 	// the sheets it was compiled from, and whether each applied, to reuse
 	// it after DOM mutations that leave them alone
@@ -438,23 +443,37 @@ func (c *Context) cssValidateCache() *cssState {
 			st.scopes = map[*html.Node]*cssScope{}
 			st.compiled = nil
 			st.formState = c.cssFeaturesInUse(st)&cssFeatFormState != 0
-			if st.formState && key.form == 0 {
+			switch {
+			case !st.formState:
+				// no selector reads form state: the key has none, as the
+				// next ones will (it was computed before the rules were
+				// known, else the next validation drops every style)
+				key.form = 0
+			case key.form == 0:
 				key.form = c.cssFormFingerprint()
 			}
 		}
-		if rules {
-			// other rules or another viewport: no computed value is
-			// reusable
-			st.clearStale()
-			st.cq.nearest = nil
-		} else {
-			// a mutation or a state change: only which rules match changes
-			st.keepStyles()
+		switch {
+		case !rules && c.cssStatesChanged(st, st.cacheKey, key):
+			// element states changed: the styles they may change are
+			// dropped
+		default:
+			if rules {
+				// other rules or another viewport: no computed value is
+				// reusable
+				st.clearStale()
+				st.cq.nearest = nil
+			} else {
+				// a mutation or a state change: only which rules match
+				// changes
+				st.keepStyles()
+			}
+			st.styles = map[*html.Node]*cssElemStyle{}
+			st.pseudoStyles = map[*html.Node]map[string]*cssElemStyle{}
+			st.share = nil
+			st.blooms = nil
+			st.droppedAll = true
 		}
-		st.styles = map[*html.Node]*cssElemStyle{}
-		st.pseudoStyles = map[*html.Node]map[string]*cssElemStyle{}
-		st.share = nil
-		st.blooms = nil
 		st.cacheKey = key
 		st.accounted = c.mutationVersion
 		st.dropAll = false
@@ -466,6 +485,17 @@ func (c *Context) cssValidateCache() *cssState {
 		c.cssAnimTick(st)
 	}
 	return st
+}
+
+// sheetsParsed notes, after a layout or restyle pass, that the sheets
+// created during it are in the cache: a <style> element's sheet is made
+// when the scope of its tree is first compiled (cssStyleSheetFor), which
+// bumps the version, and the styles of that tree were computed with it.
+// Nothing else changes sheets while styles are pinned. Without this, the
+// next validation would take them for other sheets and drop every style:
+// the first layout of a page would be computed twice.
+func (st *cssState) sheetsParsed() {
+	st.cacheKey.css = st.version
 }
 
 // cssAdoptedUnchanged reports whether the document's adoptedStyleSheets
@@ -591,6 +621,7 @@ func (c *Context) cssScopeFor(root *html.Node) *cssScope {
 		// other sheets: the computed styles change
 		st.styles = map[*html.Node]*cssElemStyle{}
 		st.pseudoStyles = map[*html.Node]map[string]*cssElemStyle{}
+		st.droppedAll = true
 		st.clearStale()
 		st.share = nil
 	}
@@ -730,6 +761,7 @@ func (cc *cssCompiler) addRule(r *cssRule, sheet *cssSheet, layer *cssLayer, par
 			cc.sc.features |= cssSelFeatures(l)
 			cc.sc.refs.add(l)
 			cc.sc.collectHas(l)
+			cc.sc.states = cssCollectStates(l, stateAny, nil, cc.sc.states)
 		}
 		cc.addRules(r.children, sheet, layer, nil, cond, depth+1)
 	case cssRuleImport:
@@ -821,6 +853,7 @@ func (cc *cssCompiler) addBlockSels(sels []*cssComplexSel, b *cssDeclBlock, shee
 		cc.sc.features |= cssSelFeatures(compiled)
 		cc.sc.refs.add(compiled)
 		cc.sc.collectHas(compiled)
+		cc.sc.states = cssCollectStates(compiled, stateSelf, nil, cc.sc.states)
 		e.anc = cssAncestorHashes(compiled)
 		e.spec = cs.specificity(0)
 		if len(compiled.sels) == 1 {
@@ -847,6 +880,13 @@ func (cc *cssCompiler) addBlockSels(sels []*cssComplexSel, b *cssDeclBlock, shee
 				}
 				if s.kind == cssSelPseudoElt && s.name == "slotted" {
 					e.slotted = cs
+				}
+				if e.state && s.kind == cssSelPseudoElt && len(s.sub) > 0 {
+					// a state in the argument of ::slotted() or ::part(),
+					// which the compiled selector leaves out
+					for g := range stateCount {
+						cc.sc.states = append(cc.sc.states, cssStateDep{group: uint8(g), reach: stateAny})
+					}
 				}
 			}
 		}

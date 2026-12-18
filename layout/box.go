@@ -83,9 +83,13 @@ type Box struct {
 	inlineLevel bool // inline-level (atomic unless kInline/kText/kBreak)
 	inlineFC    bool // a block container whose children are inline-level
 	anonymous   bool
-	bfcRoot     bool // establishes a block formatting context
-	cont        *Box // the first box of a split inline (block-in-inline)
-	container   *Box // inline-level boxes: the block container of their line
+	bfcRoot     bool  // establishes a block formatting context
+	styleMod    uint8 // how the box's style was made from its source's (restyle.go)
+	cont        *Box  // the first box of a split inline (block-in-inline)
+	container   *Box  // inline-level boxes: the block container of their line
+	// styleOf is the element whose style a text run takes: its flat tree
+	// parent, which may have no box (display: contents)
+	styleOf *html.Node
 
 	// Used box model values.
 	Margin, Border, Padding [4]float64
