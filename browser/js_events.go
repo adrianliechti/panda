@@ -342,13 +342,14 @@ func (c *Context) installEventClasses() {
 			name := f.name
 			floor := d.name == "MouseEvent" && isMouseCoord(name)
 			isRelated := name == "relatedTarget"
+			anyType := f.conv == 'a' // keeps an undefined set on purpose (a message's data)
 			cl.getter(name, func(this js.Value) (js.Value, error) {
 				es := st(this)
 				if isRelated && es.dispatching && !es.relatedTarget.IsUndefined() {
 					return c.own(es.relatedTarget), nil
 				}
 				v, ok := es.fields[name]
-				if !ok || v.IsUndefined() {
+				if !ok || (v.IsUndefined() && !anyType) {
 					return js.Null, nil
 				}
 				switch {

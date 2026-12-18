@@ -189,7 +189,7 @@ func (c *Context) startFetch(u *url.URL, mode string) *scriptFetch {
 		defer close(f.done)
 		defer p.post(func() { untrack(); p.requestFinished() })
 		res, err := p.doRequest(ctx, resourceRequest{url: u, typ: "Script", loaderID: c.loaderID, referrer: referrer,
-			dest: "script", mode: mode, initiator: docURL, headers: http.Header{"Accept": {"*/*"}}})
+			dest: "script", mode: mode, initiator: docURL, headers: http.Header{"Accept": {"*/*"}}, client: c})
 		if err != nil {
 			f.err = err
 			return

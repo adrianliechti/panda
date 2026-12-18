@@ -42,6 +42,8 @@ type Context struct {
 	onDispose []func()
 	// worker is set in a dedicated worker's realm (worker.go).
 	worker          *workerState
+	swController    *swVersion  // the service worker controlling the document (serviceworker.go)
+	swID            string      // its client id
 	rt              *js.Runtime // shared by every realm of the page (Page.jsRuntime)
 	realm           *js.Realm
 	isolated        bool // cross-origin isolated: SharedArrayBuffer (window_surface.go)

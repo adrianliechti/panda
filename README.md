@@ -15,8 +15,9 @@ or as a Go library.
   99.2% of test262 (excluding `intl402` and Temporal).
 - **DOM and Web APIs.** HTML parsing, the CSS cascade and selectors, events,
   forms, shadow DOM and custom elements, mutation and intersection observers,
-  `fetch`, XHR, WebSocket, workers, IndexedDB, Web Crypto, XPath, the
-  Navigation API, cookies and storage.
+  `fetch`, XHR, WebSocket, workers and service workers, IndexedDB, the
+  origin private file system, Web Crypto, XPath, the Navigation API, cookies
+  and storage.
 - **Layout and painting.** An approximate CSS layout engine (block, inline,
   flex, grid, tables, positioning, transforms) gives elements real geometry
   for hit testing and renders screenshots.

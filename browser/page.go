@@ -22,8 +22,9 @@ type Page struct {
 	ID               string
 	BrowserContextID string
 
-	nextNavTiming *navTiming // for the next document's context (perf_nav.go)
-	nextIsolated  bool       // the next frame document is cross-origin isolated (window_surface.go)
+	nextNavTiming  *navTiming // for the next document's context (perf_nav.go)
+	nextIsolated   bool       // the next frame document is cross-origin isolated (window_surface.go)
+	nextController *swVersion // the service worker of the next frame document (frames.go)
 
 	b   *Browser
 	log interface {
@@ -134,6 +135,12 @@ func (b *Browser) NewPage() *Page {
 
 // NewPageInContext opens a new tab tagged with a browser context id.
 func (b *Browser) NewPageInContext(browserContextID string) *Page {
+	return b.newPage(browserContextID, true)
+}
+
+// newPage opens a page; one not listed is not a tab (Pages): it hosts a
+// service worker (serviceworker.go).
+func (b *Browser) newPage(browserContextID string, listed bool) *Page {
 	p := &Page{
 		ID:               strings.ToUpper(newID()[:32]),
 		BrowserContextID: browserContextID,
@@ -146,9 +153,11 @@ func (b *Browser) NewPageInContext(browserContextID string) *Page {
 		hist:             sessionHistory{idx: -1},
 		dialogAccepts:    true,
 	}
-	b.mu.Lock()
-	b.pages[p.ID] = p
-	b.mu.Unlock()
+	if listed {
+		b.mu.Lock()
+		b.pages[p.ID] = p
+		b.mu.Unlock()
+	}
 	go p.run()
 	blank, _ := url.Parse("about:blank")
 	empty := ""
@@ -751,6 +760,7 @@ func (p *Page) navigate(req *navRequest) {
 	c.charset = res.encoding                                             // encoding.go
 	c.isolated = res.coop && res.coep && potentiallyTrustworthy(res.url) // window_surface.go
 	p.ctx = c
+	c.swController = res.controller // serviceworker.go
 	p.attachTopContext(c)
 	p.loadType = p.commitHistory(req, c, res.url) // navigation.go
 	p.emit(NavigatedEvent{URL: res.url.String(), LoaderID: loaderID, Context: c, Status: res.status, MimeType: res.contentType})

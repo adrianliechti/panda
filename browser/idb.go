@@ -25,6 +25,14 @@ func (c *Context) installEventParents() {
 		}
 		return js.Undefined, nil
 	}))
+	// N.setMessageData(event, data): a message's data as sent, undefined
+	// included (MessageEventInit's data defaults to null)
+	_ = c.native.Set("setMessageData", newFn(c.realm, "setMessageData", func(call *js.Call) (js.Value, error) {
+		if ev, ok := asObj(call.Arg(0)); ok {
+			c.setEventField(ev, "data", call.Arg(1))
+		}
+		return js.Undefined, nil
+	}))
 }
 
 // scriptEventPath extends path (holding a non-node target) with the target's

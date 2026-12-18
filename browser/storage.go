@@ -22,9 +22,10 @@ import (
 type originStorage struct {
 	local *storageArea
 
-	mu   sync.Mutex
-	idb  map[string]*idbDatabase
-	opfs *opfsNode // the root directory, created on first use
+	mu     sync.Mutex
+	idb    map[string]*idbDatabase
+	opfs   *opfsNode // the root directory, created on first use
+	caches []*cacheList
 
 	nextID   int64
 	writes   map[int64]*opfsWritable
@@ -72,6 +73,9 @@ func (c *Context) storage() *originStorage {
 // storage): a site embedded by another gets storage of its own there.
 // A worker has its owner's key; an opaque origin has none.
 func (c *Context) storageKey() string {
+	if c.worker != nil && c.worker.service != nil {
+		return c.worker.service.reg.key
+	}
 	for c.worker != nil && c.worker.owner != nil && c.worker.owner != c {
 		c = c.worker.owner
 	}
@@ -338,6 +342,73 @@ func (s *originStorage) idbList() []any {
 		out[i] = nobj([]string{"name", "version"}, n, s.idb[n].version)
 	}
 	return out
+}
+
+// ---------------------------------------------------------------------------
+// Cache API (cache.js keeps the matching; this keeps the entries)
+
+// cacheList is a named cache: its entries, stored values ({url, method,
+// headers, parts, bytes}) in insertion order.
+type cacheList struct {
+	name    string
+	entries []any
+}
+
+func (s *originStorage) cache(name string) *cacheList {
+	for _, c := range s.caches {
+		if c.name == name {
+			return c
+		}
+	}
+	return nil
+}
+
+func (s *originStorage) cacheNames() []any {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]any, len(s.caches))
+	for i, c := range s.caches {
+		out[i] = c.name
+	}
+	return out
+}
+
+func (s *originStorage) cacheOpen(name string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cache(name) == nil {
+		s.caches = append(s.caches, &cacheList{name: name})
+	}
+}
+
+func (s *originStorage) cacheDelete(name string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, c := range s.caches {
+		if c.name == name {
+			s.caches = append(s.caches[:i:i], s.caches[i+1:]...)
+			return true
+		}
+	}
+	return false
+}
+
+// cacheGet is a cache's entries, nil when there is no such cache.
+func (s *originStorage) cacheGet(name string) []any {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if c := s.cache(name); c != nil {
+		return append([]any{}, c.entries...)
+	}
+	return nil
+}
+
+func (s *originStorage) cacheSet(name string, entries []any) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if c := s.cache(name); c != nil {
+		c.entries = entries
+	}
 }
 
 // ---------------------------------------------------------------------------

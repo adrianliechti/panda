@@ -366,7 +366,7 @@ func (c *Context) nativeFetch(call *js.Call) (js.Value, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), p.b.opts.NavigationTimeout)
 		defer cancel()
 		res, err := p.doRequest(ctx, resourceRequest{url: u, method: method, headers: headers, body: body,
-			typ: typ, loaderID: c.loaderID, referrer: referrer, redirect: redirect})
+			typ: typ, loaderID: c.loaderID, referrer: referrer, redirect: redirect, client: c})
 		p.post(func() {
 			p.requestFinished()
 			if c.disposed {

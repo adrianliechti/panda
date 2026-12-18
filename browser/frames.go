@@ -234,6 +234,7 @@ func (f *frame) newDocument(u *url.URL, body []byte, mimeType string, creator *C
 	}
 	nc := newContext(f.page, u, body, mimeType, loaderID)
 	nc.isolated, f.page.nextIsolated = f.page.nextIsolated, false
+	nc.swController, f.page.nextController = f.page.nextController, nil
 	r := nc.fx()
 	r.frame = f
 	if creator != nil && u.Scheme == "about" {
@@ -243,6 +244,9 @@ func (f *frame) newDocument(u *url.URL, body []byte, mimeType string, creator *C
 	}
 	if f.sandboxedOrigin() {
 		r.origin, r.originKey = "null", "" // a unique opaque origin (originKey)
+	}
+	if creator != nil && u.Scheme == "about" && nc.swController == nil && r.origin != "null" && r.origin == creator.origin() {
+		nc.swController = creator.swController // inherits its creator's worker
 	}
 	old := f.ctx
 	f.ctx = nc
@@ -429,6 +433,7 @@ func (f *frame) commit(res *fetchedDocument, initiator *Context) {
 	f.page.nextNavTiming = res.timing
 	// An isolated document's frames stay isolated when they embed likewise.
 	f.page.nextIsolated = res.coep && f.parent != nil && f.parent.ctx != nil && f.parent.ctx.isolated
+	f.page.nextController = res.controller // serviceworker.go: taken by newDocument
 	nc := f.newDocument(res.url, res.body, res.contentType, initiator, res.loaderID)
 	f.page.nextNavTiming = nil
 	nc.charset = res.encoding

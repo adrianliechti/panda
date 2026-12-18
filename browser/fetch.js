@@ -794,6 +794,18 @@
   installBody(Request.prototype, 'Request');
   tag(Request, 'Request');
   defineGlobal('Request', Request);
+  // For service workers (serviceworker.js): the request of a fetch event,
+  // a navigation's included, from its parts and body bytes (null: none).
+  N.requestFromParts = (p, bytes) => {
+    const c = Object.create(Request.prototype);
+    RQ.set(c, {
+      url: p.url, method: p.method, mode: p.mode, credentials: p.mode === 'navigate' ? 'include' : 'same-origin', cache: 'default',
+      redirect: p.mode === 'navigate' ? 'manual' : p.redirect, referrer: p.referrer || '', referrerPolicy: '', integrity: '',
+      keepalive: false, priority: 'auto', destination: p.destination, signal: new AbortController().signal,
+    });
+    bodyOwners.set(c, { body: bytes ? { stream: null, bytes: new Uint8Array(bytes), used: false, fetch: null } : null, headers: newHeaders('immutable', p.headers) });
+    return c;
+  };
 
   // ---------------------------------------------------------------- Response
   const RS = new WeakMap();

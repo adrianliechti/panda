@@ -139,6 +139,10 @@ ChannelSplitterNode !new -length:1 -name -prototype
 ChannelSplitterNode.prototype -constructor:1 -@Symbol.toStringTag
 CharacterData !illegal -length:0 -name -prototype
 CharacterData.prototype data length previousElementSibling nextElementSibling after:0 appendData:1 before:0 deleteData:2 insertData:2 remove:0 replaceData:3 replaceWith:0 substringData:2 -constructor:0 -@Symbol.toStringTag
+Client !illegal -length:0 -name -prototype
+Client.prototype url id type frameType postMessage:1 -constructor:0 -@Symbol.toStringTag
+Clients !illegal -length:0 -name -prototype
+Clients.prototype claim:0 get:1 matchAll:0 openWindow:1 -constructor:0 -@Symbol.toStringTag
 Clipboard !illegal -length:0 -name -prototype
 Clipboard.prototype read:0 readText:0 write:1 writeText:1 -constructor:0 -@Symbol.toStringTag
 ClipboardEvent !new -length:1 -name -prototype
@@ -241,8 +245,14 @@ EventSource !new -length:1 -name -prototype CONNECTING OPEN CLOSED
 EventSource.prototype url withCredentials readyState onopen onmessage onerror CONNECTING OPEN CLOSED close:0 -constructor:1 -@Symbol.toStringTag
 EventTarget !new -length:0 -name -prototype
 EventTarget.prototype addEventListener:2 dispatchEvent:1 removeEventListener:2 -constructor:0 -@Symbol.toStringTag
+ExtendableEvent !new -length:1 -name -prototype
+ExtendableEvent.prototype waitUntil:1 -constructor:1 -@Symbol.toStringTag
+ExtendableMessageEvent !new -length:1 -name -prototype
+ExtendableMessageEvent.prototype data origin lastEventId source ports -constructor:1 -@Symbol.toStringTag
 External !illegal -length:0 -name -prototype
 External.prototype AddSearchProvider:0 IsSearchProviderInstalled:0 -constructor:0 -@Symbol.toStringTag
+FetchEvent !new -length:2 -name -prototype
+FetchEvent.prototype request clientId resultingClientId isReload preloadResponse handled respondWith:1 -constructor:2 -@Symbol.toStringTag
 File !new -length:2 -name -prototype
 File.prototype name lastModified webkitRelativePath -constructor:2 -@Symbol.toStringTag
 FileList !illegal -length:0 -name -prototype
@@ -474,6 +484,8 @@ InputDeviceInfo !illegal -length:0 -name -prototype
 InputDeviceInfo.prototype getCapabilities:0 -constructor:0 -@Symbol.toStringTag
 InputEvent !new -length:1 -name -prototype
 InputEvent.prototype data isComposing inputType dataTransfer getTargetRanges:0 -constructor:1 -@Symbol.toStringTag
+InstallEvent !new -length:1 -name -prototype
+InstallEvent.prototype -constructor:1 -@Symbol.toStringTag
 IntersectionObserver !new -length:1 -name -prototype
 IntersectionObserver.prototype root rootMargin scrollMargin thresholds delay trackVisibility disconnect:0 observe:1 takeRecords:0 unobserve:1 -constructor:1 -@Symbol.toStringTag
 IntersectionObserverEntry !illegal -length:0 -name -prototype
@@ -553,6 +565,8 @@ NavigationDestination !illegal -length:0 -name -prototype
 NavigationDestination.prototype key id url index sameDocument getState:0 -constructor:0 -@Symbol.toStringTag
 NavigationHistoryEntry !illegal -length:0 -name -prototype
 NavigationHistoryEntry.prototype key id url index sameDocument ondispose getState:0 -constructor:0 -@Symbol.toStringTag
+NavigationPreloadManager !illegal -length:0 -name -prototype
+NavigationPreloadManager.prototype disable:0 enable:0 getState:0 setHeaderValue:1 -constructor:0 -@Symbol.toStringTag
 NavigationTransition !illegal -length:0 -name -prototype
 NavigationTransition.prototype navigationType from committed finished -constructor:0 -@Symbol.toStringTag
 Navigator !illegal -length:0 -name -prototype
@@ -788,11 +802,13 @@ SecurityPolicyViolationEvent.prototype documentURI referrer blockedURI violatedD
 Selection !illegal -length:0 -name -prototype
 Selection.prototype anchorNode anchorOffset focusNode focusOffset isCollapsed rangeCount type direction addRange:1 collapse:1 collapseToEnd:0 collapseToStart:0 containsNode:1 deleteFromDocument:0 empty:0 extend:1 getComposedRanges:0 getRangeAt:1 modify:0 removeAllRanges:0 removeRange:1 selectAllChildren:1 setBaseAndExtent:4 setPosition:1 toString:0 -constructor:0 -@Symbol.toStringTag
 ServiceWorker !illegal -length:0 -name -prototype
-ServiceWorker.prototype -constructor:0 -@Symbol.toStringTag
+ServiceWorker.prototype scriptURL state onstatechange postMessage:1 -constructor:0 -@Symbol.toStringTag onerror
 ServiceWorkerContainer !illegal -length:0 -name -prototype
-ServiceWorkerContainer.prototype -constructor:0 -@Symbol.toStringTag
+ServiceWorkerContainer.prototype controller ready oncontrollerchange onmessage onmessageerror getRegistration:0 getRegistrations:0 register:1 startMessages:0 -constructor:0 -@Symbol.toStringTag
+ServiceWorkerGlobalScope !illegal -length:0 -name -prototype
+ServiceWorkerGlobalScope.prototype -constructor:0 -@Symbol.toStringTag
 ServiceWorkerRegistration !illegal -length:0 -name -prototype
-ServiceWorkerRegistration.prototype -constructor:0 -@Symbol.toStringTag
+ServiceWorkerRegistration.prototype installing waiting active navigationPreload scope updateViaCache onupdatefound sync unregister:0 update:0 backgroundFetch periodicSync paymentManager pushManager getNotifications:0 showNotification:1 -constructor:0 -@Symbol.toStringTag cookies
 ShadowRoot !illegal -length:0 -name -prototype
 ShadowRoot.prototype mode host onslotchange innerHTML delegatesFocus slotAssignment serializable clonable activeElement styleSheets adoptedStyleSheets elementFromPoint:2 elementsFromPoint:2 getAnimations:0 getHTML:0 setHTMLUnsafe:1 setHTML:1 -constructor:0 -@Symbol.toStringTag
 SharedWorker !new -length:1 -name -prototype
@@ -949,6 +965,8 @@ WheelEvent !new -length:1 -name -prototype DOM_DELTA_PIXEL DOM_DELTA_LINE DOM_DE
 WheelEvent.prototype deltaX deltaY deltaZ deltaMode wheelDeltaX wheelDeltaY wheelDelta DOM_DELTA_PIXEL DOM_DELTA_LINE DOM_DELTA_PAGE -constructor:1 -@Symbol.toStringTag
 Window !illegal -length:0 -name -prototype TEMPORARY PERSISTENT
 Window.prototype TEMPORARY PERSISTENT -constructor:0 -@Symbol.toStringTag
+WindowClient !illegal -length:0 -name -prototype
+WindowClient.prototype visibilityState focused focus:0 navigate:1 -constructor:0 -@Symbol.toStringTag
 Worker !new -length:1 -name -prototype
 Worker.prototype onmessage onerror postMessage:1 terminate:0 -constructor:1 -@Symbol.toStringTag
 WritableStream !new -length:0 -name -prototype

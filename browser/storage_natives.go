@@ -54,6 +54,47 @@ func (c *Context) installStorageNatives(n *js.Object) {
 		return loadValue(vm, s.idbList()), nil
 	})
 
+	// Cache API
+	set("cacheNames", func(*js.Call) (js.Value, error) {
+		s := backend()
+		if s == nil {
+			return js.Undefined, nil
+		}
+		return loadValue(vm, s.cacheNames()), nil
+	})
+	set("cacheOpen", func(call *js.Call) (js.Value, error) {
+		if s := backend(); s != nil {
+			s.cacheOpen(call.String(0))
+		}
+		return js.Undefined, nil
+	})
+	set("cacheHas", func(call *js.Call) (js.Value, error) {
+		s := backend()
+		return js.Bool(s != nil && s.cacheGet(call.String(0)) != nil), nil
+	})
+	set("cacheDelete", func(call *js.Call) (js.Value, error) {
+		s := backend()
+		return js.Bool(s != nil && s.cacheDelete(call.String(0))), nil
+	})
+	set("cacheGet", func(call *js.Call) (js.Value, error) {
+		s := backend()
+		if s == nil {
+			return js.Null, nil
+		}
+		e := s.cacheGet(call.String(0))
+		if e == nil {
+			return js.Null, nil
+		}
+		return loadValue(vm, e), nil
+	})
+	set("cacheSet", func(call *js.Call) (js.Value, error) {
+		if s := backend(); s != nil {
+			l, _ := storeValue(call.Arg(1)).([]any)
+			s.cacheSet(call.String(0), l)
+		}
+		return js.Undefined, nil
+	})
+
 	// Origin private file system. Paths are arrays of names from the root;
 	// failures are the DOMException names (storage.go), "" success.
 	pathArg := func(call *js.Call, i int) []string {

@@ -64,6 +64,7 @@ type Browser struct {
 
 	mu       sync.Mutex
 	origins  map[string]*originStorage // by origin: localStorage, IndexedDB, OPFS (storage.go)
+	sw       swRegistry                // service workers (serviceworker.go)
 	pages    map[string]*Page
 	contexts map[string]bool
 	blobs    sync.Map // blob URL store: URL -> blobEntry (blob_urls.go)
@@ -134,6 +135,13 @@ func (b *Browser) Page(id string) *Page {
 // Close closes every page.
 func (b *Browser) Close() {
 	for _, p := range b.Pages() {
+		p.Close()
+	}
+	b.sw.mu.Lock()
+	hosts := b.sw.hosts
+	b.sw.hosts = nil
+	b.sw.mu.Unlock()
+	for _, p := range hosts {
 		p.Close()
 	}
 }

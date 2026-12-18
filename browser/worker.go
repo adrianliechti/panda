@@ -29,6 +29,7 @@ type workerState struct {
 	module   bool
 	name     string
 	shared   bool          // a SharedWorker: inbox holds connections
+	service  *swVersion    // a service worker's realm (serviceworker.go)
 	owners   []sharedOwner // a SharedWorker's connected objects
 
 	terminated bool  // terminate(), owner gone or close() took effect
@@ -294,6 +295,7 @@ func (c *Context) installWorkerNatives(n *js.Object) {
 		_ = o.Set("name", js.Str(ws.name))
 		_ = o.Set("type", js.Str(map[bool]string{true: "module", false: "classic"}[ws.module]))
 		_ = o.Set("shared", js.Bool(ws.shared))
+		_ = o.Set("service", js.Bool(ws.service != nil))
 		_ = o.Set("origin", js.Str(c.origin()))
 		return o.Value(), nil
 	}))

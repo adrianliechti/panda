@@ -234,7 +234,7 @@ func (c *Context) buildRequest(spec *js.Object) (resourceRequest, time.Duration)
 	}
 	return resourceRequest{
 		url: u, method: str("method", "GET"), headers: headers, body: body,
-		typ: str("type", "Fetch"), loaderID: c.loaderID, referrer: referrer,
+		typ: str("type", "Fetch"), loaderID: c.loaderID, referrer: referrer, client: c,
 		noCookie: creds == "omit" || creds == "same-origin" && cross,
 		redirect: str("redirect", "follow"), onRedirect: onRedirect,
 	}, timeout

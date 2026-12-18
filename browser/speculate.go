@@ -269,7 +269,7 @@ func (c *Context) imgPreload(u *url.URL) {
 // imgRequest is the request for image u of the document.
 func (c *Context) imgRequest(u *url.URL) resourceRequest {
 	return resourceRequest{url: u, typ: "Image", loaderID: c.loaderID, referrer: c.url.String(),
-		dest: "image", mode: "no-cors", initiator: c.url, headers: http.Header{"Accept": {"image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"}}}
+		dest: "image", mode: "no-cors", initiator: c.url, headers: http.Header{"Accept": {"image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"}}, client: c}
 }
 
 // resourceTimeout is how long a subresource download may take.

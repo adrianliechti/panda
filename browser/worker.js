@@ -62,6 +62,7 @@
     const ids = new Map();
     const enc = (v) => {
       if (typeof v === 'bigint') return { n: String(v) };
+      if (v === undefined) return { u: 1 }; // the browser's storage has no undefined
       if (v === null || (typeof v !== 'object' && typeof v !== 'function')) return v;
       if (ids.has(v)) return { r: ids.get(v) };
       const i = objs.length;
@@ -129,6 +130,7 @@
     const dec = (e) => {
       if (e === null || typeof e !== 'object') return e;
       if ('n' in e) return BigInt(e.n);
+      if ('u' in e) return undefined;
       return obj(e.r);
     };
     const obj = (i) => {
@@ -194,7 +196,9 @@
       N.dispatchTrusted(target, new MessageEvent_('messageerror', { data: null }));
       return;
     }
-    N.dispatchTrusted(target, new MessageEvent_('message', { data: m.value, ports: m.ports }));
+    const ev = new MessageEvent_('message', { data: m.value, ports: m.ports });
+    if (m.value === undefined && N.setMessageData) N.setMessageData(ev, undefined);
+    N.dispatchTrusted(target, ev);
   };
   N.workerMessage = (obj, data) => fire(obj, data);
   N.globalMessage = (data) => fire(G, data);
@@ -305,12 +309,17 @@
   class SharedWorkerGlobalScope extends WorkerGlobalScope {
     constructor() { throw new TypeError('Illegal constructor'); }
   }
+  class ServiceWorkerGlobalScope extends WorkerGlobalScope {
+    constructor() { throw new TypeError('Illegal constructor'); }
+  }
   tag(WorkerGlobalScope, 'WorkerGlobalScope');
   tag(DedicatedWorkerGlobalScope, 'DedicatedWorkerGlobalScope');
   tag(SharedWorkerGlobalScope, 'SharedWorkerGlobalScope');
+  tag(ServiceWorkerGlobalScope, 'ServiceWorkerGlobalScope');
   const WGS = WorkerGlobalScope.prototype;
-  // DWGS: the global's own interface (dedicated or shared).
-  const DWGS = info.shared ? SharedWorkerGlobalScope.prototype : DedicatedWorkerGlobalScope.prototype;
+  // DWGS: the global's own interface (dedicated, shared or service; a
+  // service worker's members are serviceworker.js's).
+  const DWGS = info.service ? ServiceWorkerGlobalScope.prototype : info.shared ? SharedWorkerGlobalScope.prototype : DedicatedWorkerGlobalScope.prototype;
 
   // Members a window has and a worker doesn't.
   const windowOnly = new Set(('window top parent frames document frameElement opener closed length innerWidth innerHeight ' +
@@ -346,7 +355,7 @@
     }
   }
   N.defineHandlerProps(WGS, ['error', 'languagechange', 'offline', 'online', 'rejectionhandled', 'unhandledrejection']);
-  N.defineHandlerProps(DWGS, info.shared ? ['connect'] : ['message', 'messageerror']);
+  if (!info.service) N.defineHandlerProps(DWGS, info.shared ? ['connect'] : ['message', 'messageerror']);
   Object.setPrototypeOf(G, DWGS);
 
   // WorkerNavigator: the navigator object, with the members workers have.
@@ -418,18 +427,25 @@
     },
     writable: true, configurable: true, enumerable: true,
   });
-  Object.defineProperty(DWGS, 'name', { get() { return info.name; }, enumerable: true, configurable: true });
-  if (!info.shared) Object.defineProperty(DWGS, 'postMessage', {
+  if (!info.service) Object.defineProperty(DWGS, 'name', { get() { return info.name; }, enumerable: true, configurable: true });
+  if (!info.shared && !info.service) Object.defineProperty(DWGS, 'postMessage', {
     value: function postMessage(message, transfer = undefined) {
       if (arguments.length < 1) throw new TypeError("Failed to execute 'postMessage' on 'DedicatedWorkerGlobalScope': 1 argument required, but only 0 present.");
       N.workerGlobalPost(encodeMessage(message, transferArg(transfer)));
     },
     writable: true, configurable: true, enumerable: true,
   });
-  Object.defineProperty(DWGS, 'close', {
+  if (!info.service) Object.defineProperty(DWGS, 'close', {
     value: function close() { N.workerClose(); },
     writable: true, configurable: true, enumerable: true,
   });
+  // A service worker has no XMLHttpRequest and starts no workers.
+  if (info.service) {
+    for (const k of ['XMLHttpRequest', 'XMLHttpRequestEventTarget', 'XMLHttpRequestUpload', 'Worker', 'SharedWorker', 'requestAnimationFrame',
+      'cancelAnimationFrame', 'webkitRequestAnimationFrame', 'webkitCancelAnimationFrame', 'chrome', 'webkitURL']) {
+      try { delete G[k]; } catch (e) { /* keep */ }
+    }
+  }
 
   // Blob URLs of the worker's owner are fetchable here too.
   const blobs = N.blobURLs;
@@ -457,7 +473,8 @@
   }
 
   define(G, 'WorkerGlobalScope', WorkerGlobalScope);
-  if (info.shared) define(G, 'SharedWorkerGlobalScope', SharedWorkerGlobalScope);
+  if (info.service) define(G, 'ServiceWorkerGlobalScope', ServiceWorkerGlobalScope);
+  else if (info.shared) define(G, 'SharedWorkerGlobalScope', SharedWorkerGlobalScope);
   else define(G, 'DedicatedWorkerGlobalScope', DedicatedWorkerGlobalScope);
   define(G, 'WorkerNavigator', WorkerNavigator);
   define(G, 'WorkerLocation', WorkerLocation);
