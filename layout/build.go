@@ -39,14 +39,16 @@ func (bd *builder) build(root *html.Node) *Box {
 	if st == nil || st.Display == DisplayNone {
 		return nil
 	}
-	if st.Display == DisplayContents {
-		c := *st
-		c.Display = DisplayBlock
-		st = &c
+	contents := st.Display == DisplayContents
+	if contents {
+		st = contentsRootStyle(st)
 	}
 	b := bd.newBox(root, st, nil)
 	if b == nil {
 		return nil
+	}
+	if contents {
+		b.styleMod |= modContents
 	}
 	b.inlineLevel = false
 	b.bfcRoot = true
@@ -213,7 +215,7 @@ func (bd *builder) addChildren(b *Box, n *html.Node, st *Style) {
 			if c.Data == "" {
 				continue
 			}
-			t := &Box{Node: c, Style: st, kind: kText, inlineLevel: true}
+			t := &Box{Node: c, Style: st, kind: kText, inlineLevel: true, styleOf: n}
 			if _, ok := bd.t.boxes[c]; !ok {
 				bd.t.boxes[c] = t
 			}
@@ -699,10 +701,8 @@ func (bd *builder) fixupItems(b *Box) {
 		// as Chrome lays out a -webkit-box's children: -webkit-box-flex is
 		// their grow and shrink factor, the ordinal group their order
 		for _, c := range b.Children {
-			s := *c.Style
-			s.FlexGrow, s.FlexShrink, s.Order = s.BoxFlex, s.BoxFlex, s.BoxOrdinal
-			s.AlignSelf = AlignAuto
-			c.Style = &s
+			c.Style = legacyItemStyle(c.Style)
+			c.styleMod |= modLegacy
 		}
 	}
 }

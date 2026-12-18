@@ -3,9 +3,11 @@ package browser
 // Style invalidation: computed styles are kept across DOM mutations, and
 // each mutation record drops only the styles it may change, from what the
 // selectors of the compiled style sheets can depend on (siblings, :empty,
-// :has()...). Changes that are not DOM mutation records (form state,
-// slot assignment...), style sheet changes and state changes (focus,
-// hover, viewport) drop every style. Dropped styles are kept: cssStyleOf
+// :has()...). A change of the hovered, pressed or focused element or of
+// the target drops the styles of the elements whose state flips that the
+// selectors with that state reach (cssStatesChanged). Changes that are
+// not DOM mutation records (form state, slot assignment...), style sheet
+// and viewport changes drop every style. Dropped styles are kept: cssStyleOf
 // takes one back when its element still matches the same declarations
 // and inherits from the same style (reuseStyle), with its computed
 // values and the layout style mapped from them; children of an element
@@ -1228,7 +1230,32 @@ func (st *cssState) moveStale(n *html.Node) bool {
 		st.stalePseudo[n] = ps
 		delete(st.pseudoStyles, n)
 	}
+	st.noteDropped(n)
 	return true
+}
+
+// cssMaxDropped bounds the dropped elements a restyle styles again: past
+// it, it styles all.
+const cssMaxDropped = 1 << 14
+
+// noteDropped records that the styles of n were dropped (lyRestyle).
+func (st *cssState) noteDropped(n *html.Node) {
+	if st.droppedAll {
+		return
+	}
+	if len(st.dropped) >= cssMaxDropped {
+		st.dropped, st.droppedAll = nil, true
+		return
+	}
+	st.dropped = append(st.dropped, n)
+}
+
+// takeDropped returns the elements whose styles were dropped since the
+// last call (all: maybe any), and starts recording anew.
+func (st *cssState) takeDropped() (dropped []*html.Node, all bool) {
+	dropped, all = st.dropped, st.droppedAll
+	st.dropped, st.droppedAll = nil, false
+	return dropped, all
 }
 
 // clearStale forgets the dropped styles.
@@ -1259,4 +1286,195 @@ func cssIsSheetOwner(n *html.Node) bool {
 		return n.Data == "style"
 	}
 	return false
+}
+
+// Element states: :hover, :active, the :focus pseudo-classes and :target
+// read the hovered, pressed and focused elements and the target. When
+// one of these changes, the state flips for the elements of one flat
+// tree chain and not the other's, and only the styles that selectors
+// with the state reach from those elements change (cssStatesChanged):
+// moving the mouse from one link to the next restyles the two links,
+// not the document.
+
+// cssStateDep is a compound of a selector that has an element-state
+// pseudo-class: what an element needs to match it (keys), and whose
+// styles its state decides (reach).
+type cssStateDep struct {
+	group uint8 // the state (stateHover...)
+	reach uint8
+	keys  cssHasAnchor
+}
+
+// the states, by the element they read
+const (
+	stateHover  = iota // :hover (Context.hovered)
+	stateActive        // :active (Context.pressed)
+	stateFocus         // :focus, :focus-visible, :focus-within (Context.focused)
+	stateTarget        // :target, :target-within (Context.target)
+	stateCount
+)
+
+// what the state of an element decides (cssStateDep.reach)
+const (
+	stateSelf    uint8 = iota // its own style (and what its descendants inherit)
+	stateTree                 // the styles of its subtree
+	stateNext                 // of its next element sibling's subtree
+	stateAllNext              // of its following siblings' subtrees
+	stateAny                  // of any element (:has(), :nth-child(of), :host()...)
+)
+
+func cssStateOf(pc pcKind) int {
+	switch pc {
+	case pcHover:
+		return stateHover
+	case pcActive:
+		return stateActive
+	case pcFocus, pcFocusVisible, pcFocusWithin:
+		return stateFocus
+	case pcTarget, pcTargetWithin:
+		return stateTarget
+	}
+	return -1
+}
+
+// cssCollectStates adds the state dependencies of a selector list whose
+// subjects' states decide the styles outer reaches; keys are what is
+// known of its subjects (an :is() argument's are its compound's).
+func cssCollectStates(l *selectorList, outer uint8, keys *cssHasAnchor, out []cssStateDep) []cssStateDep {
+	if l == nil {
+		return out
+	}
+	for _, cs := range l.sels {
+		for ci, comp := range cs.comps {
+			r := cssStateReach(cs, ci, outer)
+			k := cssHasKeys(comp)
+			if ci == len(cs.comps)-1 && keys != nil {
+				k.tag = cmp.Or(k.tag, keys.tag)
+				k.id = cmp.Or(k.id, keys.id)
+				k.classes = append(k.classes, keys.classes...)
+				k.attrs = append(k.attrs, keys.attrs...)
+			}
+			for i := range comp.simples {
+				s := &comp.simples[i]
+				if s.kind != skPseudo {
+					continue
+				}
+				if g := cssStateOf(s.pc); g >= 0 {
+					out = append(out, cssStateDep{group: uint8(g), reach: r, keys: k})
+				}
+				switch s.pc {
+				case pcIs, pcWhere, pcNot:
+					out = cssCollectStates(s.list, r, &k, out)
+				default:
+					out = cssCollectStates(s.list, stateAny, nil, out)
+				}
+			}
+		}
+	}
+	return out
+}
+
+// cssStateReach returns whose styles the state of an element matching
+// the compound ci of cs decides, the subjects of cs deciding outer.
+func cssStateReach(cs *complexSel, ci int, outer uint8) uint8 {
+	if outer == stateAny || cs.rel != 0 {
+		return stateAny // (a relative selector: in a :has())
+	}
+	if ci == len(cs.comps)-1 {
+		return outer
+	}
+	switch cs.combs[ci] {
+	case ' ', '>':
+		// the subjects are in the subtree, and their siblings too
+		return stateTree
+	case '+':
+		// the next sibling's subtree, unless another sibling combinator
+		// follows, or the outer selector's reaches the subjects' siblings
+		if (ci+1 >= len(cs.combs) || cs.combs[ci+1] == ' ' || cs.combs[ci+1] == '>') && (outer == stateSelf || outer == stateTree) {
+			return stateNext
+		}
+	}
+	return stateAllNext
+}
+
+// cssStatesChanged drops the styles that a change of the element states
+// from those of the cache key old to key's may change (the keys being
+// otherwise the same): for each element whose state flips, what the
+// selectors it may match with that state reach. It reports false when it
+// cannot tell, and drops nothing then.
+func (c *Context) cssStatesChanged(st *cssState, old, key cssCacheKey) bool {
+	k := old
+	k.focused, k.hovered, k.pressed, k.t = key.focused, key.hovered, key.pressed, key.t
+	if k != key || st.dropAll || st.accounted != c.mutationVersion || st.scopes == nil {
+		return false
+	}
+	scopes := []*cssScope{c.cssUAScope(), c.cssSVGUAScope()}
+	for _, sc := range st.scopes {
+		scopes = append(scopes, sc)
+	}
+	type drop struct {
+		e     *html.Node
+		reach [stateAny]bool
+	}
+	var drops []drop
+	for g, pair := range [stateCount][2]*html.Node{{old.hovered, key.hovered}, {old.pressed, key.pressed},
+		{old.focused, key.focused}, {old.t, key.t}} {
+		if pair[0] == pair[1] {
+			continue
+		}
+		for _, e := range c.cssStateFlips(pair[0], pair[1]) {
+			d := drop{e: e}
+			for _, sc := range scopes {
+				for i := range sc.states {
+					dep := &sc.states[i]
+					if int(dep.group) != g || !dep.keys.matches(e) {
+						continue
+					}
+					if dep.reach == stateAny {
+						return false
+					}
+					d.reach[dep.reach] = true
+				}
+			}
+			if d.reach != ([stateAny]bool{}) {
+				drops = append(drops, d)
+			}
+		}
+	}
+	inv := cssInvalidator{c: c, st: st, budget: 2*len(st.styles) + 1024}
+	for _, d := range drops {
+		switch {
+		case d.reach[stateTree]:
+			inv.dropTree(d.e)
+		case d.reach[stateSelf]:
+			inv.dropInherited(d.e)
+		}
+		if d.reach[stateNext] || d.reach[stateAllNext] {
+			inv.siblings(d.e, d.e, true, d.reach[stateAllNext], false, false)
+		}
+	}
+	return !inv.all
+}
+
+// cssStateFlips returns the elements of the flat tree chain of a or the
+// one of b (from the element up) that are not in both.
+func (c *Context) cssStateFlips(a, b *html.Node) []*html.Node {
+	in := map[*html.Node]bool{}
+	for x := b; x != nil; x = c.selFlatParent(x) {
+		in[x] = true
+	}
+	var out []*html.Node
+	for x := a; x != nil; x = c.selFlatParent(x) {
+		if in[x] {
+			delete(in, x)
+		} else if x.Type == html.ElementNode {
+			out = append(out, x)
+		}
+	}
+	for x := b; x != nil; x = c.selFlatParent(x) {
+		if in[x] && x.Type == html.ElementNode {
+			out = append(out, x)
+		}
+	}
+	return out
 }

@@ -701,7 +701,7 @@ func (c *Context) cssAnimDrop(st *cssState, k cssStyleKey) {
 		}
 		walk(n)
 	}
-	c.layoutChanged()
+	c.stylesChanged() // (restyled: laid out again if a layout property changes)
 }
 
 // cssAnimChanged drops an element's styles after its (or its

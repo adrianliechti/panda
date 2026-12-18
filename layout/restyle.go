@@ -1,0 +1,471 @@
+package layout
+
+import (
+	"image/color"
+	"maps"
+	"math"
+	"reflect"
+	"slices"
+
+	"golang.org/x/net/html"
+)
+
+// Restyling a laid-out tree: when styles change only in what painting
+// and hit testing read (colors, backgrounds, borders' styles and colors,
+// radii, shadows, outlines, opacity, visibility, z-index, transforms...),
+// the geometry stays, and Restyle copies the tree with the new styles
+// instead of laying the document out again.
+
+// How a box's style was made from its source's style (Box.styleMod).
+// Besides these, anonymous boxes and inside markers inherit from their
+// parent box's style (Inherit), and generated text takes its parent
+// box's.
+const (
+	modContents uint8 = 1 << iota // a display: contents root, laid out as a block
+	modLegacy                     // an item of a -webkit-box (legacyItemStyle)
+)
+
+// contentsRootStyle is the style of a root element with display:
+// contents: it generates a block box all the same.
+func contentsRootStyle(st *Style) *Style {
+	c := *st
+	c.Display = DisplayBlock
+	return &c
+}
+
+// legacyItemStyle is the style a child of a -webkit-box is laid out with,
+// as Chrome lays them out: -webkit-box-flex is its grow and shrink
+// factor, its ordinal group its order.
+func legacyItemStyle(st *Style) *Style {
+	s := *st
+	s.FlexGrow, s.FlexShrink, s.Order = s.BoxFlex, s.BoxFlex, s.BoxOrdinal
+	s.AlignSelf = AlignAuto
+	return &s
+}
+
+// clearPaint zeroes the fields of s that layout does not read, only
+// painting and hit testing. Of the transform, layout reads whether there
+// is one (it makes the box the containing block of its absolutely
+// positioned descendants).
+func clearPaint(s *Style) {
+	s.BorderSt = [4]BorderStyle{} // (Border has the used widths)
+	s.BorderCol = [4]color.NRGBA{}
+	s.Radius = [4]Corner{}
+	s.Visibility = Visible
+	s.Opacity = 0
+	s.Isolated = false
+	s.ZIndex, s.ZAuto = 0, false
+	s.Color = color.NRGBA{}
+	s.Decoration = 0
+	s.DecoColor = color.NRGBA{}
+	s.PointerEvents = false
+	s.TextShadow = nil
+	s.BgColor = color.NRGBA{}
+	s.BgLayers = nil
+	s.BoxShadow = nil
+	s.Outline = Outline{}
+	s.ListStyleImage = ""
+	s.ObjectFit = ObjectFill
+	s.ObjectPosition = [2]Length{}
+	s.ControlPlaceholder = false
+	s.PlaceholderColor = color.NRGBA{}
+	s.NativeAppearance = false
+	if s.Transform != nil {
+		s.Transform = &Transform{}
+	}
+	s.transformOriginIgnore = false
+	s.ClipKind = ClipNone
+	s.ClipBox = [4]Length{}
+}
+
+// SameLayout reports whether boxes with the styles s and o lay out the
+// same: the styles differ at most in what only painting and hit testing
+// read.
+func (s *Style) SameLayout(o *Style) bool {
+	if s == o {
+		return true
+	}
+	if s == nil || o == nil {
+		return false
+	}
+	a, b := *s, *o
+	clearPaint(&a)
+	clearPaint(&b)
+	return deepEqual(reflect.ValueOf(&a).Elem(), reflect.ValueOf(&b).Elem())
+}
+
+// Equal reports whether s and o are the same style, field by field
+// (calc() lengths by their text).
+func (s *Style) Equal(o *Style) bool {
+	if s == o {
+		return true
+	}
+	if s == nil || o == nil {
+		return false
+	}
+	return deepEqual(reflect.ValueOf(s).Elem(), reflect.ValueOf(o).Elem())
+}
+
+var calcPtr = reflect.TypeFor[*Calc]()
+
+// deepEqual compares two values of a style field. Unlike
+// reflect.DeepEqual it compares calc() lengths by their text (a computed
+// value makes one function), floats by their bits (NaN is itself) and
+// nil slices as empty ones.
+func deepEqual(a, b reflect.Value) bool {
+	switch a.Kind() {
+	case reflect.Struct:
+		for i := range a.NumField() {
+			if !deepEqual(a.Field(i), b.Field(i)) {
+				return false
+			}
+		}
+		return true
+	case reflect.Array:
+		for i := range a.Len() {
+			if !deepEqual(a.Index(i), b.Index(i)) {
+				return false
+			}
+		}
+		return true
+	case reflect.Slice:
+		if a.Len() != b.Len() {
+			return false
+		}
+		if a.Len() == 0 || a.Pointer() == b.Pointer() {
+			return true
+		}
+		for i := range a.Len() {
+			if !deepEqual(a.Index(i), b.Index(i)) {
+				return false
+			}
+		}
+		return true
+	case reflect.Pointer:
+		if a.IsNil() || b.IsNil() {
+			return a.IsNil() == b.IsNil()
+		}
+		if a.Pointer() == b.Pointer() {
+			return true
+		}
+		if a.Type() == calcPtr {
+			return a.Elem().FieldByName("Text").String() == b.Elem().FieldByName("Text").String()
+		}
+		return deepEqual(a.Elem(), b.Elem())
+	case reflect.Func:
+		return a.IsNil() && b.IsNil()
+	case reflect.String:
+		return a.String() == b.String()
+	case reflect.Bool:
+		return a.Bool() == b.Bool()
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return a.Int() == b.Int()
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		return a.Uint() == b.Uint()
+	case reflect.Float32, reflect.Float64:
+		return math.Float64bits(a.Float()) == math.Float64bits(b.Float())
+	}
+	return false // (a Style has no other kinds)
+}
+
+// Restyle returns t with the styles s gives its boxes now. When they
+// change only what painting and hit testing read (SameLayout), that is
+// a copy of t with t's geometry, in which a box has a new style pointer
+// exactly when its style changed, the others keeping theirs; t itself
+// when no style changed. When a style changes the layout, or an element
+// with a box has no style, Restyle returns nil: the document is to be
+// laid out again.
+//
+// s must give the styles of the same flat tree, and no style to the
+// elements that had none: Restyle only sees the elements that have
+// boxes. t is not changed.
+func (t *Tree) Restyle(s Styler) *Tree {
+	if t == nil || t.Root == nil || t.lc == nil {
+		return t
+	}
+	r := &restyler{t: t, s: s, same: map[[2]*Style]bool{}, elems: map[*html.Node]*Style{}}
+	r.ps, _ = s.(PseudoStyler)
+	if !r.restyle(t.Root, nil, nil, nil) {
+		return nil
+	}
+	if !r.changed {
+		return t
+	}
+	return r.copyTree()
+}
+
+// restyler is the state of one Restyle.
+type restyler struct {
+	t       *Tree
+	s       Styler
+	ps      PseudoStyler
+	changed bool
+	// styles are the new styles of the boxes in tree order (pre-order),
+	// bases the styles their generated text and outside markers take
+	// (before modLegacy)
+	styles, bases []*Style
+	same          map[[2]*Style]bool    // SameLayout of an old and a new style
+	elems         map[*html.Node]*Style // new styles of elements (for text runs)
+	root          *html.Node            // a display: contents root element
+	rootStyle     *Style                // and the new style of its box
+	counts        struct{ frags, lines, texts, children, markers int }
+
+	// copying
+	n        int // boxes copied
+	boxes    []Box
+	frags    []Frag
+	lines    []Line
+	texts    []textData
+	children []*Box
+	markers  []Marker
+	path     [][2]*Box           // the old and new ancestors of the box being copied
+	firsts   map[*Box]*Box       // copies of the first boxes of split inlines
+	index    map[*html.Node]*Box // the copy's boxes by node
+	pending  [][2]*Box           // boxes whose copy's cont or container is not found yet, and the copy
+}
+
+// elemStyle returns the new style of an element, as its text runs take
+// it.
+func (r *restyler) elemStyle(n *html.Node) *Style {
+	if n == r.root && r.rootStyle != nil {
+		return r.rootStyle
+	}
+	st, ok := r.elems[n]
+	if !ok {
+		st = r.s.Style(n)
+		r.elems[n] = st
+	}
+	return st
+}
+
+// check notes that a box's style old becomes st, reporting whether that
+// keeps the layout.
+func (r *restyler) check(old, st *Style) bool {
+	if old == st {
+		return true
+	}
+	if st == nil {
+		return false
+	}
+	r.changed = true
+	k := [2]*Style{old, st}
+	same, ok := r.same[k]
+	if !ok {
+		same = old.SameLayout(st)
+		r.same[k] = same
+	}
+	return same
+}
+
+// derived returns a style made anew from its source's, or old when it
+// is equal to it: the box keeps its style pointer.
+func derived(old, st *Style) *Style {
+	if old.Equal(st) {
+		return old
+	}
+	return st
+}
+
+// restyle finds the new styles of b's subtree, given the old and new
+// styles of b's parent box (pold, pnew) and the base its generated text
+// takes (pbase). It reports false when one changes the layout.
+func (r *restyler) restyle(b *Box, pold, pnew, pbase *Style) bool {
+	old := b.Style
+	var base *Style
+	switch {
+	case b.anonymous || b.Pseudo == "marker" && b.kind == kInline:
+		// an anonymous box or an inside marker: Inherit(parent's style)
+		base = old
+		if pnew != pold {
+			st := Inherit(pnew)
+			st.Display = old.Display
+			if b.styleMod&modLegacy != 0 {
+				base = st
+			} else {
+				base = derived(old, st)
+			}
+		}
+	case b.kind == kText && b.Node == nil:
+		base = pbase // generated text: its pseudo-element's or marker's style
+	case b.kind == kText:
+		base = r.elemStyle(b.styleOf)
+	case b.Pseudo != "":
+		if r.ps == nil {
+			return false
+		}
+		base = r.ps.PseudoStyle(b.Node, b.Pseudo)
+	default:
+		base = r.s.Style(b.Node)
+		r.elems[b.Node] = base
+		if base != nil && b.styleMod&modContents != 0 {
+			r.root = b.Node
+			r.rootStyle = derived(old, contentsRootStyle(base))
+			base = r.rootStyle
+		}
+	}
+	if base == nil {
+		return false
+	}
+	st := base
+	if b.styleMod&modLegacy != 0 && (base != old || !b.anonymous) {
+		st = derived(old, legacyItemStyle(base))
+	}
+	if !r.check(old, st) {
+		return false
+	}
+	if b.Marker != nil && !r.check(b.Marker.Style, base) {
+		return false
+	}
+	r.styles = append(r.styles, st)
+	r.bases = append(r.bases, base)
+	r.counts.frags += len(b.Frags)
+	r.counts.lines += len(b.Lines)
+	r.counts.children += len(b.Children)
+	if b.text != nil {
+		r.counts.texts++
+	}
+	if b.Marker != nil {
+		r.counts.markers++
+	}
+	for _, ch := range b.Children {
+		if !r.restyle(ch, old, st, base) {
+			return false
+		}
+	}
+	return true
+}
+
+// copyTree copies t with the new styles. The copy shares nothing that
+// laying out or positioning boxes changes (a sticky box's scrolling
+// positions them again).
+func (r *restyler) copyTree() *Tree {
+	t := r.t
+	r.boxes = make([]Box, len(r.styles))
+	r.frags = make([]Frag, 0, r.counts.frags)
+	r.lines = make([]Line, 0, r.counts.lines)
+	r.texts = make([]textData, 0, r.counts.texts)
+	r.children = make([]*Box, 0, r.counts.children)
+	r.markers = make([]Marker, 0, r.counts.markers)
+	r.firsts = map[*Box]*Box{}
+	r.index = make(map[*html.Node]*Box, len(t.boxes))
+	nt := &Tree{Viewport: t.Viewport, Width: t.Width, Height: t.Height, boxes: r.index}
+	nt.Root = r.copyBox(t.Root, nil)
+	if len(r.pending) > 0 {
+		r.resolvePending()
+	}
+	lc := *t.lc
+	lc.t = nt
+	lc.fm = maps.Clone(t.lc.fm)
+	nt.lc = &lc
+	return nt
+}
+
+func (r *restyler) copyBox(b, parent *Box) *Box {
+	i := r.n
+	r.n++
+	nb := &r.boxes[i]
+	*nb = *b
+	nb.Style = r.styles[i]
+	nb.Parent = parent
+	if b.Node != nil && r.t.boxes[b.Node] == b {
+		r.index[b.Node] = nb
+	}
+	if len(b.earlier) > 0 {
+		nb.earlier = slices.Clone(b.earlier)
+	}
+	if b.text != nil {
+		r.texts = append(r.texts, *b.text)
+		nb.text = &r.texts[len(r.texts)-1]
+	}
+	if len(b.Lines) > 0 {
+		k := len(r.lines)
+		r.lines = append(r.lines, b.Lines...)
+		nb.Lines = r.lines[k:len(r.lines):len(r.lines)]
+	}
+	if len(b.Frags) > 0 {
+		k := len(r.frags)
+		r.frags = append(r.frags, b.Frags...)
+		nb.Frags = r.frags[k:len(r.frags):len(r.frags)]
+		for j := range nb.Frags {
+			if e := nb.Frags[j].Ellipsis; e != nil {
+				// the style of the block container whose line it ends
+				if st := r.newStyleOf(e.Style); st != e.Style {
+					cp := *e
+					cp.Style = st
+					nb.Frags[j].Ellipsis = &cp
+				}
+			}
+		}
+	}
+	if b.Marker != nil {
+		r.markers = append(r.markers, *b.Marker)
+		nb.Marker = &r.markers[len(r.markers)-1]
+		nb.Marker.Style = r.bases[i]
+	}
+	if b.kind == kInline && b.noEnd && b.cont == nil {
+		r.firsts[b] = nb // the first box of a split inline
+	}
+	if b.cont != nil || b.container != nil {
+		nb.cont, nb.container = r.firsts[b.cont], r.ancestor(b.container)
+		if b.cont != nil && nb.cont == nil || b.container != nil && nb.container == nil {
+			r.pending = append(r.pending, [2]*Box{b, nb})
+		}
+	}
+	r.path = append(r.path, [2]*Box{b, nb})
+	if len(b.Children) > 0 {
+		k := len(r.children)
+		r.children = r.children[:k+len(b.Children)]
+		cs := r.children[k : k+len(b.Children) : k+len(b.Children)]
+		for j, ch := range b.Children {
+			cs[j] = r.copyBox(ch, nb)
+		}
+		nb.Children = cs
+	}
+	r.path = r.path[:len(r.path)-1]
+	return nb
+}
+
+// ancestor returns the copy of an ancestor of the box being copied.
+func (r *restyler) ancestor(old *Box) *Box {
+	if old == nil {
+		return nil
+	}
+	for i := len(r.path) - 1; i >= 0; i-- {
+		if r.path[i][0] == old {
+			return r.path[i][1]
+		}
+	}
+	return nil
+}
+
+// newStyleOf returns the new style of the nearest ancestor box whose
+// style was old (an ellipsis takes its block container's), old when none
+// was.
+func (r *restyler) newStyleOf(old *Style) *Style {
+	for i := len(r.path) - 1; i >= 0; i-- {
+		if r.path[i][0].Style == old {
+			return r.path[i][1].Style
+		}
+	}
+	return old
+}
+
+// resolvePending sets the continuations and containers that were not
+// found among the copies made before (layout makes none such: a split
+// inline's first box comes first, a container is an ancestor).
+func (r *restyler) resolvePending() {
+	copies := make(map[*Box]*Box, len(r.boxes))
+	i := 0
+	var walk func(b *Box)
+	walk = func(b *Box) {
+		copies[b] = &r.boxes[i]
+		i++
+		for _, ch := range b.Children {
+			walk(ch)
+		}
+	}
+	walk(r.t.Root)
+	for _, p := range r.pending {
+		p[1].cont, p[1].container = copies[p[0].cont], copies[p[0].container]
+	}
+}
