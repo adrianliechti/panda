@@ -13,6 +13,8 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/net/html"
+
 	"scout/layout"
 	"scout/paint"
 )
@@ -33,13 +35,8 @@ import (
 // the Renderer calls its onChange function when more have.
 type Renderer struct {
 	page     *Page
-	onChange func()
 	parallel int
-
-	mu       sync.Mutex // the fetches, from their goroutines
-	fetching map[string]bool
-	failed   map[string]bool
-	stale    bool // a frame's document changed out of sight: paint everything
+	loader   imageLoader
 
 	// the last frame (on the page's event loop)
 	img    *image.RGBA
@@ -93,8 +90,7 @@ func (f RenderFrame) Changed() bool { return len(f.Damage) > 0 || f.Shift != (im
 // called from another goroutine when images the page shows have loaded,
 // and a new frame would show them.
 func (p *Page) NewRenderer(onChange func()) *Renderer {
-	return &Renderer{page: p, onChange: onChange, parallel: runtime.GOMAXPROCS(0),
-		fetching: map[string]bool{}, failed: map[string]bool{}}
+	return &Renderer{page: p, parallel: runtime.GOMAXPROCS(0), loader: newImageLoader(p, onChange)}
 }
 
 // Render paints the next frame. It is for one goroutine at a time: the
@@ -117,7 +113,7 @@ func (r *Renderer) Render(o RenderOptions) (RenderFrame, error) {
 		return RenderFrame{}, perr
 	}
 	if len(fetch) > 0 {
-		r.fetch(fetch, base, doc)
+		r.loader.fetch(fetch, base, doc)
 	}
 	return f, err
 }
@@ -149,14 +145,11 @@ func (r *Renderer) frame(c *Context, o RenderOptions) (RenderFrame, []string, er
 	w, h := paint.Size(tree, opt)
 	bounds := image.Rect(0, 0, w, h)
 
-	r.mu.Lock()
-	stale := r.stale
-	r.stale = false
+	// (a frame's document changed out of sight: paint everything)
+	stale := r.loader.takeMerged()
 	if c != r.ctx {
-		clear(r.fetching) // (fetches for the document before are dropped)
-		clear(r.failed)
+		r.loader.forget()
 	}
-	r.mu.Unlock()
 	full := o.Full || stale || r.img == nil || r.img.Bounds() != bounds || c != r.ctx || scale != r.scale
 	changed := tree != r.tree
 	if !full && !changed && sx == r.sx && sy == r.sy {
@@ -169,7 +162,7 @@ func (r *Renderer) frame(c *Context, o RenderOptions) (RenderFrame, []string, er
 	}
 	var fetch []string
 	if full || changed {
-		fetch = r.missing(c)
+		fetch = r.loader.missing(c)
 	}
 
 	// the pixels move with the document when it scrolled by whole pixels
@@ -313,6 +306,7 @@ func (r *Renderer) repaintLive(tree *layout.Tree, opt paint.Options) []image.Rec
 type itemSig struct {
 	sig   uint64          // its content, geometry, style, clip, transform, opacity
 	area  image.Rectangle // where it may paint in the frame's image (beyond it too)
+	index int             // its index in the display list
 	fixed bool            // it stays in the viewport when the document scrolls
 	moves bool            // it moves otherwise than the document (fixed, sticky)
 	live  bool            // a canvas or video: what it shows changes without the layout
@@ -336,40 +330,83 @@ func (r *Renderer) signatures(c *Context, t *layout.Tree, opt paint.Options) []i
 			return false
 		})
 	}
+	out := signItems(c, t, opt, &r.nonce, nil)
+	list := t.DisplayList()
+	for k := range out {
+		if b := list[out[k].index].Box; b != nil {
+			out[k].moves = b.Fixed() || sticky[b]
+		}
+	}
+	return out
+}
+
+// signItems returns the signatures of the display items that paint, in
+// paint order, and where they paint in the image opt renders. offset, if
+// not nil, returns an offset (CSS px) the geometry of a box's items is
+// signed without: a box the compositor moves by itself is the same item
+// wherever it moved. nonce counts the items that differ in every frame.
+func signItems(c *Context, t *layout.Tree, opt paint.Options, nonce *uint64, offset func(b *layout.Box) (dx, dy float64)) []itemSig {
 	list := t.DisplayList()
 	areas := paint.ItemAreas(t, opt)
+	ly := c.lyState()
+	loaded := func(h *sigHash, u string) {
+		if u != "" {
+			h.bool(ly.paintable(u) != nil)
+		}
+	}
 	out := make([]itemSig, len(areas))
 	for k, a := range areas {
 		it := &list[a.Index]
 		b := it.Box
+		var dx, dy float64
+		if offset != nil && b != nil {
+			dx, dy = offset(b)
+		}
+		rect := func(h *sigHash, r layout.Rect) {
+			r.X -= dx
+			r.Y -= dy
+			h.rect(r)
+		}
 		h := sigHash{h: 14695981039346656037}
 		h.u64(uint64(it.Kind))
 		h.u64(uint64(it.Frag))
 		h.f64(a.Alpha)
 		h.bool(it.Clipped)
 		if it.Clipped {
-			h.rect(it.Clip)
+			rect(&h, it.Clip)
 		}
 		h.xform(it.Xform)
 		if b != nil {
 			h.ptr(b.Node)
 			h.str(b.Pseudo)
-			h.ptr(b.Style)
+			if b.Node == nil && b.Parent != nil {
+				// an anonymous box's style, inherited from its parent's,
+				// is made anew by every layout
+				h.ptr(b.Parent.Style)
+			} else {
+				h.ptr(b.Style)
+			}
 			h.bool(b.Fixed())
-			h.rect(b.BorderBox())
+			rect(&h, b.BorderBox())
 			h.f64s(b.Border[:])
 			h.f64s(b.Padding[:])
 			if rb := it.RoundClip; rb != nil {
-				h.rect(rb.BorderBox())
+				rect(&h, rb.BorderBox())
 				h.ptr(rb.Style)
 				h.f64s(rb.Border[:])
+			}
+			switch it.Kind {
+			case layout.ItemBox, layout.ItemInline:
+				for _, l := range b.Style.BgLayers {
+					loaded(&h, l.URL)
+				}
 			}
 			switch it.Kind {
 			case layout.ItemInline, layout.ItemText:
 				if it.Frag < len(b.Frags) {
 					fr := &b.Frags[it.Frag]
-					h.rect(fr.Rect)
-					h.f64(fr.Baseline)
+					rect(&h, fr.Rect)
+					h.f64(fr.Baseline - dy)
 					h.str(fr.Text)
 					h.f64(fr.WordGap)
 					h.bool(fr.First)
@@ -378,7 +415,7 @@ func (r *Renderer) signatures(c *Context, t *layout.Tree, opt paint.Options) []i
 					h.u64(uint64(fr.TruncN))
 					h.f64(fr.TruncW)
 					if e := fr.Ellipsis; e != nil {
-						h.f64(e.X)
+						h.f64(e.X - dx)
 						h.str(e.Text)
 						h.ptr(e.Style)
 					}
@@ -386,40 +423,47 @@ func (r *Renderer) signatures(c *Context, t *layout.Tree, opt paint.Options) []i
 			case layout.ItemMarker:
 				if m := b.Marker; m != nil {
 					h.str(m.Text)
-					h.f64(m.X)
-					h.f64(m.Y)
+					h.f64(m.X - dx)
+					h.f64(m.Y - dy)
 					h.ptr(m.Font)
 					h.bool(m.Oblique)
 					h.f64(m.Size)
 					h.u64(uint64(m.Bullet))
-					h.rect(m.BulletR)
+					rect(&h, m.BulletR)
 					h.ptr(m.Style)
+					loaded(&h, b.Style.ListStyleImage)
 				}
 			case layout.ItemReplaced:
-				r.replacedSig(&h, c, b)
+				replacedSig(&h, c, b, nonce)
+				loaded(&h, b.Style.ContentImage)
 			}
 		}
-		out[k] = itemSig{sig: h.h, area: a.Area, fixed: b != nil && b.Fixed(),
-			moves: b != nil && (b.Fixed() || sticky[b]),
-			live:  it.Kind == layout.ItemReplaced && b != nil && b.Pseudo == "" && b.Node != nil && (isHTMLTag(b.Node, "canvas") || isHTMLTag(b.Node, "video"))}
+		area := a.Area
+		if dx != 0 || dy != 0 {
+			area = area.Sub(image.Pt(int(math.Round(dx*opt.Scale)), int(math.Round(dy*opt.Scale))))
+		}
+		out[k] = itemSig{sig: h.h, area: area, index: a.Index, fixed: b != nil && b.Fixed(),
+			live: it.Kind == layout.ItemReplaced && b != nil && b.Pseudo == "" && b.Node != nil && (isHTMLTag(b.Node, "canvas") || isHTMLTag(b.Node, "video"))}
 	}
 	return out
 }
 
 // replacedSig adds what a replaced element shows to its signature: the
-// image of a URL (loaded images do not change), the checkedness of a
-// control, the layout of a frame's document; canvases, videos and inline
-// SVG documents, painted from what the layout does not show, differ in
-// every frame.
-func (r *Renderer) replacedSig(h *sigHash, c *Context, b *layout.Box) {
+// image of a URL (loaded images do not change) and whether it is loaded,
+// the checkedness of a control, the layout of a frame's document, an
+// inline SVG document's elements and their styles; canvases, videos and
+// very large SVG documents, painted from what the layout does not show,
+// differ in every frame.
+func replacedSig(h *sigHash, c *Context, b *layout.Box, nonce *uint64) {
 	n := b.Node
 	if n == nil || b.Pseudo != "" {
 		return
 	}
 	switch {
+	case n.Namespace == "svg" && svgSig(h, c, n):
 	case isHTMLTag(n, "canvas"), isHTMLTag(n, "video"), n.Namespace == "svg":
-		r.nonce++
-		h.u64(r.nonce)
+		*nonce++
+		h.u64(*nonce)
 	case isFrameElement(n):
 		if f := c.frameOf(n); f != nil && f.ctx != nil && !f.ctx.disposed {
 			cc := f.ctx
@@ -430,9 +474,59 @@ func (r *Renderer) replacedSig(h *sigHash, c *Context, b *layout.Box) {
 			h.f64(y)
 		}
 	default:
-		h.str(c.replacedURL(n))
+		u := c.replacedURL(n)
+		h.str(u)
+		if u != "" {
+			h.bool(c.lyState().paintable(u) != nil)
+		}
 		h.bool(c.isChecked(n))
 	}
+}
+
+// svgSig adds what an inline SVG document paints to a signature: its
+// nodes, their attributes, text and styles, and whether the documents its
+// <use>s show are loaded. It reports false for a document too large to
+// sign.
+func svgSig(h *sigHash, c *Context, n *html.Node) bool {
+	const maxNodes = 2000
+	count := 0
+	var walk func(e *html.Node) bool
+	walk = func(e *html.Node) bool {
+		if count++; count > maxNodes {
+			return false
+		}
+		h.ptr(e)
+		switch e.Type {
+		case html.ElementNode:
+			h.str(e.Data)
+			for _, a := range e.Attr {
+				h.str(a.Namespace)
+				h.str(a.Key)
+				h.str(a.Val)
+			}
+			h.ptr(c.cssStyleOf(e, ""))
+		case html.TextNode:
+			h.str(e.Data)
+		}
+		for ch := e.FirstChild; ch != nil; ch = ch.NextSibling {
+			if !walk(ch) {
+				return false
+			}
+		}
+		h.u64(0)
+		return true
+	}
+	if !walk(n) {
+		return false
+	}
+	ly := c.lyState()
+	walkSVGUses(n, func(href string) {
+		if doc, _ := c.svgExternalRef(href); doc != "" {
+			h.str(doc)
+			h.bool(ly.images[doc] != nil)
+		}
+	})
+	return true
 }
 
 // canvasSig is the signature of the canvas background: the root's or the
@@ -553,15 +647,49 @@ func (s *sigHash) ptr(p any) { s.u64(maphash.Comparable(sigSeed, p)) }
 
 var sigSeed = maphash.MakeSeed()
 
+// imageLoader fetches the images a document shows in the background
+// and adds them to it.
+type imageLoader struct {
+	page     *Page
+	onChange func()
+
+	mu       sync.Mutex // the fetches, from their goroutines
+	fetching map[string]bool
+	failed   map[string]bool
+	merged   bool // images were added to the document since takeMerged
+}
+
+func newImageLoader(p *Page, onChange func()) imageLoader {
+	return imageLoader{page: p, onChange: onChange, fetching: map[string]bool{}, failed: map[string]bool{}}
+}
+
+// takeMerged reports whether images were added to the document since it
+// was called before.
+func (l *imageLoader) takeMerged() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	m := l.merged
+	l.merged = false
+	return m
+}
+
+// forget forgets the fetches for another document (they are dropped).
+func (l *imageLoader) forget() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	clear(l.fetching)
+	clear(l.failed)
+}
+
 // missing lists the images c's document and its frames show that are not
 // loaded, fetched or failed.
-func (r *Renderer) missing(c *Context) []string {
+func (l *imageLoader) missing(c *Context) []string {
 	urls := c.paintImageURLs()
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	out := urls[:0]
 	for _, u := range urls {
-		if !r.fetching[u] && !r.failed[u] {
+		if !l.fetching[u] && !l.failed[u] {
 			out = append(out, u)
 		}
 	}
@@ -570,18 +698,18 @@ func (r *Renderer) missing(c *Context) []string {
 		out = out[:batch]
 	}
 	for _, u := range out {
-		r.fetching[u] = true
+		l.fetching[u] = true
 	}
 	return out
 }
 
 // fetch fetches images in the background and adds them to the documents
 // of doc that show them.
-func (r *Renderer) fetch(urls []string, base *url.URL, doc *Context) {
+func (l *imageLoader) fetch(urls []string, base *url.URL, doc *Context) {
 	go func() {
-		got := r.page.fetchImages(context.Background(), urls, base, 30*time.Second)
+		got := l.page.fetchImages(context.Background(), urls, base, 30*time.Second)
 		merged := false
-		_ = r.page.Do(func(c *Context) {
+		_ = l.page.Do(func(c *Context) {
 			if c != doc || c.disposed {
 				return
 			}
@@ -602,21 +730,21 @@ func (r *Renderer) fetch(urls []string, base *url.URL, doc *Context) {
 			}
 			merge(c, 0)
 		})
-		r.mu.Lock()
+		l.mu.Lock()
 		for _, u := range urls {
-			delete(r.fetching, u)
+			delete(l.fetching, u)
 			if got[u] == nil {
-				r.failed[u] = true
+				l.failed[u] = true
 			}
 		}
 		if merged {
 			// what the items with these images paint changed, not their
 			// signatures
-			r.stale = true
+			l.merged = true
 		}
-		r.mu.Unlock()
-		if len(got) > 0 && r.onChange != nil {
-			r.onChange()
+		l.mu.Unlock()
+		if len(got) > 0 && l.onChange != nil {
+			l.onChange()
 		}
 	}()
 }

@@ -48,7 +48,11 @@ func (s *lyStyler) Style(n *html.Node) *layout.Style {
 			// style changing
 			cp := *e.ls
 			s.replaced(&cp, n)
-			e.ls = &cp
+			if !cp.Equal(e.ls) {
+				// (an equal style is the old one: painting tells changed
+				// boxes by their style pointers)
+				e.ls = &cp
+			}
 		}
 		s.styles[n] = e
 		return e.ls

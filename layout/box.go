@@ -121,9 +121,10 @@ type Box struct {
 
 	baseline    float64 // distance from the border-box top to the box's baseline
 	hasBaseline bool
-	hDef        bool // its height was definite when it was laid out
-	cleared     bool // it has clearance (set by its parent's layout)
-	fixed       bool // position: fixed, or inside one
+	hDef        bool              // its height was definite when it was laid out
+	cleared     bool              // it has clearance (set by its parent's layout)
+	fixed       bool              // position: fixed, or inside one
+	stick       *StickyConstraint // a sticky positioned box's (absPass)
 	text        *textData
 
 	// marker of a list item (outside), painted, not laid out
@@ -308,6 +309,45 @@ func (b *Box) Rects() []Rect {
 
 // ScrollOffset returns the scroll offset applied to b's contents.
 func (b *Box) ScrollOffset() (x, y float64) { return b.scrollX, b.scrollY }
+
+// StickyConstraint is what the offset of a sticky positioned box depends
+// on, so that a compositor can move the box as the viewport scrolls
+// without laying the document out again (css-position-3 §3.4, see
+// StickyConstraint.Offset).
+type StickyConstraint struct {
+	// Rect is the box's border box where it would be without the offset.
+	Rect Rect
+	// Container is the rectangle its border box stays in: its containing
+	// block's content box less its margins.
+	Container Rect
+	// Inset are the used top, right, bottom and left insets (NaN: auto),
+	// percentages resolved against the viewport.
+	Inset [4]float64
+	// Viewport reports whether its sticky view rectangle is the viewport,
+	// scrolled: its offset depends on the viewport's scroll position. Else
+	// it is a scroll container's content box, or the viewport of a fixed
+	// box, which the viewport's scrolling doesn't move.
+	Viewport bool
+	// Width and Height are the viewport's size, for Offset.
+	Width, Height float64
+}
+
+// Offset returns the offset of the box at a scroll position of the
+// viewport (for a constraint that is not Viewport, at any position: the
+// offset the layout gave it).
+func (s *StickyConstraint) Offset(scrollX, scrollY float64) (dx, dy float64) {
+	view := Rect{scrollX, scrollY, s.Width, s.Height}
+	return stickyShift(s.Rect, s.Container, view, s.Inset)
+}
+
+// Sticky returns the constraint of a sticky positioned box, ok false for
+// other boxes.
+func (b *Box) Sticky() (c StickyConstraint, ok bool) {
+	if b.stick == nil {
+		return StickyConstraint{}, false
+	}
+	return *b.stick, true
+}
 
 // Baseline returns the document y of b's first or last line's baseline,
 // ok false if it has none.

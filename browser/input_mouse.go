@@ -551,6 +551,27 @@ func (c *Context) mouseWheel(target *html.Node, m MouseInit) {
 	}
 }
 
+// WheelEvent fires a wheel event at the element at (m.X, m.Y) of the
+// viewport, or of a frame's document there, without scrolling: for a
+// window that scrolls the viewport by itself (a Compositor's), which
+// tells the page where it scrolled with ScrollViewportTo. It reports
+// whether a listener canceled the event, which would have kept the page
+// from scrolling.
+func (c *Context) WheelEvent(m MouseInit) (canceled bool) {
+	hit := c.hitTest(m.X, m.Y)
+	if hit == nil {
+		return false
+	}
+	if t := c.mouse.capture; t == nil || !c.isConnected(t) {
+		if child, ox, oy := c.frameDoc(hit); child != nil {
+			cm := m
+			cm.X, cm.Y = m.X-ox, m.Y-oy
+			return child.WheelEvent(cm)
+		}
+	}
+	return !c.fireMouse(mouseEv{typ: "wheel", target: hit, button: -1}, m)
+}
+
 // wheelScroll scrolls the nearest ancestor of n that can scroll in the
 // wheel's direction, else the viewport.
 func (c *Context) wheelScroll(n *html.Node, dx, dy float64) {

@@ -1,0 +1,451 @@
+package browser
+
+import (
+	"context"
+	"fmt"
+	"image"
+	"image/draw"
+	"image/png"
+	"math"
+	"math/rand"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"scout/layout"
+)
+
+// testWindow is a window that composites a Compositor's frames: it keeps
+// the tiles and contents of the layers, as a window's GPU does, and draws
+// them at a scroll position.
+type testWindow struct {
+	t        *testing.T
+	f        CompositorFrame // the last frame's metadata
+	layers   []CompositorLayer
+	tiles    map[TileRef]*image.RGBA
+	contents map[int]LayerContent
+}
+
+func newTestWindow(t *testing.T) *testWindow {
+	return &testWindow{t: t, tiles: map[TileRef]*image.RGBA{}, contents: map[int]LayerContent{}}
+}
+
+// apply applies a frame, and returns the tiles it painted that the window
+// had before and the tiles it painted anew.
+func (w *testWindow) apply(f CompositorFrame) (repainted, added int) {
+	w.t.Helper()
+	if f.Reset {
+		w.layers = nil
+		clear(w.tiles)
+		clear(w.contents)
+	}
+	if f.LayersChanged {
+		w.layers = f.Layers
+		ids := map[int]bool{}
+		for _, l := range f.Layers {
+			ids[l.ID] = true
+		}
+		for k := range w.tiles {
+			if !ids[k.Layer] {
+				delete(w.tiles, k)
+			}
+		}
+		for k := range w.contents {
+			if !ids[k] {
+				delete(w.contents, k)
+			}
+		}
+	}
+	for _, d := range f.Drops {
+		if w.tiles[d] == nil {
+			w.t.Errorf("dropped tile %v the window doesn't have", d)
+		}
+		delete(w.tiles, d)
+	}
+	for _, u := range f.Tiles {
+		tile := w.tiles[u.TileRef]
+		if tile == nil || tile.Bounds().Size() != u.Size {
+			if u.Image.Bounds() != (image.Rectangle{Max: u.Size}) {
+				w.t.Errorf("tile %v: part %v of a tile the window doesn't have", u.TileRef, u.Image.Bounds())
+			}
+			tile = image.NewRGBA(image.Rectangle{Max: u.Size})
+			w.tiles[u.TileRef] = tile
+			added++
+		} else {
+			repainted++
+		}
+		draw.Draw(tile, u.Image.Bounds(), u.Image, u.Image.Bounds().Min, draw.Src)
+	}
+	for _, c := range f.Contents {
+		w.contents[c.Layer] = c
+	}
+	w.f = f
+	return repainted, added
+}
+
+// compose draws what the window shows at a scroll position.
+func (w *testWindow) compose(sx, sy float64) *image.RGBA {
+	f := w.f
+	s := f.Scale
+	vw, vh := int(math.Ceil(f.ViewportWidth*s-0.001)), int(math.Ceil(f.ViewportHeight*s-0.001))
+	img := image.NewRGBA(image.Rect(0, 0, vw, vh))
+	draw.Draw(img, img.Bounds(), image.NewUniform(f.Background), image.Point{}, draw.Src)
+	o := image.Pt(int(math.Round(sx*s)), int(math.Round(sy*s)))
+	for _, l := range w.layers {
+		switch l.Kind {
+		case DocumentLayer:
+			for k, tile := range w.tiles {
+				if k.Layer == l.ID {
+					at := image.Pt(k.X, k.Y).Mul(f.TileSize).Sub(o)
+					draw.Draw(img, tile.Bounds().Add(at), tile, image.Point{}, draw.Over)
+				}
+			}
+		case FixedLayer, StickyLayer:
+			c, ok := w.contents[l.ID]
+			if !ok || c.Image == nil {
+				continue
+			}
+			x, y := c.X, c.Y
+			if l.Kind == StickyLayer {
+				dx, dy := l.Sticky.Offset(sx, sy)
+				x, y = x+dx-sx, y+dy-sy
+			}
+			at := image.Pt(int(math.Round(x*s)), int(math.Round(y*s)))
+			draw.Draw(img, c.Image.Bounds().Add(at), c.Image, image.Point{}, draw.Over)
+		}
+	}
+	return img
+}
+
+// check compares what the window shows with a screenshot of the viewport.
+func (w *testWindow) check(p *Page, what string) {
+	w.t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	want, err := p.ScreenshotImage(ctx, ScreenshotOptions{Scale: w.f.Scale})
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	got := w.compose(w.f.ScrollX, w.f.ScrollY)
+	// tiles painted apart differ in the antialiasing along their edges,
+	// and a sticky box that is not stuck is drawn at whole device pixels
+	if n, worst := diffRGBA(want, got, 8); n > len(got.Pix)/400 {
+		w.t.Errorf("%s: %d channels differ from a screenshot (worst %d)", what, n, worst)
+		if dir := os.Getenv("SCOUT_COMPOSITOR_DEBUG"); dir != "" {
+			name := strings.NewReplacer(" ", "_", ",", "", ":", "", "(", "", ")", "").Replace(what)
+			for k, im := range map[string]*image.RGBA{"want": want, "got": got} {
+				fh, _ := os.Create(filepath.Join(dir, name+"-"+k+".png"))
+				png.Encode(fh, im)
+				fh.Close()
+			}
+		}
+	}
+}
+
+func scrollPage(t *testing.T, p *Page, x, y float64) {
+	t.Helper()
+	if err := p.Do(func(c *Context) { c.ScrollViewportTo(x, y) }); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestCompositorScroll scrolls a page with fixed and sticky boxes: every
+// frame composites to what a screenshot shows, and scrolling paints only
+// tiles the window doesn't have.
+func TestCompositorScroll(t *testing.T) {
+	_, p := newTestPage(t)
+	p.SetViewport(500, 400)
+	loadHTML(t, p, rendererPage())
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	if _, err := p.ScreenshotImage(ctx, ScreenshotOptions{}); err != nil { // (loads the images)
+		t.Fatal(err)
+	}
+	for _, scale := range []float64{1, 2} {
+		scrollPage(t, p, 0, 0)
+		cp := p.NewCompositor(nil)
+		w := newTestWindow(t)
+		o := CompositeOptions{Scale: scale, TileSize: 128}
+		f, err := cp.Frame(o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !f.Reset || !f.LayersChanged {
+			t.Fatalf("scale %v: first frame: reset %v, layers %v", scale, f.Reset, f.LayersChanged)
+		}
+		kinds := map[LayerKind]int{}
+		for _, l := range f.Layers {
+			kinds[l.Kind]++
+		}
+		// the canvas and content, the h2s, the header and the button
+		if kinds[DocumentLayer] < 1 || kinds[StickyLayer] != 12 || kinds[FixedLayer] < 1 {
+			t.Errorf("scale %v: layers %v", scale, kinds)
+		}
+		w.apply(f)
+		w.check(p, fmt.Sprintf("scale %v: first frame", scale))
+		for f.More {
+			if f, err = cp.Frame(o); err != nil {
+				t.Fatal(err)
+			}
+			w.apply(f)
+		}
+		if f, _ = cp.Frame(o); f.Changed() {
+			t.Errorf("scale %v: unchanged page painted: %d tiles, %d contents", scale, len(f.Tiles), len(f.Contents))
+		}
+
+		rng := rand.New(rand.NewSource(1))
+		y := 0.0
+		for step := 0; step < 16; step++ {
+			y = max(0, y+float64(rng.Intn(500)-150))
+			scrollPage(t, p, 0, y)
+			f, err := cp.Frame(o)
+			if err != nil {
+				t.Fatal(err)
+			}
+			repainted, _ := w.apply(f)
+			if repainted > 0 || len(f.Contents) > 0 || f.LayersChanged {
+				t.Errorf("scale %v, step %d: scrolling repainted %d tiles, %d contents, layers changed %v",
+					scale, step, repainted, len(f.Contents), f.LayersChanged)
+			}
+			w.check(p, fmt.Sprintf("scale %v, step %d (y %v)", scale, step, f.ScrollY))
+			// the window composites the sticky headings where they move to
+			// before the page has caught up
+			if step%4 == 1 {
+				ahead := min(f.ScrollY+90, f.Height-f.ViewportHeight)
+				pre := w.compose(f.ScrollX, ahead)
+				scrollPage(t, p, 0, ahead)
+				f, _ := cp.Frame(o)
+				w.apply(f)
+				got := w.compose(f.ScrollX, f.ScrollY)
+				if n, worst := diffRGBA(pre, got, 8); n > len(got.Pix)/200 {
+					t.Errorf("scale %v, step %d: composited ahead of the page: %d channels differ (worst %d)", scale, step, n, worst)
+				}
+				y = ahead
+			}
+		}
+	}
+}
+
+// TestCompositorChanges changes the document: a frame repaints the parts
+// of the tiles that changed, and composites to what a screenshot shows.
+// TestCompositorFixedInSticky checks that a fixed box inside a sticky one
+// stays where it is in the viewport, and that scrolling repaints neither,
+// as on pages whose menu is fixed inside a sticky header, while the page
+// changes elsewhere.
+func TestCompositorFixedInSticky(t *testing.T) {
+	_, p := newTestPage(t)
+	p.SetViewport(400, 300)
+	var b strings.Builder
+	b.WriteString(`<!doctype html><html><head><style>
+body { margin: 0; font: 14px sans-serif }
+.bar { position: sticky; top: 0; height: 40px; background: #234; color: white; z-index: 2 }
+.menu { position: fixed; left: 20px; top: 120px; width: 120px; height: 80px; background: #e33; box-shadow: 0 2px 6px rgba(0,0,0,.5) }
+p { margin: 0; padding: 8px; height: 40px; border-bottom: 1px solid #ccc }
+</style></head><body><div style="height:60px;background:#ffd">intro</div><div class=bar>Bar<div class=menu>Menu</div></div>`)
+	for i := range 60 {
+		fmt.Fprintf(&b, "<p>Paragraph %d</p>", i)
+	}
+	b.WriteString(`</body></html>`)
+	loadHTML(t, p, b.String())
+	cp := p.NewCompositor(nil)
+	w := newTestWindow(t)
+	o := CompositeOptions{Scale: 2, TileSize: 128}
+	frame := func() CompositorFrame {
+		t.Helper()
+		f, err := cp.Frame(o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w.apply(f)
+		return f
+	}
+	for f := frame(); f.More; f = frame() {
+	}
+	w.check(p, "first frame")
+	for i, y := range []float64{30, 200, 650, 1200, 900} {
+		scrollPage(t, p, 0, y)
+		// (a change elsewhere: the frame lays the layers out again)
+		eval(t, p, fmt.Sprintf(`document.querySelectorAll('p')[59].textContent = 'Paragraph %d'`, 100+i))
+		f, err := cp.Frame(o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if w.apply(f); len(f.Contents) > 0 || f.LayersChanged {
+			t.Errorf("step %d (y %v): %d contents, layers changed %v", i, y, len(f.Contents), f.LayersChanged)
+		}
+		w.check(p, fmt.Sprintf("step %d (y %v)", i, y))
+	}
+}
+
+func TestCompositorChanges(t *testing.T) {
+	_, p := newTestPage(t)
+	p.SetViewport(500, 400)
+	loadHTML(t, p, rendererPage())
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	if _, err := p.ScreenshotImage(ctx, ScreenshotOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	cp := p.NewCompositor(nil)
+	w := newTestWindow(t)
+	o := CompositeOptions{Scale: 2, TileSize: 256}
+	frame := func() CompositorFrame {
+		t.Helper()
+		f, err := cp.Frame(o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w.apply(f)
+		return f
+	}
+	frame()
+	scrollPage(t, p, 0, 300)
+	frame()
+
+	// a word of the same width: a part of a tile or two
+	eval(t, p, `document.querySelectorAll('.card b')[2].textContent = 'Card 9.9'`)
+	f := frame()
+	area := 0
+	for _, u := range f.Tiles {
+		area += u.Image.Bounds().Dx() * u.Image.Bounds().Dy()
+	}
+	if len(f.Tiles) == 0 || area > 256*256 {
+		t.Errorf("a word changed: %d tiles, %d pixels painted", len(f.Tiles), area)
+	}
+	w.check(p, "word changed")
+
+	// the fixed header's text: its layer only
+	eval(t, p, `document.querySelector('header').textContent = 'Another header'`)
+	f = frame()
+	if len(f.Tiles) > 0 || len(f.Contents) != 1 {
+		t.Errorf("header changed: %d tiles, %d contents", len(f.Tiles), len(f.Contents))
+	}
+	w.check(p, "header changed")
+
+	// a style
+	eval(t, p, `document.querySelectorAll('.card')[3].style.background = '#fe8'`)
+	frame()
+	w.check(p, "style changed")
+
+	// an element removed: what follows moves up
+	eval(t, p, `document.querySelectorAll('.card')[1].remove()`)
+	frame()
+	w.check(p, "element removed")
+
+	// a fixed element below the content: new layers
+	eval(t, p, `document.body.insertAdjacentHTML('beforeend', '<div style="position:fixed;z-index:-1;left:10px;top:100px;width:80px;height:60px;background:rgba(0,128,0,.6)"></div>')`)
+	if f = frame(); !f.LayersChanged {
+		t.Error("fixed element added: layers unchanged")
+	}
+	w.check(p, "fixed element added")
+
+	// a smaller viewport: the document grows longer
+	p.SetViewport(320, 400)
+	frame()
+	w.check(p, "resized")
+
+	// another document
+	loadHTML(t, p, `<body style="background:#123;color:#fff"><p>Another page</p>`)
+	if f = frame(); !f.Reset {
+		t.Error("another document: no reset")
+	}
+	w.check(p, "another document")
+}
+
+// TestCompositorImagesLoad checks that images loading repaint their
+// items.
+func TestCompositorImagesLoad(t *testing.T) {
+	_, p := newTestPage(t)
+	p.SetViewport(500, 400)
+	loadHTML(t, p, rendererPage())
+	changed := make(chan struct{}, 8)
+	cp := p.NewCompositor(func() { changed <- struct{}{} })
+	w := newTestWindow(t)
+	o := CompositeOptions{Scale: 1}
+	f, err := cp.Frame(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.apply(f)
+	select {
+	case <-changed:
+	case <-time.After(20 * time.Second):
+		t.Fatal("images not loaded")
+	}
+	if f, err = cp.Frame(o); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.Tiles) == 0 {
+		t.Fatal("images loaded: nothing painted")
+	}
+	w.apply(f)
+	w.check(p, "images loaded")
+}
+
+// TestStickyConstraint checks that the offsets a compositor computes from
+// a sticky box's constraint are the layout's.
+func TestStickyConstraint(t *testing.T) {
+	_, p := newTestPage(t)
+	p.SetViewport(500, 400)
+	loadHTML(t, p, rendererPage())
+	var cons []layout.StickyConstraint
+	var boxes []func(c *Context) layout.Rect
+	p.Do(func(c *Context) {
+		c.layoutTree().Root.Walk(func(b *layout.Box) bool {
+			if sc, ok := b.Sticky(); ok && sc.Viewport {
+				cons = append(cons, sc)
+				n := b.Node
+				boxes = append(boxes, func(c *Context) layout.Rect { return c.layoutTree().Box(n).BorderBox() })
+			}
+			return true
+		})
+	})
+	if len(cons) != 12 {
+		t.Fatalf("%d sticky boxes", len(cons))
+	}
+	for _, y := range []float64{0, 100, 431, 900, 1777, 3000} {
+		scrollPage(t, p, 0, y)
+		p.Do(func(c *Context) {
+			_, sy := c.windowScroll()
+			for i, sc := range cons {
+				r := boxes[i](c)
+				_, dy := sc.Offset(0, sy)
+				if math.Abs(sc.Rect.Y+dy-r.Y) > 1e-6 {
+					t.Errorf("scroll %v: sticky box %d at %v, constraint says %v", sy, i, r.Y, sc.Rect.Y+dy)
+				}
+			}
+		})
+	}
+}
+
+// BenchmarkCompositorScroll measures frames that scroll a page.
+func BenchmarkCompositorScroll(b *testing.B) {
+	br := New(Options{})
+	defer br.Close()
+	p := br.NewPage()
+	p.SetViewport(1200, 800)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := p.SetContent(ctx, rendererPage()); err != nil {
+		b.Fatal(err)
+	}
+	cp := p.NewCompositor(nil)
+	o := CompositeOptions{Scale: 2}
+	if _, err := cp.Frame(o); err != nil {
+		b.Fatal(err)
+	}
+	y := 0.0
+	b.ResetTimer()
+	for b.Loop() {
+		y += 40
+		if y > 3000 {
+			y = 0
+		}
+		p.Do(func(c *Context) { c.ScrollViewportTo(0, y) })
+		if _, err := cp.Frame(o); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

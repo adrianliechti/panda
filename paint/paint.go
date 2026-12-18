@@ -52,6 +52,21 @@ type Options struct {
 	// once (0 or 1: the calling goroutine alone). Image, URLImage and
 	// Checked are called by one goroutine at a time all the same.
 	Parallel int
+	// Items, if not nil, are the display items to paint in place of the
+	// tree's: a part of its display list, in paint order, with the starts
+	// and ends of the opacity groups around them. A compositor paints the
+	// layers it moves by itself this way.
+	Items []layout.DisplayItem
+	// NoCanvas leaves out the canvas background (the root's or the
+	// body's): the image is transparent where no item paints, unless
+	// Background is set.
+	NoCanvas bool
+	// Whole, if not empty, are the bounds of a larger image the image
+	// painted is a part of, in its pixels (a tile's, its document's):
+	// content drawn through a rotation, skew or non-uniform scale is
+	// resampled on the larger image's pixel grid, so that its parts
+	// painted apart join.
+	Whole image.Rectangle
 }
 
 type painter struct {
@@ -109,13 +124,20 @@ func PaintInto(dst *image.RGBA, r image.Rectangle, t *layout.Tree, opt Options) 
 	}
 	clip := opt.area(t)
 	items := t.DisplayList() // built once, before painters share it
+	if opt.Items != nil {
+		items = opt.Items
+	}
 	sh := &shared{}
 	bands := splitBands(r, opt.Parallel)
 	if len(bands) > 1 {
 		opt = sh.serialize(opt)
 	}
 	run := func(band image.Rectangle) {
-		p := &painter{dst: dst.SubImage(band).(*image.RGBA), full: dst.Bounds(), opt: opt, s: opt.Scale,
+		full := dst.Bounds()
+		if !opt.Whole.Empty() {
+			full = opt.Whole
+		}
+		p := &painter{dst: dst.SubImage(band).(*image.RGBA), full: full, opt: opt, s: opt.Scale,
 			ox: clip.X, oy: clip.Y, tree: t, alpha: 1, sh: sh}
 		p.canvasBox = p.canvasSource()
 		p.paint(items)
@@ -188,11 +210,16 @@ func splitBands(r image.Rectangle, parallel int) []image.Rectangle {
 // paint paints the display items into the painter's area.
 func (p *painter) paint(items []layout.DisplayItem) {
 	var bg color.Color = color.White
+	if p.opt.NoCanvas {
+		bg = color.Transparent
+	}
 	if p.opt.Background != nil {
 		bg = p.opt.Background
 	}
 	draw.Draw(p.dst, p.dst.Bounds(), image.NewUniform(bg), image.Point{}, draw.Src)
-	p.canvas()
+	if !p.opt.NoCanvas {
+		p.canvas()
+	}
 	for i := 0; i < len(items); {
 		it := &items[i]
 		if isOpacity(it) || simpleXform(it.Xform) {

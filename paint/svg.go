@@ -51,6 +51,35 @@ type SVG struct {
 	ids   map[string]*html.Node
 }
 
+// Locked returns an SVG of the same document whose callbacks hold mu, for
+// painters that render it, or other images of its page, at once: the
+// callbacks read the page's styles.
+func (s *SVG) Locked(mu sync.Locker) *SVG {
+	l := &SVG{Root: s.Root, W: s.W, H: s.H, ParseColor: s.ParseColor}
+	if f := s.Prop; f != nil {
+		l.Prop = func(n *html.Node, name string) string {
+			mu.Lock()
+			defer mu.Unlock()
+			return f(n, name)
+		}
+	}
+	if f := s.Color; f != nil {
+		l.Color = func(n *html.Node) color.NRGBA {
+			mu.Lock()
+			defer mu.Unlock()
+			return f(n)
+		}
+	}
+	if f := s.External; f != nil {
+		l.External = func(href string) (*html.Node, *SVG) {
+			mu.Lock()
+			defer mu.Unlock()
+			return f(href)
+		}
+	}
+	return l
+}
+
 // prepare collects the style rules and element ids of the document.
 func (s *SVG) prepare() {
 	s.prep.Do(func() {

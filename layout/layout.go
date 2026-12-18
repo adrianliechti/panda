@@ -690,6 +690,7 @@ func (lc *lctx) absPass(b *Box, ox, oy float64, fixed bool) {
 	}
 	b.fixed = fixed
 	b.ax, b.ay = ox+b.x, oy+b.y
+	b.stick = nil
 	switch b.Style.Position {
 	case PositionRelative:
 		dx, dy := lc.relOffset(b)
@@ -784,12 +785,14 @@ func (lc *lctx) stickyOffset(b *Box, fixed bool) (float64, float64) {
 	}
 	lc.sticky = true
 	view := Rect{lc.sx, lc.sy, lc.vw, lc.vh}
+	viewport := !fixed // the view is the viewport, scrolled
 	if fixed {
 		view.X, view.Y = 0, 0
 	}
 	for p := b.Parent; p != nil; p = p.Parent {
 		if p.IsScrollContainer() {
 			view = p.ContentBox()
+			viewport = false
 			break
 		}
 	}
@@ -809,23 +812,40 @@ func (lc *lctx) stickyOffset(b *Box, fixed bool) (float64, float64) {
 	}
 	cb = Rect{cb.X + m[Left], cb.Y + m[Top], cb.W - m[Left] - m[Right], cb.H - m[Top] - m[Bottom]}
 	r := b.BorderBox()
-	var dx, dy float64
-	if v, ok := st.Inset[Right].Resolve(view.W); ok {
+	inset := [4]float64{math.NaN(), math.NaN(), math.NaN(), math.NaN()}
+	for _, side := range [...]int{Top, Right, Bottom, Left} {
+		base := view.H
+		if side == Left || side == Right {
+			base = view.W
+		}
+		if v, ok := st.Inset[side].Resolve(base); ok {
+			inset[side] = v
+		}
+	}
+	b.stick = &StickyConstraint{Rect: r, Container: cb, Inset: inset, Viewport: viewport, Width: view.W, Height: view.H}
+	return stickyShift(r, cb, view, inset)
+}
+
+// stickyShift returns the offset of a sticky positioned box with border
+// box r, kept in cb, in a sticky view rectangle, by its used insets (NaN:
+// auto).
+func stickyShift(r, cb, view Rect, inset [4]float64) (dx, dy float64) {
+	if v := inset[Right]; !math.IsNaN(v) {
 		if d, room := view.Right()-v-r.Right(), r.X-cb.X; d < 0 && room > 0 {
 			dx += math.Max(d, -room)
 		}
 	}
-	if v, ok := st.Inset[Left].Resolve(view.W); ok {
+	if v := inset[Left]; !math.IsNaN(v) {
 		if d, room := view.X+v-r.X, cb.Right()-r.Right(); d > 0 && room > 0 {
 			dx += math.Min(d, room)
 		}
 	}
-	if v, ok := st.Inset[Bottom].Resolve(view.H); ok {
+	if v := inset[Bottom]; !math.IsNaN(v) {
 		if d, room := view.Bottom()-v-r.Bottom(), r.Y-cb.Y; d < 0 && room > 0 {
 			dy += math.Max(d, -room)
 		}
 	}
-	if v, ok := st.Inset[Top].Resolve(view.H); ok {
+	if v := inset[Top]; !math.IsNaN(v) {
 		if d, room := view.Y+v-r.Y, cb.Bottom()-r.Bottom(); d > 0 && room > 0 {
 			dy += math.Min(d, room)
 		}

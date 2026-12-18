@@ -1,0 +1,1022 @@
+package browser
+
+import (
+	"errors"
+	"hash/maphash"
+	"image"
+	"image/color"
+	"math"
+	"net/url"
+	"runtime"
+	"slices"
+	"sort"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"golang.org/x/net/html"
+
+	"scout/layout"
+	"scout/paint"
+)
+
+// A Compositor renders a page for a window that composites its layers and
+// scrolls them by itself, on the GPU, as browsers do: the window scrolls
+// at once, at the display's rate, and tells the page where it scrolled
+// (Context.ScrollViewportTo), and the page catches up. The page is cut
+// into layers, in paint order (LayerKind):
+//
+//   - document layers, which scroll with the document, come in tiles of
+//     the document, which the window keeps: a frame paints the tiles that
+//     come near the viewport and repaints what changed in those the window
+//     has (the display items that differ in what they paint, where, or in
+//     paint order, as Renderer finds them);
+//   - fixed layers stay in the viewport;
+//   - sticky layers the window moves by their StickyConstraint as it
+//     scrolls, as layout would.
+//
+// A frame that only scrolled paints the tiles that came near the viewport
+// and nothing else. Images are fetched in the background: a frame shows
+// the ones loaded, and the Compositor calls its onChange function when more
+// have.
+type Compositor struct {
+	page    *Page
+	loader  imageLoader
+	workers int
+
+	// the frame before (on the page's event loop)
+	ctx      *Context
+	gen      uint64
+	tree     *layout.Tree
+	scale    float64
+	tile     int
+	pw, ph   int // the document's size in device pixels
+	sx, sy   float64
+	dir      float64 // where the viewport scrolled last: 1 down, -1 up
+	nonce    uint64
+	nextID   int
+	layers   []*compLayer
+	scroll   []Scroller
+	liveHash map[liveKey]uint64
+}
+
+// CompositeOptions say how to render a frame.
+type CompositeOptions struct {
+	// Scale is the device scale factor (0: the page's, see
+	// SetDeviceScaleFactor).
+	Scale float64
+	// TileSize is the size of the tiles of document layers in device
+	// pixels (default 512).
+	TileSize int
+	// Prefetch is how far beyond the viewport tiles are painted, in
+	// viewport heights in the direction of the scrolling (half that in the
+	// other; default 1). Keep is how far the window keeps them (default
+	// 2.5): a frame drops the tiles further away.
+	Prefetch, Keep float64
+	// Budget bounds the time a frame paints tiles out of view (default
+	// 8ms). Tiles in view and what changed in view are painted whatever it
+	// takes, so that a frame never shows parts of two layouts.
+	Budget time.Duration
+	// Live repaints the canvases and videos in view, whose content scripts
+	// change without the layout showing it; the frame has those whose
+	// pixels changed.
+	Live bool
+	// Full renders the page afresh, as a new generation.
+	Full bool
+}
+
+// LayerKind is how a layer moves when the viewport scrolls.
+type LayerKind uint8
+
+const (
+	// DocumentLayer scrolls with the document. It comes in tiles.
+	DocumentLayer LayerKind = iota
+	// FixedLayer stays in the viewport.
+	FixedLayer
+	// StickyLayer scrolls with the document and moves by the offset of
+	// its Sticky constraint at the viewport's scroll position.
+	StickyLayer
+)
+
+// CompositorLayer is a layer of the page.
+type CompositorLayer struct {
+	ID   int
+	Kind LayerKind
+	// Opaque: the layer covers what is below it (the bottom document
+	// layer, which paints the canvas). The others are transparent where
+	// they paint nothing.
+	Opaque bool
+	// Sticky is a StickyLayer's constraint: its content is drawn moved by
+	// Sticky.Offset at the viewport's scroll position.
+	Sticky layout.StickyConstraint
+}
+
+// TileRef names a tile of a document layer: its column and row, so that
+// its top left pixel is (X*TileSize, Y*TileSize) of the document at the
+// frame's scale.
+type TileRef struct{ Layer, X, Y int }
+
+// TileUpdate is the new content of a tile, or of part of it.
+type TileUpdate struct {
+	TileRef
+	// Size is the tile's size in pixels: TileSize, but at the document's
+	// right and bottom edges. A tile whose size differs from the size the
+	// window has, or that the window doesn't have, is painted whole.
+	Size image.Point
+	// Image is what was painted, at its place in the tile: Image.Bounds()
+	// is the area of the tile painted.
+	Image *image.RGBA
+}
+
+// LayerContent is the new content of a fixed or sticky layer.
+type LayerContent struct {
+	Layer int
+	// X and Y are where the top left corner of Image goes, in CSS px: in
+	// the viewport for a fixed layer; in the document, without the sticky
+	// offset, for a sticky layer. Image's pixels are device pixels where
+	// the layer is where it was painted; a sticky layer's are where the
+	// box sticks to the viewport.
+	X, Y float64
+	// Image is the content, its Bounds() at (0, 0); nil when the layer
+	// paints nothing.
+	Image *image.RGBA
+}
+
+// Scroller is an element that scrolls its content: a scroll container
+// with user scrollable overflow, or a frame whose document scrolls.
+type Scroller struct {
+	// Rect is its padding box (a frame's content box) in CSS px, of the
+	// document or, for a fixed one, of the viewport.
+	Rect  layout.Rect
+	Fixed bool
+	// X and Y: it can scroll horizontally, vertically.
+	X, Y bool
+	// ScrollX and ScrollY are its scroll position, MaxX and MaxY the
+	// furthest it scrolls.
+	ScrollX, ScrollY, MaxX, MaxY float64
+}
+
+// CompositorFrame is what changed since the frame before. A window
+// applies it in the order of its fields: Reset, Layers, Drops, Tiles and
+// Contents.
+type CompositorFrame struct {
+	// Reset: the window drops all layers and their tiles (another
+	// document, scale or tile size). Generation counts the resets.
+	Reset      bool
+	Generation uint64
+	Scale      float64
+	TileSize   int
+	// Width and Height are the document's scrollable size, in CSS px, at
+	// least the viewport's, ViewportWidth and ViewportHeight.
+	Width, Height                 float64
+	ViewportWidth, ViewportHeight float64
+	// ScrollX and ScrollY are the page's scroll position: where the
+	// window scrolled it, or where the page itself did.
+	ScrollX, ScrollY float64
+	// UserScrollX and UserScrollY: the user may scroll the viewport on
+	// that axis (not when the document's overflow is hidden there).
+	UserScrollX, UserScrollY bool
+	// Background is the canvas's color, for where no tile is painted yet.
+	Background color.NRGBA
+
+	// Layers, when LayersChanged, are the layers in paint order: the
+	// window drops the tiles and contents of the others.
+	LayersChanged bool
+	Layers        []CompositorLayer
+	// Drops are tiles to drop: far from the viewport, or changed out of
+	// view.
+	Drops []TileRef
+	// Tiles are the tiles painted.
+	Tiles []TileUpdate
+	// Contents are the new contents of fixed and sticky layers.
+	Contents []LayerContent
+	// Scrollers, when ScrollersChanged, are the elements that scroll
+	// their content, for a window that sends the wheel over them to the
+	// page rather than scroll the viewport.
+	ScrollersChanged bool
+	Scrollers        []Scroller
+	// More: tiles near the viewport are still to be painted, by the next
+	// frame.
+	More bool
+}
+
+// Changed reports whether the window has anything to apply.
+func (f *CompositorFrame) Changed() bool {
+	return f.Reset || f.LayersChanged || f.ScrollersChanged || len(f.Drops) > 0 || len(f.Tiles) > 0 || len(f.Contents) > 0
+}
+
+// Layer limits: a page whose fixed and sticky boxes cut the document into
+// more document layers than maxDocLayers has the further ones painted in
+// the last (above fixed layers they should be below of); the same for
+// fixed layers.
+const (
+	maxDocLayers   = 4
+	maxFixedLayers = 8
+	maxLayerPixels = 16384
+)
+
+type compLayer struct {
+	CompositorLayer
+	key   layerKey
+	items []layout.DisplayItem // its display items, in opacity groups
+	open  []int                // the opacity groups open at its last item (display list indexes)
+	sigs  []itemSig            // its items' (areas: of the document, the viewport, or without the sticky offset)
+	live  []image.Rectangle    // its live items' areas
+
+	// a document layer's tiles the window has
+	tiles map[image.Point]*compTile
+
+	// a fixed or sticky layer's content: the area its items paint
+	// (device px), the image's top left corner and size (device px), and
+	// whether the window has it as painted
+	rect   image.Rectangle
+	origin [2]float64
+	size   image.Point
+	stale  bool
+}
+
+type compTile struct {
+	size  image.Point
+	empty bool              // a transparent layer paints nothing there: the window has no tile
+	dirty []image.Rectangle // what to repaint, in tile pixels
+}
+
+// layerKey identifies a layer from frame to frame.
+type layerKey struct {
+	kind   LayerKind
+	n      int        // document and fixed layers: the how-manyth of the kind
+	node   *html.Node // sticky layers: the sticky box's
+	pseudo string
+}
+
+type liveKey struct {
+	layer int
+	tile  image.Point
+	rect  image.Rectangle
+}
+
+// NewCompositor returns a compositor of p. onChange, if not nil, is called
+// from another goroutine when images the page shows have loaded, and a
+// new frame would show them.
+func (p *Page) NewCompositor(onChange func()) *Compositor {
+	return &Compositor{page: p, loader: newImageLoader(p, onChange), workers: runtime.GOMAXPROCS(0),
+		liveHash: map[liveKey]uint64{}}
+}
+
+// Frame renders the next frame. It is for one goroutine at a time.
+func (cp *Compositor) Frame(o CompositeOptions) (CompositorFrame, error) {
+	var f CompositorFrame
+	var err error
+	var fetch []string
+	var base *url.URL
+	var doc *Context
+	perr := cp.page.Do(func(c *Context) {
+		if c == nil {
+			err = errors.New("composite: no document")
+			return
+		}
+		f, fetch, err = cp.frame(c, o)
+		base, doc = c.url, c
+	})
+	if perr != nil {
+		return CompositorFrame{}, perr
+	}
+	if len(fetch) > 0 {
+		cp.loader.fetch(fetch, base, doc)
+	}
+	return f, err
+}
+
+// frame renders the next frame on the event loop, and lists the images to
+// fetch.
+func (cp *Compositor) frame(c *Context, o CompositeOptions) (CompositorFrame, []string, error) {
+	tree := c.layoutTree() // (moves sticky boxes to the scroll position)
+	if tree == nil || tree.Root == nil {
+		return CompositorFrame{}, nil, errors.New("composite: no document")
+	}
+	scale := o.Scale
+	if scale <= 0 {
+		scale = c.page.deviceScale
+	}
+	if scale <= 0 || math.IsNaN(scale) {
+		scale = 1
+	}
+	ts := o.TileSize
+	if ts <= 0 {
+		ts = 512
+	}
+	sx, sy := c.windowScroll()
+	vw, vh := c.viewport()
+	w, h := vw, vh
+	if root := documentElement(c.doc); root != nil {
+		mx, my, _ := c.maxScroll(root)
+		w, h = vw+mx, vh+my
+	}
+	pw, ph := devicePixels(w*scale), devicePixels(h*scale)
+
+	merged := cp.loader.takeMerged()
+	if c != cp.ctx {
+		cp.loader.forget()
+	}
+	f := CompositorFrame{Scale: scale, TileSize: ts, Width: w, Height: h, ViewportWidth: vw, ViewportHeight: vh,
+		ScrollX: sx, ScrollY: sy, Background: canvasBackground(tree)}
+	f.UserScrollX, f.UserScrollY = c.ViewportUserScrolls()
+	if o.Full || c != cp.ctx || scale != cp.scale || ts != cp.tile {
+		cp.gen++
+		cp.layers, cp.tree, cp.scroll = nil, nil, nil
+		clear(cp.liveHash)
+		f.Reset = true
+		cp.dir = 1
+	} else if sy != cp.sy {
+		cp.dir = math.Copysign(1, sy-cp.sy)
+	}
+	f.Generation = cp.gen
+
+	opt := paint.Options{
+		Clip:     layout.Rect{W: w, H: h},
+		ScrollX:  sx,
+		ScrollY:  sy,
+		Scale:    scale,
+		Image:    c.paintImages(nil, scale, 0),
+		URLImage: c.lyState().paintable,
+		Checked:  c.isChecked,
+	}
+	var fetch []string
+	relayered := f.Reset || tree != cp.tree || merged
+	if relayered {
+		fetch = cp.loader.missing(c)
+		cp.relayer(c, tree, opt, ts, pw, ph, &f)
+		if sc := c.scrollers(tree); f.Reset || !slices.Equal(sc, cp.scroll) {
+			f.ScrollersChanged, f.Scrollers, cp.scroll = true, sc, sc
+		}
+	}
+	if pw != cp.pw || ph != cp.ph {
+		cp.resize(pw, ph, ts, &f)
+	}
+	cp.ctx, cp.tree, cp.scale, cp.tile, cp.pw, cp.ph, cp.sx, cp.sy = c, tree, scale, ts, pw, ph, sx, sy
+
+	jobs := cp.jobs(o, ts, vw, vh, &f, o.Live && !relayered)
+	cp.paint(jobs, tree, opt, o, &f)
+	return f, fetch, nil
+}
+
+// devicePixels rounds a length in device pixels up, as paint.Size does.
+func devicePixels(v float64) int { return max(1, int(math.Ceil(v-0.001))) }
+
+// canvasBackground is the color of the canvas: the root's background color, or
+// the body's, propagated to it (white when it has none).
+func canvasBackground(t *layout.Tree) color.NRGBA {
+	white := color.NRGBA{255, 255, 255, 255}
+	r := t.Root
+	has := func(st *layout.Style) bool { return st != nil && (st.BgColor.A > 0 || len(st.BgLayers) > 0) }
+	src := r
+	if !has(r.Style) {
+		src = nil
+		if r.Node != nil && r.Node.Data == "html" {
+			for _, ch := range r.Children {
+				if ch.Node != nil && ch.Node.Data == "body" && ch.Node.Parent == r.Node {
+					if has(ch.Style) {
+						src = ch
+					}
+					break
+				}
+			}
+		}
+	}
+	if src == nil || src.Style.BgColor.A == 0 {
+		return white
+	}
+	c := src.Style.BgColor
+	if c.A < 255 {
+		// over the white of the window
+		a := float64(c.A) / 255
+		mix := func(v uint8) uint8 { return uint8(math.Round(float64(v)*a + 255*(1-a))) }
+		c = color.NRGBA{mix(c.R), mix(c.G), mix(c.B), 255}
+	}
+	return c
+}
+
+// relayer cuts the display list of a new layout (or of one whose images
+// loaded) into layers, and finds what changed in each since the frame
+// before: the layers' tiles get the areas to repaint.
+func (cp *Compositor) relayer(c *Context, tree *layout.Tree, opt paint.Options, ts, pw, ph int, f *CompositorFrame) {
+	sx, sy, s := opt.ScrollX, opt.ScrollY, opt.Scale
+
+	// the boxes in sticky layers, by the sticky positioned box of the
+	// layer, and the offsets of those
+	var stuck map[*layout.Box]*layout.Box
+	offsets := map[*layout.Box][2]float64{}
+	if tree.Scroll(sx, sy) {
+		stuck = map[*layout.Box]*layout.Box{}
+		var walk func(b, root *layout.Box)
+		walk = func(b, root *layout.Box) {
+			if b.Fixed() {
+				root = nil // a fixed box doesn't move with a sticky ancestor
+			} else if root == nil {
+				if sc, ok := b.Sticky(); ok && sc.Viewport {
+					root = b
+					dx, dy := sc.Offset(sx, sy)
+					offsets[b] = [2]float64{dx, dy}
+				}
+			}
+			if root != nil {
+				stuck[b] = root
+			}
+			for _, ch := range b.Children {
+				walk(ch, root)
+			}
+		}
+		walk(tree.Root, nil)
+	}
+	var offset func(b *layout.Box) (float64, float64)
+	if len(offsets) > 0 {
+		offset = func(b *layout.Box) (float64, float64) {
+			if r := stuck[b]; r != nil {
+				o := offsets[r]
+				return o[0], o[1]
+			}
+			return 0, 0
+		}
+	}
+	sigs := signItems(c, tree, opt, &cp.nonce, offset)
+
+	// cut the items into layers, in runs of the same kind
+	list := tree.DisplayList()
+	view := image.Pt(int(math.Round(sx*s)), int(math.Round(sy*s)))
+	var layers, docs, fixed []*compLayer
+	sticky := map[*layout.Box]*compLayer{}
+	add := func(key layerKey, kind LayerKind) *compLayer {
+		l := &compLayer{CompositorLayer: CompositorLayer{Kind: kind}, key: key}
+		layers = append(layers, l)
+		switch kind {
+		case DocumentLayer:
+			docs = append(docs, l)
+		case FixedLayer:
+			fixed = append(fixed, l)
+		}
+		return l
+	}
+	cur := add(layerKey{kind: DocumentLayer}, DocumentLayer) // the canvas and what is below the first fixed or sticky box
+	cur.Opaque = true
+	var open []int
+	k := 0
+	for i := range list {
+		it := &list[i]
+		switch it.Kind {
+		case layout.ItemPushOpacity:
+			open = append(open, i)
+			continue
+		case layout.ItemPopOpacity:
+			if n := len(open); n > 0 {
+				open = open[:n-1]
+			}
+			continue
+		}
+		if k >= len(sigs) || sigs[k].index != i {
+			continue
+		}
+		sig := sigs[k]
+		k++
+		b := it.Box
+		var l *compLayer
+		switch {
+		case b != nil && b.Fixed():
+			sig.area = sig.area.Sub(view)
+			switch {
+			case cur.Kind == FixedLayer:
+				l = cur
+			case len(fixed) < maxFixedLayers:
+				l = add(layerKey{kind: FixedLayer, n: len(fixed)}, FixedLayer)
+			default:
+				l = fixed[len(fixed)-1]
+			}
+		case b != nil && stuck[b] != nil:
+			r := stuck[b]
+			if l = sticky[r]; l == nil {
+				l = add(layerKey{kind: StickyLayer, node: r.Node, pseudo: r.Pseudo}, StickyLayer)
+				l.Sticky, _ = r.Sticky()
+				sticky[r] = l
+			}
+		default:
+			switch {
+			case cur.Kind == DocumentLayer:
+				l = cur
+			case len(docs) < maxDocLayers:
+				l = add(layerKey{kind: DocumentLayer, n: len(docs)}, DocumentLayer)
+			default:
+				l = docs[len(docs)-1]
+			}
+		}
+		l.add(list, open, it, sig)
+		cur = l
+	}
+
+	// match the layers with those of the frame before, and find what
+	// changed in them
+	old := make(map[layerKey]*compLayer, len(cp.layers))
+	for _, l := range cp.layers {
+		old[l.key] = l
+	}
+	same := len(layers) == len(cp.layers)
+	for i, l := range layers {
+		if l.Kind != DocumentLayer {
+			l.rect = l.bounds(pw, ph, int(math.Round(f.ViewportWidth*s)), int(math.Round(f.ViewportHeight*s)))
+			l.place(s)
+		}
+		p := old[l.key]
+		if p == nil {
+			l.ID = cp.nextID
+			cp.nextID++
+			l.tiles = map[image.Point]*compTile{}
+			l.stale = true
+			same = false
+			continue
+		}
+		delete(old, l.key)
+		l.ID = p.ID
+		if same && (cp.layers[i].ID != l.ID || !sameLayer(&cp.layers[i].CompositorLayer, &l.CompositorLayer)) {
+			same = false
+		}
+		if l.Kind == DocumentLayer {
+			l.tiles = p.tiles
+			for _, d := range diffItems(p.sigs, l.sigs, image.Point{}) {
+				l.damage(d, ts)
+			}
+			continue
+		}
+		l.stale = p.stale || l.rect != p.rect || l.origin != p.origin || !slices.EqualFunc(p.sigs, l.sigs, func(a, b itemSig) bool { return a.sig == b.sig })
+	}
+	cp.layers = layers
+	if !same {
+		f.LayersChanged = true
+		f.Layers = make([]CompositorLayer, len(layers))
+		for i, l := range layers {
+			f.Layers[i] = l.CompositorLayer
+		}
+	}
+}
+
+// add adds a display item to the layer, in the opacity groups it is in
+// (the display list indexes of their starts).
+func (l *compLayer) add(list []layout.DisplayItem, open []int, it *layout.DisplayItem, sig itemSig) {
+	n := 0
+	for n < len(l.open) && n < len(open) && l.open[n] == open[n] {
+		n++
+	}
+	for j := len(l.open) - 1; j >= n; j-- {
+		l.items = append(l.items, layout.DisplayItem{Kind: layout.ItemPopOpacity, Box: list[l.open[j]].Box})
+	}
+	for _, j := range open[n:] {
+		l.items = append(l.items, list[j])
+	}
+	l.open = append(l.open[:n], open[n:]...)
+	l.items = append(l.items, *it)
+	l.sigs = append(l.sigs, sig)
+	if sig.live {
+		l.live = append(l.live, sig.area)
+	}
+}
+
+// bounds returns the area a fixed or sticky layer's items paint, cut to
+// the viewport (fixed) or the document (sticky).
+func (l *compLayer) bounds(pw, ph, vw, vh int) image.Rectangle {
+	var r image.Rectangle
+	for _, s := range l.sigs {
+		r = r.Union(s.area)
+	}
+	lim := image.Rect(0, 0, pw, ph)
+	if l.Kind == FixedLayer {
+		lim = image.Rect(0, 0, vw, vh)
+	}
+	r = r.Intersect(lim)
+	if r.Dx() > maxLayerPixels {
+		r.Max.X = r.Min.X + maxLayerPixels
+	}
+	if r.Dy() > maxLayerPixels {
+		r.Max.Y = r.Min.Y + maxLayerPixels
+	}
+	return r
+}
+
+// place places a fixed or sticky layer's image over its area. A sticky
+// layer's pixels are those of its box where it sticks to the viewport:
+// the image is moved by the fraction of a device pixel the box's offset
+// moves it by there, so that a window drawing it at a scroll position of
+// whole device pixels draws them on the display's.
+func (l *compLayer) place(s float64) {
+	l.origin = [2]float64{float64(l.rect.Min.X), float64(l.rect.Min.Y)}
+	l.size = l.rect.Size()
+	if l.Kind != StickyLayer || l.rect.Empty() {
+		return
+	}
+	frac := func(v float64) float64 { return v - math.Floor(v) }
+	l.origin[0] += frac(l.Sticky.Rect.X*s) - 1
+	l.origin[1] += frac(l.Sticky.Rect.Y*s) - 1
+	l.size = l.size.Add(image.Pt(1, 1))
+}
+
+// sameLayer reports whether the window has a layer as it is (NaN insets
+// are equal).
+func sameLayer(a, b *CompositorLayer) bool {
+	if a.ID != b.ID || a.Kind != b.Kind || a.Opaque != b.Opaque {
+		return false
+	}
+	if a.Kind != StickyLayer {
+		return true
+	}
+	sa, sb := &a.Sticky, &b.Sticky
+	for i := range sa.Inset {
+		if math.Float64bits(sa.Inset[i]) != math.Float64bits(sb.Inset[i]) {
+			return false
+		}
+	}
+	return sa.Rect == sb.Rect && sa.Container == sb.Container && sa.Viewport == sb.Viewport &&
+		sa.Width == sb.Width && sa.Height == sb.Height
+}
+
+// damage marks an area of the document (device px) to repaint in the
+// tiles the window has. A tile the window doesn't have because it was
+// empty is painted whole when it is wanted.
+func (l *compLayer) damage(d image.Rectangle, ts int) {
+	if d.Empty() {
+		return
+	}
+	x0, y0 := max(d.Min.X, 0)/ts, max(d.Min.Y, 0)/ts
+	x1, y1 := (d.Max.X+ts-1)/ts, (d.Max.Y+ts-1)/ts
+	if (x1-x0)*(y1-y0) > len(l.tiles) {
+		for p, t := range l.tiles {
+			l.damageTile(p, t, d, ts)
+		}
+		return
+	}
+	for ty := y0; ty < y1; ty++ {
+		for tx := x0; tx < x1; tx++ {
+			p := image.Pt(tx, ty)
+			if t := l.tiles[p]; t != nil {
+				l.damageTile(p, t, d, ts)
+			}
+		}
+	}
+}
+
+func (l *compLayer) damageTile(p image.Point, t *compTile, d image.Rectangle, ts int) {
+	o := p.Mul(ts)
+	r := d.Sub(o).Intersect(image.Rectangle{Max: t.size})
+	if r.Empty() {
+		return
+	}
+	if t.empty {
+		delete(l.tiles, p) // (painted whole when wanted)
+		return
+	}
+	t.dirty = append(t.dirty, r)
+}
+
+// resize drops the tiles beyond the document's new size, and those whose
+// size changed (painted whole when wanted).
+func (cp *Compositor) resize(pw, ph, ts int, f *CompositorFrame) {
+	for _, l := range cp.layers {
+		if l.Kind != DocumentLayer {
+			continue
+		}
+		for p, t := range l.tiles {
+			if tileSize(p, ts, pw, ph) != t.size {
+				delete(l.tiles, p)
+				if !t.empty {
+					f.Drops = append(f.Drops, TileRef{l.ID, p.X, p.Y})
+				}
+			}
+		}
+	}
+}
+
+// tileSize returns the size of the tile p of a document of pw×ph pixels.
+func tileSize(p image.Point, ts, pw, ph int) image.Point {
+	return image.Pt(max(0, min(ts, pw-p.X*ts)), max(0, min(ts, ph-p.Y*ts)))
+}
+
+// compJob is something to paint: (part of) a tile, or a layer's content.
+type compJob struct {
+	l     *compLayer
+	tile  image.Point
+	t     *compTile // nil: a new tile
+	rect  image.Rectangle
+	near  bool // out of view: painted as the budget allows
+	dist  int
+	live  bool
+	img   *image.RGBA
+	empty bool // a new tile of a transparent layer whose items miss it
+}
+
+// jobs lists what the frame paints, and drops the tiles out of reach.
+// live: repaint the live items in view.
+func (cp *Compositor) jobs(o CompositeOptions, ts int, vw, vh float64, f *CompositorFrame, live bool) []compJob {
+	s := f.Scale
+	doc := image.Rect(0, 0, cp.pw, cp.ph)
+	view := image.Rect(int(math.Floor(cp.sx*s)), int(math.Floor(cp.sy*s)),
+		int(math.Ceil((cp.sx+vw)*s)), int(math.Ceil((cp.sy+vh)*s))).Intersect(doc)
+	prefetch, keep := o.Prefetch, o.Keep
+	if prefetch <= 0 {
+		prefetch = 1
+	}
+	if keep <= 0 {
+		keep = 2.5
+	}
+	keep = max(keep, prefetch)
+	ahead := int(prefetch * vh * s)
+	before, after := ahead/2, ahead
+	if cp.dir < 0 {
+		before, after = after, before
+	}
+	side := int(vw * s / 2)
+	want := image.Rect(view.Min.X-side, view.Min.Y-before, view.Max.X+side, view.Max.Y+after).Intersect(doc)
+	reach := int(keep * vh * s)
+	kept := image.Rect(view.Min.X-int(vw*s), view.Min.Y-reach, view.Max.X+int(vw*s), view.Max.Y+reach).Intersect(doc)
+	center := image.Pt((view.Min.X+view.Max.X)/2, (view.Min.Y+view.Max.Y)/2)
+
+	var jobs []compJob
+	for _, l := range cp.layers {
+		if l.Kind != DocumentLayer {
+			if l.stale {
+				jobs = append(jobs, compJob{l: l, rect: l.rect})
+			} else if live && len(l.live) > 0 {
+				jobs = append(jobs, compJob{l: l, rect: l.rect, live: true})
+			}
+			continue
+		}
+		// the tiles the window has
+		for p, t := range l.tiles {
+			tr := image.Rectangle{Min: p.Mul(ts), Max: p.Mul(ts).Add(t.size)}
+			switch {
+			case !tr.Overlaps(kept):
+				delete(l.tiles, p)
+				if !t.empty {
+					f.Drops = append(f.Drops, TileRef{l.ID, p.X, p.Y})
+				}
+				continue
+			case len(t.dirty) > 0 && !tr.Overlaps(want):
+				// changed out of view: painted again when wanted
+				delete(l.tiles, p)
+				f.Drops = append(f.Drops, TileRef{l.ID, p.X, p.Y})
+				continue
+			}
+			near := !tr.Overlaps(view)
+			t.dirty = coalesce(t.dirty, image.Rectangle{Max: t.size})
+			for _, d := range t.dirty {
+				jobs = append(jobs, compJob{l: l, tile: p, t: t, rect: d, near: near, dist: dist(tr, center)})
+			}
+			if live && !near && !t.empty {
+				for _, a := range l.live {
+					if r := a.Intersect(tr).Intersect(view); !r.Empty() {
+						jobs = append(jobs, compJob{l: l, tile: p, t: t, rect: r.Sub(tr.Min), live: true})
+					}
+				}
+			}
+		}
+		// the tiles wanted that the window doesn't have
+		var reach image.Rectangle
+		if !l.Opaque {
+			for _, sg := range l.sigs {
+				reach = reach.Union(sg.area)
+			}
+		}
+		for ty := want.Min.Y / ts; ty*ts < want.Max.Y; ty++ {
+			for tx := want.Min.X / ts; tx*ts < want.Max.X; tx++ {
+				p := image.Pt(tx, ty)
+				if l.tiles[p] != nil {
+					continue
+				}
+				size := tileSize(p, ts, cp.pw, cp.ph)
+				tr := image.Rectangle{Min: p.Mul(ts), Max: p.Mul(ts).Add(size)}
+				j := compJob{l: l, tile: p, rect: image.Rectangle{Max: size}, near: !tr.Overlaps(view), dist: dist(tr, center)}
+				if !l.Opaque && !l.paints(tr, reach) {
+					j.empty = true
+				}
+				jobs = append(jobs, j)
+			}
+		}
+	}
+	return jobs
+}
+
+// paints reports whether an item of a transparent document layer paints
+// in a tile. reach bounds them all.
+func (l *compLayer) paints(tr, reach image.Rectangle) bool {
+	if !tr.Overlaps(reach) {
+		return false
+	}
+	for _, s := range l.sigs {
+		if s.area.Overlaps(tr) {
+			return true
+		}
+	}
+	return false
+}
+
+func dist(r image.Rectangle, p image.Point) int {
+	c := image.Pt((r.Min.X+r.Max.X)/2, (r.Min.Y+r.Max.Y)/2)
+	return abs(c.X-p.X) + abs(c.Y-p.Y)
+}
+
+// paint paints the jobs, those in view first and all of them, those out
+// of view as the budget allows, and adds what it painted to the frame.
+func (cp *Compositor) paint(jobs []compJob, tree *layout.Tree, opt paint.Options, o CompositeOptions, f *CompositorFrame) {
+	sort.SliceStable(jobs, func(i, j int) bool {
+		if jobs[i].near != jobs[j].near {
+			return !jobs[i].near
+		}
+		return jobs[i].near && jobs[i].dist < jobs[j].dist
+	})
+	budget := o.Budget
+	if budget <= 0 {
+		budget = 8 * time.Millisecond
+	}
+	opt = serializeCallbacks(opt)
+	opt.Parallel = 1
+	painted := cp.run(jobs, tree, opt, f.TileSize, time.Now().Add(budget))
+	for i := range jobs {
+		if painted[i] {
+			cp.commit(&jobs[i], f)
+		} else {
+			f.More = true
+		}
+	}
+}
+
+// run paints jobs in parallel, in order: the workers take the next job as
+// they finish one, all of those in view, and those out of view until the
+// deadline. It reports the jobs painted.
+func (cp *Compositor) run(jobs []compJob, tree *layout.Tree, opt paint.Options, ts int, deadline time.Time) []bool {
+	painted := make([]bool, len(jobs))
+	work := func(j *compJob) {
+		if j.empty {
+			return
+		}
+		o := opt
+		o.Items = j.l.items
+		o.NoCanvas = !j.l.Opaque
+		s := opt.Scale
+		switch j.l.Kind {
+		case DocumentLayer:
+			p := j.tile.Mul(ts)
+			o.Clip = layout.Rect{X: float64(p.X) / s, Y: float64(p.Y) / s, W: float64(ts) / s, H: float64(ts) / s}
+			o.Whole = image.Rect(0, 0, cp.pw, cp.ph).Sub(p)
+			j.img = image.NewRGBA(j.rect)
+			paint.PaintInto(j.img, j.rect, tree, o)
+		default:
+			if j.l.rect.Empty() {
+				return
+			}
+			x, y := j.l.origin[0]/s, j.l.origin[1]/s
+			if j.l.Kind == FixedLayer {
+				x, y = x+opt.ScrollX, y+opt.ScrollY
+			} else {
+				dx, dy := j.l.Sticky.Offset(opt.ScrollX, opt.ScrollY)
+				x, y = x+dx, y+dy
+			}
+			size := j.l.size
+			o.Clip = layout.Rect{X: x, Y: y, W: float64(size.X) / s, H: float64(size.Y) / s}
+			j.img = image.NewRGBA(image.Rectangle{Max: size})
+			paint.PaintInto(j.img, j.img.Bounds(), tree, o)
+		}
+	}
+	var next atomic.Int32
+	var wg sync.WaitGroup
+	for range min(cp.workers, len(jobs)) {
+		wg.Go(func() {
+			for {
+				i := int(next.Add(1)) - 1
+				if i >= len(jobs) || jobs[i].near && time.Now().After(deadline) {
+					return
+				}
+				work(&jobs[i])
+				painted[i] = true
+			}
+		})
+	}
+	wg.Wait()
+	return painted
+}
+
+// commit adds a job painted to the frame and records what the window has.
+func (cp *Compositor) commit(j *compJob, f *CompositorFrame) {
+	l := j.l
+	if l.Kind != DocumentLayer {
+		if j.live && j.img != nil && !cp.liveChanged(liveKey{layer: l.ID, rect: l.rect}, j.img) {
+			return
+		}
+		f.Contents = append(f.Contents, LayerContent{Layer: l.ID, X: l.origin[0] / f.Scale, Y: l.origin[1] / f.Scale, Image: j.img})
+		l.stale = false
+		return
+	}
+	switch {
+	case j.t == nil:
+		size := j.rect.Size()
+		l.tiles[j.tile] = &compTile{size: size, empty: j.empty}
+		if !j.empty {
+			f.Tiles = append(f.Tiles, TileUpdate{TileRef: TileRef{l.ID, j.tile.X, j.tile.Y}, Size: size, Image: j.img})
+		}
+	case j.live:
+		if cp.liveChanged(liveKey{l.ID, j.tile, j.rect}, j.img) {
+			f.Tiles = append(f.Tiles, TileUpdate{TileRef: TileRef{l.ID, j.tile.X, j.tile.Y}, Size: j.t.size, Image: j.img})
+		}
+	default:
+		j.t.dirty = slices.DeleteFunc(j.t.dirty, func(r image.Rectangle) bool { return r == j.rect })
+		f.Tiles = append(f.Tiles, TileUpdate{TileRef: TileRef{l.ID, j.tile.X, j.tile.Y}, Size: j.t.size, Image: j.img})
+	}
+}
+
+// liveChanged reports whether the pixels of a live area differ from those
+// it had before.
+func (cp *Compositor) liveChanged(k liveKey, img *image.RGBA) bool {
+	h := maphash.Bytes(sigSeed, img.Pix)
+	if old, ok := cp.liveHash[k]; ok && old == h {
+		return false
+	}
+	if len(cp.liveHash) > 4096 {
+		clear(cp.liveHash)
+	}
+	cp.liveHash[k] = h
+	return true
+}
+
+// serializeCallbacks returns opt with callbacks that call opt's one at a
+// time and remember their results, for painters that run at once. The
+// SVG images they return call into the page one at a time too.
+func serializeCallbacks(opt paint.Options) paint.Options {
+	var mu sync.Mutex
+	if fn := opt.Image; fn != nil {
+		m := map[*html.Node]image.Image{}
+		opt.Image = func(n *html.Node) image.Image {
+			mu.Lock()
+			defer mu.Unlock()
+			im, ok := m[n]
+			if !ok {
+				im = fn(n)
+				if s, ok := im.(*paint.SVG); ok {
+					// (an inline SVG calls into the page as it renders,
+					// in the painters of several tiles at once)
+					im = s.Locked(&mu)
+				}
+				m[n] = im
+			}
+			return im
+		}
+	}
+	if fn := opt.URLImage; fn != nil {
+		opt.URLImage = func(u string) image.Image {
+			mu.Lock()
+			defer mu.Unlock()
+			return fn(u)
+		}
+	}
+	if fn := opt.Checked; fn != nil {
+		opt.Checked = func(n *html.Node) bool {
+			mu.Lock()
+			defer mu.Unlock()
+			return fn(n)
+		}
+	}
+	return opt
+}
+
+// scrollers lists the elements of the document that scroll their content
+// at the user's wheel: scroll containers and frames whose documents
+// scroll, in tree order.
+func (c *Context) scrollers(t *layout.Tree) []Scroller {
+	var out []Scroller
+	t.Root.Walk(func(b *layout.Box) bool {
+		st := b.Style
+		if st == nil || st.Display == layout.DisplayNone {
+			return false
+		}
+		n := b.Node
+		if n == nil || b.Pseudo != "" || b == t.Root || c.isRootScroller(n) {
+			return true
+		}
+		if b.IsScrollContainer() {
+			ux, uy := userScrolls(st.OverflowX), userScrolls(st.OverflowY)
+			if mx, my, ok := c.maxScroll(n); ok && (ux && mx > 0 || uy && my > 0) {
+				x, y := c.elementScroll(n)
+				out = append(out, Scroller{Rect: b.PaddingBox(), Fixed: b.Fixed(), X: ux && mx > 0, Y: uy && my > 0,
+					ScrollX: x, ScrollY: y, MaxX: mx, MaxY: my})
+			}
+		}
+		if isFrameElement(n) {
+			if fr := c.frameOf(n); fr != nil && fr.ctx != nil && !fr.ctx.disposed && fr.ctx.doc != nil {
+				cc := fr.ctx
+				if root := documentElement(cc.doc); root != nil {
+					mx, my, _ := cc.maxScroll(root)
+					ux, uy := cc.ViewportUserScrolls()
+					if ux && mx > 0 || uy && my > 0 {
+						x, y := cc.windowScroll()
+						out = append(out, Scroller{Rect: b.ContentBox(), Fixed: b.Fixed(), X: ux && mx > 0, Y: uy && my > 0,
+							ScrollX: x, ScrollY: y, MaxX: mx, MaxY: my})
+					}
+				}
+			}
+		}
+		return true
+	})
+	return out
+}

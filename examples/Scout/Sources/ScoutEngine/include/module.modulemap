@@ -1,0 +1,4 @@
+module ScoutEngine {
+    header "scout.h"
+    export *
+}

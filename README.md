@@ -207,6 +207,11 @@ native window. Its frames come from `browser.Renderer`, which repaints
 only what changed since the frame before. It has its own `go.mod`, so it
 adds nothing to scout's dependencies.
 
+[`examples/Scout`](examples/Scout) is a native macOS app in Swift that
+links scout as a C archive. Its window scrolls by itself at the display's
+rate, compositing the layers of `browser.Compositor` (tiles, fixed and
+sticky boxes) on the GPU, while scout paints what comes into view.
+
 ## Packages
 
 | Package | Contents |

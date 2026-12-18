@@ -49,6 +49,15 @@ func (c *Context) windowScroll() (float64, float64) {
 	return 0, 0
 }
 
+// ScrollViewportTo scrolls the viewport to (x, y) as the user does (no
+// smooth scrolling), within the document: for a window that scrolls by
+// itself, see Compositor. The page gets its scroll events at its next
+// animation frame.
+func (c *Context) ScrollViewportTo(x, y float64) { c.scrollViewportTo(x, y) }
+
+// ViewportScroll returns the viewport's scroll position.
+func (c *Context) ViewportScroll() (x, y float64) { return c.windowScroll() }
+
 // scrollViewportTo moves the viewport to (x, y).
 func (c *Context) scrollViewportTo(x, y float64) {
 	clamp := func(v float64) float64 {

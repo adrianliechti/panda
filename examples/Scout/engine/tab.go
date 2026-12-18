@@ -1,0 +1,623 @@
+package main
+
+import (
+	"encoding/base64"
+	"html"
+	"log"
+	"math"
+	"net"
+	"net/url"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"scout/browser"
+	"scout/js"
+)
+
+// View is the window that shows a Tab. Its methods are called from the
+// Tab's goroutines and must not block for long.
+type View interface {
+	// ShowFrame applies a frame of the page's compositor. Its images are
+	// the Tab's, valid during the call: the view copies what it needs.
+	ShowFrame(f browser.CompositorFrame, s ScrollState)
+	// ShowLocation updates the address bar, the window title and the
+	// toolbar buttons.
+	ShowLocation(loc Location)
+	// ShowHover sets the mouse cursor (a CSS cursor name such as
+	// "default", "pointer" or "text") and shows the link under the mouse
+	// ("" none).
+	ShowHover(cursor, link string)
+	// OpenTab opens a URL in a new tab.
+	OpenTab(url string)
+	// SetClipboard puts text on the clipboard.
+	SetClipboard(text string)
+}
+
+// ScrollState is what a frame tells the window about the page's
+// scrolling, besides the compositor's frame.
+type ScrollState struct {
+	// PageScrolled: the page moved its scroll position, to X, Y, by itself
+	// (a script, a link to an anchor, a key) after it applied the
+	// window's scrolling of UserSeq. Smooth: a key scrolled it.
+	PageScrolled, Smooth bool
+	X, Y                 float64
+	UserSeq              uint64
+	// WheelCanceled: a wheel listener canceled a wheel event the window
+	// scrolled for.
+	WheelCanceled bool
+}
+
+// Location is what the toolbar shows.
+type Location struct {
+	URL, Title              string
+	CanGoBack, CanGoForward bool
+	Loading                 bool
+}
+
+// Tab is one scout page shown in a View. The window scrolls the page by
+// itself, compositing the layers of the page's compositor (see
+// browser.Compositor), and tells the page where it scrolled. The input
+// methods never block: they queue the work for the goroutine that drives
+// the page, and another goroutine renders the frames.
+type Tab struct {
+	page *browser.Page
+	view View
+
+	tasks   chan func()   // input and navigation, in order
+	wake    chan struct{} // pending moves, scrolls or a resize to apply
+	repaint chan struct{} // render a frame now
+	done    chan struct{}
+	close   sync.Once
+
+	// Input the window sends faster than the page needs it: only the
+	// latest mouse position, size and scroll position count, wheel deltas
+	// add up.
+	mu     sync.Mutex
+	move   *mouseMove
+	resize *viewport
+	scroll *scrollTo
+	wheel  *wheel // fired without scrolling
+	pwheel *wheel // fired, and the page scrolls
+	size   viewport
+
+	// where the window scrolled the page last (userSeq), and where the
+	// page was then or since (the frames)
+	userSeq  uint64
+	expect   [2]float64
+	smooth   bool // a key scrolled the page
+	canceled bool // a wheel listener canceled a wheel event
+
+	// The tab's own pages, the start page and error pages, are data: URLs.
+	// shown maps them to the URL the address bar shows instead: "" for the
+	// start page, the URL that failed for an error page.
+	shown map[string]string
+
+	hovered       any    // the element under the mouse (input goroutine)
+	cursor, link  string // what the window shows (input goroutine)
+	locMu         sync.Mutex
+	loc           Location // the location shown
+	locShown      bool
+	navigated     atomic.Bool // the location may have changed
+	frameInterval time.Duration
+}
+
+type mouseMove struct {
+	x, y    float64
+	buttons int
+}
+
+type wheel struct{ x, y, dx, dy float64 }
+
+type viewport struct{ width, height, scale float64 }
+
+type scrollTo struct {
+	x, y float64
+	seq  uint64
+}
+
+// NewTab opens a page in b and shows it in view: input, or the start page
+// when input is "".
+func NewTab(b *browser.Browser, view View, width, height, scale float64, input string) *Tab {
+	t := &Tab{
+		page:          b.NewPage(),
+		view:          view,
+		tasks:         make(chan func(), 256),
+		wake:          make(chan struct{}, 1),
+		repaint:       make(chan struct{}, 1),
+		done:          make(chan struct{}),
+		size:          viewport{width, height, scale},
+		cursor:        "default",
+		shown:         map[string]string{startURL: ""},
+		frameInterval: time.Second / 120,
+	}
+	t.page.SetViewport(int(math.Round(width)), int(math.Round(height)))
+	t.page.SetDeviceScaleFactor(scale)
+	t.page.Subscribe(t.onEvent)
+	go t.drive()
+	go t.paint()
+	if input == "" {
+		t.Home()
+	} else {
+		t.Navigate(input)
+	}
+	return t
+}
+
+// Close closes the page.
+func (t *Tab) Close() {
+	t.close.Do(func() {
+		close(t.done)
+		t.page.Close()
+	})
+}
+
+// ---------------------------------------------------------------------------
+// Input from the window
+
+// Navigate loads what was typed into the address bar: a URL, a host name
+// or words to search for.
+func (t *Tab) Navigate(input string) {
+	u := resolveInput(input)
+	if u == "" {
+		return
+	}
+	t.post(func() { t.page.StartNavigation(u, "", func(string, error) {}) })
+}
+
+// Home shows the start page.
+func (t *Tab) Home() {
+	t.post(func() { t.page.StartNavigation(startURL, "", func(string, error) {}) })
+}
+
+// Back and Forward move through the session history.
+func (t *Tab) Back()    { t.post(func() { t.page.GoHistory(-1) }) }
+func (t *Tab) Forward() { t.post(func() { t.page.GoHistory(1) }) }
+
+// Stop stops loading the document.
+func (t *Tab) Stop() {
+	t.post(func() {
+		t.do(func(c *browser.Context) { _, _ = c.CallFunction("function () { window.stop() }", js.Undefined) })
+	})
+}
+
+// Reload reloads the page, or retries the navigation its error page is for.
+func (t *Tab) Reload() {
+	t.post(func() {
+		t.mu.Lock()
+		failed := t.shown[t.page.URL()]
+		t.mu.Unlock()
+		if failed == "" {
+			t.page.Reload(func(string, error) {})
+			return
+		}
+		t.do(func(c *browser.Context) {
+			_, _ = c.CallFunction("function (u) { location.replace(u) }", js.Undefined, js.StringValue(failed))
+		})
+	})
+}
+
+// Resize sets the size of the viewport in CSS px and the device pixels
+// per CSS px.
+func (t *Tab) Resize(width, height, scale float64) {
+	t.mu.Lock()
+	t.resize = &viewport{width, height, scale}
+	t.mu.Unlock()
+	t.signal(t.wake)
+}
+
+// ScrollTo tells the page where the window scrolled it (CSS px). seq
+// grows with every call. The next frame applies the latest.
+func (t *Tab) ScrollTo(x, y float64, seq uint64) {
+	t.mu.Lock()
+	t.scroll = &scrollTo{x, y, seq}
+	t.mu.Unlock()
+	t.signal(t.repaint)
+}
+
+// MouseMove moves the mouse to (x, y), in CSS px of the viewport, with
+// buttons (1 left, 2 right, 4 middle) held down.
+func (t *Tab) MouseMove(x, y float64, buttons int) {
+	t.mu.Lock()
+	t.move = &mouseMove{x, y, buttons}
+	t.mu.Unlock()
+	t.signal(t.wake)
+}
+
+// MouseDown and MouseUp press and release button (0 left, 1 middle, 2
+// right) at (x, y). modifiers is a bit field: Alt 1, Ctrl 2, Meta 4,
+// Shift 8.
+func (t *Tab) MouseDown(x, y float64, button, clicks, modifiers int) {
+	t.mouse("mousePressed", browser.MouseInit{X: x, Y: y, Button: button, ClickCount: clicks, Modifiers: modifiers})
+}
+
+func (t *Tab) MouseUp(x, y float64, button, clicks, modifiers int) {
+	t.mouse("mouseReleased", browser.MouseInit{X: x, Y: y, Button: button, ClickCount: clicks, Modifiers: modifiers})
+}
+
+func (t *Tab) mouse(kind string, m browser.MouseInit) {
+	t.post(func() {
+		t.do(func(c *browser.Context) { c.MouseEvent(kind, m) })
+	})
+}
+
+// Wheel fires a wheel event of (dx, dy) CSS px at (x, y). With scroll the
+// page scrolls for it; else the window scrolled.
+func (t *Tab) Wheel(x, y, dx, dy float64, scroll bool) {
+	t.mu.Lock()
+	w := &t.wheel
+	if scroll {
+		w = &t.pwheel
+	}
+	if *w == nil {
+		*w = &wheel{}
+	}
+	(*w).x, (*w).y = x, y
+	(*w).dx += dx
+	(*w).dy += dy
+	t.mu.Unlock()
+	t.signal(t.wake)
+}
+
+// Key presses (down) or releases a key.
+func (t *Tab) Key(down bool, k browser.KeyInit) {
+	t.post(func() {
+		t.do(func(c *browser.Context) {
+			if !down {
+				c.KeyUp(k)
+				return
+			}
+			c.KeyDown(k)
+			// Keys that scroll the page when nothing has the focus.
+			switch k.Key {
+			case "ArrowDown", "ArrowUp", "PageDown", "PageUp", " ", "Home", "End":
+				if k.Modifiers&^8 != 0 {
+					return
+				}
+				if _, y := c.ViewportUserScrolls(); y {
+					v, _ := c.CallFunction(scrollKeyJS, js.Undefined, js.StringValue(k.Key), js.Bool(k.Modifiers&8 != 0))
+					if v.Truthy() {
+						t.mu.Lock()
+						t.smooth = true
+						t.mu.Unlock()
+					}
+				}
+			}
+		})
+	})
+}
+
+// InsertText types text into the focused field, as a paste does.
+func (t *Tab) InsertText(text string) {
+	t.post(func() {
+		t.do(func(c *browser.Context) { c.InsertText(text) })
+	})
+}
+
+// Copy puts the selected text on the clipboard.
+func (t *Tab) Copy() {
+	t.post(func() {
+		var text string
+		ok := t.do(func(c *browser.Context) {
+			if v, err := c.CallFunction(selectionJS, js.Undefined); err == nil {
+				text = v.String()
+			}
+		})
+		if ok && text != "" {
+			t.view.SetClipboard(text)
+		}
+	})
+}
+
+// SelectAll selects the text of the focused field, or of the page.
+func (t *Tab) SelectAll() {
+	t.post(func() {
+		t.do(func(c *browser.Context) { _, _ = c.CallFunction(selectAllJS, js.Undefined) })
+	})
+}
+
+// post queues fn for the input goroutine. It drops fn rather than block the
+// window when the page is stuck and the queue full.
+func (t *Tab) post(fn func()) {
+	select {
+	case t.tasks <- fn:
+	default:
+		log.Print("scout: page busy, input dropped")
+	}
+}
+
+func (t *Tab) signal(ch chan struct{}) {
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}
+
+// do runs fn on the page's event loop, if the page has a document, and
+// reports whether fn returned. When the page closes first, do returns at
+// once while fn may run still, later: what fn sets is not to be read then.
+func (t *Tab) do(fn func(c *browser.Context)) bool {
+	return t.page.Do(func(c *browser.Context) {
+		if c != nil {
+			fn(c)
+		}
+	}) == nil
+}
+
+// ---------------------------------------------------------------------------
+// The input goroutine
+
+func (t *Tab) drive() {
+	for {
+		select {
+		case <-t.done:
+			return
+		case fn := <-t.tasks:
+			t.applyPending()
+			fn()
+		case <-t.wake:
+			t.applyPending()
+		}
+		t.signal(t.repaint)
+	}
+}
+
+// applyPending applies the latest size and mouse position the window
+// sent, and the wheel events. (The frames apply the scroll position.)
+func (t *Tab) applyPending() {
+	t.mu.Lock()
+	size, move, wh, pwh := t.resize, t.move, t.wheel, t.pwheel
+	t.resize, t.move, t.wheel, t.pwheel = nil, nil, nil, nil
+	if size != nil {
+		t.size = *size
+	}
+	t.mu.Unlock()
+
+	if size != nil {
+		t.page.SetViewport(int(math.Round(size.width)), int(math.Round(size.height)))
+		t.page.SetDeviceScaleFactor(size.scale)
+	}
+	if wh != nil {
+		t.do(func(c *browser.Context) {
+			if c.WheelEvent(browser.MouseInit{X: wh.x, Y: wh.y, DeltaX: wh.dx, DeltaY: wh.dy}) {
+				t.mu.Lock()
+				t.canceled = true
+				t.mu.Unlock()
+			}
+		})
+	}
+	if pwh != nil {
+		t.do(func(c *browser.Context) {
+			c.MouseEvent("mouseWheel", browser.MouseInit{X: pwh.x, Y: pwh.y, DeltaX: pwh.dx, DeltaY: pwh.dy})
+		})
+	}
+	if move != nil {
+		t.mouseMoved(move)
+	}
+}
+
+// mouseMoved dispatches the mouse events of a move and updates the cursor
+// and the link shown.
+func (t *Tab) mouseMoved(m *mouseMove) {
+	cursor, link := t.cursor, t.link
+	ok := t.do(func(c *browser.Context) {
+		n := c.HitTest(m.x, m.y)
+		if any(n) != t.hovered {
+			t.hovered = n
+			cursor, link = "default", ""
+			if n != nil {
+				if v, err := c.CallFunction(hoverJS, c.Wrap(n)); err == nil {
+					cursor, link, _ = strings.Cut(v.String(), "\n")
+				}
+			}
+		}
+		c.MouseEvent("mouseMoved", browser.MouseInit{X: m.x, Y: m.y, Buttons: m.buttons})
+	})
+	if ok && (cursor != t.cursor || link != t.link) {
+		t.cursor, t.link = cursor, link
+		t.view.ShowHover(cursor, link)
+	}
+}
+
+// onEvent runs on the page's event loop: it must not block or call
+// Page.Do.
+func (t *Tab) onEvent(ev browser.Event) {
+	switch ev.(type) {
+	case browser.NavigationStartedEvent, browser.NavigatedEvent, browser.NavigationFailedEvent,
+		browser.LifecycleEvent, browser.ContextCreatedEvent:
+		t.navigated.Store(true)
+	}
+	switch ev := ev.(type) {
+	case browser.WindowOpenEvent:
+		if u := ev.URL; u != "" && u != "about:blank" {
+			t.view.OpenTab(u)
+		}
+	case browser.NavigationStartedEvent:
+		t.locMu.Lock()
+		loc := t.loc
+		t.locMu.Unlock()
+		loc.Loading = true
+		t.showLocation(loc)
+	case browser.NavigationFailedEvent:
+		if !strings.HasPrefix(ev.URL, "data:") {
+			failed, err := ev.URL, ev.Err
+			t.post(func() { t.showError(failed, err) })
+		}
+	}
+	t.signal(t.repaint)
+}
+
+// showError shows an error page for a navigation that failed. The address
+// bar shows the URL that failed, and reloading tries it again.
+func (t *Tab) showError(failed string, err error) {
+	u := dataURL(strings.NewReplacer("{{url}}", html.EscapeString(failed), "{{error}}", html.EscapeString(err.Error())).Replace(errorPage))
+	t.mu.Lock()
+	t.shown[u] = failed
+	t.mu.Unlock()
+	if t.page.URL() == u {
+		return // retrying failed the same way
+	}
+	t.page.StartNavigation(u, "", func(string, error) {})
+}
+
+// dataURL returns a data: URL for an HTML page.
+func dataURL(page string) string {
+	return "data:text/html;charset=utf-8;base64," + base64.StdEncoding.EncodeToString([]byte(page))
+}
+
+// ---------------------------------------------------------------------------
+// The frames
+
+// Frame pacing: while the page changes, frames are rendered as often as a
+// display shows them (120 a second for ProMotion displays); a page that
+// has not changed for a while is checked ten times a second. A frame that
+// leaves tiles near the viewport to paint is followed by another at once.
+const (
+	idleInterval     = 100 * time.Millisecond
+	idleAfter        = time.Second
+	locationInterval = 250 * time.Millisecond
+)
+
+func (t *Tab) paint() {
+	comp := t.page.NewCompositor(func() { t.signal(t.repaint) }) // images loaded
+	timer := time.NewTimer(0)
+	defer timer.Stop()
+	changed := time.Now()
+	var located time.Time
+	var last browser.CompositorFrame // what the window was told last
+	sent := false
+	for {
+		select {
+		case <-t.done:
+			return
+		case <-t.repaint:
+		case <-timer.C:
+		}
+		// the location: when the page navigated, and a few times a second
+		// for its title and loading state
+		if t.navigated.Swap(false) || time.Since(located) > locationInterval {
+			located = time.Now()
+			if loc, ok := t.location(); ok {
+				t.showLocation(loc)
+			}
+		}
+		t.mu.Lock()
+		scale, scroll := t.size.scale, t.scroll
+		t.scroll = nil
+		t.mu.Unlock()
+		if scroll != nil {
+			t.do(func(c *browser.Context) {
+				c.ScrollViewportTo(scroll.x, scroll.y)
+				x, y := c.ViewportScroll()
+				t.mu.Lock()
+				t.userSeq, t.expect = scroll.seq, [2]float64{x, y}
+				t.mu.Unlock()
+			})
+		}
+		f, err := comp.Frame(browser.CompositeOptions{Scale: scale, Live: true})
+		if err == nil {
+			s := t.scrollState(&f)
+			if !sent || f.Changed() || s.PageScrolled || s.WheelCanceled || !sameMetrics(&last, &f) {
+				t.view.ShowFrame(f, s)
+				last, sent = f, true
+				changed = time.Now()
+			}
+			if f.More {
+				t.signal(t.repaint)
+			}
+		}
+		next := t.frameInterval
+		if time.Since(changed) > idleAfter {
+			next = idleInterval
+		}
+		timer.Reset(next)
+	}
+}
+
+// sameMetrics reports whether two frames tell the window the same sizes
+// and colors.
+func sameMetrics(a, b *browser.CompositorFrame) bool {
+	return a.Width == b.Width && a.Height == b.Height && a.ViewportWidth == b.ViewportWidth &&
+		a.ViewportHeight == b.ViewportHeight && a.UserScrollX == b.UserScrollX &&
+		a.UserScrollY == b.UserScrollY && a.Background == b.Background && a.Scale == b.Scale
+}
+
+// scrollState finds whether the page scrolled by itself since the window
+// scrolled it, by where a frame found it, and whether a wheel listener
+// canceled a wheel event.
+func (t *Tab) scrollState(f *browser.CompositorFrame) (s ScrollState) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if p := [2]float64{f.ScrollX, f.ScrollY}; p != t.expect {
+		s.PageScrolled, s.Smooth = true, t.smooth
+		t.expect = p
+	}
+	t.smooth = false
+	s.X, s.Y, s.UserSeq = f.ScrollX, f.ScrollY, t.userSeq
+	s.WheelCanceled, t.canceled = t.canceled, false
+	return s
+}
+
+// location reads the page's location.
+func (t *Tab) location() (Location, bool) {
+	urls, current := t.page.HistoryEntries()
+	var read Location
+	var ran bool // (the page has a document)
+	if !t.do(func(c *browser.Context) {
+		ran = true
+		navigating, loaded, _ := c.LoadState()
+		read = Location{URL: c.URL().String(), Title: c.Title(), Loading: navigating || !loaded}
+	}) || !ran {
+		return Location{}, false
+	}
+	loc := read
+	loc.CanGoBack = current > 0
+	loc.CanGoForward = current < len(urls)-1
+	t.mu.Lock()
+	if shown, ok := t.shown[loc.URL]; ok {
+		loc.URL = shown
+	}
+	t.mu.Unlock()
+	if loc.URL == "about:blank" {
+		loc.URL = ""
+	}
+	return loc, true
+}
+
+func (t *Tab) showLocation(loc Location) {
+	t.locMu.Lock()
+	changed := loc != t.loc || !t.locShown
+	t.loc, t.locShown = loc, true
+	t.locMu.Unlock()
+	if changed {
+		t.view.ShowLocation(loc)
+	}
+}
+
+// ---------------------------------------------------------------------------
+
+// resolveInput turns what was typed into the address bar into a URL: URLs
+// stay as they are, host names get a scheme, anything else is searched for.
+func resolveInput(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	if strings.Contains(s, "://") || strings.HasPrefix(s, "about:") || strings.HasPrefix(s, "data:") {
+		return s
+	}
+	if !strings.ContainsAny(s, " \t") {
+		host, _, _ := strings.Cut(s, "/")
+		if h, _, err := net.SplitHostPort(host); err == nil {
+			host = h
+		}
+		switch {
+		case host == "localhost" || net.ParseIP(strings.Trim(host, "[]")) != nil:
+			return "http://" + s
+		case strings.Contains(host, ".") && !strings.HasPrefix(host, ".") && !strings.HasSuffix(host, "."):
+			return "https://" + s
+		}
+	}
+	return "https://html.duckduckgo.com/html/?q=" + url.QueryEscape(s)
+}
