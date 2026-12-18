@@ -288,6 +288,9 @@ func (c *Context) cssDropContainer(st *cssState, n *html.Node) {
 	var walk func(e *html.Node)
 	walk = func(e *html.Node) {
 		if e.Type == html.ElementNode {
+			if st.styles[e] != nil || st.pseudoStyles[e] != nil {
+				st.noteDropped(e)
+			}
 			delete(st.styles, e)
 			delete(st.pseudoStyles, e)
 			delete(st.staleStyles, e)

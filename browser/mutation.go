@@ -57,9 +57,19 @@ func (c *Context) queueMutation(rec mutationRecord) {
 	c.treeVersion++ // DOM changes only (mutationVersion also counts form state)
 	lc := c.layoutCache
 	c.layoutCache = nil
-	if c.cssMutation(&rec) && lc != nil && lc.mut == c.mutationVersion-1 && c.lyInert(&rec) { // style invalidation (css_invalidate.go)
-		lc.mut = c.mutationVersion // a change the layout cannot see
-		c.layoutCache = lc
+	inert := c.cssMutation(&rec) // style invalidation (css_invalidate.go)
+	if lc != nil && lc.mut == c.mutationVersion-1 {
+		switch {
+		case inert && c.lyInert(&rec):
+			lc.mut = c.mutationVersion // a change the layout cannot see
+			c.layoutCache = lc
+		case c.lyAttrOnly(&rec, true):
+			// a change of styles only: the layout is restyled, laid out
+			// again only if they change it (layoutTree)
+			lc.mut = c.mutationVersion
+			c.layoutCache = lc
+			c.stylesChanged()
+		}
 	}
 	c.htmlMutation(&rec) // element insertion/removal/attribute steps (html_steps.go)
 	if len(c.ce.face) > 0 {
