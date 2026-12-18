@@ -212,6 +212,7 @@ type docState struct {
 	sel                     selectorState // selector.go
 
 	listeners map[*js.Object][]*listener
+	wasm      wasmRealm // WebAssembly (wasm.go)
 	// interactions counts the user's taps, clicks and key presses
 	// (performance.interactionCount)
 	interactions int

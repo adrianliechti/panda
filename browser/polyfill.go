@@ -54,6 +54,8 @@ var (
 	serviceWorkerSource string
 	//go:embed opfs.js
 	opfsSource string
+	//go:embed wasm.js
+	wasmSource string
 )
 
 type polyfillFile struct {
@@ -88,6 +90,7 @@ var polyfillPrograms = func() []polyfillFile {
 		{"worker.js", workerSource},               // reshapes a worker realm's global
 		{"serviceworker.js", serviceWorkerSource}, // after worker.js too
 		{"opfs.js", opfsSource},                   // after worker.js: it needs the shaped worker globals
+		{"wasm.js", wasmSource},                   // wasm.go
 		{"idl.js", idlFixupSource},                // last: WebIDL shape of the interfaces above
 	} {
 		p, err := js.CompileBuiltin("scout:"+f.name, f.src)
@@ -138,6 +141,7 @@ func (c *Context) runPolyfill() {
 	c.installWorkerNatives(c.native)
 	c.installStorageNatives(c.native)       // storage_natives.go
 	c.installServiceWorkerNatives(c.native) // serviceworker_natives.go
+	c.installWasmNatives(c.native)          // wasm_natives.go
 	c.installNavigationNatives(c.native)    // navigation.go
 	c.installTimeZoneNatives(c.native)      // timezone.go
 	c.installCustomStateNatives(c.native)   // internals.go

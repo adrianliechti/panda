@@ -69,6 +69,7 @@ type Browser struct {
 	mu       sync.Mutex
 	origins  map[string]*originStorage // by origin: localStorage, IndexedDB, OPFS (storage.go)
 	sw       swRegistry                // service workers (serviceworker.go)
+	wasm     *wasmStore                // WebAssembly runtime (wasm.go)
 	pages    map[string]*Page
 	contexts map[string]bool
 	blobs    sync.Map // blob URL store: URL -> blobEntry (blob_urls.go)

@@ -22,9 +22,12 @@ type Page struct {
 	ID               string
 	BrowserContextID string
 
-	nextNavTiming  *navTiming // for the next document's context (perf_nav.go)
-	nextIsolated   bool       // the next frame document is cross-origin isolated (window_surface.go)
-	nextController *swVersion // the service worker of the next frame document (frames.go)
+	nextNavTiming  *navTiming          // for the next document's context (perf_nav.go)
+	nextIsolated   bool                // the next frame document is cross-origin isolated (window_surface.go)
+	nextController *swVersion          // the service worker of the next frame document (frames.go)
+	wasmBuffers    []*wasmBuffer       // the realms' Memory buffers (wasm.go)
+	wasmExterns    map[uint64]js.Value // externrefs by handle (wasm_natives.go)
+	wasmExternSeq  uint64
 
 	b   *Browser
 	log interface {

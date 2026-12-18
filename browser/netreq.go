@@ -200,6 +200,17 @@ func (c *Context) buildRequest(spec *js.Object) (resourceRequest, time.Duration)
 		referrer, explicitRef = toStr(r), true
 	}
 	initiator := c.url
+	// Origin (Fetch's "append a request Origin header"): CORS requests to
+	// another origin, and other requests that are not GET or HEAD (unless
+	// the referrer policy withholds it)
+	method := strings.ToUpper(str("method", "GET"))
+	mode := str("mode", "cors")
+	corsCross := mode == "cors" && cross
+	if u.Scheme == "http" || u.Scheme == "https" {
+		if o := requestOrigin(c.origin(), policy, u, corsCross, method); o != "" {
+			headers.Set("Origin", o)
+		}
+	}
 	metadata := metadataTarget(u)
 	if metadata {
 		headers.Set("Sec-Fetch-Site", fetchSite(initiator, u, ""))
@@ -209,6 +220,19 @@ func (c *Context) buildRequest(spec *js.Object) (resourceRequest, time.Duration)
 	// Each redirect hop recomputes the Referer (strict-origin-when-cross-
 	// origin against the new URL) and widens Sec-Fetch-Site.
 	onRedirect := func(req *http.Request, via []*http.Request) {
+		// a CORS request redirected to another origin sends Origin; a
+		// redirect from another origin to yet another taints it
+		if len(via) > 0 && (req.URL.Scheme == "http" || req.URL.Scheme == "https") {
+			prev := via[len(via)-1].URL
+			switch {
+			case urlOrigin(prev) != urlOrigin(req.URL) && urlOrigin(prev) != c.origin():
+				if req.Header.Get("Origin") != "" || mode == "cors" {
+					req.Header.Set("Origin", "null")
+				}
+			case mode == "cors" && urlOrigin(req.URL) != c.origin() && req.Header.Get("Origin") == "":
+				req.Header.Set("Origin", c.origin())
+			}
+		}
 		if !explicitRef {
 			if ref := referrerFor(policy, source, req.URL); ref != "" {
 				req.Header.Set("Referer", ref)
@@ -549,4 +573,30 @@ func init() {
 // badPort reports whether a request to u is refused by port blocking.
 func badPort(u *url.URL) bool {
 	return (u.Scheme == "http" || u.Scheme == "https" || u.Scheme == "ws" || u.Scheme == "wss") && badPorts[u.Port()]
+}
+
+// requestOrigin is the Origin header of a request from origin, or "" for
+// none: the origin for a CORS request to another origin; for another
+// request that is not GET or HEAD, the origin unless the referrer policy
+// withholds it ("null").
+func requestOrigin(origin, policy string, target *url.URL, corsCross bool, method string) string {
+	if corsCross {
+		return origin
+	}
+	if method == "GET" || method == "HEAD" {
+		return ""
+	}
+	switch policy {
+	case "no-referrer":
+		return "null"
+	case "no-referrer-when-downgrade", "strict-origin", "strict-origin-when-cross-origin", "":
+		if strings.HasPrefix(origin, "https:") && target.Scheme != "https" {
+			return "null"
+		}
+	case "same-origin":
+		if urlOrigin(target) != origin {
+			return "null"
+		}
+	}
+	return origin
 }
