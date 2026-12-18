@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"fmt"
 	"image"
+	"image/draw"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -12,20 +14,38 @@ import (
 	"panda/browser"
 )
 
-// recorder is a View that remembers what it was shown.
+// recorder is a View that remembers what it was shown. It keeps its copy
+// of the frames as a window does, from their shifts and damage, and counts
+// the frames whose copy differs from the frame.
 type recorder struct {
 	mu     sync.Mutex
-	frame  *image.RGBA
+	frame  *image.RGBA // its copy
 	frames int
+	wrong  int
+	moved  int // frames with a shift
 	loc    Location
 	cursor string
 }
 
-func (r *recorder) ShowFrame(img *image.RGBA, scale float64) {
+func (r *recorder) ShowFrame(f browser.RenderFrame) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.frame = img
 	r.frames++
+	b := f.Image.Bounds()
+	if r.frame == nil || r.frame.Bounds() != b {
+		r.frame = image.NewRGBA(b)
+	} else if f.Shift != (image.Point{}) {
+		r.moved++
+		old := image.NewRGBA(b)
+		copy(old.Pix, r.frame.Pix)
+		draw.Draw(r.frame, b.Add(f.Shift), old, image.Point{}, draw.Src)
+	}
+	for _, d := range f.Damage {
+		draw.Draw(r.frame, d, f.Image, d.Min, draw.Src)
+	}
+	if !bytes.Equal(r.frame.Pix, f.Image.Pix) {
+		r.wrong++
+	}
 }
 
 func (r *recorder) ShowLocation(loc Location) {
@@ -56,6 +76,16 @@ func (r *recorder) waitFor(t *testing.T, what string, cond func(r *recorder) boo
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	t.Fatalf("timed out waiting for %s; location %+v, cursor %q, %d frames", what, r.loc, r.cursor, r.frames)
+}
+
+// checkCopy checks that the frames' shifts and damage gave a copy of each.
+func (r *recorder) checkCopy(t *testing.T) {
+	t.Helper()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.wrong > 0 {
+		t.Errorf("%d of %d frames differ from the copy their shifts and damage give", r.wrong, r.frames)
+	}
 }
 
 func (r *recorder) waitLocation(t *testing.T, url, title string) {
@@ -190,6 +220,32 @@ func TestTab(t *testing.T) {
 		tab.Key(true, key)
 		waitEval(t, tab, "scrollY", "0")
 		view.waitFor(t, "frames of the scrolled page", func(r *recorder) bool { return r.frames > frames })
+		// a scroll by less than the viewport moves the pixels (a long one
+		// may be painted in full)
+		view.mu.Lock()
+		moved := view.moved
+		view.mu.Unlock()
+		tab.Wheel(400, 300, 0, 30)
+		waitEval(t, tab, "scrollY", "30")
+		view.waitFor(t, "a frame that moved the pixels", func(r *recorder) bool { return r.moved > moved })
+		tab.Key(true, key) // home
+		waitEval(t, tab, "scrollY", "0")
+		view.checkCopy(t)
+	})
+
+	t.Run("fractional scrolling", func(t *testing.T) {
+		tab.Resize(800, 600, 1.5)
+		waitEval(t, tab, "devicePixelRatio", "1.5")
+		for range 3 {
+			tab.Wheel(400, 300, 0, 10.4)
+		}
+		// 31.2 CSS px: 46.8 device px, scrolled by 47; the rest, -0.2, is kept
+		waitEval(t, tab, "String(Math.round(scrollY * 1.5 * 1000) / 1000)", "47")
+		tab.Wheel(400, 300, 0, -31.2)
+		waitEval(t, tab, "String(Math.round(scrollY * 1000) / 1000)", "0")
+		tab.Resize(800, 600, 1)
+		waitEval(t, tab, "devicePixelRatio", "1")
+		view.checkCopy(t)
 	})
 
 	t.Run("links and history", func(t *testing.T) {
@@ -227,6 +283,7 @@ func TestTab(t *testing.T) {
 		tab.Home()
 		view.waitLocation(t, "", "panda")
 	})
+	view.checkCopy(t)
 }
 
 func TestResolveInput(t *testing.T) {
@@ -316,5 +373,56 @@ func TestWinKey(t *testing.T) {
 		if got, ok := winShortcutKey(tc.vk, tc.mods); got != tc.want || ok != tc.ok {
 			t.Errorf("winShortcutKey(%#x, %d) = %+v, %v; want %+v, %v", tc.vk, tc.mods, got, ok, tc.want, tc.ok)
 		}
+	}
+}
+
+func TestPixels(t *testing.T) {
+	img := image.NewRGBA(image.Rect(0, 0, 7, 5))
+	for y := 0; y < 5; y++ {
+		for x := 0; x < 7; x++ {
+			img.Pix[img.PixOffset(x, y)] = uint8(x)
+			img.Pix[img.PixOffset(x, y)+1] = 0x80
+			img.Pix[img.PixOffset(x, y)+2] = uint8(y)
+			img.Pix[img.PixOffset(x, y)+3] = 0xff
+		}
+	}
+	pix := make([]byte, 7*5*4)
+	copyBGRX(pix, 7*4, img, image.Rect(0, 0, 7, 5))
+	at := func(x, y int) (r, g, b byte) {
+		i := y*7*4 + 4*x
+		return pix[i+2], pix[i+1], pix[i]
+	}
+	if r, g, b := at(3, 2); r != 3 || g != 0x80 || b != 2 {
+		t.Fatalf("BGRX pixel 3,2: %d %d %d", r, g, b)
+	}
+	for _, d := range []image.Point{{0, -2}, {0, 3}, {2, 0}, {-3, 0}, {2, -1}, {-1, 2}} {
+		copyBGRX(pix, 7*4, img, img.Bounds())
+		shiftPixels(pix, 7*4, 7, 5, d)
+		for y := 0; y < 5; y++ {
+			for x := 0; x < 7; x++ {
+				sx, sy := x-d.X, y-d.Y
+				if sx < 0 || sx >= 7 || sy < 0 || sy >= 5 {
+					continue
+				}
+				if r, _, b := at(x, y); r != uint8(sx) || b != uint8(sy) {
+					t.Fatalf("shift %v: pixel %d,%d is %d,%d", d, x, y, r, b)
+				}
+			}
+		}
+	}
+}
+
+func TestWholePixels(t *testing.T) {
+	var rest float64
+	sum := 0.0
+	for range 10 {
+		d := wholePixels(1.3, 1.5, &rest)
+		if v := d * 1.5; v != float64(int(v)) {
+			t.Fatalf("%v device px", v)
+		}
+		sum += d
+	}
+	if got := sum + rest; got < 12.999 || got > 13.001 {
+		t.Errorf("scrolled %v + %v, want 13", sum, rest)
 	}
 }

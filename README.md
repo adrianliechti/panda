@@ -193,8 +193,9 @@ directive that points to a checkout.
 
 [`examples/desktop`](examples/desktop) does this: it's a minimal browser
 for macOS (Cocoa) and Windows (Win32), with panda rendering the pages in a
-native window. It has its own `go.mod`, so it adds nothing to panda's
-dependencies.
+native window. Its frames come from `browser.Renderer`, which repaints
+only what changed since the frame before. It has its own `go.mod`, so it
+adds nothing to panda's dependencies.
 
 ## Packages
 

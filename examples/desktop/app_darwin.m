@@ -1,8 +1,14 @@
 // The Cocoa side of the browser: a window with a toolbar (back, forward,
 // reload, address bar) above a view that shows the frames panda paints and
 // sends it the mouse and keyboard input. Everything else happens in Go.
+//
+// The view shows a frame in tiles of kTile×kTile device pixels, each a Core
+// Animation layer, which the GPU composites: a frame gives new contents to
+// the tiles it changed only.
 
 #import <Cocoa/Cocoa.h>
+#import <QuartzCore/QuartzCore.h>
+#include <string.h>
 
 // Implemented in Go (main_darwin.go). They return at once.
 extern void goNavigate(char *input);
@@ -16,13 +22,22 @@ extern void goScroll(double x, double y, double dx, double dy);
 extern void goKey(int down, int keyCode, char *chars, unsigned long flags);
 extern void goPaste(char *text);
 
+enum { kTile = 256 };
+
+// TileUpdate is the new contents of a tile, by its index in the grid of
+// tiles (rows from the top, tiles from the left).
+typedef struct {
+    int index;
+    CGImageRef image;
+} TileUpdate;
+
 // PandaPageView shows the page and forwards its input. Its coordinates are
 // flipped, like the page's: y grows downwards from the top left.
 @interface PandaPageView : NSView
-@property(strong) NSImage *frameImage;
 @property(strong) NSCursor *pageCursor;
 - (void)reportSize;
 - (void)showCursor:(NSCursor *)cursor;
+- (void)showTiles:(const TileUpdate *)tiles count:(int)count width:(int)width height:(int)height scale:(double)scale;
 @end
 
 @interface PandaApp : NSObject <NSApplicationDelegate, NSTextFieldDelegate>
@@ -42,6 +57,23 @@ static PandaApp *gApp;
 
 @implementation PandaPageView {
     NSTrackingArea *_tracking;
+    NSMutableArray<CALayer *> *_tiles;
+    int _frameWidth, _frameHeight; // the frames' size, in device pixels
+    double _frameScale;
+}
+
+- (instancetype)initWithFrame:(NSRect)frame {
+    self = [super initWithFrame:frame];
+    if (self != nil) {
+        // A layer-hosting view: its layer holds the tiles.
+        CALayer *layer = [CALayer layer];
+        layer.geometryFlipped = YES; // the tiles' y grows downwards
+        layer.backgroundColor = NSColor.whiteColor.CGColor;
+        self.layer = layer;
+        self.wantsLayer = YES;
+        _tiles = [NSMutableArray array];
+    }
+    return self;
 }
 
 - (BOOL)isFlipped {
@@ -56,18 +88,46 @@ static PandaApp *gApp;
     return YES;
 }
 
-- (void)drawRect:(NSRect)dirty {
-    [[NSColor whiteColor] setFill];
-    NSRectFill(dirty);
-    NSImage *image = self.frameImage;
-    if (image != nil) {
-        [image drawInRect:NSMakeRect(0, 0, image.size.width, image.size.height)
-                 fromRect:NSZeroRect
-                operation:NSCompositingOperationSourceOver
-                 fraction:1
-           respectFlipped:YES
-                    hints:nil];
+#pragma mark - Tiles
+
+// showTiles gives tiles new contents, after laying out the tiles anew for
+// frames of another size.
+- (void)showTiles:(const TileUpdate *)tiles count:(int)count width:(int)width height:(int)height scale:(double)scale {
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES]; // no fading in
+    if (width != _frameWidth || height != _frameHeight || scale != _frameScale) {
+        [self layOutTilesWidth:width height:height scale:scale];
     }
+    for (int i = 0; i < count; i++) {
+        if (tiles[i].index < (int)_tiles.count) {
+            _tiles[tiles[i].index].contents = (__bridge id)tiles[i].image;
+        }
+    }
+    [CATransaction commit];
+}
+
+- (void)layOutTilesWidth:(int)width height:(int)height scale:(double)scale {
+    for (CALayer *tile in _tiles) {
+        [tile removeFromSuperlayer];
+    }
+    [_tiles removeAllObjects];
+    for (int y = 0; y < height; y += kTile) {
+        for (int x = 0; x < width; x += kTile) {
+            int w = MIN(kTile, width - x), h = MIN(kTile, height - y);
+            CALayer *tile = [CALayer layer];
+            tile.frame = CGRectMake(x / scale, y / scale, w / scale, h / scale);
+            tile.contentsScale = scale;
+            tile.opaque = YES;
+            // a tile's pixels are the screen's: no filtering
+            tile.magnificationFilter = kCAFilterNearest;
+            tile.minificationFilter = kCAFilterNearest;
+            [self.layer addSublayer:tile];
+            [_tiles addObject:tile];
+        }
+    }
+    _frameWidth = width;
+    _frameHeight = height;
+    _frameScale = scale;
 }
 
 #pragma mark - Size
@@ -417,27 +477,100 @@ void appRun(int width, int height, int focusAddress) {
     }
 }
 
-// appShowFrame shows RGBA pixels (premultiplied, as Go's image.RGBA). It is
-// called from a Go goroutine and copies the pixels before it returns.
-void appShowFrame(const void *pixels, int width, int height, int stride, double scale) {
-    CFDataRef data = CFDataCreate(NULL, pixels, (CFIndex)stride * height);
-    CGDataProviderRef provider = CGDataProviderCreateWithCFData(data);
-    CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-    CGImageRef image = CGImageCreate(width, height, 8, 32, stride, space,
-                                     (CGBitmapInfo)kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big,
-                                     provider, NULL, false, kCGRenderingIntentDefault);
-    CGColorSpaceRelease(space);
-    CGDataProviderRelease(provider);
-    CFRelease(data);
-    if (image == NULL) {
+// FrameSlots bounds the frames on their way to the main thread: the tab
+// waits for one to be shown rather than queue more.
+static dispatch_semaphore_t FrameSlots(void) {
+    static dispatch_semaphore_t slots;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        slots = dispatch_semaphore_create(2);
+    });
+    return slots;
+}
+
+// The size of the frames sent to the main thread (on the tab's goroutine).
+static int gSentWidth, gSentHeight;
+static double gSentScale;
+
+static void FreePixels(void *info, const void *data, size_t size) {
+    free((void *)data);
+}
+
+// appShowFrame shows a frame: RGBA pixels (premultiplied, as Go's
+// image.RGBA), which differ from the frame before by a shift and the
+// damaged areas (x0, y0, x1, y1 each). It is called from a Go goroutine and
+// copies the tiles it changed before it returns.
+void appShowFrame(const void *pixels, int width, int height, int stride, double scale,
+                  const int *damage, int ndamage, int shiftX, int shiftY) {
+    int cols = (width + kTile - 1) / kTile, rows = (height + kTile - 1) / kTile;
+    int n = cols * rows;
+    BOOL *dirty = calloc(n, sizeof(BOOL));
+    TileUpdate *tiles = calloc(n, sizeof(TileUpdate));
+    if (dirty == NULL || tiles == NULL) {
+        free(dirty);
+        free(tiles);
         return;
     }
+    // Every tile changes when the pixels moved, or the size did.
+    BOOL all = shiftX != 0 || shiftY != 0 || width != gSentWidth || height != gSentHeight || scale != gSentScale;
+    gSentWidth = width;
+    gSentHeight = height;
+    gSentScale = scale;
+    for (int i = 0; i < n; i++) {
+        dirty[i] = all;
+    }
+    for (int k = 0; k < ndamage && !all; k++) {
+        const int *r = damage + 4 * k;
+        int x0 = MAX(r[0], 0) / kTile, y0 = MAX(r[1], 0) / kTile;
+        int x1 = MIN((MIN(r[2], width) + kTile - 1) / kTile, cols);
+        int y1 = MIN((MIN(r[3], height) + kTile - 1) / kTile, rows);
+        for (int ty = y0; ty < y1; ty++) {
+            for (int tx = x0; tx < x1; tx++) {
+                dirty[ty * cols + tx] = YES;
+            }
+        }
+    }
 
-    NSSize size = NSMakeSize(width / scale, height / scale);
+    int count = 0;
+    CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    for (int i = 0; i < n; i++) {
+        if (!dirty[i]) {
+            continue;
+        }
+        int x = (i % cols) * kTile, y = (i / cols) * kTile;
+        int w = MIN(kTile, width - x), h = MIN(kTile, height - y);
+        size_t size = (size_t)w * h * 4;
+        UInt8 *buf = malloc(size);
+        if (buf == NULL) {
+            continue;
+        }
+        const UInt8 *src = (const UInt8 *)pixels + (size_t)y * stride + (size_t)x * 4;
+        for (int row = 0; row < h; row++) {
+            memcpy(buf + (size_t)row * w * 4, src + (size_t)row * stride, (size_t)w * 4);
+        }
+        CGDataProviderRef provider = CGDataProviderCreateWithData(NULL, buf, size, FreePixels);
+        CGImageRef image = CGImageCreate(w, h, 8, 32, (size_t)w * 4, space,
+                                         (CGBitmapInfo)kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big,
+                                         provider, NULL, false, kCGRenderingIntentDefault);
+        CGDataProviderRelease(provider);
+        if (image != NULL) {
+            tiles[count++] = (TileUpdate){i, image};
+        }
+    }
+    CGColorSpaceRelease(space);
+    free(dirty);
+
+    dispatch_semaphore_t slots = FrameSlots();
+    BOOL slot = dispatch_semaphore_wait(slots, dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC)) == 0;
     dispatch_async(dispatch_get_main_queue(), ^{
-        gApp.page.frameImage = [[NSImage alloc] initWithCGImage:image size:size];
-        CGImageRelease(image);
-        gApp.page.needsDisplay = YES;
+        [gApp.page showTiles:tiles count:count width:width height:height scale:scale];
+        for (int i = 0; i < count; i++) {
+            CGImageRelease(tiles[i].image);
+        }
+        free(tiles);
+        if (slot) {
+            dispatch_semaphore_signal(slots);
+        }
     });
 }
 
