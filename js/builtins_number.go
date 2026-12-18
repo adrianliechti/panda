@@ -78,7 +78,7 @@ func (r *Runtime) initNumber() {
 			radix = r.toIntegerOrInfinity(a)
 		}
 		if radix < 2 || radix > 36 {
-			panic(r.newRangeError("toString() radix must be between 2 and 36"))
+			panic(r.newRangeError("toString() radix argument must be between 2 and 36"))
 		}
 		if radix == 10 {
 			return strVal(r.numberToString(x))
@@ -820,7 +820,7 @@ func (r *Runtime) initBigInt() {
 			radix = r.toIntegerOrInfinity(a)
 		}
 		if radix < 2 || radix > 36 {
-			panic(r.newRangeError("toString() radix must be between 2 and 36"))
+			panic(r.newRangeError("toString() radix argument must be between 2 and 36"))
 		}
 		return StringValue(b.Text(int(radix)))
 	})

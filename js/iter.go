@@ -1,5 +1,7 @@
 package js
 
+import "strconv"
+
 // iterRecord is an Iterator Record (§7.4.1). For plain arrays iterated with
 // the unmodified built-in iterator, arr is set and the iterator object is
 // only materialized on demand.
@@ -82,6 +84,15 @@ func (r *Runtime) notIterable(v Value, desc string) *Exception {
 	return r.newTypeError("%s is not iterable (cannot read property Symbol(Symbol.iterator))", r.valueDescIter(v))
 }
 
+// callbackDesc describes a non-callable callback the way V8's builtins do
+// ("number 1 is not a function", "object null is not a function").
+func (r *Runtime) callbackDesc(v Value) string {
+	if v.k == KindNull {
+		return "object null"
+	}
+	return r.valueDescIter(v)
+}
+
 // valueDescIter describes a value the way V8's iteration errors do.
 func (r *Runtime) valueDescIter(v Value) string {
 	switch v.k {
@@ -95,7 +106,11 @@ func (r *Runtime) valueDescIter(v Value) string {
 	case KindNull:
 		return "null"
 	case KindSymbol:
-		return "symbol " + r.symbolDescriptiveString(v.sym())
+		return "symbol"
+	case KindBigInt:
+		return "bigint"
+	case KindString:
+		return "string " + strconv.Quote(v.str().String())
 	}
 	return r.typeofString(v) + " " + r.safeToString(v)
 }

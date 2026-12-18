@@ -942,7 +942,13 @@
   }
   tag(LockManager, 'LockManager');
   const theLockManager = new LockManager(KEY);
-  Object.defineProperty(Navigator.prototype, 'locks', { get() { return theLockManager; }, configurable: true, enumerable: true });
+  Object.defineProperty(Navigator.prototype, 'locks', {
+    get() {
+      if (typeof N.implementsInterface === 'function' && !N.implementsInterface(this, 'Navigator')) throw new TypeError('Illegal invocation');
+      return theLockManager;
+    },
+    configurable: true, enumerable: true,
+  });
   defineGlobal('Lock', Lock);
   defineGlobal('LockManager', LockManager);
 

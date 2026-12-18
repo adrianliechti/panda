@@ -158,3 +158,55 @@ func TestCrossOriginIsolation(t *testing.T) {
 		}
 	}
 }
+
+// TestFingerprintSearchGuard checks what Google's SearchGuard challenge
+// (a BotGuard VM) reads against Chrome: eval of a TrustedScript, a hidden
+// same-origin iframe's secure context, the classes of navigator.connection
+// and performance.memory, and receiver checks.
+func TestFingerprintSearchGuard(t *testing.T) {
+	p := fingerprintPage(t, Options{UserAgent: chromeMacUA})
+	expectEval(t, p, [][2]string{
+		// The loader picks its eval wrapper by this test.
+		{`(() => { const p = trustedTypes.createPolicy('ks', { createScript: s => s }); return String(eval(p.createScript('1'))) + ' ' + (0, eval)(p.createScript('2 + 2')); })()`, "1 4"},
+		{`(() => { const p = trustedTypes.createPolicy('k2', { createHTML: s => s }); return eval(p.createHTML('1')) instanceof TrustedHTML; })()`, "true"},
+		// An about:blank iframe of a secure page is a secure context.
+		{`(() => { const f = document.createElement('iframe'); document.body.appendChild(f); const w = f.contentWindow; const r = [w.isSecureContext, typeof w.navigator.userAgentData].join(); f.remove(); return r; })()`, "true,object"},
+		// Interfaces, not plain objects.
+		{`Object.prototype.toString.call(navigator.connection) + ' ' + (navigator.connection instanceof NetworkInformation) + ' ' + (navigator.connection instanceof EventTarget)`, "[object NetworkInformation] true true"},
+		{`Object.getOwnPropertyNames(NetworkInformation.prototype).join()`, "onchange,effectiveType,rtt,downlink,saveData,constructor"},
+		{`[navigator.connection.effectiveType, navigator.connection.rtt, navigator.connection.downlink, navigator.connection.saveData, navigator.connection.onchange].join()`, "4g,50,10,false,"},
+		{`Object.prototype.toString.call(performance.memory) + ' ' + typeof MemoryInfo + ' ' + Object.getOwnPropertyNames(Object.getPrototypeOf(performance.memory)).join()`, "[object MemoryInfo] undefined totalJSHeapSize,usedJSHeapSize,jsHeapSizeLimit"},
+		{`Object.getPrototypeOf(Object.getPrototypeOf(performance.memory)) === Object.prototype && performance.memory !== performance.memory`, "true"},
+		{`Object.prototype.toString.call(navigator.mediaDevices) + ' ' + Object.getOwnPropertyNames(MediaDevices.prototype).join()`, "[object MediaDevices] ondevicechange,enumerateDevices,getSupportedConstraints,getUserMedia,getDisplayMedia,setCaptureHandleConfig,constructor"},
+		{`Object.prototype.toString.call(navigator.userActivation) + ' ' + navigator.userActivation.hasBeenActive + ' ' + navigator.userActivation.isActive`, "[object UserActivation] false false"},
+		{`(() => { try { new NetworkInformation(); } catch (e) { return e.message; } })()`, "Failed to construct 'NetworkInformation': Illegal constructor"},
+		// Members check their receiver.
+		{`(() => { try { Object.getOwnPropertyDescriptor(Navigator.prototype, 'userAgent').get.call({}); return 'no throw'; } catch (e) { return e.message; } })()`, "Illegal invocation"},
+		{`(() => { try { Object.getOwnPropertyDescriptor(Navigator.prototype, 'connection').get.call(Object.create(Navigator.prototype)); return 'no throw'; } catch (e) { return e.message; } })()`, "Illegal invocation"},
+		{`(() => { try { Object.getOwnPropertyDescriptor(Screen.prototype, 'width').get.call({}); return 'no throw'; } catch (e) { return e.message; } })()`, "Illegal invocation"},
+		{`(() => { try { Object.getOwnPropertyDescriptor(Document.prototype, 'onvisibilitychange').get.call({}); return 'no throw'; } catch (e) { return e.message; } })()`, "Illegal invocation"},
+		{`(() => { try { Object.getOwnPropertyDescriptor(NetworkInformation.prototype, 'rtt').get.call({}); return 'no throw'; } catch (e) { return e.message; } })()`, "Illegal invocation"},
+		{`(() => { try { Object.getOwnPropertyDescriptor(Object.getPrototypeOf(performance.memory), 'jsHeapSizeLimit').get.call({}); return 'no throw'; } catch (e) { return e.message; } })()`, "Illegal invocation"},
+		// [LegacyLenientThis] handlers read undefined; promise operations reject.
+		{`String(Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'onmouseenter').get.call({}))`, "undefined"},
+		{`Object.prototype.toString.call(Element.prototype.requestFullscreen.call({}).catch(() => {}))`, "[object Promise]"},
+		// Members still work on the real objects, the window included.
+		{`navigator.userAgent.length > 0 && screen.width > 0 && typeof Object.getOwnPropertyDescriptor(Window.prototype, 'onload') + typeof window.onload`, "undefinedobject"},
+		{`(() => { const f = Object.getOwnPropertyDescriptor(window, 'onload').get; return String(f.call(undefined)); })()`, "null"},
+		{`document.createElement('p').classList.contains('x') + ' ' + getComputedStyle(document.body).getPropertyValue('display')`, "false block"},
+	})
+}
+
+// TestUserActivation checks navigator.userActivation against trusted
+// input: no activation until a mouse press, then sticky and transient.
+func TestUserActivation(t *testing.T) {
+	p := fingerprintPage(t, Options{UserAgent: chromeMacUA})
+	expectEval(t, p, [][2]string{{`navigator.userActivation.hasBeenActive + ' ' + navigator.userActivation.isActive`, "false false"}})
+	if err := p.Do(func(c *Context) {
+		c.MouseEvent("mousePressed", MouseInit{X: 5, Y: 5, Button: 0, Buttons: 1, ClickCount: 1})
+		c.MouseEvent("mouseReleased", MouseInit{X: 5, Y: 5, Button: 0, ClickCount: 1})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	expectEval(t, p, [][2]string{{`navigator.userActivation.hasBeenActive + ' ' + navigator.userActivation.isActive`, "true true"}})
+}

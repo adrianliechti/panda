@@ -268,7 +268,7 @@ func (r *Runtime) thisRegExp(v Value, method string) (*Object, *regexpData) {
 			return v.obj(), d
 		}
 	}
-	panic(r.newTypeError("RegExp.prototype.%s called on incompatible receiver", method))
+	panic(r.newTypeError("Method RegExp.prototype.%s called on incompatible receiver %s", method, r.noSideEffectsToString(v)))
 }
 
 func (r *Runtime) initRegExp() {
@@ -297,7 +297,7 @@ func (r *Runtime) initRegExp() {
 	})
 	r.defineFunc(proto, "test", 1, func(r *Runtime, this Value, args []Value) Value {
 		if this.k != KindObject {
-			panic(r.newTypeError("RegExp.prototype.test called on incompatible receiver"))
+			panic(r.newTypeError("Method RegExp.prototype.test called on incompatible receiver %s", r.noSideEffectsToString(this)))
 		}
 		s := r.toString(arg(args, 0))
 		if d := r.fastRegExp(this.obj()); d != nil {
@@ -308,7 +308,7 @@ func (r *Runtime) initRegExp() {
 	})
 	r.defineFunc(proto, "toString", 0, func(r *Runtime, this Value, args []Value) Value {
 		if this.k != KindObject {
-			panic(r.newTypeError("RegExp.prototype.toString called on incompatible receiver"))
+			panic(r.newTypeError("Method RegExp.prototype.toString called on incompatible receiver %s", r.noSideEffectsToString(this)))
 		}
 		o := this.obj()
 		src := r.toString(r.get(o, atomSource, this))

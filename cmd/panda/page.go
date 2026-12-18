@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"flag"
@@ -14,15 +15,18 @@ import (
 	"path/filepath"
 	"runtime/pprof"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
 	"panda/agent"
 	"panda/browser"
+	"panda/js"
 )
 
 type options struct {
 	selector, waitFor, until, userAgent, timeZone, viewport, logLevel, cpuProfile string
+	traceProbes                                                                   string
 	out                                                                           string
 	links, images, verbose, noJS, full                                            bool
 	wait, timeout                                                                 time.Duration
@@ -74,7 +78,30 @@ func runPage(cmd string, args []string) {
 		}
 		defer pprof.StopCPUProfile()
 	}
+	closeTrace := func() {}
+	if o.traceProbes != "" {
+		f, err := os.Create(o.traceProbes)
+		if err != nil {
+			fatalf("%v", err)
+		}
+		tw := bufio.NewWriter(f)
+		var mu sync.Mutex
+		js.Trace = func(line string) {
+			mu.Lock()
+			tw.WriteString(line)
+			tw.WriteByte('\n')
+			mu.Unlock()
+		}
+		closeTrace = func() {
+			mu.Lock()
+			js.Trace = nil
+			tw.Flush()
+			f.Close()
+			mu.Unlock()
+		}
+	}
 	out, err := run(ctx, cmd, pos, o)
+	closeTrace() // before fatalf exits: a failed navigation is what one traces
 	if errors.Is(err, context.Canceled) {
 		fatalf("interrupted")
 	}
@@ -109,6 +136,7 @@ func newFlags(o *options) *flag.FlagSet {
 	fs.BoolVar(&o.verbose, "v", false, "print what happened (navigation, dialogs, page errors) to stderr")
 	fs.StringVar(&o.logLevel, "log", "error", "browser log level (stderr): debug, info, warn, error")
 	fs.StringVar(&o.cpuProfile, "cpuprofile", "", "write a CPU profile to this file (go tool pprof)")
+	fs.StringVar(&o.traceProbes, "trace-probes", "", "write what the page's scripts probe (native calls, computed property reads and 'in' tests on browser objects) to this file, to see what a bot check looks at")
 	return fs
 }
 

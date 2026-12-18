@@ -54,9 +54,7 @@ func (c *Context) installWindow() {
 	unforgeable("document", func() js.Value { return c.wrap(c.doc) })
 	// parent, frameElement, opener, closed, length and name: installFrameWindow
 	rw("origin", func() js.Value { return js.Str(c.origin()) })
-	ro("isSecureContext", func() js.Value {
-		return js.Bool(c.url.Scheme == "https" || c.url.Hostname() == "localhost" || c.url.Hostname() == "127.0.0.1" || c.url.Scheme == "file")
-	})
+	ro("isSecureContext", func() js.Value { return js.Bool(c.isSecureContext()) })
 	ro("crossOriginIsolated", func() js.Value { return js.Bool(c.isolated) })
 	// the viewport follows resizes (Page.SetViewport)
 	rw("innerWidth", func() js.Value { w, _ := c.viewport(); return js.Number(w) })

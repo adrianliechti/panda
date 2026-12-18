@@ -1512,9 +1512,12 @@ func (c *Context) defineHandlerProps(obj *js.Object, names []string) {
 				if v, ok := c.forwardGet(this, "on"+typ); ok { // another realm's object (membrane.go)
 					return v, nil
 				}
-				t, ok := asObj(this)
+				t, ok := c.handlerReceiver(this, obj)
 				if !ok {
-					t = c.window
+					if lenientThisHandlers[typ] {
+						return js.Undefined, nil
+					}
+					return js.Undefined, js.TypeError("Illegal invocation")
 				}
 				if w, ok := c.reflectingWindow(t, typ); ok { // <body>'s window-reflecting handlers
 					if w == nil {
@@ -1531,9 +1534,12 @@ func (c *Context) defineHandlerProps(obj *js.Object, names []string) {
 				if c.forwardSet(this, "on"+typ, v) {
 					return nil
 				}
-				t, ok := asObj(this)
+				t, ok := c.handlerReceiver(this, obj)
 				if !ok {
-					t = c.window
+					if lenientThisHandlers[typ] {
+						return nil
+					}
+					return js.TypeError("Illegal invocation")
 				}
 				if w, ok := c.reflectingWindow(t, typ); ok {
 					if w == nil {
@@ -1545,6 +1551,43 @@ func (c *Context) defineHandlerProps(obj *js.Object, names []string) {
 				return nil
 			})
 	}
+}
+
+// lenientThisHandlers are the handler attributes Chrome declares
+// [LegacyLenientThis]: on a wrong receiver they read as undefined and
+// ignore writes instead of throwing.
+var lenientThisHandlers = map[string]bool{"mouseenter": true, "mouseleave": true, "readystatechange": true}
+
+// handlerReceiver is WebIDL's receiver check for an onX attribute defined
+// on obj: the receiver must be a platform object (or the global object)
+// inheriting from obj; an undefined or null receiver stands for the window
+// when obj is one of its. Anything else is an "Illegal invocation".
+func (c *Context) handlerReceiver(this js.Value, obj *js.Object) (*js.Object, bool) {
+	t, ok := asObj(this)
+	if !ok {
+		if (this.IsUndefined() || this.IsNull()) && c.window != nil && inheritsFrom(c.window, obj) {
+			return c.window, true
+		}
+		return nil, false
+	}
+	if f := c.page.proxyFrames[t]; f != nil && f.ctx != nil && f.ctx.window != nil {
+		t = f.ctx.window
+	}
+	if t.Class() == nil && c.page.globals[t] == nil {
+		return nil, false
+	}
+	return t, inheritsFrom(t, obj)
+}
+
+// inheritsFrom reports whether p is o or on o's prototype chain (read
+// without running proxy traps).
+func inheritsFrom(o, p *js.Object) bool {
+	for i := 0; o != nil && i < 64; i, o = i+1, o.PeekProto() {
+		if o == p {
+			return true
+		}
+	}
+	return false
 }
 
 // handlerSlot returns t's event handler listener entry for typ, if any.

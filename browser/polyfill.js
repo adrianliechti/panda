@@ -1180,23 +1180,9 @@
   // crypto, Crypto, SubtleCrypto, CryptoKey: webcrypto.js
 
   // ---------------------------------------------------------------- navigator extras
+  // permissions, storage, plugins, mimeTypes, geolocation, connection,
+  // userActivation and mediaDevices: navapis.js; locks: webapis.js.
   {
-    const nav = navigator;
-    const extra = {
-      permissions: { query: (d) => Promise.resolve({ name: d && d.name, state: 'prompt', onchange: null, addEventListener() {}, removeEventListener() {} }) },
-      mediaDevices: { enumerateDevices: () => Promise.resolve([]), getUserMedia: () => Promise.reject(new DOMException('Permission denied', 'NotAllowedError')), addEventListener() {}, removeEventListener() {} },
-      storage: { estimate: () => Promise.resolve({ quota: 1e9, usage: 0 }), persist: () => Promise.resolve(false), persisted: () => Promise.resolve(false), getDirectory: () => Promise.reject(new DOMException('Not supported', 'NotSupportedError')) },
-      locks: {
-        request(name, opts, cb) { if (typeof opts === 'function') cb = opts; return Promise.resolve().then(() => cb({ name, mode: 'exclusive' })); },
-        query: () => Promise.resolve({ held: [], pending: [] }),
-      },
-      geolocation: { getCurrentPosition(s, e) { if (e) setTimeout(() => e({ code: 1, message: 'User denied Geolocation' })); }, watchPosition() { return 0; }, clearWatch() {} },
-      userActivation: { hasBeenActive: true, isActive: false },
-      connection: { effectiveType: '4g', downlink: 10, rtt: 50, saveData: false, addEventListener() {}, removeEventListener() {} },
-      plugins: Object.assign([], { item: () => null, namedItem: () => null, refresh() {} }),
-      mimeTypes: Object.assign([], { item: () => null, namedItem: () => null }),
-    };
-    for (const [k, v] of Object.entries(extra)) Object.defineProperty(Navigator.prototype, k, { get() { return v; }, configurable: true, enumerable: true });
     // operations are data properties of the prototype, as WebIDL defines them
     const ops = {
       vibrate: () => true,
@@ -1519,7 +1505,7 @@
       return C;
     };
     const TrustedHTML = trusted('TrustedHTML'), TrustedScript = trusted('TrustedScript'), TrustedScriptURL = trusted('TrustedScriptURL');
-    const make = (C, s) => { const o = new C(TT); values.set(o, s); return o; };
+    const make = (C, s) => { const o = new C(TT); values.set(o, s); if (C === TrustedScript) N.codeLike(o); return o; };
     const is = (C, v) => v instanceof C && values.has(v);
     const policies = new WeakMap(); // TrustedTypePolicy -> { name, options }
     const policyOf = (o) => { const p = policies.get(o); if (!p) throw new TypeError('Illegal invocation'); return p; };

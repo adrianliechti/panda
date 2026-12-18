@@ -7,7 +7,7 @@ import (
 // ---------------------------------------------------------------------------
 // Symbol (§20.4)
 
-func (r *Runtime) thisSymbolValue(v Value) *Symbol {
+func (r *Runtime) thisSymbolValue(v Value, method string) *Symbol {
 	if v.k == KindSymbol {
 		return v.sym()
 	}
@@ -16,7 +16,10 @@ func (r *Runtime) thisSymbolValue(v Value) *Symbol {
 			return s.sym()
 		}
 	}
-	panic(r.newTypeError("not a symbol"))
+	if strings.HasPrefix(method, " ") {
+		panic(r.newTypeError("Symbol.prototype%s requires that 'this' be a Symbol", method))
+	}
+	panic(r.newTypeError("Symbol.prototype.%s requires that 'this' be a Symbol", method))
 }
 
 func (r *Runtime) initSymbol() {
@@ -58,7 +61,7 @@ func (r *Runtime) initSymbol() {
 	r.defineFunc(ctor, "keyFor", 1, func(r *Runtime, this Value, args []Value) Value {
 		v := arg(args, 0)
 		if v.k != KindSymbol {
-			panic(r.newTypeError("not a symbol"))
+			panic(r.newTypeError("%s is not a symbol", r.noSideEffectsToString(v)))
 		}
 		if v.sym().key != nil {
 			return strVal(v.sym().key)
@@ -66,13 +69,13 @@ func (r *Runtime) initSymbol() {
 		return Undefined
 	})
 	r.defineFunc(proto, "toString", 0, func(r *Runtime, this Value, args []Value) Value {
-		return StringValue(r.symbolDescriptiveString(r.thisSymbolValue(this)))
+		return StringValue(r.symbolDescriptiveString(r.thisSymbolValue(this, "toString")))
 	})
 	r.defineFunc(proto, "valueOf", 0, func(r *Runtime, this Value, args []Value) Value {
-		return symVal(r.thisSymbolValue(this))
+		return symVal(r.thisSymbolValue(this, "valueOf"))
 	})
 	r.defineGetter(proto, r.atoms.internGo("description"), "description", func(r *Runtime, this Value, args []Value) Value {
-		s := r.thisSymbolValue(this)
+		s := r.thisSymbolValue(this, "description")
 		if s.desc == nil {
 			return Undefined
 		}
@@ -80,7 +83,7 @@ func (r *Runtime) initSymbol() {
 	}, nil)
 	r.setOwn(proto, symToStringTag, StringValue("Symbol"), propConfigurable)
 	tp := r.newNativeFunc("[Symbol.toPrimitive]", 1, func(r *Runtime, this Value, args []Value) Value {
-		return symVal(r.thisSymbolValue(this))
+		return symVal(r.thisSymbolValue(this, " [ @@toPrimitive ]"))
 	})
 	r.setOwn(proto, symToPrimitive, objVal(tp), propConfigurable)
 }
@@ -88,14 +91,14 @@ func (r *Runtime) initSymbol() {
 // ---------------------------------------------------------------------------
 // Boolean (§20.3)
 
-func (r *Runtime) thisBooleanValue(v Value) bool {
+func (r *Runtime) thisBooleanValue(v Value, method string) bool {
 	if v.k == KindBool {
 		return v.n != 0
 	}
 	if v.k == KindObject && v.obj().class == classBoolean {
 		return v.obj().internal.(Value).n != 0
 	}
-	panic(r.newTypeError("not a boolean"))
+	panic(r.newTypeError("Boolean.prototype.%s requires that 'this' be a Boolean", method))
 }
 
 func (r *Runtime) initBoolean() {
@@ -111,13 +114,13 @@ func (r *Runtime) initBoolean() {
 	}, proto)
 	r.setOwn(r.global, atomBoolean, objVal(ctor), propHidden)
 	r.defineFunc(proto, "toString", 0, func(r *Runtime, this Value, args []Value) Value {
-		if r.thisBooleanValue(this) {
+		if r.thisBooleanValue(this, "toString") {
 			return strVal(r.strTrue)
 		}
 		return strVal(r.strFalse)
 	})
 	r.defineFunc(proto, "valueOf", 0, func(r *Runtime, this Value, args []Value) Value {
-		return Bool(r.thisBooleanValue(this))
+		return Bool(r.thisBooleanValue(this, "valueOf"))
 	})
 }
 

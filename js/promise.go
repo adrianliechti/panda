@@ -344,7 +344,7 @@ func (r *Runtime) thisPromise(v Value, method string) *Object {
 	if v.k == KindObject && promiseOf(v.obj()) != nil {
 		return v.obj()
 	}
-	panic(r.newTypeError("%s called on non-promise", method))
+	panic(r.newTypeError("Method %s called on incompatible receiver %s", method, r.noSideEffectsToString(v)))
 }
 
 func (r *Runtime) initPromise() {
@@ -353,7 +353,7 @@ func (r *Runtime) initPromise() {
 	ctor := r.newNativeCtor("Promise", 1, nil, func(r *Runtime, args []Value, nt *Object) Value {
 		executor := arg(args, 0)
 		if !executor.isCallable() {
-			panic(r.newTypeError("Promise executor is not a function"))
+			panic(r.newTypeError("Promise resolver %s is not a function", r.noSideEffectsToString(executor)))
 		}
 		p := r.newPromiseObject(r.getPrototypeFromConstructor(nt, r.promiseProto))
 		st := &resolvingState{}
@@ -406,7 +406,7 @@ func (r *Runtime) initPromise() {
 
 	r.promiseResolveFn = r.defineFunc(ctor, "resolve", 1, func(r *Runtime, this Value, args []Value) Value {
 		if this.k != KindObject {
-			panic(r.newTypeError("Promise.resolve called on non-object"))
+			panic(r.newTypeError("PromiseResolve called on non-object"))
 		}
 		return r.promiseResolve(this.obj(), arg(args, 0))
 	})

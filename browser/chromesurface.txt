@@ -460,6 +460,8 @@ ImageData !new -length:2 -name -prototype
 ImageData.prototype width height colorSpace data pixelFormat -constructor:2 -@Symbol.toStringTag
 InputDeviceCapabilities !new -length:0 -name -prototype
 InputDeviceCapabilities.prototype firesTouchEvents -constructor:0 -@Symbol.toStringTag
+InputDeviceInfo !illegal -length:0 -name -prototype
+InputDeviceInfo.prototype getCapabilities:0 -constructor:0 -@Symbol.toStringTag
 InputEvent !new -length:1 -name -prototype
 InputEvent.prototype data isComposing inputType dataTransfer getTargetRanges:0 -constructor:1 -@Symbol.toStringTag
 IntersectionObserver !new -length:1 -name -prototype
@@ -497,6 +499,10 @@ LockManager !illegal -length:0 -name -prototype
 LockManager.prototype query:0 request:2 -constructor:0 -@Symbol.toStringTag
 MathMLElement !illegal -length:0 -name -prototype
 MathMLElement.prototype onabort onbeforeinput onbeforematch onbeforetoggle onblur oncancel oncanplay oncanplaythrough onchange onclick onclose oncontentvisibilityautostatechange oncontextlost oncontextmenu oncontextrestored oncuechange ondblclick ondrag ondragend ondragenter ondragleave ondragover ondragstart ondrop ondurationchange onemptied onended onerror onfocus onformdata oninput oninvalid onkeydown onkeypress onkeyup onload onloadeddata onloadedmetadata onloadstart onmousedown onmouseenter onmouseleave onmousemove onmouseout onmouseover onmouseup onmousewheel onpause onplay onplaying onprogress onratechange onreset onresize onscroll onscrollend onsecuritypolicyviolation onseeked onseeking onselect onslotchange onstalled onsubmit onsuspend ontimeupdate ontoggle onvolumechange onwaiting onwebkitanimationend onwebkitanimationiteration onwebkitanimationstart onwebkittransitionend onwheel onauxclick ongotpointercapture onlostpointercapture onpointerdown onpointermove onpointerup onpointercancel onpointerover onpointerout onpointerenter onpointerleave onselectstart onselectionchange onanimationcancel onanimationend onanimationiteration onanimationstart ontransitionrun ontransitionstart ontransitionend ontransitioncancel onbeforexrselect oncopy oncut onpaste dataset nonce autofocus style blur:0 focus:0 onscrollsnapchange onscrollsnapchanging -constructor:0 onpointerrawupdate -@Symbol.toStringTag
+MediaDeviceInfo !illegal -length:0 -name -prototype
+MediaDeviceInfo.prototype deviceId kind label groupId toJSON:0 -constructor:0 -@Symbol.toStringTag
+MediaDevices !illegal -length:0 -name -prototype
+MediaDevices.prototype ondevicechange enumerateDevices:0 getSupportedConstraints:0 getUserMedia:0 getDisplayMedia:0 setCaptureHandleConfig:0 -constructor:0 -@Symbol.toStringTag
 MediaElementAudioSourceNode !new -length:2 -name -prototype
 MediaElementAudioSourceNode.prototype mediaElement -constructor:2 -@Symbol.toStringTag
 MediaError !illegal -length:0 -name -prototype MEDIA_ERR_ABORTED MEDIA_ERR_NETWORK MEDIA_ERR_DECODE MEDIA_ERR_SRC_NOT_SUPPORTED
@@ -543,6 +549,8 @@ Navigator !illegal -length:0 -name -prototype
 Navigator.prototype maxTouchPoints userActivation geolocation doNotTrack permissions webkitTemporaryStorage webkitPersistentStorage hardwareConcurrency cookieEnabled appCodeName appName appVersion platform product productSub userAgent vendor vendorSub language languages onLine webdriver plugins mimeTypes pdfViewerEnabled connection getGamepads:0 javaEnabled:0 sendBeacon:1 vibrate:1 globalPrivacyControl -constructor:0 clipboard mediaDevices deviceMemory userAgentData locks storage getBattery:0 registerProtocolHandler:2 -@Symbol.toStringTag
 NavigatorUAData !illegal -length:0 -name -prototype
 NavigatorUAData.prototype brands mobile platform getHighEntropyValues:1 toJSON:0 -constructor:0 -@Symbol.toStringTag
+NetworkInformation !illegal -length:0 -name -prototype
+NetworkInformation.prototype onchange effectiveType rtt downlink saveData -constructor:0 -@Symbol.toStringTag
 Node !illegal -length:0 -name -prototype ELEMENT_NODE ATTRIBUTE_NODE TEXT_NODE CDATA_SECTION_NODE ENTITY_REFERENCE_NODE ENTITY_NODE PROCESSING_INSTRUCTION_NODE COMMENT_NODE DOCUMENT_NODE DOCUMENT_TYPE_NODE DOCUMENT_FRAGMENT_NODE NOTATION_NODE DOCUMENT_POSITION_DISCONNECTED DOCUMENT_POSITION_PRECEDING DOCUMENT_POSITION_FOLLOWING DOCUMENT_POSITION_CONTAINS DOCUMENT_POSITION_CONTAINED_BY DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC
 Node.prototype nodeType nodeName baseURI isConnected ownerDocument parentNode parentElement childNodes firstChild lastChild previousSibling nextSibling nodeValue textContent ELEMENT_NODE ATTRIBUTE_NODE TEXT_NODE CDATA_SECTION_NODE ENTITY_REFERENCE_NODE ENTITY_NODE PROCESSING_INSTRUCTION_NODE COMMENT_NODE DOCUMENT_NODE DOCUMENT_TYPE_NODE DOCUMENT_FRAGMENT_NODE NOTATION_NODE DOCUMENT_POSITION_DISCONNECTED DOCUMENT_POSITION_PRECEDING DOCUMENT_POSITION_FOLLOWING DOCUMENT_POSITION_CONTAINS DOCUMENT_POSITION_CONTAINED_BY DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC appendChild:1 cloneNode:0 compareDocumentPosition:1 contains:1 getRootNode:0 hasChildNodes:0 insertBefore:2 isDefaultNamespace:1 isEqualNode:1 isSameNode:1 lookupNamespaceURI:1 lookupPrefix:1 normalize:0 removeChild:1 replaceChild:2 -constructor:0 -@Symbol.toStringTag
 NodeFilter !illegal -length:0 -name FILTER_ACCEPT FILTER_REJECT FILTER_SKIP SHOW_ALL SHOW_ELEMENT SHOW_ATTRIBUTE SHOW_TEXT SHOW_CDATA_SECTION SHOW_ENTITY_REFERENCE SHOW_ENTITY SHOW_PROCESSING_INSTRUCTION SHOW_COMMENT SHOW_DOCUMENT SHOW_DOCUMENT_TYPE SHOW_DOCUMENT_FRAGMENT SHOW_NOTATION
@@ -873,6 +881,8 @@ URLPattern !new -length:0 -name -prototype
 URLPattern.prototype protocol username password hostname port pathname search hash hasRegExpGroups exec:0 test:0 -constructor:0 -@Symbol.toStringTag
 URLSearchParams !new -length:0 -name -prototype
 URLSearchParams.prototype size append:2 delete:1 get:1 getAll:1 has:1 set:2 sort:0 toString:0 entries:0 forEach:1 keys:0 values:0 -constructor:0 -@Symbol.toStringTag -@Symbol.iterator:0=entries
+UserActivation !illegal -length:0 -name -prototype
+UserActivation.prototype hasBeenActive isActive -constructor:0 -@Symbol.toStringTag
 VTTCue !new -length:3 -name -prototype
 VTTCue.prototype vertical snapToLines line position size align text getCueAsHTML:0 -constructor:3 -@Symbol.toStringTag
 ValidityState !illegal -length:0 -name -prototype

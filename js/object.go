@@ -61,6 +61,10 @@ const (
 	// an interface with a constructor or without one (SetInterfaceCall)
 	objWebCtor
 	objIllegalCtor
+	// a code-like object (V8's ObjectTemplate::SetCodeLike, the Dynamic
+	// Code Brand Checks proposal): eval compiles its string value
+	// instead of returning it. Blink's TrustedScript is one.
+	objCodeLike
 )
 
 // Object is a JavaScript object.
@@ -483,7 +487,12 @@ func (r *Runtime) defineOwnProperty(o *Object, key Atom, d *PropertyDescriptor) 
 // definePropertyOrThrow implements §7.3.8 DefinePropertyOrThrow.
 func (r *Runtime) definePropertyOrThrow(o *Object, key Atom, d *PropertyDescriptor) {
 	if !r.defineOwnProperty(o, key, d) {
-		panic(r.newTypeError("cannot redefine property: %s", r.atoms.goString(key)))
+		if o.class != classProxy && !r.isExtensible(o) {
+			if _, ok := r.getOwnProperty(o, key); !ok {
+				panic(r.newTypeError("Cannot define property %s, object is not extensible", r.keyDesc(key)))
+			}
+		}
+		panic(r.newTypeError("Cannot redefine property: %s", r.keyDesc(key)))
 	}
 }
 
@@ -515,7 +524,12 @@ func (r *Runtime) createDataProperty(o *Object, key Atom, v Value) bool {
 // createDataPropertyOrThrow implements §7.3.7.
 func (r *Runtime) createDataPropertyOrThrow(o *Object, key Atom, v Value) {
 	if !r.createDataProperty(o, key, v) {
-		panic(r.newTypeError("cannot define property %s", r.atoms.goString(key)))
+		if o.class != classProxy && !r.isExtensible(o) {
+			if _, ok := r.getOwnProperty(o, key); !ok {
+				panic(r.newTypeError("Cannot add property %s, object is not extensible", r.keyDesc(key)))
+			}
+		}
+		panic(r.newTypeError("Cannot redefine property: %s", r.keyDesc(key)))
 	}
 }
 
@@ -782,6 +796,15 @@ func (r *Runtime) arrayDefineOwnProperty(o *Object, key Atom, d *PropertyDescrip
 	return r.ordinaryDefineOwnProperty(o, key, d)
 }
 
+// setArrayLengthProp is [[Set]] of an array's length, whose invalid
+// values V8 reports naming the assignment ("Failed to set the 'length'
+// property on 'Array': Invalid array length").
+func (r *Runtime) setArrayLengthProp(o *Object, v, receiver Value) bool {
+	r.lengthSets++
+	defer func() { r.lengthSets-- }()
+	return r.ordinarySet(o, atomLength, v, receiver)
+}
+
 // arraySetLength implements §10.4.2.4 ArraySetLength.
 func (r *Runtime) arraySetLength(o *Object, d *PropertyDescriptor) bool {
 	curWritable := o.flags&objLengthReadonly == 0
@@ -800,7 +823,10 @@ func (r *Runtime) arraySetLength(o *Object, d *PropertyDescriptor) bool {
 	newLen := r.toUint32(d.Value)
 	numberLen := r.toNumber(d.Value)
 	if float64(newLen) != numberLen {
-		panic(r.newRangeError("invalid array length"))
+		if r.lengthSets > 0 {
+			panic(r.newRangeError("Failed to set the 'length' property on 'Array': Invalid array length"))
+		}
+		panic(r.newRangeError("Invalid array length"))
 	}
 	if d.HasConfigurable && d.Configurable || d.HasEnumerable && d.Enumerable || d.isAccessor() {
 		return false
@@ -1070,19 +1096,19 @@ func (r *Runtime) set(o *Object, key Atom, v Value, receiver Value) bool {
 				break
 			}
 			if p.class == classArray && key == atomLength {
-				return r.ordinarySet(o, key, v, receiver)
+				return r.setArrayLengthProp(o, v, receiver)
 			}
 		}
 		// add a new own property
 		if o.flags&objExtensible == 0 {
 			if o.class == classArray && key == atomLength {
-				return r.ordinarySet(o, key, v, receiver)
+				return r.setArrayLengthProp(o, v, receiver)
 			}
 			return false
 		}
 		if o.class == classArray {
 			if key == atomLength {
-				return r.ordinarySet(o, key, v, receiver)
+				return r.setArrayLengthProp(o, v, receiver)
 			}
 			if key.isIndex() && o.flags&objFastArray != 0 {
 				i := int(key.index())

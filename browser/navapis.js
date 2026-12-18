@@ -68,7 +68,14 @@
 
   if (typeof G.Navigator !== 'function' || !G.navigator) return;
   const NP = G.Navigator.prototype;
-  const accessor = (name, get) => Object.defineProperty(NP, name, { get: native(get), set: undefined, enumerable: true, configurable: true });
+  const isNavigator = (o) => (typeof N.implementsInterface === 'function' ? N.implementsInterface(o, 'Navigator') : o === G.navigator);
+  const accessor = (name, get) => Object.defineProperty(NP, name, {
+    get: native(function () {
+      if (!isNavigator(this)) throw new TypeError('Illegal invocation');
+      return get.call(this);
+    }),
+    set: undefined, enumerable: true, configurable: true,
+  });
   const ua = String(G.navigator.userAgent || '');
   const chrome = /Chrome\/(\d+)/.exec(ua);
 
@@ -571,6 +578,124 @@
     for (const [n, c] of Object.entries({ Geolocation, GeolocationPositionError, GeolocationCoordinates, GeolocationPosition })) defineGlobal(n, c);
     const geolocation = new Geolocation(KEY);
     accessor('geolocation', function () { return geolocation; });
+  }
+
+  // WebIDL members as Chrome defines them: attributes are enumerable
+  // accessors, operations enumerable data properties, in the given order.
+  const attributes = (proto, members) => {
+    for (const [k, d] of Object.entries(Object.getOwnPropertyDescriptors(members))) {
+      Object.defineProperty(proto, k, d.get ? { get: native(d.get), set: d.set && native(d.set), enumerable: true, configurable: true } : { value: native(d.value), writable: true, enumerable: true, configurable: true });
+    }
+  };
+  const illegalInvocation = () => { throw new TypeError('Illegal invocation'); };
+
+  // ---------------------------------------------------------------- NetworkInformation
+  // navigator.connection of desktop Chrome on a fast network: no `type`
+  // (Android and ChromeOS only), Chrome's rounded estimates.
+  {
+    const own = new WeakSet();
+    const check = (o) => own.has(o) || illegalInvocation();
+    class NetworkInformation extends EventTarget {
+      constructor(k) { if (k !== KEY) illegal(); super(); own.add(this); }
+    }
+    if (N.defineEventHandler) N.defineEventHandler(NetworkInformation.prototype, 'change');
+    attributes(NetworkInformation.prototype, {
+      get effectiveType() { check(this); return '4g'; },
+      get rtt() { check(this); return 50; },
+      get downlink() { check(this); return 10; },
+      get saveData() { check(this); return false; },
+    });
+    tag(NetworkInformation, 'NetworkInformation');
+    defineGlobal('NetworkInformation', NetworkInformation);
+    const connection = new NetworkInformation(KEY);
+    accessor('connection', function () { return connection; });
+  }
+
+  // ---------------------------------------------------------------- UserActivation
+  // Sticky and transient activation from trusted input (activation.go).
+  {
+    const own = new WeakSet();
+    const check = (o) => own.has(o) || illegalInvocation();
+    const state = () => (typeof N.userActivation === 'function' ? N.userActivation() : 0);
+    class UserActivation {
+      constructor(k) { if (k !== KEY) illegal(); own.add(this); }
+    }
+    attributes(UserActivation.prototype, {
+      get hasBeenActive() { check(this); return (state() & 1) !== 0; },
+      get isActive() { check(this); return (state() & 2) !== 0; },
+    });
+    tag(UserActivation, 'UserActivation');
+    defineGlobal('UserActivation', UserActivation);
+    const userActivation = new UserActivation(KEY);
+    accessor('userActivation', function () { return userActivation; });
+  }
+
+  // ---------------------------------------------------------------- MediaDevices
+  // A Mac's built-in microphone, camera and speakers, as Chrome lists them
+  // before the page has a permission: one device of each kind, without
+  // ids or labels. Capture is never granted.
+  {
+    const own = new WeakSet();
+    const check = (o) => own.has(o) || illegalInvocation();
+    const info = new WeakMap();
+    const fields = (o) => info.get(o) || illegalInvocation();
+    class MediaDeviceInfo {
+      constructor(k, kind) { if (k !== KEY) illegal(); info.set(this, { kind }); }
+    }
+    attributes(MediaDeviceInfo.prototype, {
+      get deviceId() { fields(this); return ''; },
+      get kind() { return fields(this).kind; },
+      get label() { fields(this); return ''; },
+      get groupId() { fields(this); return ''; },
+      toJSON() { const f = fields(this); return { deviceId: '', kind: f.kind, label: '', groupId: '' }; },
+    });
+    tag(MediaDeviceInfo, 'MediaDeviceInfo');
+    class InputDeviceInfo extends MediaDeviceInfo {
+      constructor(k, kind) { if (k !== KEY) illegal(); super(k, kind); }
+    }
+    attributes(InputDeviceInfo.prototype, {
+      getCapabilities() { fields(this); return {}; },
+    });
+    tag(InputDeviceInfo, 'InputDeviceInfo');
+    const notAllowed = () => Promise.reject(new DOMException('Permission denied', 'NotAllowedError'));
+    const constraints = ['aspectRatio', 'autoGainControl', 'brightness', 'channelCount', 'colorTemperature', 'contrast', 'deviceId',
+      'displaySurface', 'echoCancellation', 'exposureCompensation', 'exposureMode', 'exposureTime', 'facingMode', 'focusDistance',
+      'focusMode', 'frameRate', 'groupId', 'height', 'iso', 'latency', 'noiseSuppression', 'pan', 'pointsOfInterest', 'resizeMode',
+      'restrictOwnAudio', 'sampleRate', 'sampleSize', 'saturation', 'sharpness', 'suppressLocalAudioPlayback', 'tilt', 'torch',
+      'voiceIsolation', 'whiteBalanceMode', 'width', 'zoom'];
+    class MediaDevices extends EventTarget {
+      constructor(k) { if (k !== KEY) illegal(); super(); own.add(this); }
+    }
+    if (N.defineEventHandler) N.defineEventHandler(MediaDevices.prototype, 'devicechange');
+    attributes(MediaDevices.prototype, {
+      enumerateDevices() {
+        if (!own.has(this)) return Promise.reject(new TypeError('Illegal invocation'));
+        return Promise.resolve([new InputDeviceInfo(KEY, 'audioinput'), new InputDeviceInfo(KEY, 'videoinput'), new MediaDeviceInfo(KEY, 'audiooutput')]);
+      },
+      getSupportedConstraints() {
+        check(this);
+        const o = {};
+        for (const c of constraints) o[c] = true;
+        return o;
+      },
+      getUserMedia() {
+        if (!own.has(this)) return Promise.reject(new TypeError('Illegal invocation'));
+        const c = arguments[0];
+        if (c === undefined || c === null || typeof c !== 'object' || (!c.audio && !c.video)) {
+          return Promise.reject(new TypeError("Failed to execute 'getUserMedia' on 'MediaDevices': At least one of audio and video must be requested"));
+        }
+        return notAllowed();
+      },
+      getDisplayMedia() {
+        if (!own.has(this)) return Promise.reject(new TypeError('Illegal invocation'));
+        return notAllowed();
+      },
+      setCaptureHandleConfig() { check(this); },
+    });
+    tag(MediaDevices, 'MediaDevices');
+    for (const [n, c] of Object.entries({ MediaDevices, MediaDeviceInfo, InputDeviceInfo })) defineGlobal(n, c);
+    const mediaDevices = new MediaDevices(KEY);
+    accessor('mediaDevices', function () { return mediaDevices; });
   }
 
   // ---------------------------------------------------------------- Service Worker interfaces

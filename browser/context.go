@@ -201,6 +201,7 @@ type docState struct {
 	mouse                   mouseState  // input_mouse.go
 	focusSource             bool        // focus moves by mouse or keyboard (FocusEvent.sourceCapabilities)
 	clickEvent              *eventState // the click whose activation behavior runs
+	activation              time.Time   // the last activation notification (zero: none); activation.go
 	spaceTarget             *html.Node  // the control Space went down on
 	target                  *html.Node
 	scrollRestoration       string
@@ -665,6 +666,9 @@ func (cl *class) method(name string, fn js.Func) *class {
 		if d := c.foreignOwner(call); d != nil {
 			return c.forwardMember(d, cl, call, name, memberMethod)
 		}
+		if !c.implements(call, cl) {
+			return c.illegalInvocation(name)
+		}
 		c.calls = append(c.calls, domCall{cl.name, name, false})
 		defer c.popCall()
 		c.ce.stack = append(c.ce.stack, nil)
@@ -674,6 +678,56 @@ func (cl *class) method(name string, fn js.Func) *class {
 	self = cl.proto.DefineFunc(name, idlMethodLength[name], wrapped, js.FlagsDefault)
 	cl.member(name).method = wrapped
 	return cl
+}
+
+// implements is WebIDL's receiver check for a member of cl: the receiver
+// must be a platform object implementing cl, or, for an interface the
+// global object implements (Window, EventTarget), the global object, which
+// an undefined or null receiver stands for. Members called on anything
+// else throw "Illegal invocation", as in Chrome.
+func (c *Context) implements(call *js.Call, cl *class) bool {
+	this := call.This()
+	o := this.Object()
+	if o != nil {
+		if k := o.Class(); k != nil && (k.Is(cl.js) || inheritsFrom(o, cl.proto)) {
+			return true // dynamic objects (newDynamic) have a class of their own
+		}
+		if c.page.globals[o] == nil {
+			return false
+		}
+	}
+	w := c.classes["Window"]
+	if w == nil || !w.js.Is(cl.js) {
+		return false
+	}
+	if o == nil {
+		if !this.IsUndefined() && !this.IsNull() {
+			return false
+		}
+		if c.window != nil {
+			call.SetThis(c.window.Value())
+		}
+	}
+	return true
+}
+
+// promiseMembers are the operations and attributes that return a promise:
+// for them a failed receiver check rejects the promise instead of
+// throwing, as WebIDL turns their exceptions into rejections.
+var promiseMembers = map[string]bool{
+	"exitFullscreen": true, "requestFullscreen": true, "requestPointerLock": true,
+	"scroll": true, "scrollBy": true, "scrollTo": true, "scrollIntoView": true,
+	"getHighEntropyValues": true, "decode": true, "play": true, "whenDefined": true,
+	"ready": true, "loaded": true, "finished": true, "closed": true,
+}
+
+// illegalInvocation is the result of a member called on a receiver that
+// does not implement its interface.
+func (c *Context) illegalInvocation(name string) (js.Value, error) {
+	if promiseMembers[name] {
+		return c.rejectedPromise(c.realm.NewError(js.KindTypeError, "Illegal invocation").Value()), nil
+	}
+	return js.Undefined, js.TypeError("Illegal invocation")
 }
 
 // domCall is a DOM method or attribute setter that is running.
@@ -793,6 +847,9 @@ func (cl *class) accessor(name string, get getterFunc, set setterFunc) *class {
 			if d := c.foreignOwner(call); d != nil {
 				return c.forwardMember(d, cl, call, name, memberGet)
 			}
+			if !c.implements(call, cl) {
+				return c.illegalInvocation(name)
+			}
 			return get(call.This())
 		}
 	}
@@ -802,6 +859,9 @@ func (cl *class) accessor(name string, get getterFunc, set setterFunc) *class {
 			c.unwrapProxyThis(call)
 			if d := c.foreignOwner(call); d != nil {
 				return c.forwardMember(d, cl, call, name, memberSet)
+			}
+			if !c.implements(call, cl) {
+				return js.Undefined, js.TypeError("Illegal invocation")
 			}
 			c.calls = append(c.calls, domCall{cl.name, name, true})
 			defer c.popCall()

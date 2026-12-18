@@ -198,6 +198,9 @@ func (c *Context) KeyDown(k KeyInit) {
 	if t == nil {
 		return
 	}
+	if k.Key != "Escape" {
+		c.notifyActivation()
+	}
 	ok := c.dispatch(c.wrap(t).Object(), c.keyboardEvent("keydown", k))
 	if !ok || c.disposed {
 		return

@@ -595,7 +595,7 @@ func (nsExotic) getOwnProperty(r *Runtime, o *Object, key Atom) (PropertyDescrip
 	nd := o.internal.(*nsData)
 	if c, ok := nd.cells[key]; ok {
 		if c.v.k == kindUninit {
-			panic(r.newReferenceError("%s is not initialized", r.atoms.goString(key)))
+			panic(r.newReferenceError("Cannot access '%s' before initialization", r.atoms.goString(key)))
 		}
 		return dataDesc(c.v, propWritable|propEnumerable), true
 	}
@@ -632,7 +632,7 @@ func (nsExotic) get(r *Runtime, o *Object, key Atom, receiver Value) Value {
 	nd := o.internal.(*nsData)
 	if c, ok := nd.cells[key]; ok {
 		if c.v.k == kindUninit {
-			panic(r.newReferenceError("%s is not initialized", r.atoms.goString(key)))
+			panic(r.newReferenceError("Cannot access '%s' before initialization", r.atoms.goString(key)))
 		}
 		return c.v
 	}

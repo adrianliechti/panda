@@ -94,9 +94,9 @@ func (r *Runtime) toNumber(v Value) float64 {
 	case KindString:
 		return stringToNumber(v.str())
 	case KindSymbol:
-		panic(r.newTypeError("cannot convert symbol to number"))
+		panic(r.newTypeError("Cannot convert a Symbol value to a number"))
 	case KindBigInt:
-		panic(r.newTypeError("cannot convert bigint to number"))
+		panic(r.newTypeError("Cannot convert a BigInt value to a number"))
 	case KindObject:
 		return r.toNumber(r.toPrimitive(v, hintNumber))
 	}
@@ -312,9 +312,18 @@ func (r *Runtime) toLength(v Value) int64 {
 
 // toIndex implements §7.1.22 ToIndex.
 func (r *Runtime) toIndex(v Value) int64 {
+	return r.toIndexMsg(v, "Invalid value: not (convertible to) a safe integer")
+}
+
+// toIndexMsg is ToIndex throwing a RangeError with msg, where %s stands for
+// the value (V8 names the failing index by its use).
+func (r *Runtime) toIndexMsg(v Value, msg string) int64 {
 	f := r.toIntegerOrInfinity(v)
 	if f < 0 || f > 9007199254740991 {
-		panic(r.newRangeError("invalid array index"))
+		if strings.Contains(msg, "%s") {
+			panic(r.newRangeError(msg, r.numberToString(f)))
+		}
+		panic(r.newRangeError("%s", msg))
 	}
 	return int64(f)
 }
@@ -338,7 +347,7 @@ func (r *Runtime) toString(v Value) *String {
 	case KindBigInt:
 		return asciiString(v.big().String())
 	case KindSymbol:
-		panic(r.newTypeError("cannot convert symbol to string"))
+		panic(r.newTypeError("Cannot convert a Symbol value to a string"))
 	case KindObject:
 		return r.toString(r.toPrimitive(v, hintString))
 	}
@@ -358,7 +367,7 @@ func (r *Runtime) toObject(v Value) *Object {
 	case KindObject:
 		return v.obj()
 	case KindUndefined, KindNull:
-		panic(r.newTypeError("cannot convert %s to object", r.typeofString(v)))
+		panic(r.newTypeError("Cannot convert undefined or null to object"))
 	}
 	return r.wrapPrimitive(v)
 }
@@ -468,7 +477,7 @@ func (r *Runtime) typeOf(v Value) Value {
 // requireObjectCoercible implements §7.2.1.
 func (r *Runtime) requireObjectCoercible(v Value) {
 	if v.k == KindUndefined || v.k == KindNull {
-		panic(r.newTypeError("cannot convert %s to object", r.typeofString(v)))
+		panic(r.newTypeError("Cannot convert undefined or null to object"))
 	}
 }
 
@@ -614,7 +623,7 @@ func (r *Runtime) addValues(a, b Value) Value {
 	if na.k == KindBigInt && nb.k == KindBigInt {
 		return bigVal(new(big.Int).Add(na.big(), nb.big()))
 	}
-	panic(r.newTypeError("cannot mix BigInt and other types, use explicit conversions"))
+	panic(r.newTypeError("Cannot mix BigInt and other types, use explicit conversions"))
 }
 
 // arith applies a numeric binary operator (other than +).
@@ -627,7 +636,7 @@ func (r *Runtime) arith(op int, a, b Value) Value {
 	if na.k == KindBigInt && nb.k == KindBigInt {
 		return bigVal(r.bigintOp(op, na.big(), nb.big()))
 	}
-	panic(r.newTypeError("cannot mix BigInt and other types, use explicit conversions"))
+	panic(r.newTypeError("Cannot mix BigInt and other types, use explicit conversions"))
 }
 
 const (
@@ -833,12 +842,12 @@ func (r *Runtime) bigintOp(op int, x, y *big.Int) *big.Int {
 		return z.Mul(x, y)
 	case opDiv:
 		if y.Sign() == 0 {
-			panic(r.newRangeError("division by zero"))
+			panic(r.newRangeError("Division by zero"))
 		}
 		return z.Quo(x, y)
 	case opMod:
 		if y.Sign() == 0 {
-			panic(r.newRangeError("division by zero"))
+			panic(r.newRangeError("Division by zero"))
 		}
 		return z.Rem(x, y)
 	case opPow:

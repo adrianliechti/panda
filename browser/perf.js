@@ -520,7 +520,21 @@
     accessor('navigation', function () { return navigation; });
     accessor('eventCounts', function () { return eventCounts; });
   }
-  accessor('memory', function () { return { jsHeapSizeLimit: 4294705152, totalJSHeapSize: 10000000, usedJSHeapSize: 10000000 }; });
+  // performance.memory: a new MemoryInfo per read, with Chrome's quantized
+  // values (no --enable-precise-memory-info). MemoryInfo has no interface
+  // object: its prototype has no constructor and inherits Object.prototype.
+  {
+    const own = new WeakSet();
+    const check = (o) => { if (!own.has(o)) throw new TypeError('Illegal invocation'); };
+    const MP = Object.create(Object.prototype, Object.getOwnPropertyDescriptors({
+      get totalJSHeapSize() { check(this); return 10000000; },
+      get usedJSHeapSize() { check(this); return 10000000; },
+      get jsHeapSizeLimit() { check(this); return 3760000000; },
+    }));
+    for (const k of Object.getOwnPropertyNames(MP)) Object.defineProperty(MP, k, { enumerable: true });
+    Object.defineProperty(MP, Symbol.toStringTag, { value: 'MemoryInfo', configurable: true });
+    accessor('memory', function () { const m = Object.create(MP); own.add(m); return m; });
+  }
   if (N.defineEventHandler) N.defineEventHandler(P, 'resourcetimingbufferfull');
 
   defineGlobal('PerformanceEntry', PerformanceEntry);

@@ -69,6 +69,15 @@ then stop the page's scripts. For pages that render late, use `-until load`,
 JavaScript entirely, which is fastest for server-rendered pages. Run
 `panda help` for all flags, and `panda <server> -h` for a server's.
 
+When a site's bot check rejects panda, `-trace-probes FILE` writes what the
+page's scripts looked at: every native call, and every computed property
+read or `in` test on a browser object, with the values panda returned.
+Compare them with what Chrome returns for the same expressions.
+
+```sh
+panda eval -trace-probes probes.txt https://example.com 'document.title'
+```
+
 | Server | Protocol |
 |---|---|
 | `mcp` | Model Context Protocol tools for AI agents |

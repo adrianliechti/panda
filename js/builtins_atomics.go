@@ -62,7 +62,7 @@ func (r *Runtime) validateIntegerTA(v Value, waitable bool) *typedArray {
 		ta, _ = v.obj().internal.(*typedArray)
 	}
 	if ta == nil {
-		panic(r.newTypeError("Atomics operation on a non-typed-array"))
+		panic(r.newTypeError("%s is not an integer typed array.", r.noSideEffectsToString(v)))
 	}
 	if ta.isOutOfBounds(r) {
 		panic(r.newTypeError("TypedArray is detached or out of bounds"))
@@ -78,7 +78,7 @@ func (r *Runtime) validateIntegerTA(v Value, waitable bool) *typedArray {
 		if waitable {
 			panic(r.newTypeError("Atomics.wait/notify requires an Int32Array or BigInt64Array"))
 		}
-		panic(r.newTypeError("Atomics operation on a non-integer typed array"))
+		panic(r.newTypeError("%s is not an integer typed array.", r.noSideEffectsToString(v)))
 	}
 	return ta
 }

@@ -460,7 +460,7 @@ func (r *Runtime) initReflect() {
 	hideFrame(r.defineFunc(re, "apply", 3, func(r *Runtime, this Value, args []Value) Value {
 		f := arg(args, 0)
 		if !f.isCallable() {
-			panic(r.newTypeError("Reflect.apply: target is not a function"))
+			panic(r.newTypeError("Function.prototype.apply was called on %s, which is %s and not a function", r.noSideEffectsToString(f), r.typeWithArticle(f)))
 		}
 		list := r.createListFromArrayLike(arg(args, 2))
 		return r.call(f, arg(args, 1), list...)
@@ -468,7 +468,7 @@ func (r *Runtime) initReflect() {
 	reflectConstruct := r.defineFunc(re, "construct", 2, func(r *Runtime, this Value, args []Value) Value {
 		f := arg(args, 0)
 		if !f.isConstructor() {
-			panic(r.newTypeError("Reflect.construct: target is not a constructor"))
+			panic(r.newTypeError("%s is not a constructor", r.noSideEffectsToString(f)))
 		}
 		nt := f
 		if len(args) > 2 {
