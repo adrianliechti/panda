@@ -1,7 +1,11 @@
 (function (N) {
   'use strict';
-  // In-memory IndexedDB (W3C Indexed Database API 3.0). Databases live for the
-  // lifetime of the page's realm. Requests run in order inside their
+  // IndexedDB (W3C Indexed Database API 3.0). The databases of an origin live
+  // in the browser's storage of the origin (storage.go), for the browser's
+  // lifetime: a realm loads a database when it opens it and sends the
+  // changes of each committed transaction back, so the data outlives the
+  // document and the browser's other pages see it. Without that storage (an
+  // opaque origin) databases live in the realm. Requests run in order inside their
   // transaction, one per task; a transaction stays active until the task that
   // created it (or that delivered one of its events) has finished, including
   // its microtasks, and commits once it is inactive with nothing left to run.
@@ -380,11 +384,108 @@
   const databases = new Map(); // name -> database
   const connectionQueues = new Map(); // name -> pending open/delete operations
 
-  const newDatabase = (name) => ({ name, version: 0, stores: new Map(), connections: new Set(), waiters: [], txs: [] });
-  const newStore = (name, keyPath, autoIncrement) =>
-    ({ name, keyPath, autoIncrement, current: 1, records: [], indexes: new Map(), deleted: false });
+  // gen is the backend generation the realm's copy matches (-1: none there
+  // yet, null: stale); sid identifies a store across renames.
+  const newDatabase = (name) => ({ name, version: 0, stores: new Map(), connections: new Set(), waiters: [], txs: [], gen: -1, nextSid: 1 });
+  const newStore = (name, keyPath, autoIncrement, sid) =>
+    ({ name, keyPath, autoIncrement, current: 1, records: [], indexes: new Map(), deleted: false, sid });
   const newIndex = (store, name, keyPath, unique, multiEntry) =>
     ({ store, name, keyPath, unique, multiEntry, entries: [], ready: false, deleted: false });
+
+  // ------------------------------------------------------------ backend
+  const hasBackend = () => typeof N.idbGen === 'function' && typeof N.storableEncode === 'function' && N.idbGen('') !== undefined;
+  // Keys travel as [type, value] (binary as an ArrayBuffer); records are
+  // named by a canonical string of the key (equal keys, equal strings).
+  const keyEnc = (k) => (k.t === BIN ? [BIN, k.v.slice().buffer] : k.t === ARR ? [ARR, k.v.map(keyEnc)] : [k.t, k.v]);
+  const keyDec = (e) => (e[0] === BIN ? { t: BIN, v: new Uint8Array(e[1]) } : e[0] === ARR ? { t: ARR, v: e[1].map(keyDec) } : { t: e[0], v: e[1] });
+  const hex = (u) => { let s = ''; for (let i = 0; i < u.length; i++) s += (u[i] < 16 ? '0' : '') + u[i].toString(16); return s; };
+  const keyJ = (k) => (k.t === BIN ? [BIN, hex(k.v)] : k.t === ARR ? [ARR, k.v.map(keyJ)] : [k.t, k.t === STR ? k.v : String(k.v)]);
+  const keyStr = (k) => JSON.stringify(keyJ(k));
+  const schemaOf = (db) => [...db.stores.values()].filter((s) => !s.deleted).map((s) => ({
+    sid: s.sid, name: s.name, keyPath: s.keyPath, autoIncrement: s.autoIncrement,
+    indexes: [...s.indexes.values()].filter((i) => !i.deleted).map((i) => ({ name: i.name, keyPath: i.keyPath, unique: i.unique, multiEntry: i.multiEntry })),
+  }));
+  // Replaces db's data with the backend's, keeping the store and index
+  // objects that remain (handles of transactions not started hold them).
+  function applyLoad(db, data) {
+    const bySid = new Map();
+    for (const s of db.stores.values()) bySid.set(s.sid, s);
+    const stores = new Map();
+    for (const s of data.stores) {
+      const sp = s.spec;
+      let store = bySid.get(sp.sid);
+      bySid.delete(sp.sid);
+      if (!store) store = newStore(sp.name, sp.keyPath, sp.autoIncrement, sp.sid);
+      store.name = sp.name;
+      store.deleted = false;
+      store.current = s.current;
+      const recs = s.records.map((r) => ({ key: keyDec(r[0]), value: N.storableDecode(r[1]) }));
+      recs.sort((a, b) => cmp(a.key, b.key));
+      store.records = recs;
+      const indexes = new Map();
+      for (const ix of sp.indexes) {
+        const idx = store.indexes.get(ix.name) || newIndex(store, ix.name, ix.keyPath, ix.unique, ix.multiEntry);
+        const entries = [];
+        for (const r of recs) for (const k of indexKeys(idx, r.value)) entries.push({ key: k, pk: r.key });
+        entries.sort(entryCmp);
+        idx.entries = entries;
+        idx.ready = true;
+        idx.deleted = false;
+        indexes.set(ix.name, idx);
+      }
+      for (const [n, i] of store.indexes) if (!indexes.has(n)) i.deleted = true;
+      store.indexes = indexes;
+      stores.set(sp.name, store);
+    }
+    for (const s of bySid.values()) { s.deleted = true; for (const i of s.indexes.values()) i.deleted = true; }
+    db.stores = stores;
+    db.version = data.version;
+    db.nextSid = data.nextSid;
+    db.gen = data.gen;
+  }
+  // The realm's copy of database name, made current with the backend
+  // unless a transaction of the realm is using it.
+  function syncDatabase(name) {
+    let db = databases.get(name);
+    if (!hasBackend()) return db;
+    const gen = N.idbGen(name);
+    if (db && (db.gen === gen || db.txs.length)) return db;
+    if (gen < 0) {
+      // gone from the backend (deleted by another page): a copy still open
+      // here stays until its connections close
+      if (db && db.version > 0 && !db.connections.size) { databases.delete(name); db = undefined; }
+      return db;
+    }
+    if (!db) { db = newDatabase(name); databases.set(name, db); }
+    applyLoad(db, N.idbLoad(name));
+    return db;
+  }
+  // Sends what a committing transaction changed to the backend: its stores'
+  // new and removed records (the records are sorted by key, so the old and
+  // new lists are walked together), and the schema after an upgrade.
+  function persist(tx) {
+    if (!hasBackend() || (tx.mode === 'readonly' && !tx.upgrade)) return;
+    const db = tx.db;
+    const stores = [];
+    for (const [store, snap] of tx.snaps) {
+      if (store.deleted) continue;
+      const puts = [], dels = [], a = snap.records, b = store.records;
+      const put = (r) => puts.push([keyStr(r.key), keyEnc(r.key), N.storableEncode(r.value)]);
+      let i = 0, j = 0;
+      while (i < a.length || j < b.length) {
+        const c = i >= a.length ? 1 : j >= b.length ? -1 : cmp(a[i].key, b[j].key);
+        if (c < 0) dels.push(keyStr(a[i++].key));
+        else if (c > 0) put(b[j++]);
+        else { if (a[i] !== b[j]) put(b[j]); i++; j++; }
+      }
+      stores.push({ sid: store.sid, current: store.current, puts, dels });
+    }
+    if (!stores.length && !tx.upgrade) return;
+    const before = N.idbGen(db.name);
+    const gen = N.idbCommit(db.name, { version: db.version, nextSid: db.nextSid, schema: tx.upgrade ? schemaOf(db) : null, stores });
+    // another page's commit in between: this copy misses it, reload later
+    db.gen = before === db.gen ? gen : null;
+  }
 
   // Saves a store's data before a transaction first changes it.
   function touch(tx, store) {
@@ -575,6 +676,7 @@
     task(() => {
       if (tx.state !== 'committing') return;
       tx.state = 'finished';
+      persist(tx);
       tx.snaps = new Map();
       if (tx.upgrade) tx.conn.upgradeTx = null;
       fire(tx.obj, new Event('complete'));
@@ -708,7 +810,7 @@
   }
   function openDatabase(req, name, version, done) {
     const rs = S.get(req);
-    let db = databases.get(name);
+    let db = syncDatabase(name);
     if (db && db.version === 0) db = undefined;
     if (version === undefined) version = db ? db.version : 1;
     if (db && db.version > version) {
@@ -763,7 +865,7 @@
   }
   function deleteDatabase(req, name, done) {
     const rs = S.get(req);
-    const db = databases.get(name);
+    const db = syncDatabase(name);
     const finish = (oldVersion) => {
       rs.done = true;
       rs.result = undefined;
@@ -773,6 +875,7 @@
     if (!db) { finish(0); return; }
     waitForOthers(db, null, req, null, () => {
       if (databases.get(name) === db) databases.delete(name);
+      if (hasBackend()) N.idbDelete(name);
       finish(db.version);
     });
   }
@@ -808,6 +911,7 @@
       return obj;
     }
     databases() {
+      if (hasBackend()) return Promise.resolve(N.idbList());
       const out = [];
       for (const db of databases.values()) if (db.version > 0) out.push({ name: db.name, version: db.version });
       return Promise.resolve(out);
@@ -868,7 +972,7 @@
       if (autoIncrement && (keyPath === '' || Array.isArray(keyPath))) {
         throw err('InvalidAccessError', 'The autoIncrement option was set but the keyPath option was empty or an array.');
       }
-      const store = newStore(name, keyPath, autoIncrement);
+      const store = newStore(name, keyPath, autoIncrement, c.db.nextSid++);
       c.db.stores.set(name, store);
       return storeHandle(tx, store);
     }
@@ -900,6 +1004,9 @@
       }
       if (c.upgradeTx) throw err('InvalidStateError', 'A version change transaction is running.');
       if (c.closePending) throw err('InvalidStateError', 'The database connection is closing.');
+      // another page's commits since this copy was loaded (none of this
+      // realm's transactions is using it)
+      if (!c.db.txs.length) syncDatabase(c.db.name);
       for (const n of names) if (!c.db.stores.has(n)) throw err('NotFoundError', 'One of the specified object stores was not found.');
       if (!names.length) throw err('InvalidAccessError', 'The storeNames parameter was empty.');
       const tx = newTransaction(c, new Set(names), mode, durability);

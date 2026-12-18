@@ -241,6 +241,9 @@ func (f *frame) newDocument(u *url.URL, body []byte, mimeType string, creator *C
 		r.originKey = creator.originKey()
 		r.base = creator.baseURL().String()
 	}
+	if f.sandboxedOrigin() {
+		r.origin, r.originKey = "null", "" // a unique opaque origin (originKey)
+	}
 	old := f.ctx
 	f.ctx = nc
 	if old != nil {
@@ -254,6 +257,25 @@ func (f *frame) newDocument(u *url.URL, body []byte, mimeType string, creator *C
 		f.page.emit(FrameEvent{Kind: FrameCommitted, Frame: Frame{f}, URL: u.String(), LoaderID: loaderID, Context: nc})
 	}
 	return nc
+}
+
+// sandboxedOrigin reports whether f's documents get an opaque origin: its
+// iframe has a sandbox attribute without allow-same-origin (HTML's
+// sandboxed origin browsing context flag).
+func (f *frame) sandboxedOrigin() bool {
+	if f.element == nil {
+		return false
+	}
+	v, ok := getAttr(f.element, "sandbox")
+	if !ok {
+		return false
+	}
+	for _, t := range strings.Fields(strings.ToLower(v)) {
+		if t == "allow-same-origin" {
+			return false
+		}
+	}
+	return true
 }
 
 // emitFrame emits a FrameEvent about c's browsing context.

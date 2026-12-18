@@ -82,6 +82,7 @@
   // Crossing realms (worker.js): [N.realmCloneSym]() returns { type, data }
   // (data structured-cloneable); N.realmDecoders[type](data) rebuilds it.
   N.realmCloneSym = N.hiddenSymbol('realmClone'); N.realmDecoders = {};
+  N.realmCloneOf = (v) => (v !== null && typeof v === 'object' && typeof v[N.realmCloneSym] === 'function' ? v[N.realmCloneSym]() : undefined);
   // DOMException is the engine's; serializable through cloneSym.
   const DOMException = globalThis.DOMException;
   Object.defineProperty(DOMException.prototype, cloneSym, {
@@ -126,8 +127,13 @@
         if (typeof v.stack === 'string') Object.defineProperty(e, 'stack', { value: v.stack, writable: true, configurable: true, enumerable: false });
         return e;
       }
-      default:
+      default: {
         if (/^(Big)?(Ui|I)nt(8|16|32|64)(Clamped)?Array$|^Float(32|64)Array$/.test(brand) && typeof globalThis[brand] === 'function') return new globalThis[brand](N.foreignBytes(v));
+        // a platform object with realm-crossing hooks: its realm describes
+        // it, this realm rebuilds it
+        const rc = N.foreignNative(v, 'realmCloneOf');
+        if (rc && typeof rc.type === 'string' && typeof N.realmDecoders[rc.type] === 'function') return N.realmDecoders[rc.type](rc.data);
+      }
     }
     throw cloneError(brand);
   };

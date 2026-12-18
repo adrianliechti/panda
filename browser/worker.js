@@ -119,6 +119,10 @@
     return { root, objs, ports: ports.map(enc) };
   }
 
+  // Values IndexedDB keeps in the browser's storage (idb.js).
+  N.storableEncode = (value) => encodeCloned(value, []);
+  N.storableDecode = (data) => decode(data).value;
+
   function decode(data) {
     const objs = data.objs;
     const made = new Array(objs.length);

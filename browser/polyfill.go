@@ -50,6 +50,8 @@ var (
 	cssomPolyfillSource string
 	//go:embed worker.js
 	workerSource string
+	//go:embed opfs.js
+	opfsSource string
 )
 
 type polyfillFile struct {
@@ -82,6 +84,7 @@ var polyfillPrograms = func() []polyfillFile {
 		{"svg.js", svgSource},
 		{"navigation.js", navigationSource}, // navigation.go
 		{"worker.js", workerSource},         // reshapes a worker realm's global
+		{"opfs.js", opfsSource},             // after worker.js: it needs the shaped worker globals
 		{"idl.js", idlFixupSource},          // last: WebIDL shape of the interfaces above
 	} {
 		p, err := js.CompileBuiltin("panda:"+f.name, f.src)
@@ -130,6 +133,7 @@ func (c *Context) runPolyfill() {
 	c.installWebAPIHelpers(c.native)
 	c.installClipboardNatives(c.native)
 	c.installWorkerNatives(c.native)
+	c.installStorageNatives(c.native)     // storage_natives.go
 	c.installNavigationNatives(c.native)  // navigation.go
 	c.installTimeZoneNatives(c.native)    // timezone.go
 	c.installCustomStateNatives(c.native) // internals.go

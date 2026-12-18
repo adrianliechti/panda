@@ -62,11 +62,11 @@ type Browser struct {
 	client *http.Client
 	log    *slog.Logger
 
-	mu           sync.Mutex
-	localStorage map[string]*storageArea // by origin
-	pages        map[string]*Page
-	contexts     map[string]bool
-	blobs        sync.Map // blob URL store: URL -> blobEntry (blob_urls.go)
+	mu       sync.Mutex
+	origins  map[string]*originStorage // by origin: localStorage, IndexedDB, OPFS (storage.go)
+	pages    map[string]*Page
+	contexts map[string]bool
+	blobs    sync.Map // blob URL store: URL -> blobEntry (blob_urls.go)
 }
 
 // New creates a Browser.
@@ -98,12 +98,12 @@ func New(opts Options) *Browser {
 		client = &http.Client{Jar: newCookieJar(jar), Timeout: opts.NavigationTimeout, Transport: opts.Transport}
 	}
 	return &Browser{
-		opts:         opts,
-		client:       client,
-		log:          opts.Logger,
-		localStorage: map[string]*storageArea{},
-		pages:        map[string]*Page{},
-		contexts:     map[string]bool{},
+		opts:     opts,
+		client:   client,
+		log:      opts.Logger,
+		origins:  map[string]*originStorage{},
+		pages:    map[string]*Page{},
+		contexts: map[string]bool{},
 	}
 }
 
@@ -138,16 +138,8 @@ func (b *Browser) Close() {
 	}
 }
 
-func (b *Browser) storageFor(origin string) *storageArea {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	s := b.localStorage[origin]
-	if s == nil {
-		s = newStorageArea()
-		b.localStorage[origin] = s
-	}
-	return s
-}
+// storageFor is the localStorage area of origin.
+func (b *Browser) storageFor(origin string) *storageArea { return b.originStorage(origin).local }
 
 func newID() string {
 	var buf [16]byte

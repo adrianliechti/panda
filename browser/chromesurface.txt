@@ -249,6 +249,16 @@ FileList !illegal -length:0 -name -prototype
 FileList.prototype length item:1 -constructor:0 -@Symbol.toStringTag -@Symbol.iterator:0=Array.prototype.values
 FileReader !new -length:0 -name -prototype EMPTY LOADING DONE
 FileReader.prototype readyState result error onloadstart onprogress onload onabort onerror onloadend EMPTY LOADING DONE abort:0 readAsArrayBuffer:1 readAsBinaryString:1 readAsDataURL:1 readAsText:1 -constructor:0 -@Symbol.toStringTag
+FileSystemDirectoryHandle !illegal -length:0 -name -prototype
+FileSystemDirectoryHandle.prototype getDirectoryHandle:1 getFileHandle:1 removeEntry:1 resolve:1 entries:0 keys:0 values:0 -constructor:0 -@Symbol.toStringTag -@Symbol.asyncIterator:0=entries
+FileSystemFileHandle !illegal -length:0 -name -prototype
+FileSystemFileHandle.prototype createWritable:0 getFile:0 move:1 -constructor:0 -@Symbol.toStringTag
+FileSystemHandle !illegal -length:0 -name -prototype
+FileSystemHandle.prototype kind name isSameEntry:1 queryPermission:0 remove:0 requestPermission:0 -constructor:0 -@Symbol.toStringTag
+FileSystemSyncAccessHandle !illegal -length:0 -name -prototype
+FileSystemSyncAccessHandle.prototype close:0 flush:0 getSize:0 read:1 truncate:1 write:1 mode -constructor:0 -@Symbol.toStringTag
+FileSystemWritableFileStream !illegal -length:0 -name -prototype
+FileSystemWritableFileStream.prototype seek:1 truncate:1 write:1 mode -constructor:0 -@Symbol.toStringTag
 FocusEvent !new -length:1 -name -prototype
 FocusEvent.prototype relatedTarget -constructor:1 -@Symbol.toStringTag
 FontFace !new -length:2 -name -prototype
