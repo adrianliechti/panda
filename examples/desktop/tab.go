@@ -542,7 +542,7 @@ const startPage = `<!doctype html>
     <li><a href="https://example.com">example.com</a></li>
     <li><a href="https://go.dev">go.dev</a></li>
     <li><a href="https://news.ycombinator.com">Hacker News</a></li>
-    <li><a href="https://en.wikipedia.org/wiki/Giant_panda">Wikipedia: Giant scout</a></li>
+    <li><a href="https://en.wikipedia.org/wiki/Giant_panda">Wikipedia: Giant panda</a></li>
   </ul>
 </main>
 </body>

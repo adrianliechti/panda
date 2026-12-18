@@ -297,7 +297,7 @@ func TestResolveInput(t *testing.T) {
 		"localhost:8080/x":       "http://localhost:8080/x",
 		"127.0.0.1:3000":         "http://127.0.0.1:3000",
 		"[::1]:3000":             "http://[::1]:3000",
-		"giant scout":            "https://html.duckduckgo.com/html/?q=giant+scout",
+		"giant panda":            "https://html.duckduckgo.com/html/?q=giant+panda",
 		"scout":                  "https://html.duckduckgo.com/html/?q=scout",
 		"what is go.dev":         "https://html.duckduckgo.com/html/?q=what+is+go.dev",
 		"example.com/a b":        "https://html.duckduckgo.com/html/?q=example.com%2Fa+b",

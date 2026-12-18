@@ -8,8 +8,8 @@ import (
 
 	"golang.org/x/net/html"
 
-	"panda/layout"
-	"panda/layout/layouttest"
+	"scout/layout"
+	"scout/layout/layouttest"
 )
 
 // overStyler gives some elements other styles than its base styler.

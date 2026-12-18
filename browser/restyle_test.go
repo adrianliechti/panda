@@ -9,7 +9,7 @@ import (
 
 	"golang.org/x/net/html"
 
-	"panda/layout"
+	"scout/layout"
 )
 
 // Restyling the layout (layout.go lyRestyle): changes of styles that only
