@@ -467,7 +467,9 @@ func (t *Tab) navigateUntil(ctx context.Context, rawURL, event string) error {
 			return err
 		case le := <-events:
 			switch {
-			case le.Name == "init" && loader == "":
+			case le.Name == "init":
+				// the first document, or the one that replaced it before
+				// it got to event (location.replace while loading)
 				loader = le.LoaderID
 			case le.Name == event && loader != "" && le.LoaderID == loader:
 				cancel() // stop waiting for load; the page keeps loading

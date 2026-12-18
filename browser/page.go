@@ -494,11 +494,13 @@ func (p *Page) navigateAndWait(ctx context.Context, req *navRequest) error {
 		err    error
 	}
 	committed := make(chan result, 1)
-	loads := make(chan string, 16)
+	// One channel keeps init (a top-level document committed) and load in
+	// order.
+	events := make(chan LifecycleEvent, 64)
 	unsub := p.Subscribe(func(ev Event) {
-		if le, ok := ev.(LifecycleEvent); ok && le.Name == "load" {
+		if le, ok := ev.(LifecycleEvent); ok && (le.Name == "load" || le.Name == "init") {
 			select {
-			case loads <- le.LoaderID:
+			case events <- le:
 			default:
 			}
 		}
@@ -520,8 +522,16 @@ func (p *Page) navigateAndWait(ctx context.Context, req *navRequest) error {
 	}
 	for {
 		select {
-		case l := <-loads:
-			if l == loader {
+		case le := <-events:
+			switch {
+			case le.Name == "init" && le.LoaderID != loader:
+				// The document navigated itself before its load event (a
+				// script's location.replace while loading: it never loads),
+				// so wait for the document that replaced it, as Chrome's
+				// automation does. The init events before ours, from
+				// earlier documents, give way to ours, which comes later.
+				loader = le.LoaderID
+			case le.Name == "load" && le.LoaderID == loader:
 				return nil
 			}
 		case <-ctx.Done():
