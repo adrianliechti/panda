@@ -23,22 +23,43 @@ module does not depend on it.
 
 ## How it works
 
+A frame is not a new screenshot. `browser.Renderer` keeps the viewport's
+image and repaints only what changed since the frame before:
+
+- **Scrolling moves the pixels.** Only the strip that scrolls into view
+  is painted, plus the fixed and sticky boxes, where they were and where
+  they are. The tab rounds wheel and trackpad deltas to whole device
+  pixels, keeping the rest for the next event, so that pixels can move.
+- **Other changes repaint what differs.** When the layout changed (a
+  `:hover` style, typing, a script changing the DOM), the renderer
+  compares the display items with those of the frame before. Only the
+  items that differ in what they paint, where, or in paint order are
+  painted, where they were and where they are. Canvases are painted again
+  for every frame, and count as changed only when their pixels did.
+- **The rest is painted in parallel.** A first frame, a resize or a change
+  to most of the page is painted in bands, on all cores.
+- **Images load in the background.** A frame doesn't wait for them. A
+  later frame shows them once they have loaded.
+
+Each frame tells the window how far its pixels moved (`Shift`) and which
+areas it painted (`Damage`):
+
 - `tab.go` drives one `browser.Page`. Input is queued, so the window never
-  waits for the page. Mouse moves and scroll deltas are merged. A paint
-  goroutine checks the page whenever input or a page event arrives, and
-  ten times a second otherwise. It takes a new `ScreenshotImage` only when
-  the document, its mutations, the scroll position, the viewport or the
-  input have changed. The window is a `View` that shows the frames, the
-  location and the cursor.
-- `app_darwin.m` and `main_darwin.go` are the macOS window. A page view
-  draws the latest frame and passes mouse, wheel and keyboard events to
-  Go.
-- `main_windows.go` is the Windows window. A child window blits the frames
-  with `SetDIBitsToDevice` and passes the input to Go. It is aware of
-  per-monitor DPI, and it activates version 6 of the common controls for
-  the current look.
+  waits for the page. Mouse moves and scroll deltas are merged. The paint
+  goroutine renders a frame on every input and page event. It also renders
+  one 60 times a second while the page is changing, and 10 times a second
+  once it has been still for a second.
+- `app_darwin.m` and `main_darwin.go` are the macOS window. The page view
+  is a layer-hosting view: it shows the frame as a grid of 256×256-pixel
+  Core Animation tiles, which the GPU composites. A frame gives new contents
+  only to the tiles it changed, or to all of them when it scrolled.
+- `main_windows.go` is the Windows window. It keeps a BGRX copy of the
+  frame and applies each frame's shift and damage to it. It invalidates
+  only the changed areas, which `WM_PAINT` copies with `SetDIBitsToDevice`.
+  It is aware of per-monitor DPI, and it activates version 6 of the common
+  controls for the current look.
 - `keys.go` maps macOS key codes and Windows virtual-key codes to DOM key
-  events.
+  events. `pixels.go` moves and converts the Windows copy's pixels.
 
 Clicks, typing, pasting, wheel and keyboard scrolling, links, forms,
 history and `:hover` styles all work. Popups open in the same window.

@@ -68,9 +68,10 @@ type window struct {
 	target atomic.Uintptr // the main window, once created
 
 	mu      sync.Mutex // guards the fields below, which the tab sets
-	frame   []byte     // BGRA, top-down
+	frame   []byte     // the frame shown: BGRX, top-down
 	frameW  int
 	frameH  int
+	dirty   image.Rectangle // the page's area to paint again
 	loc     Location
 	cursor  string
 	loading bool
@@ -97,19 +98,28 @@ const (
 // ---------------------------------------------------------------------------
 // View
 
-func (w *window) ShowFrame(img *image.RGBA, scale float64) {
+// ShowFrame updates the window's copy of the frames, which WM_PAINT copies
+// to the page: the pixels move as the page scrolled, and only the areas
+// the frame painted are converted, and painted again.
+func (w *window) ShowFrame(f browser.RenderFrame) {
+	img := f.Image
 	b := img.Bounds()
 	dx, dy := b.Dx(), b.Dy()
-	pix := make([]byte, dx*dy*4)
-	for y := 0; y < dy; y++ {
-		src := img.Pix[y*img.Stride : y*img.Stride+dx*4]
-		dst := pix[y*dx*4 : (y+1)*dx*4]
-		for i := 0; i < len(src); i += 4 {
-			dst[i], dst[i+1], dst[i+2], dst[i+3] = src[i+2], src[i+1], src[i], 0xff
-		}
-	}
+	damage := f.Damage
 	w.mu.Lock()
-	w.frame, w.frameW, w.frameH = pix, dx, dy
+	switch {
+	case w.frame == nil || w.frameW != dx || w.frameH != dy:
+		w.frame, w.frameW, w.frameH = make([]byte, dx*dy*4), dx, dy
+		damage = []image.Rectangle{b}
+		w.dirty = w.dirty.Union(b)
+	case f.Shift != (image.Point{}):
+		shiftPixels(w.frame, 4*dx, dx, dy, f.Shift)
+		w.dirty = w.dirty.Union(b)
+	}
+	for _, d := range damage {
+		copyBGRX(w.frame, 4*dx, img, d)
+		w.dirty = w.dirty.Union(d)
+	}
 	w.mu.Unlock()
 	w.post(wmFrame)
 }
@@ -347,7 +357,14 @@ func (w *window) mainProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 		w.wheel(uint32(msg), wParam, lParam)
 		return 0
 	case wmFrame:
-		pInvalidateRect.Call(w.page, 0, 0)
+		w.mu.Lock()
+		d := w.dirty
+		w.dirty = image.Rectangle{}
+		w.mu.Unlock()
+		if !d.Empty() {
+			r := rect{int32(d.Min.X), int32(d.Min.Y), int32(d.Max.X), int32(d.Max.Y)}
+			pInvalidateRect.Call(w.page, uintptr(unsafe.Pointer(&r)), 0)
+		}
 		return 0
 	case wmLocation:
 		w.showLocation()
@@ -522,6 +539,8 @@ func keyModifiers() int {
 	return m
 }
 
+// paint copies the frame to the page. BeginPaint clips the copy to the
+// areas invalidated: those the frames changed, or that were uncovered.
 func (w *window) paint(hwnd uintptr) {
 	var ps paintStruct
 	hdc, _, _ := pBeginPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))

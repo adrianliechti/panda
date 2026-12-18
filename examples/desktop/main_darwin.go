@@ -4,18 +4,18 @@ package main
 
 /*
 #cgo CFLAGS: -x objective-c -fobjc-arc
-#cgo LDFLAGS: -framework Cocoa -framework CoreGraphics
+#cgo LDFLAGS: -framework Cocoa -framework CoreGraphics -framework QuartzCore
 #include <stdlib.h>
 
 void appRun(int width, int height, int focusAddress);
-void appShowFrame(const void *pixels, int width, int height, int stride, double scale);
+void appShowFrame(const void *pixels, int width, int height, int stride, double scale,
+                  const int *damage, int ndamage, int shiftX, int shiftY);
 void appShowLocation(const char *url, const char *title, int back, int forward, int loading);
 void appShowCursor(const char *cursor);
 */
 import "C"
 
 import (
-	"image"
 	"os"
 	"runtime"
 	"unsafe"
@@ -51,13 +51,23 @@ func main() {
 // cocoaView shows the tab in the window (app_darwin.m).
 type cocoaView struct{}
 
-func (cocoaView) ShowFrame(img *image.RGBA, scale float64) {
+func (cocoaView) ShowFrame(f browser.RenderFrame) {
+	img := f.Image
 	b := img.Bounds()
 	if b.Empty() {
 		return
 	}
+	damage := make([]C.int, 0, 4*len(f.Damage))
+	for _, d := range f.Damage {
+		damage = append(damage, C.int(d.Min.X), C.int(d.Min.Y), C.int(d.Max.X), C.int(d.Max.Y))
+	}
+	var dp *C.int
+	if len(damage) > 0 {
+		dp = &damage[0]
+	}
 	// The pixels are copied before the call returns.
-	C.appShowFrame(unsafe.Pointer(&img.Pix[0]), C.int(b.Dx()), C.int(b.Dy()), C.int(img.Stride), C.double(scale))
+	C.appShowFrame(unsafe.Pointer(&img.Pix[0]), C.int(b.Dx()), C.int(b.Dy()), C.int(img.Stride), C.double(f.Scale),
+		dp, C.int(len(f.Damage)), C.int(f.Shift.X), C.int(f.Shift.Y))
 }
 
 func (cocoaView) ShowLocation(loc Location) {

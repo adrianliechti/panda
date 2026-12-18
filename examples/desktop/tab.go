@@ -1,16 +1,14 @@
 package main
 
 import (
-	"context"
 	"encoding/base64"
 	"html"
-	"image"
 	"log"
+	"math"
 	"net"
 	"net/url"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"scout/browser"
@@ -18,11 +16,16 @@ import (
 )
 
 // View is the window that shows a Tab. Its methods are called from the
-// Tab's goroutines and must not block.
+// Tab's goroutines and must not block for long.
 type View interface {
-	// ShowFrame shows the rendered viewport; scale is the number of image
-	// pixels per CSS pixel.
-	ShowFrame(img *image.RGBA, scale float64)
+	// ShowFrame shows a frame of the viewport: f.Image, at f.Scale image
+	// pixels per CSS pixel. It differs from the frame before by f.Shift
+	// (the pixels moved, as the page scrolled) and f.Damage (the areas
+	// painted afresh): a view that keeps a copy of the frame moves its
+	// pixels by f.Shift and copies the damaged areas. The image is the
+	// Tab's, painted again for the next frame: the view copies what it
+	// needs before ShowFrame returns.
+	ShowFrame(f browser.RenderFrame)
 	// ShowLocation updates the address bar, the window title and the
 	// toolbar buttons.
 	ShowLocation(loc Location)
@@ -40,8 +43,8 @@ type Location struct {
 
 // Tab is one scout page shown in a View. The window's input goes through
 // its methods, which never block: they queue the work for a goroutine that
-// drives the page, and another goroutine paints the page whenever it
-// changed.
+// drives the page, and another goroutine paints the frames, repainting what
+// changed (browser.Renderer).
 type Tab struct {
 	page *browser.Page
 	view View
@@ -60,14 +63,18 @@ type Tab struct {
 	resize *viewport
 	size   viewport // the page's viewport
 
+	// the scrolling not sent to the page yet: less than a device pixel,
+	// so that the page scrolls by whole pixels, which frames move rather
+	// than paint (input goroutine)
+	scrollRest [2]float64
+
 	// The tab's own pages, the start page and error pages, are data: URLs.
 	// shown maps them to the URL the address bar shows instead: "" for the
 	// start page, the URL that failed for an error page.
 	shown map[string]string
 
-	seq     atomic.Uint64 // counts input that may change what is painted
-	hovered any           // the element under the mouse (input goroutine)
-	cursor  string        // the cursor shown (input goroutine)
+	hovered any    // the element under the mouse (input goroutine)
+	cursor  string // the cursor shown (input goroutine)
 
 	locMu sync.Mutex
 	loc   Location // the location shown
@@ -181,7 +188,6 @@ func (t *Tab) MouseUp(x, y float64, button, clicks, modifiers int) {
 func (t *Tab) mouse(kind string, m browser.MouseInit) {
 	t.post(func() {
 		t.do(func(c *browser.Context) { c.MouseEvent(kind, m) })
-		t.seq.Add(1)
 	})
 }
 
@@ -215,7 +221,6 @@ func (t *Tab) Key(down bool, k browser.KeyInit) {
 				}
 			}
 		})
-		t.seq.Add(1)
 	})
 }
 
@@ -223,7 +228,6 @@ func (t *Tab) Key(down bool, k browser.KeyInit) {
 func (t *Tab) InsertText(text string) {
 	t.post(func() {
 		t.do(func(c *browser.Context) { c.InsertText(text) })
-		t.seq.Add(1)
 	})
 }
 
@@ -280,6 +284,7 @@ func (t *Tab) applyPending() {
 	if size != nil {
 		t.size = *size
 	}
+	scale := t.size.scale
 	t.mu.Unlock()
 
 	if size != nil {
@@ -287,10 +292,13 @@ func (t *Tab) applyPending() {
 		t.page.SetDeviceScaleFactor(size.scale)
 	}
 	if scroll != nil {
-		t.do(func(c *browser.Context) {
-			c.MouseEvent("mouseWheel", browser.MouseInit{X: scroll.x, Y: scroll.y, DeltaX: scroll.dx, DeltaY: scroll.dy})
-		})
-		t.seq.Add(1)
+		dx := wholePixels(scroll.dx, scale, &t.scrollRest[0])
+		dy := wholePixels(scroll.dy, scale, &t.scrollRest[1])
+		if dx != 0 || dy != 0 {
+			t.do(func(c *browser.Context) {
+				c.MouseEvent("mouseWheel", browser.MouseInit{X: scroll.x, Y: scroll.y, DeltaX: dx, DeltaY: dy})
+			})
+		}
 	}
 	if move != nil {
 		t.mouseMoved(move)
@@ -303,9 +311,7 @@ func (t *Tab) mouseMoved(m *mouseMove) {
 	t.do(func(c *browser.Context) {
 		n := c.HitTest(m.x, m.y)
 		if any(n) != t.hovered {
-			// :hover styles may change.
 			t.hovered = n
-			t.seq.Add(1)
 			cursor = "default"
 			if n != nil {
 				if v, err := c.CallFunction(cursorJS, c.Wrap(n)); err == nil {
@@ -363,74 +369,74 @@ func dataURL(page string) string {
 	return "data:text/html;charset=utf-8;base64," + base64.StdEncoding.EncodeToString([]byte(page))
 }
 
+// wholePixels returns the part of d (CSS px), plus the rest kept from
+// before, that is a whole number of device pixels, and keeps the rest.
+func wholePixels(d, scale float64, rest *float64) float64 {
+	if scale <= 0 {
+		scale = 1
+	}
+	d += *rest
+	whole := math.Round(d*scale) / scale
+	*rest = d - whole
+	return whole
+}
+
 // ---------------------------------------------------------------------------
 // The paint goroutine
 
-// pageState is what decides whether the page needs to be painted again.
-type pageState struct {
-	loader     string
-	mutations  uint64
-	scrollX    float64
-	scrollY    float64
-	size       viewport
-	input      uint64
-	readyState string
-}
+// Frame pacing: while the page changes, frames are painted as often as a
+// display shows them; a page that has not changed for a while is checked
+// ten times a second.
+const (
+	frameInterval = time.Second / 60
+	idleInterval  = 100 * time.Millisecond
+	idleAfter     = time.Second
+)
 
-// paint renders the page whenever its state changed, checking on every
-// input and page event and, for pages that change by themselves, ten
-// times a second.
+// paint paints the frames: on input and page events, and on a timer for
+// pages that change by themselves.
 func (t *Tab) paint() {
-	tick := time.NewTicker(100 * time.Millisecond)
-	defer tick.Stop()
-	var painted pageState
+	r := t.page.NewRenderer(func() { t.signal(t.repaint) }) // images loaded
+	timer := time.NewTimer(0)
+	defer timer.Stop()
+	changed := time.Now()
 	for {
 		select {
 		case <-t.done:
 			return
 		case <-t.repaint:
-		case <-tick.C:
+		case <-timer.C:
 		}
-		st, loc, ok := t.state()
-		if !ok {
-			continue
+		if loc, ok := t.location(); ok {
+			t.showLocation(loc)
+			t.mu.Lock()
+			scale := t.size.scale
+			t.mu.Unlock()
+			f, err := r.Render(browser.RenderOptions{Scale: scale, Live: true})
+			if err == nil && f.Changed() {
+				t.view.ShowFrame(f)
+				changed = time.Now()
+			}
 		}
-		t.showLocation(loc)
-		if st == painted {
-			continue
+		next := frameInterval
+		if time.Since(changed) > idleAfter {
+			next = idleInterval
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		img, err := t.page.ScreenshotImage(ctx, browser.ScreenshotOptions{Scale: st.size.scale, ImageTimeout: 5 * time.Second})
-		cancel()
-		painted = st
-		if err != nil {
-			continue
-		}
-		t.view.ShowFrame(img, st.size.scale)
+		timer.Reset(next)
 	}
 }
 
-// state reads the page's state and its location.
-func (t *Tab) state() (st pageState, loc Location, ok bool) {
+// location reads the page's location.
+func (t *Tab) location() (loc Location, ok bool) {
 	urls, current := t.page.HistoryEntries()
 	t.do(func(c *browser.Context) {
 		ok = true
 		navigating, loaded, _ := c.LoadState()
-		m := c.LayoutMetrics()
-		st = pageState{
-			loader:     c.LoaderID(),
-			mutations:  c.MutationVersion(),
-			scrollX:    m.ScrollX,
-			scrollY:    m.ScrollY,
-			readyState: c.ReadyState(),
-		}
 		loc = Location{URL: c.URL().String(), Title: c.Title(), Loading: navigating || !loaded}
 	})
-	st.input = t.seq.Load()
 	loc.CanGoBack = current > 0
 	loc.CanGoForward = current < len(urls)-1
 	t.mu.Lock()
-	st.size = t.size
 	if shown, ok := t.shown[loc.URL]; ok {
 		loc.URL = shown
 	}
@@ -438,7 +444,7 @@ func (t *Tab) state() (st pageState, loc Location, ok bool) {
 	if loc.URL == "about:blank" {
 		loc.URL = ""
 	}
-	return st, loc, ok
+	return loc, ok
 }
 
 func (t *Tab) showLocation(loc Location) {

@@ -308,15 +308,26 @@ func (p *painter) backgroundLayers(dst *image.RGBA, b *layout.Box, _ layout.Rect
 		if itw*ith > 4096*4096 {
 			continue
 		}
-		var tile *image.RGBA
-		if img != nil {
-			tile = image.NewRGBA(image.Rect(0, 0, itw, ith))
+		mk := func() *image.RGBA {
+			if img == nil {
+				return gradientImage(l.Gradient, itw, ith, p.s)
+			}
+			tile := image.NewRGBA(image.Rect(0, 0, itw, ith))
 			xdraw.ApproxBiLinear.Scale(tile, tile.Bounds(), img, img.Bounds(), xdraw.Src, nil)
 			if itw <= img.Bounds().Dx() && ith <= img.Bounds().Dy() && (itw*2 < img.Bounds().Dx() || ith*2 < img.Bounds().Dy()) {
 				xdraw.CatmullRom.Scale(tile, tile.Bounds(), img, img.Bounds(), xdraw.Src, nil)
 			}
+			return tile
+		}
+		var tile *image.RGBA
+		if p.sh != nil {
+			k := tileKey{url: l.URL, w: itw, h: ith}
+			if img == nil {
+				k = tileKey{grad: l.Gradient, w: itw, h: ith}
+			}
+			tile = p.sh.tile(k, mk)
 		} else {
-			tile = gradientImage(l.Gradient, itw, ith, p.s)
+			tile = mk()
 		}
 		layer := image.NewRGBA(ar)
 		ix0, iy0 := int(math.Round(x0)), int(math.Round(y0))

@@ -108,16 +108,12 @@ func (p *painter) drawFitted(dst *image.RGBA, img image.Image, r frect, st *layo
 
 // drawImage draws an image scaled to fill a rectangle.
 func (p *painter) drawImage(dst *image.RGBA, img image.Image, r frect) {
-	if sv, ok := img.(*SVG); ok {
-		dr := r.snap()
-		if dr.Empty() || !dr.Overlaps(dst.Bounds()) {
-			return
-		}
-		img = sv.Render(dr.Dx(), dr.Dy())
-	}
 	dr := r.snap()
 	if dr.Empty() || !dr.Overlaps(dst.Bounds()) {
 		return
+	}
+	if sv, ok := img.(*SVG); ok {
+		img = p.svgImage(sv, dr.Dx(), dr.Dy())
 	}
 	sb := img.Bounds()
 	var opts *xdraw.Options
@@ -132,10 +128,16 @@ func (p *painter) drawImage(dst *image.RGBA, img image.Image, r frect) {
 		}
 		return
 	}
-	// scale only the visible part
 	vis := dr.Intersect(dst.Bounds())
 	fx := float64(sb.Dx()) / float64(dr.Dx())
 	fy := float64(sb.Dy()) / float64(dr.Dy())
+	if fx <= 2 && fy <= 2 {
+		// the whole image mapped onto dr, of which only the visible
+		// pixels are computed: the same pixels whatever part is painted
+		xdraw.ApproxBiLinear.Scale(dst.SubImage(vis).(*image.RGBA), dr, img, sb, xdraw.Over, opts)
+		return
+	}
+	// downscaling: scale only the visible part
 	sr := image.Rect(
 		sb.Min.X+int(math.Floor(float64(vis.Min.X-dr.Min.X)*fx)),
 		sb.Min.Y+int(math.Floor(float64(vis.Min.Y-dr.Min.Y)*fy)),
@@ -151,11 +153,28 @@ func (p *painter) drawImage(dst *image.RGBA, img image.Image, r frect) {
 	if tr.Empty() || sr.Empty() {
 		return
 	}
-	var sc xdraw.Interpolator = xdraw.ApproxBiLinear
-	if fx > 2 || fy > 2 {
-		sc = xdraw.CatmullRom // downscaling: smoother
+	xdraw.CatmullRom.Scale(dst, tr, img, sr, xdraw.Over, opts) // smoother
+}
+
+// svgImage renders an SVG image at a size in device pixels, once per
+// image painted: its callbacks read the page's styles, so painters render
+// SVG images one at a time.
+func (p *painter) svgImage(sv *SVG, w, h int) *image.RGBA {
+	if p.sh == nil {
+		return sv.Render(w, h)
 	}
-	sc.Scale(dst, tr, img, sr, xdraw.Over, opts)
+	k := svgKey{sv, w, h}
+	p.sh.mu.Lock()
+	defer p.sh.mu.Unlock()
+	if im, ok := p.sh.svgs[k]; ok {
+		return im
+	}
+	im := sv.Render(w, h)
+	if p.sh.svgs == nil {
+		p.sh.svgs = map[svgKey]*image.RGBA{}
+	}
+	p.sh.svgs[k] = im
+	return im
 }
 
 // controlFont returns the font and size (device px) of a control's text.
