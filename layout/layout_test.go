@@ -4,8 +4,8 @@ import (
 	"math"
 	"testing"
 
-	"panda/layout"
-	"panda/layout/layouttest"
+	"scout/layout"
+	"scout/layout/layouttest"
 )
 
 type doc struct {

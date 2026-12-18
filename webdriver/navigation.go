@@ -10,7 +10,7 @@ import (
 	"syscall"
 	"time"
 
-	"panda/browser"
+	"scout/browser"
 )
 
 func navigateTo(_ *Server, ss *Session, r *request) (any, error) {

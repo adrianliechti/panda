@@ -5,7 +5,7 @@ import (
 	"slices"
 	"sync"
 
-	"panda/js/parser"
+	"scout/js/parser"
 )
 
 // sourceInfo is shared by all functions compiled from one source text.

@@ -11,7 +11,7 @@ import (
 	"syscall"
 	"time"
 
-	"panda/browser"
+	"scout/browser"
 )
 
 func init() {
@@ -76,7 +76,7 @@ func init() {
 	handlers["Page.getLayoutMetrics"] = pageLayoutMetrics
 	handlers["Page.captureScreenshot"] = pageScreenshot
 	handlers["Page.printToPDF"] = func(r *request) (any, error) {
-		return nil, serverError("PrintToPDF is not implemented: panda does not render pages")
+		return nil, serverError("PrintToPDF is not implemented: scout does not render pages")
 	}
 	handlers["Page.handleJavaScriptDialog"] = func(r *request) (any, error) {
 		var p struct {
@@ -197,7 +197,7 @@ func init() {
 
 	// Debugger (enough for coverage tools to not fail)
 	handlers["Debugger.enable"] = func(r *request) (any, error) {
-		return map[string]any{"debuggerId": "panda-" + r.s.target.id}, nil
+		return map[string]any{"debuggerId": "scout-" + r.s.target.id}, nil
 	}
 }
 
@@ -346,7 +346,7 @@ func viewportOf(t *target) (int, int) {
 	return o.ViewportWidth, o.ViewportHeight
 }
 
-// pageScreenshot renders the page (panda/paint).
+// pageScreenshot renders the page (scout/paint).
 func pageScreenshot(r *request) (any, error) {
 	var p struct {
 		Format                string

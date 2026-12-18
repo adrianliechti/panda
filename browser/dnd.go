@@ -7,7 +7,7 @@ import (
 	"unicode/utf16"
 
 	"golang.org/x/net/html"
-	"panda/js"
+	"scout/js"
 )
 
 // HTML drag and drop on pointer input

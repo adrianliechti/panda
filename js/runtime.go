@@ -3,9 +3,9 @@ package js
 import (
 	"fmt"
 	"math"
-	"panda/js/regexp"
 	"reflect"
 	"runtime/debug"
+	"scout/js/regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -211,6 +211,7 @@ type Runtime struct {
 	freeFrames   []*frame
 	scriptCache  map[*Script]*scriptInstance
 	reMachine    *regexp.Machine // reused by every regexp match
+	lengthSets   int             // [[Set]]s of an array's length running (setArrayLengthProp)
 	deadlineMu   sync.Mutex
 	deadline     *time.Timer
 }
@@ -902,14 +903,46 @@ func (r *Runtime) noSideEffectsToString(v Value) string {
 			}
 		}
 	}
-	tag := "Object"
-	if o.class == classArray {
+	tag := "Object" // V8's class_name
+	switch o.class {
+	case classArray:
 		tag = "Array"
+	case classDate:
+		tag = "Date"
+	case classRegExp:
+		tag = "RegExp"
+	case classBoolean:
+		tag = "Boolean"
+	case classNumber:
+		tag = "Number"
+	case classString:
+		tag = "String"
+	case classArguments:
+		tag = "Arguments"
+	case classTypedArray:
+		if ta, ok := o.internal.(*typedArray); ok {
+			tag = taNames[ta.kind]
+		}
 	}
 	if t, ok := str(symToStringTag); ok {
 		tag = t
 	}
 	return "[object " + tag + "]"
+}
+
+// typeWithArticle is typeof v as V8's messages phrase it ("a number",
+// "an object", "null").
+func (r *Runtime) typeWithArticle(v Value) string {
+	switch v.k {
+	case KindNull:
+		return "null"
+	case KindObject:
+		if v.obj().flags&objCallable != 0 {
+			return "a function"
+		}
+		return "an object"
+	}
+	return "a " + r.typeofString(v)
 }
 
 // captureStack stores the current stack trace in o.stack.
@@ -1179,6 +1212,11 @@ func (r *Runtime) callNative(f *Object, nf *nativeFunc, this Value, args []Value
 		return r.callNativeInRealm(f, nf, this, args)
 	}
 	if nf.host != nil {
+		if Trace != nil {
+			v := r.callHost(f, nf, nf.host, this, args, nil)
+			r.traceNative(f, this, args, v)
+			return v
+		}
 		return r.callHost(f, nf, nf.host, this, args, nil)
 	}
 	if nf.fn == nil {
@@ -1190,6 +1228,9 @@ func (r *Runtime) callNative(f *Object, nf *nativeFunc, this Value, args []Value
 	r.pushNativeFrame(f, this, nil)
 	v := nf.fn(r, this, args)
 	r.popFrame()
+	if Trace != nil {
+		r.traceNative(f, this, args, v)
+	}
 	return v
 }
 

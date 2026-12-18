@@ -254,7 +254,7 @@
     read() {
       const r = internal(this, 'RSDR');
       if (!r) return rejectedWith(typeError('Illegal invocation'));
-      if (!r.stream) return rejectedWith(typeError('This readable stream reader has been released and cannot be used to read from its previous owner stream'));
+      if (!r.stream) return rejectedWith(typeError("Failed to execute 'read' on 'ReadableStreamDefaultReader': This readable stream reader has been released and cannot be used to read from its previous owner stream"));
       const d = deferred();
       defaultReaderRead(r, {
         chunk: (c) => d.resolve(readResult(c, false)),
@@ -325,7 +325,7 @@
       const elemSize = view.BYTES_PER_ELEMENT || 1;
       const len = view instanceof DataView ? view.byteLength : view.length;
       if (min > len) return rejectedWith(new RangeError('min must not be greater than view length'));
-      if (!r.stream) return rejectedWith(typeError('This readable stream reader has been released and cannot be used to read from its previous owner stream'));
+      if (!r.stream) return rejectedWith(typeError("Failed to execute 'read' on 'ReadableStreamBYOBReader': This readable stream reader has been released and cannot be used to read from its previous owner stream"));
       const d = deferred();
       byobReaderRead(r, view, min * elemSize, {
         chunk: (c) => d.resolve(readResult(c, false)),
@@ -443,7 +443,7 @@
     close() {
       const c = brand(this, 'RSDC', 'ReadableStreamDefaultController', 'close');
       if (realmGone()) return;
-      if (!rsdcCanCloseOrEnqueue(c)) throw typeError("Failed to execute 'close' on 'ReadableStreamDefaultController': Unexpected attempt to close a stream that is closed or closing");
+      if (!rsdcCanCloseOrEnqueue(c)) throw typeError("Failed to execute 'close' on 'ReadableStreamDefaultController': Cannot close a readable stream that has already been requested to be closed");
       rsdcClose(c);
     }
     enqueue(chunk) {
@@ -870,9 +870,6 @@
         setUpRSDC(s, c, startAlgorithm, pullAlgorithm, cancelAlgorithm, hwm, sizeAlgorithm);
       }
     }
-    static from(asyncIterable) {
-      return readableStreamFromIterable(asyncIterable).pub;
-    }
     get locked() { return isLocked(brand(this, 'RS', 'ReadableStream', 'locked')); }
     cancel(reason) {
       const s = internal(this, 'RS');
@@ -1005,45 +1002,6 @@
     return it.ongoing;
   });
   Object.defineProperty(ReadableStreamAsyncIteratorPrototype, Symbol.toStringTag, { value: 'ReadableStream AsyncIterator', configurable: true });
-
-  function readableStreamFromIterable(asyncIterable) {
-    let iterator, nextMethod;
-    const am = asyncIterable == null ? undefined : asyncIterable[Symbol.asyncIterator];
-    if (am !== undefined && am !== null) {
-      iterator = am.call(asyncIterable);
-    } else {
-      const sm = asyncIterable == null ? undefined : asyncIterable[Symbol.iterator];
-      if (typeof sm !== 'function') throw typeError("Failed to execute 'from' on 'ReadableStream': The provided value is not iterable.");
-      const syncIt = sm.call(asyncIterable);
-      const syncNext = syncIt.next;
-      iterator = {
-        next() { const r = syncNext.call(syncIt); return Promise.resolve(r.value).then((value) => ({ value, done: !!r.done })); },
-        return(v) { const ret = syncIt.return; if (ret === undefined) return Promise.resolve({ value: v, done: true }); return Promise.resolve(ret.call(syncIt, v)); },
-      };
-    }
-    if (!isObject(iterator)) throw typeError('The iterator is not an object');
-    nextMethod = iterator.next;
-    let stream;
-    const pullAlgorithm = () => {
-      let nextResult;
-      try { nextResult = nextMethod.call(iterator); } catch (e) { return rejectedWith(e); }
-      return transformP(resolvedWith(nextResult), (r) => {
-        if (!isObject(r)) throw typeError('The iterator result is not an object');
-        if (r.done) rsdcClose(stream.controller);
-        else rsdcEnqueue(stream.controller, r.value);
-      });
-    };
-    const cancelAlgorithm = (reason) => {
-      let ret;
-      try { ret = iterator.return; } catch (e) { return rejectedWith(e); }
-      if (ret === undefined || ret === null) return resolvedWith(undefined);
-      let result;
-      try { result = ret.call(iterator, reason); } catch (e) { return rejectedWith(e); }
-      return transformP(resolvedWith(result), (r) => { if (!isObject(r)) throw typeError('The iterator result is not an object'); });
-    };
-    stream = createReadableStream(() => undefined, pullAlgorithm, cancelAlgorithm, 0);
-    return stream;
-  }
 
   // ------------------------------------------------------------ tee
   function readableStreamTee(s) {
@@ -1242,7 +1200,7 @@
   function writableStreamClose(s) {
     if (realmGone()) return goneRejection('close');
     const state = s.state;
-    if (state === 'closed' || state === 'errored') return rejectedWith(typeError('The stream is not in the writable state and cannot be closed'));
+    if (state === 'closed' || state === 'errored') return rejectedWith(typeError(state === 'closed' ? 'Cannot close a CLOSED writable stream' : 'Cannot close an ERRORED writable stream'));
     const d = deferred();
     s.closeRequest = d;
     const w = s.writer;
@@ -1323,8 +1281,8 @@
   }
 
   // ------------------------------------------------------------ writer
-  function setUpWriter(w, s) {
-    if (s.writer !== undefined) throw typeError("Failed to construct 'WritableStreamDefaultWriter': Cannot create writer when WritableStream is locked");
+  function setUpWriter(w, s, context = "Failed to construct 'WritableStreamDefaultWriter': ") {
+    if (s.writer !== undefined) throw typeError(context + 'Cannot create writer when WritableStream is locked');
     w.stream = s;
     s.writer = w;
     const state = s.state;
@@ -1344,7 +1302,7 @@
   }
   function acquireWriter(s) {
     const w = make(WritableStreamDefaultWriter, { kind: 'WSDW' });
-    setUpWriter(w, s);
+    setUpWriter(w, s, "Failed to execute 'getWriter' on 'WritableStream': ");
     return w;
   }
   function writerEnsureClosedPromiseRejected(w, error) {
@@ -1379,7 +1337,8 @@
     if (s !== w.stream) return rejectedWith(typeError('This writable stream writer has been released'));
     const state = s.state;
     if (state === 'errored') return rejectedWith(s.storedError);
-    if (closeQueuedOrInFlight(s) || state === 'closed') return rejectedWith(typeError('The stream is closing or closed and cannot be written to'));
+    if (state === 'closed') return rejectedWith(typeError('Cannot write to a CLOSED writable stream'));
+    if (closeQueuedOrInFlight(s)) return rejectedWith(typeError('Cannot write to a closing writable stream'));
     if (state === 'erroring') return rejectedWith(s.storedError);
     const p = writableStreamAddWriteRequest(s);
     wsdcWrite(c, chunk, chunkSize);
@@ -1426,8 +1385,8 @@
       const w = internal(this, 'WSDW');
       if (!w) return rejectedWith(typeError('Illegal invocation'));
       const s = w.stream;
-      if (!s) return rejectedWith(typeError('This writable stream writer has been released and cannot be used to close its previous owner stream'));
-      if (closeQueuedOrInFlight(s)) return rejectedWith(typeError('Cannot close a writable stream that has already been requested to be closed'));
+      if (!s) return rejectedWith(typeError("Failed to execute 'close' on 'WritableStreamDefaultWriter': This writable stream writer has been released and cannot be closed"));
+      if (closeQueuedOrInFlight(s)) return rejectedWith(typeError("Failed to execute 'close' on 'WritableStreamDefaultWriter': Cannot close a writable stream that has already been requested to be closed"));
       return writableStreamClose(s);
     }
     releaseLock() {
@@ -1438,7 +1397,7 @@
     write(chunk = undefined) {
       const w = internal(this, 'WSDW');
       if (!w) return rejectedWith(typeError('Illegal invocation'));
-      if (!w.stream) return rejectedWith(typeError('This writable stream writer has been released and cannot be used to write to its previous owner stream'));
+      if (!w.stream) return rejectedWith(typeError("Failed to execute 'write' on 'WritableStreamDefaultWriter': This writable stream writer has been released and cannot be written to"));
       return writerWrite(w, chunk);
     }
   }

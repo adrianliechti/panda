@@ -6,7 +6,7 @@ import (
 	"strings"
 	"sync"
 
-	"panda/js"
+	"scout/js"
 )
 
 // Chrome's surface. Scripts that fingerprint the browser read the shape of
@@ -14,8 +14,8 @@ import (
 // (Object.getOwnPropertyNames(Node.prototype), Object.keys(window)), which
 // are enumerable (for-in over an element) and the length of each method.
 // chromesurface.txt, generated from Chrome by tools/chromesurface, has
-// them for every interface object, prototype and namespace panda has too,
-// and for the window; conformSurface gives panda's objects that shape once
+// them for every interface object, prototype and namespace scout has too,
+// and for the window; conformSurface gives scout's objects that shape once
 // their realm is set up. (The ECMAScript builtins get V8's order in the
 // engine: js/v8order.go.)
 

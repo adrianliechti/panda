@@ -12,8 +12,8 @@ import (
 	"time"
 
 	"golang.org/x/net/html"
-	"panda/internal/jsport"
-	"panda/js"
+	"scout/internal/jsport"
+	"scout/js"
 )
 
 // Nested browsing contexts.
@@ -234,12 +234,19 @@ func (f *frame) newDocument(u *url.URL, body []byte, mimeType string, creator *C
 	}
 	nc := newContext(f.page, u, body, mimeType, loaderID)
 	nc.isolated, f.page.nextIsolated = f.page.nextIsolated, false
+	nc.swController, f.page.nextController = f.page.nextController, nil
 	r := nc.fx()
 	r.frame = f
 	if creator != nil && u.Scheme == "about" {
 		r.origin = creator.origin()
 		r.originKey = creator.originKey()
 		r.base = creator.baseURL().String()
+	}
+	if f.sandboxedOrigin() {
+		r.origin, r.originKey = "null", "" // a unique opaque origin (originKey)
+	}
+	if creator != nil && u.Scheme == "about" && nc.swController == nil && r.origin != "null" && r.origin == creator.origin() {
+		nc.swController = creator.swController // inherits its creator's worker
 	}
 	old := f.ctx
 	f.ctx = nc
@@ -254,6 +261,25 @@ func (f *frame) newDocument(u *url.URL, body []byte, mimeType string, creator *C
 		f.page.emit(FrameEvent{Kind: FrameCommitted, Frame: Frame{f}, URL: u.String(), LoaderID: loaderID, Context: nc})
 	}
 	return nc
+}
+
+// sandboxedOrigin reports whether f's documents get an opaque origin: its
+// iframe has a sandbox attribute without allow-same-origin (HTML's
+// sandboxed origin browsing context flag).
+func (f *frame) sandboxedOrigin() bool {
+	if f.element == nil {
+		return false
+	}
+	v, ok := getAttr(f.element, "sandbox")
+	if !ok {
+		return false
+	}
+	for _, t := range strings.Fields(strings.ToLower(v)) {
+		if t == "allow-same-origin" {
+			return false
+		}
+	}
+	return true
 }
 
 // emitFrame emits a FrameEvent about c's browsing context.
@@ -407,6 +433,7 @@ func (f *frame) commit(res *fetchedDocument, initiator *Context) {
 	f.page.nextNavTiming = res.timing
 	// An isolated document's frames stay isolated when they embed likewise.
 	f.page.nextIsolated = res.coep && f.parent != nil && f.parent.ctx != nil && f.parent.ctx.isolated
+	f.page.nextController = res.controller // serviceworker.go: taken by newDocument
 	nc := f.newDocument(res.url, res.body, res.contentType, initiator, res.loaderID)
 	f.page.nextNavTiming = nil
 	nc.charset = res.encoding
@@ -851,7 +878,7 @@ const windowProxyFactory = `'use strict'; (function (get, set, has, del, keys, t
 func (c *Context) newWindowProxy(w *windowProxy) *js.Object {
 	r := c.fx()
 	if r.proxyFactory == nil {
-		v, err := c.realm.RunBuiltin("panda:windowproxy", windowProxyFactory)
+		v, err := c.realm.RunBuiltin("scout:windowproxy", windowProxyFactory)
 		if err != nil {
 			panic(err)
 		}

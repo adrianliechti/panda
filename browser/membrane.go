@@ -7,7 +7,7 @@ import (
 
 	"golang.org/x/net/html"
 
-	"panda/js"
+	"scout/js"
 )
 
 // Cross-realm access.

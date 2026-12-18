@@ -1,4 +1,4 @@
-// Package paint renders a laid-out document (panda/layout) into an image:
+// Package paint renders a laid-out document (scout/layout) into an image:
 // backgrounds (colors, images, gradients), borders with radii, text in its
 // fonts, images, form controls and list markers, in CSS paint order with
 // overflow clipping, opacity and visibility, at a device scale factor.
@@ -18,7 +18,7 @@ import (
 	"golang.org/x/image/vector"
 	"golang.org/x/net/html"
 
-	"panda/layout"
+	"scout/layout"
 )
 
 // Options control painting.

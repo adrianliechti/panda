@@ -1,6 +1,6 @@
-# The browser on panda/js
+# The browser on scout/js
 
-The browser runs JavaScript on panda's own engine, `panda/js`. Before that it
+The browser runs JavaScript on scout's own engine, `scout/js`. Before that it
 ran on goja, with esbuild lowering modern syntax and converting ES modules to
 CommonJS. This file describes how the bindings sit on the engine, and how to
 port code that was written for goja. `tools/gojaport` does most of that work.
@@ -195,7 +195,7 @@ the browser the User-Agent claims, Chrome by default. After the polyfills,
   engine gives its builtins V8's order the same way (`js/v8order.txt`).
   The table also records Chrome's shared functions (`@@iterator` is
   `entries`, `values` or `Array.prototype.values`), which conformSurface
-  applies, defining the members panda lacked. `tools/chromesurface`
+  applies, defining the members scout lacked. `tools/chromesurface`
   regenerates both tables from Chrome.
 - The window's attributes follow WebIDL: `[LegacyUnforgeable]` ones
   (window, top, document, location) are not configurable, and assigning a

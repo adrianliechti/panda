@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"golang.org/x/net/html"
-	"panda/js"
+	"scout/js"
 )
 
 // Page is a browser tab. All document and JavaScript state is owned by the
@@ -22,8 +22,12 @@ type Page struct {
 	ID               string
 	BrowserContextID string
 
-	nextNavTiming *navTiming // for the next document's context (perf_nav.go)
-	nextIsolated  bool       // the next frame document is cross-origin isolated (window_surface.go)
+	nextNavTiming  *navTiming          // for the next document's context (perf_nav.go)
+	nextIsolated   bool                // the next frame document is cross-origin isolated (window_surface.go)
+	nextController *swVersion          // the service worker of the next frame document (frames.go)
+	wasmBuffers    []*wasmBuffer       // the realms' Memory buffers (wasm.go)
+	wasmExterns    map[uint64]js.Value // externrefs by handle (wasm_natives.go)
+	wasmExternSeq  uint64
 
 	b   *Browser
 	log interface {
@@ -134,6 +138,12 @@ func (b *Browser) NewPage() *Page {
 
 // NewPageInContext opens a new tab tagged with a browser context id.
 func (b *Browser) NewPageInContext(browserContextID string) *Page {
+	return b.newPage(browserContextID, true)
+}
+
+// newPage opens a page; one not listed is not a tab (Pages): it hosts a
+// service worker (serviceworker.go).
+func (b *Browser) newPage(browserContextID string, listed bool) *Page {
 	p := &Page{
 		ID:               strings.ToUpper(newID()[:32]),
 		BrowserContextID: browserContextID,
@@ -146,9 +156,11 @@ func (b *Browser) NewPageInContext(browserContextID string) *Page {
 		hist:             sessionHistory{idx: -1},
 		dialogAccepts:    true,
 	}
-	b.mu.Lock()
-	b.pages[p.ID] = p
-	b.mu.Unlock()
+	if listed {
+		b.mu.Lock()
+		b.pages[p.ID] = p
+		b.mu.Unlock()
+	}
 	go p.run()
 	blank, _ := url.Parse("about:blank")
 	empty := ""
@@ -494,11 +506,13 @@ func (p *Page) navigateAndWait(ctx context.Context, req *navRequest) error {
 		err    error
 	}
 	committed := make(chan result, 1)
-	loads := make(chan string, 16)
+	// One channel keeps init (a top-level document committed) and load in
+	// order.
+	events := make(chan LifecycleEvent, 64)
 	unsub := p.Subscribe(func(ev Event) {
-		if le, ok := ev.(LifecycleEvent); ok && le.Name == "load" {
+		if le, ok := ev.(LifecycleEvent); ok && (le.Name == "load" || le.Name == "init") {
 			select {
-			case loads <- le.LoaderID:
+			case events <- le:
 			default:
 			}
 		}
@@ -520,8 +534,16 @@ func (p *Page) navigateAndWait(ctx context.Context, req *navRequest) error {
 	}
 	for {
 		select {
-		case l := <-loads:
-			if l == loader {
+		case le := <-events:
+			switch {
+			case le.Name == "init" && le.LoaderID != loader:
+				// The document navigated itself before its load event (a
+				// script's location.replace while loading: it never loads),
+				// so wait for the document that replaced it, as Chrome's
+				// automation does. The init events before ours, from
+				// earlier documents, give way to ours, which comes later.
+				loader = le.LoaderID
+			case le.Name == "load" && le.LoaderID == loader:
 				return nil
 			}
 		case <-ctx.Done():
@@ -741,6 +763,7 @@ func (p *Page) navigate(req *navRequest) {
 	c.charset = res.encoding                                             // encoding.go
 	c.isolated = res.coop && res.coep && potentiallyTrustworthy(res.url) // window_surface.go
 	p.ctx = c
+	c.swController = res.controller // serviceworker.go
 	p.attachTopContext(c)
 	p.loadType = p.commitHistory(req, c, res.url) // navigation.go
 	p.emit(NavigatedEvent{URL: res.url.String(), LoaderID: loaderID, Context: c, Status: res.status, MimeType: res.contentType})
@@ -856,13 +879,13 @@ func (p *Page) SetViewport(w, h int) {
 	})
 }
 
-// runTask runs one event-loop task. A panic (a bug in panda or in a Go
+// runTask runs one event-loop task. A panic (a bug in scout or in a Go
 // callback) is logged and reported instead of killing the process.
 func (p *Page) runTask(fn func()) {
 	defer func() {
 		if r := recover(); r != nil {
 			stack := string(debug.Stack())
-			p.b.log.Error("panda: panic in page task", "page", p.ID, "panic", r, "stack", stack)
+			p.b.log.Error("scout: panic in page task", "page", p.ID, "panic", r, "stack", stack)
 			c := p.ctx
 			p.jsDepth = 0
 			if c != nil {

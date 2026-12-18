@@ -2,7 +2,7 @@
 
 A minimal web browser for macOS and Windows. The window has back, forward
 and reload buttons and an address bar, all native controls. Each page is
-loaded, run and painted by panda.
+loaded, run and painted by scout.
 
 ```sh
 cd examples/desktop
@@ -18,7 +18,7 @@ go run . go.dev     # open a page
   opens without a console window.
 
 The example has its own `go.mod`, which points to the checkout with a
-`replace` directive. It needs no modules beyond panda's own, and the panda
+`replace` directive. It needs no modules beyond scout's own, and the scout
 module does not depend on it.
 
 ## How it works

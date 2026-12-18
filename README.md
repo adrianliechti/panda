@@ -1,8 +1,8 @@
-# panda
+# scout
 
 A headless browser for AI agents, written in pure Go (no cgo).
 
-panda loads web pages, runs their JavaScript and gives you the result as
+scout loads web pages, runs their JavaScript and gives you the result as
 Markdown, plain text, HTML, a compact agent view with numbered interactive
 elements, or a screenshot. It runs as a command-line tool, as a
 [Model Context Protocol](https://modelcontextprotocol.io) server, as a
@@ -10,13 +10,14 @@ Chrome DevTools Protocol server for Puppeteer, Playwright and chromedp, as a
 WebDriver server (classic and BiDi) for Selenium, WebdriverIO and Puppeteer,
 or as a Go library.
 
-- **Its own JavaScript engine.** [`panda/js`](js/README.md) compiles source
+- **Its own JavaScript engine.** [`scout/js`](js/README.md) compiles source
   to bytecode and interprets it. It supports ES2023+ and modules, and passes
   99.2% of test262 (excluding `intl402` and Temporal).
 - **DOM and Web APIs.** HTML parsing, the CSS cascade and selectors, events,
   forms, shadow DOM and custom elements, mutation and intersection observers,
-  `fetch`, XHR, WebSocket, workers, IndexedDB, Web Crypto, XPath, the
-  Navigation API, cookies and storage.
+  `fetch`, XHR, WebSocket, workers and service workers, WebAssembly (with
+  JS Promise Integration), IndexedDB, the origin private file system, Web
+  Crypto, XPath, the Navigation API, cookies and storage.
 - **Layout and painting.** An approximate CSS layout engine (block, inline,
   flex, grid, tables, positioning, transforms) gives elements real geometry
   for hit testing and renders screenshots.
@@ -26,20 +27,20 @@ or as a Go library.
 
 ## Build
 
-panda needs Go 1.27.5 or newer.
+scout needs Go 1.27.5 or newer.
 
 ```sh
 go build -o bin/ ./cmd/...
 ```
 
-This builds `bin/panda` (the command line and the `mcp`, `cdp` and `driver`
-servers), `bin/pjs` (a JavaScript shell) and `bin/lptest` (a test runner).
+This builds `bin/scout` (the command line and the `mcp`, `cdp` and `driver`
+servers), `bin/sjs` (a JavaScript shell) and `bin/lptest` (a test runner).
 
 ## Command line
 
 ```sh
-panda <command> [flags] <url|file|-> [args]
-panda <server> [flags]
+scout <command> [flags] <url|file|-> [args]
+scout <server> [flags]
 ```
 
 | Command | Output |
@@ -55,19 +56,28 @@ The page is a URL (`https://` is added when the scheme is missing), a local
 HTML file, or `-` for HTML on stdin.
 
 ```sh
-panda md example.com
-panda md -selector main -images https://go.dev/doc/
-panda state -wait-for '#results' 'https://duckduckgo.com/html/?q=panda'
-panda eval https://example.com 'document.querySelectorAll("a").length'
-panda screenshot -full -scale 2 -o go.png https://go.dev
-curl -s https://example.com | panda text -
+scout md example.com
+scout md -selector main -images https://go.dev/doc/
+scout state -wait-for '#results' 'https://duckduckgo.com/html/?q=scout'
+scout eval https://example.com 'document.querySelectorAll("a").length'
+scout screenshot -full -scale 2 -o go.png https://go.dev
+curl -s https://example.com | scout text -
 ```
 
 Reading commands take their snapshot shortly after `DOMContentLoaded` and
 then stop the page's scripts. For pages that render late, use `-until load`,
 `-until idle`, `-wait 2s` or `-wait-for SELECTOR`. `-no-js` skips
 JavaScript entirely, which is fastest for server-rendered pages. Run
-`panda help` for all flags, and `panda <server> -h` for a server's.
+`scout help` for all flags, and `scout <server> -h` for a server's.
+
+When a site's bot check rejects scout, `-trace-probes FILE` writes what the
+page's scripts looked at: every native call, and every computed property
+read or `in` test on a browser object, with the values scout returned.
+Compare them with what Chrome returns for the same expressions.
+
+```sh
+scout eval -trace-probes probes.txt https://example.com 'document.title'
+```
 
 | Server | Protocol |
 |---|---|
@@ -77,13 +87,13 @@ JavaScript entirely, which is fastest for server-rendered pages. Run
 
 ## MCP server
 
-`panda mcp` gives an AI agent a browser through MCP tools. By default it
+`scout mcp` gives an AI agent a browser through MCP tools. By default it
 speaks MCP over stdin and stdout:
 
 ```json
 {
   "mcpServers": {
-    "panda": { "command": "/path/to/bin/panda", "args": ["mcp"] }
+    "scout": { "command": "/path/to/bin/scout", "args": ["mcp"] }
   }
 }
 ```
@@ -92,13 +102,13 @@ With `-port` it serves streamable HTTP instead, and each client session
 gets its own tabs:
 
 ```sh
-panda mcp -port 8931
+scout mcp -port 8931
 ```
 
 ```json
 {
   "mcpServers": {
-    "panda": { "type": "http", "url": "http://127.0.0.1:8931/mcp" }
+    "scout": { "type": "http", "url": "http://127.0.0.1:8931/mcp" }
   }
 }
 ```
@@ -114,11 +124,11 @@ To restrict navigation, use `-allow-domain` and `-block-domain`.
 
 ## CDP server
 
-`panda cdp` serves the Chrome DevTools Protocol, so existing automation
-scripts can drive panda:
+`scout cdp` serves the Chrome DevTools Protocol, so existing automation
+scripts can drive scout:
 
 ```sh
-panda cdp -addr 127.0.0.1:9222
+scout cdp -addr 127.0.0.1:9222
 ```
 
 ```js
@@ -131,7 +141,7 @@ const browser = await chromium.connectOverCDP("http://127.0.0.1:9222");
 
 ## WebDriver server
 
-`panda driver` is a [W3C WebDriver](https://www.w3.org/TR/webdriver2/)
+`scout driver` is a [W3C WebDriver](https://www.w3.org/TR/webdriver2/)
 server, like chromedriver, and every session gets its own browser.
 [WebDriver BiDi](https://www.w3.org/TR/webdriver-bidi/) runs on the same
 port with no extra flag: a classic session that asks for
@@ -140,7 +150,7 @@ port with no extra flag: a classic session that asks for
 BiDi `sharedId`s, so one session can mix both protocols.
 
 ```sh
-panda driver -addr 127.0.0.1:4444
+scout driver -addr 127.0.0.1:4444
 ```
 
 ```python
@@ -188,14 +198,14 @@ if err != nil {
 fmt.Println(res) // e.g. clicked [1] link "Learn more" -> navigated to …
 ```
 
-The module path is `panda`. To use it from another module, add a `replace`
+The module path is `scout`. To use it from another module, add a `replace`
 directive that points to a checkout.
 
 [`examples/desktop`](examples/desktop) does this: it's a minimal browser
-for macOS (Cocoa) and Windows (Win32), with panda rendering the pages in a
+for macOS (Cocoa) and Windows (Win32), with scout rendering the pages in a
 native window. Its frames come from `browser.Renderer`, which repaints
 only what changed since the frame before. It has its own `go.mod`, so it
-adds nothing to panda's dependencies.
+adds nothing to scout's dependencies.
 
 ## Packages
 
@@ -211,7 +221,7 @@ adds nothing to panda's dependencies.
 | [`webdriver`](webdriver) | WebDriver server, classic and BiDi |
 | [`markdown`](markdown) | page content as Markdown |
 | [`ax`](ax) | accessibility tree |
-| [`cmd`](cmd) | the `panda` and `pjs` commands, and the `lptest` runner |
+| [`cmd`](cmd) | the `scout` and `sjs` commands, and the `lptest` runner |
 
 ## Tests
 
@@ -237,23 +247,23 @@ running WPT server, but no hosts file entries:
 ```sh
 cd /path/to/wpt
 ./wpt manifest
-./wpt serve --config /path/to/panda/cmd/wpttest/serve-config.json --no-websocket-h3
+./wpt serve --config /path/to/scout/cmd/wpttest/serve-config.json --no-websocket-h3
 ```
 
 `-json` writes a `wptreport.json`, and `-summary` merges several of them
 into one table.
 
 [`tools/chromecompare`](tools/chromecompare) runs the same Selenium,
-WebdriverIO and Puppeteer suites against `panda driver` and against
+WebdriverIO and Puppeteer suites against `scout driver` and against
 Chromium, and reports the results, timings, memory and screenshot
 differences side by side. It needs Node.js, Python with Selenium, a
 Chromium and its chromedriver ([README](tools/chromecompare/README.md)).
 
-[`tools/pagecompare`](tools/pagecompare) renders a page in panda and in a
+[`tools/pagecompare`](tools/pagecompare) renders a page in scout and in a
 local Chrome and shows where they differ: a side-by-side image of the
 differing pixels, the elements whose boxes differ with the computed styles
-that differ on them, and the page errors only panda has. With `-snapshot`
-both render the same static copy of the page, so only panda's CSS, layout
+that differ on them, and the page errors only scout has. With `-snapshot`
+both render the same static copy of the page, so only scout's CSS, layout
 and painting differ ([README](tools/pagecompare/README.md)).
 
 ```sh

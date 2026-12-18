@@ -5,8 +5,8 @@ import (
 	"strings"
 
 	"golang.org/x/net/html"
-	"panda/js"
-	"panda/layout"
+	"scout/js"
+	"scout/layout"
 )
 
 // Trusted mouse input. A mouse at a viewport point produces Chrome's
@@ -163,6 +163,12 @@ func (c *Context) newMouseEvent(e mouseEv, m MouseInit) *js.Object {
 func (c *Context) fireMouse(e mouseEv, m MouseInit) bool {
 	if e.target == nil || c.disposed {
 		return true
+	}
+	if e.typ == "mousedown" || e.typ == "pointerdown" {
+		c.notifyActivation()
+	}
+	if e.typ == "pointerdown" {
+		c.interactions++ // performance.interactionCount: a tap or click
 	}
 	return c.dispatch(c.wrap(e.target).Object(), c.newMouseEvent(e, m))
 }
@@ -769,10 +775,6 @@ func (c *Context) wheelBlocking() bool {
 // secure context, when something listens for it.
 func (c *Context) wantsRawUpdate() bool {
 	return c.isSecureContext() && c.anyListener(false, "pointerrawupdate")
-}
-
-func (c *Context) isSecureContext() bool {
-	return c.url.Scheme == "https" || c.url.Hostname() == "localhost" || c.url.Hostname() == "127.0.0.1" || c.url.Scheme == "file"
 }
 
 // processPendingCapture moves pointer capture to the pending target

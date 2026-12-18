@@ -305,7 +305,7 @@ func (r *Runtime) initObject() {
 		r.requireObjectCoercible(o)
 		p := arg(args, 1)
 		if p.k != KindObject && p.k != KindNull {
-			panic(r.newTypeError("prototype must be an object or null"))
+			panic(r.newTypeError("Object prototype may only be an Object or null: %s", r.noSideEffectsToString(p)))
 		}
 		if o.k != KindObject {
 			return o
@@ -322,7 +322,7 @@ func (r *Runtime) initObject() {
 	r.defineFunc(ctor, "create", 2, func(r *Runtime, this Value, args []Value) Value {
 		p := arg(args, 0)
 		if p.k != KindObject && p.k != KindNull {
-			panic(r.newTypeError("prototype must be an object or null"))
+			panic(r.newTypeError("Object prototype may only be an Object or null: %s", r.noSideEffectsToString(p)))
 		}
 		var po *Object
 		if p.k == KindObject {
@@ -392,7 +392,7 @@ func (r *Runtime) initObject() {
 		o := r.NewObject()
 		r.forEachIter(r.getIterator(it, false), func(e Value) {
 			if e.k != KindObject {
-				panic(r.newTypeError("iterator value is not an entry object"))
+				panic(r.newTypeError("Iterator value %s is not an entry object", r.noSideEffectsToString(e)))
 			}
 			k := r.get(e.obj(), indexAtom(0), e)
 			v := r.get(e.obj(), indexAtom(1), e)

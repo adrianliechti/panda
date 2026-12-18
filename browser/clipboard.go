@@ -3,7 +3,7 @@ package browser
 import (
 	"sync"
 
-	"panda/js"
+	"scout/js"
 )
 
 // Browser-wide state behind the Permissions and Clipboard APIs: permission

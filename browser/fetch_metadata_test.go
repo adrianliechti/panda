@@ -103,3 +103,65 @@ func TestFetchMetadata(t *testing.T) {
 	check("/away", "same-origin", "navigate", "", "document")
 	check("other/landed", "same-site", "navigate", "", "document")
 }
+
+// TestOriginHeader checks the Origin header of fetch() and XHR requests as
+// Chrome sends it: on CORS requests to another origin, on same-origin
+// requests that are not GET or HEAD, and "null" after a redirect through a
+// third origin.
+func TestOriginHeader(t *testing.T) {
+	var mu sync.Mutex
+	got := map[string][]string{}
+	record := func(name string, r *http.Request) {
+		mu.Lock()
+		got[name] = r.Header.Values("Origin")
+		mu.Unlock()
+	}
+	third := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		record("third"+r.URL.Path, r)
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+	}))
+	defer third.Close()
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		record("other"+r.URL.Path, r)
+		if r.URL.Path == "/bounce" {
+			http.Redirect(w, r, third.URL+"/end", http.StatusFound)
+			return
+		}
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+	}))
+	defer other.Close()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		record(r.URL.Path, r)
+		w.Header().Set("Content-Type", "text/html")
+		w.Write([]byte(`<!doctype html><title>o</title>`))
+	}))
+	defer srv.Close()
+	b := New(Options{})
+	defer b.Close()
+	p := b.NewPage()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := p.Navigate(ctx, srv.URL+"/"); err != nil {
+		t.Fatal(err)
+	}
+	await(t, p, `Promise.all([
+		fetch('/get'), fetch('/post', { method: 'POST', body: 'x' }),
+		fetch('`+other.URL+`/cors'), fetch('`+other.URL+`/nocors', { mode: 'no-cors' }),
+		fetch('`+other.URL+`/bounce'),
+		new Promise((r) => { const x = new XMLHttpRequest(); x.open('GET', '`+other.URL+`/xhr'); x.onloadend = r; x.send(); }),
+	]).then(() => 'ok')`)
+	origin := srv.URL
+	for path, want := range map[string]string{"/get": "", "/post": origin, "other/cors": origin, "other/nocors": "",
+		"other/bounce": origin, "third/end": "null", "other/xhr": origin} {
+		mu.Lock()
+		h := got[path]
+		mu.Unlock()
+		g := ""
+		if len(h) > 0 {
+			g = h[0]
+		}
+		if g != want || len(h) > 1 {
+			t.Errorf("%s: Origin %q, want %q", path, h, want)
+		}
+	}
+}

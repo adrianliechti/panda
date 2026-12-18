@@ -5,7 +5,7 @@ import (
 	"net/url"
 
 	"golang.org/x/net/html"
-	"panda/js"
+	"scout/js"
 )
 
 // Browsing contexts for automation front-ends (WebDriver window handles and

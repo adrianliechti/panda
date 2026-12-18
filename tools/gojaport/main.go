@@ -1,7 +1,7 @@
 //go:build ignore
 
-// Command gojaport translates panda's Go code from the goja JavaScript
-// engine to panda/js. It type-checks goja-era sources and rewrites the
+// Command gojaport translates scout's Go code from the goja JavaScript
+// engine to scout/js. It type-checks goja-era sources and rewrites the
 // repetitive patterns (see browser/ENGINE.md for the list and for the
 // patterns left to hand fixes):
 //
@@ -1563,11 +1563,11 @@ func (r *fileRW) visitFunc(n ast.Node, ft *ast.FuncType, body *ast.BlockStmt) {
 	}
 }
 
-// fixImports replaces the goja import with panda/js.
+// fixImports replaces the goja import with scout/js.
 func (r *fileRW) fixImports(out string) string {
 	q := `"` + gojaPath + `"`
 	if strings.Contains(out, "js.") || r.usesJS {
-		return strings.Replace(out, q, `"panda/js"`, 1)
+		return strings.Replace(out, q, `"scout/js"`, 1)
 	}
 	// drop the import line
 	lines := strings.Split(out, "\n")

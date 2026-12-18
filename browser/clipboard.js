@@ -309,7 +309,6 @@
       }
       CI.set(this, { map, style, types: Object.freeze([...map.keys()]) });
     }
-    get presentationStyle() { return ci(this).style; }
     get types() { return ci(this).types; }
     getType(type) {
       let st;
@@ -368,7 +367,10 @@
   if (typeof G.Navigator === 'function') {
     let clipboard = null;
     Object.defineProperty(G.Navigator.prototype, 'clipboard', {
-      get() { return clipboard || (clipboard = new Clipboard(KEY)); },
+      get() {
+        if (typeof N.implementsInterface === 'function' && !N.implementsInterface(this, 'Navigator')) throw new TypeError('Illegal invocation');
+        return clipboard || (clipboard = new Clipboard(KEY));
+      },
       enumerable: true, configurable: true,
     });
   }

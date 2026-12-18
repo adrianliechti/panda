@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"golang.org/x/net/html"
-	"panda/js"
+	"scout/js"
 )
 
 func (c *Context) installWindow() {
@@ -54,9 +54,7 @@ func (c *Context) installWindow() {
 	unforgeable("document", func() js.Value { return c.wrap(c.doc) })
 	// parent, frameElement, opener, closed, length and name: installFrameWindow
 	rw("origin", func() js.Value { return js.Str(c.origin()) })
-	ro("isSecureContext", func() js.Value {
-		return js.Bool(c.url.Scheme == "https" || c.url.Hostname() == "localhost" || c.url.Hostname() == "127.0.0.1" || c.url.Scheme == "file")
-	})
+	ro("isSecureContext", func() js.Value { return js.Bool(c.isSecureContext()) })
 	ro("crossOriginIsolated", func() js.Value { return js.Bool(c.isolated) })
 	// the viewport follows resizes (Page.SetViewport)
 	rw("innerWidth", func() js.Value { w, _ := c.viewport(); return js.Number(w) })
@@ -577,7 +575,7 @@ func (c *Context) installNavigator() *js.Object {
 
 func (c *Context) installScreen() *js.Object {
 	vm := c.realm
-	cl := c.defineClass("Screen", nil, nil)
+	cl := c.defineClass("Screen", c.classes["EventTarget"], nil)
 	s := cl.instance()
 	// A screen larger than the window, as on a real desktop (see Profile).
 	prof := c.page.profile()
@@ -590,6 +588,8 @@ func (c *Context) installScreen() *js.Object {
 	}
 	orient, _ := vm.RunBuiltin("", `({type: "landscape-primary", angle: 0, addEventListener(){}, removeEventListener(){}, lock(){ return Promise.resolve() }, unlock(){}})`)
 	cl.getter("orientation", func(js.Value) (js.Value, error) { return orient, nil })
+	cl.getter("isExtended", func(js.Value) (js.Value, error) { return js.Bool(false), nil }) // one screen
+	c.defineHandlerProps(cl.proto, []string{"change"})
 	return s
 }
 
@@ -983,6 +983,7 @@ func (c *Context) installPerformance() {
 	origin := float64(c.timeOrigin.UnixMicro()/100) / 10 // coarsened like now()
 	cl.method("now", func(*js.Call) (js.Value, error) { return js.Number(c.now()), nil })
 	cl.getter("timeOrigin", func(js.Value) (js.Value, error) { return js.Number(origin), nil })
+	cl.getter("interactionCount", func(js.Value) (js.Value, error) { return js.Int(int64(c.interactions)), nil }) // Event Timing
 	cl.method("toJSON", func(*js.Call) (js.Value, error) {
 		o := vm.NewObject()
 		_ = o.Set("timeOrigin", js.Number(origin))

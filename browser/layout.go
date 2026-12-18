@@ -7,11 +7,11 @@ import (
 
 	"golang.org/x/net/html"
 
-	"panda/js"
-	"panda/layout"
+	"scout/js"
+	"scout/layout"
 )
 
-// Geometry comes from panda/layout (layout_style.go maps computed styles):
+// Geometry comes from scout/layout (layout_style.go maps computed styles):
 // the layout is computed on demand, when a script or client asks for
 // geometry, and cached until the DOM, the styles, the viewport or other
 // inputs (image sizes, element scrolling) change. When only styles

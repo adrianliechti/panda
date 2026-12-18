@@ -63,25 +63,25 @@
   const timelineDoc = new WeakMap();
   const docActive = (doc) => !!doc && (doc === document || doc.defaultView != null);
 
+  const timelineOrigin = new WeakMap(); // DocumentTimeline -> originTime
   class AnimationTimeline {
     constructor() { if (new.target === AnimationTimeline) illegal(); }
-    get currentTime() { return null; }
+    // a document timeline's time (Chrome has currentTime here only)
+    get currentTime() {
+      if (!timelineOrigin.has(this) || !docActive(timelineDoc.get(this))) return null;
+      const now = typeof N.animNow === 'function' ? N.animNow() : nowMs();
+      return Math.round((now - timelineOrigin.get(this)) * 1000) / 1000;
+    }
     get duration() { return null; }
   }
   tag(AnimationTimeline, 'AnimationTimeline');
   class DocumentTimeline extends AnimationTimeline {
-    #origin = 0;
     constructor(opts = {}) {
       super();
-      this.#origin = Number((opts && opts.originTime) || 0);
+      timelineOrigin.set(this, Number((opts && opts.originTime) || 0));
       timelineDoc.set(this, (opts && opts[KEY]) || document);
     }
-    get currentTime() {
-      if (!docActive(timelineDoc.get(this))) return null;
-      const now = typeof N.animNow === 'function' ? N.animNow() : nowMs();
-      return Math.round((now - this.#origin) * 1000) / 1000;
-    }
-    [HID.origin]() { return this.#origin; }
+    [HID.origin]() { return timelineOrigin.get(this); }
   }
   tag(DocumentTimeline, 'DocumentTimeline');
   const timelineFor = (doc) => {
@@ -227,8 +227,6 @@
     [HID.frames]() { return this.#keyframes; }
     get composite() { return this.#composite; }
     set composite(v) { this.#composite = String(v); }
-    get iterationComposite() { return this.#iterationComposite; }
-    set iterationComposite(v) { this.#iterationComposite = String(v); }
     getKeyframes() { return this.#keyframes.map((k) => Object.assign({}, k)); }
     setKeyframes(kf) {
       if (kf === null || kf === undefined) { this.#keyframes = []; this.#changed(); return; }
@@ -682,16 +680,19 @@
     return s;
   });
 
+  // A TaskController is an AbortController (its signal and abort()) whose
+  // signal is a TaskSignal.
+  const controllerSignal = Object.getOwnPropertyDescriptor(AbortController.prototype, 'signal').get;
   class TaskController extends AbortController {
-    #ctl; #signal;
+    #signal;
     constructor(init = {}) {
-      super();
       const p = isObj(init) && init.priority !== undefined ? String(init.priority) : 'user-visible';
       if (!PRIORITIES.includes(p)) throw new TypeError(`Failed to construct 'TaskController': The provided value '${p}' is not a valid enum value of type TaskPriority.`);
-      [this.#signal, this.#ctl] = makeTaskSignal(p);
+      super();
+      this.#signal = controllerSignal.call(this);
+      Object.setPrototypeOf(this.#signal, TaskSignal.prototype);
+      signalPriority.set(this.#signal, { priority: p, changing: false });
     }
-    get signal() { return this.#signal; }
-    abort(reason) { this.#ctl.abort(reason); }
     setPriority(priority) {
       priority = String(priority);
       if (!PRIORITIES.includes(priority)) throw new TypeError(`Failed to execute 'setPriority' on 'TaskController': The provided value '${priority}' is not a valid enum value of type TaskPriority.`);
@@ -942,7 +943,13 @@
   }
   tag(LockManager, 'LockManager');
   const theLockManager = new LockManager(KEY);
-  Object.defineProperty(Navigator.prototype, 'locks', { get() { return theLockManager; }, configurable: true, enumerable: true });
+  Object.defineProperty(Navigator.prototype, 'locks', {
+    get() {
+      if (typeof N.implementsInterface === 'function' && !N.implementsInterface(this, 'Navigator')) throw new TypeError('Illegal invocation');
+      return theLockManager;
+    },
+    configurable: true, enumerable: true,
+  });
   defineGlobal('Lock', Lock);
   defineGlobal('LockManager', LockManager);
 
@@ -1429,11 +1436,6 @@
       c.comments = allow; return true;
     }
     setDataAttributes(allow) { return cfgSetDataAttributes(sanitizerConfig.get(this), allow); }
-    setJavascriptURLs(allow) {
-      const c = sanitizerConfig.get(this); allow = !!allow;
-      if (c.javascriptURLs === allow) return false;
-      c.javascriptURLs = allow; return true;
-    }
     removeUnsafe() { return cfgRemoveUnsafe(sanitizerConfig.get(this)); }
   }
   tag(Sanitizer, 'Sanitizer');
@@ -1741,168 +1743,171 @@
   define(Document, 'parseHTML', function parseHTML(html, options = {}) { return parseDocument(html, options, true); });
   define(Document, 'parseHTMLUnsafe', function parseHTMLUnsafe(html, options = {}) { return parseDocument(html, options, false); });
 
-  // ---------------------------------------------------------------- WebMCP (document.modelContext)
-  const TOOL_NAME = /^[A-Za-z0-9_.-]{1,128}$/;
-  class ToolActivatedEvent extends Event {
-    #toolName;
-    constructor(type, init = {}) { super(type, init); this.#toolName = isObj(init) && init.toolName !== undefined ? String(init.toolName) : ''; }
-    get toolName() { return this.#toolName; }
-  }
-  tag(ToolActivatedEvent, 'ToolActivatedEvent');
-  class ToolCancelEvent extends Event {
-    #toolName;
-    constructor(type, init = {}) { super(type, init); this.#toolName = isObj(init) && init.toolName !== undefined ? String(init.toolName) : ''; }
-    get toolName() { return this.#toolName; }
-  }
-  tag(ToolCancelEvent, 'ToolCancelEvent');
-  class ModelContextClient {
-    constructor(key) { if (key !== KEY) illegal(); }
-    requestUserInteraction(callback) {
-      if (typeof callback !== 'function') return Promise.reject(new TypeError("Failed to execute 'requestUserInteraction' on 'ModelContextClient': parameter 1 is not a function."));
-      try { return Promise.resolve(callback()); } catch (e) { return Promise.reject(e); }
+  // ---------------------------------------------------------------- WebMCP (document.modelContext): behind
+  // Options.WebMCP, as Chrome keeps it behind a flag; the APIs show only then.
+  if (typeof N.webMCP === 'function' && N.webMCP()) {
+    const TOOL_NAME = /^[A-Za-z0-9_.-]{1,128}$/;
+    class ToolActivatedEvent extends Event {
+      #toolName;
+      constructor(type, init = {}) { super(type, init); this.#toolName = isObj(init) && init.toolName !== undefined ? String(init.toolName) : ''; }
+      get toolName() { return this.#toolName; }
     }
-  }
-  tag(ModelContextClient, 'ModelContextClient');
-  const toolError = (e) => domErr(e && typeof e === 'object' && 'message' in e ? String(e.message) : String(e), 'UnknownError');
-  const toJSONText = (v, what) => {
-    let json;
-    try { json = JSON.stringify(v); } catch (e) { throw new TypeError(`${what} must be serializable to JSON: ${e && e.message}`); }
-    if (json === undefined) throw new TypeError(`${what} must be serializable to JSON.`);
-    return json;
-  };
-  class ModelContext extends EventTarget {
-    #tools = new Map();
-    constructor(key) { if (key !== KEY) illegal(); super(); }
-    #changed() { if (!realmGone()) fire(this, new Event('toolchange')); }
-    registerTool(tool, options = {}) {
-      try {
-        if (realmGone() && this.#tools) throw notActive('registerTool', 'ModelContext');
-        if (!isObj(tool)) throw new TypeError("Failed to execute 'registerTool' on 'ModelContext': parameter 1 is not of type 'ModelContextTool'.");
-        for (const k of ['name', 'description', 'execute']) {
-          if (tool[k] === undefined) throw new TypeError(`Failed to execute 'registerTool' on 'ModelContext': required member ${k} is undefined.`);
+    tag(ToolActivatedEvent, 'ToolActivatedEvent');
+    class ToolCancelEvent extends Event {
+      #toolName;
+      constructor(type, init = {}) { super(type, init); this.#toolName = isObj(init) && init.toolName !== undefined ? String(init.toolName) : ''; }
+      get toolName() { return this.#toolName; }
+    }
+    tag(ToolCancelEvent, 'ToolCancelEvent');
+    class ModelContextClient {
+      constructor(key) { if (key !== KEY) illegal(); }
+      requestUserInteraction(callback) {
+        if (typeof callback !== 'function') return Promise.reject(new TypeError("Failed to execute 'requestUserInteraction' on 'ModelContextClient': parameter 1 is not a function."));
+        try { return Promise.resolve(callback()); } catch (e) { return Promise.reject(e); }
+      }
+    }
+    tag(ModelContextClient, 'ModelContextClient');
+    const toolError = (e) => domErr(e && typeof e === 'object' && 'message' in e ? String(e.message) : String(e), 'UnknownError');
+    const toJSONText = (v, what) => {
+      let json;
+      try { json = JSON.stringify(v); } catch (e) { throw new TypeError(`${what} must be serializable to JSON: ${e && e.message}`); }
+      if (json === undefined) throw new TypeError(`${what} must be serializable to JSON.`);
+      return json;
+    };
+    class ModelContext extends EventTarget {
+      #tools = new Map();
+      constructor(key) { if (key !== KEY) illegal(); super(); }
+      #changed() { if (!realmGone()) fire(this, new Event('toolchange')); }
+      registerTool(tool, options = {}) {
+        try {
+          if (realmGone() && this.#tools) throw notActive('registerTool', 'ModelContext');
+          if (!isObj(tool)) throw new TypeError("Failed to execute 'registerTool' on 'ModelContext': parameter 1 is not of type 'ModelContextTool'.");
+          for (const k of ['name', 'description', 'execute']) {
+            if (tool[k] === undefined) throw new TypeError(`Failed to execute 'registerTool' on 'ModelContext': required member ${k} is undefined.`);
+          }
+          if (typeof tool.execute !== 'function') throw new TypeError("Failed to execute 'registerTool' on 'ModelContext': member execute is not a function.");
+          const name = String(tool.name), description = String(tool.description);
+          const title = tool.title === undefined ? '' : String(tool.title);
+          if (!TOOL_NAME.test(name)) throw domErr(`Invalid tool name '${name}': use 1 to 128 letters, digits, '_', '-' or '.'.`, 'InvalidStateError');
+          if (description === '') throw domErr('A tool description must not be empty.', 'InvalidStateError');
+          let schema;
+          if (tool.inputSchema !== undefined) {
+            if (!isObj(tool.inputSchema) || typeof tool.inputSchema === 'function') throw new TypeError('The tool inputSchema must be an object.');
+            schema = toJSONText(tool.inputSchema, 'The tool inputSchema');
+          }
+          let annotations;
+          if (isObj(tool.annotations)) {
+            const a = tool.annotations;
+            annotations = { consequentialHint: !!a.consequentialHint, debugging: !!a.debugging, readOnlyHint: !!a.readOnlyHint, untrustedContentHint: !!a.untrustedContentHint };
+          }
+          const signal = isObj(options) && options.signal !== undefined && options.signal !== null ? options.signal : null;
+          if (this.#tools.has(name)) throw domErr(`A tool named '${name}' is already registered.`, 'InvalidStateError');
+          if (signal && signal.aborted) return Promise.reject(signal.reason);
+          const entry = { name, title, description, schema, annotations, execute: tool.execute };
+          this.#tools.set(name, entry);
+          this.#changed();
+          const d = newDeferred();
+          if (signal) {
+            signal.addEventListener('abort', () => {
+              if (this.#tools.get(name) !== entry) return;
+              this.#tools.delete(name);
+              if (!d.settled) { d.settled = true; d.reject(signal.reason); } else this.#changed();
+            }, { once: true });
+          }
+          queueMicrotask(() => { if (!d.settled) { d.settled = true; d.resolve(undefined); } });
+          return d.promise;
+        } catch (e) {
+          return Promise.reject(e);
         }
-        if (typeof tool.execute !== 'function') throw new TypeError("Failed to execute 'registerTool' on 'ModelContext': member execute is not a function.");
-        const name = String(tool.name), description = String(tool.description);
-        const title = tool.title === undefined ? '' : String(tool.title);
-        if (!TOOL_NAME.test(name)) throw domErr(`Invalid tool name '${name}': use 1 to 128 letters, digits, '_', '-' or '.'.`, 'InvalidStateError');
-        if (description === '') throw domErr('A tool description must not be empty.', 'InvalidStateError');
-        let schema;
-        if (tool.inputSchema !== undefined) {
-          if (!isObj(tool.inputSchema) || typeof tool.inputSchema === 'function') throw new TypeError('The tool inputSchema must be an object.');
-          schema = toJSONText(tool.inputSchema, 'The tool inputSchema');
-        }
-        let annotations;
-        if (isObj(tool.annotations)) {
-          const a = tool.annotations;
-          annotations = { consequentialHint: !!a.consequentialHint, debugging: !!a.debugging, readOnlyHint: !!a.readOnlyHint, untrustedContentHint: !!a.untrustedContentHint };
-        }
-        const signal = isObj(options) && options.signal !== undefined && options.signal !== null ? options.signal : null;
-        if (this.#tools.has(name)) throw domErr(`A tool named '${name}' is already registered.`, 'InvalidStateError');
-        if (signal && signal.aborted) return Promise.reject(signal.reason);
-        const entry = { name, title, description, schema, annotations, execute: tool.execute };
-        this.#tools.set(name, entry);
+      }
+      unregisterTool(name) {
+        if (this.#tools.delete(String(name))) this.#changed();
+      }
+      provideContext(context = {}) {
+        this.#tools.clear();
+        for (const t of (isObj(context) && context.tools) || []) this.registerTool(t).catch(() => {});
         this.#changed();
-        const d = newDeferred();
-        if (signal) {
-          signal.addEventListener('abort', () => {
-            if (this.#tools.get(name) !== entry) return;
-            this.#tools.delete(name);
-            if (!d.settled) { d.settled = true; d.reject(signal.reason); } else this.#changed();
-          }, { once: true });
-        }
-        queueMicrotask(() => { if (!d.settled) { d.settled = true; d.resolve(undefined); } });
-        return d.promise;
-      } catch (e) {
-        return Promise.reject(e);
       }
-    }
-    unregisterTool(name) {
-      if (this.#tools.delete(String(name))) this.#changed();
-    }
-    provideContext(context = {}) {
-      this.#tools.clear();
-      for (const t of (isObj(context) && context.tools) || []) this.registerTool(t).catch(() => {});
-      this.#changed();
-    }
-    clearContext() { this.#tools.clear(); this.#changed(); }
-    getTools() {
-      const list = [...this.#tools.values()].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)).map((t) => {
-        const o = { name: t.name, title: t.title, description: t.description, window, origin: location.origin };
-        if (t.schema !== undefined) o.inputSchema = JSON.parse(t.schema);
-        if (t.annotations) o.annotations = Object.assign({}, t.annotations);
-        return o;
-      });
-      return Promise.resolve(list);
-    }
-    executeTool(tool, input = undefined, options = {}) {
-      try {
-        if (realmGone() && this.#tools) throw notActive('executeTool', 'ModelContext');
-        if (!isObj(tool)) throw new TypeError("Failed to execute 'executeTool' on 'ModelContext': parameter 1 is not of type 'ModelContextToolInfo'.");
-        for (const k of ['name', 'description', 'window', 'origin']) {
-          if (tool[k] === undefined) throw new TypeError(`Failed to execute 'executeTool' on 'ModelContext': required member ${k} is undefined.`);
-        }
-        let json = '{}';
-        if (input !== undefined) {
-          if (!isObj(input) || typeof input === 'function') throw new TypeError('The tool input must be an object.');
-          json = toJSONText(input, 'The tool input');
-          if (json[0] !== '{' && json[0] !== '[') throw new TypeError('The tool input must be an object.');
-        }
-        const entry = this.#tools.get(String(tool.name));
-        if (!entry) throw domErr(`No tool named '${tool.name}' is registered.`, 'UnknownError');
-        const signal = isObj(options) && options.signal !== undefined && options.signal !== null ? options.signal : null;
-        if (signal && signal.aborted) return Promise.reject(signal.reason);
-        const d = newDeferred();
-        const ctl = new AbortController();
-        const client = new ModelContextClient(KEY);
-        Object.defineProperty(client, 'signal', { value: ctl.signal, enumerable: true });
-        const settle = (ok, v) => {
-          if (d.settled) return;
-          d.settled = true;
-          if (signal) signal.removeEventListener('abort', onAbort);
-          ok ? d.resolve(v) : d.reject(v);
-        };
-        const onAbort = () => {
-          if (d.settled) return;
-          settle(false, signal.reason);
-          // After the rejection's reactions: abort the tool's own signal, then
-          // tell listeners the call was cancelled.
-          queueMicrotask(() => queueMicrotask(() => { ctl.abort(); fire(this, new ToolCancelEvent('toolcancel', { toolName: entry.name })); }));
-        };
-        if (signal) signal.addEventListener('abort', onAbort);
-        queueMicrotask(() => {
-          if (d.settled) return;
-          if (realmGone()) { settle(false, notActive('executeTool', 'ModelContext')); return; }
-          let r;
-          try { r = entry.execute(JSON.parse(json), client); } catch (e) { settle(false, toolError(e)); return; }
-          fire(this, new ToolActivatedEvent('toolactivated', { toolName: entry.name }));
-          Promise.resolve(r).then((v) => {
-            let out;
-            if (typeof v === 'string') out = v === '' ? 'Operation succeeded' : v;
-            else if (v === undefined) out = 'undefined';
-            else {
-              try { out = JSON.stringify(v); } catch (e) { settle(false, toolError(e)); return; }
-              if (out === undefined) out = 'undefined';
-            }
-            settle(true, out);
-          }, (e) => settle(false, toolError(e)));
+      clearContext() { this.#tools.clear(); this.#changed(); }
+      getTools() {
+        const list = [...this.#tools.values()].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)).map((t) => {
+          const o = { name: t.name, title: t.title, description: t.description, window, origin: location.origin };
+          if (t.schema !== undefined) o.inputSchema = JSON.parse(t.schema);
+          if (t.annotations) o.annotations = Object.assign({}, t.annotations);
+          return o;
         });
-        return d.promise;
-      } catch (e) {
-        return Promise.reject(e);
+        return Promise.resolve(list);
+      }
+      executeTool(tool, input = undefined, options = {}) {
+        try {
+          if (realmGone() && this.#tools) throw notActive('executeTool', 'ModelContext');
+          if (!isObj(tool)) throw new TypeError("Failed to execute 'executeTool' on 'ModelContext': parameter 1 is not of type 'ModelContextToolInfo'.");
+          for (const k of ['name', 'description', 'window', 'origin']) {
+            if (tool[k] === undefined) throw new TypeError(`Failed to execute 'executeTool' on 'ModelContext': required member ${k} is undefined.`);
+          }
+          let json = '{}';
+          if (input !== undefined) {
+            if (!isObj(input) || typeof input === 'function') throw new TypeError('The tool input must be an object.');
+            json = toJSONText(input, 'The tool input');
+            if (json[0] !== '{' && json[0] !== '[') throw new TypeError('The tool input must be an object.');
+          }
+          const entry = this.#tools.get(String(tool.name));
+          if (!entry) throw domErr(`No tool named '${tool.name}' is registered.`, 'UnknownError');
+          const signal = isObj(options) && options.signal !== undefined && options.signal !== null ? options.signal : null;
+          if (signal && signal.aborted) return Promise.reject(signal.reason);
+          const d = newDeferred();
+          const ctl = new AbortController();
+          const client = new ModelContextClient(KEY);
+          Object.defineProperty(client, 'signal', { value: ctl.signal, enumerable: true });
+          const settle = (ok, v) => {
+            if (d.settled) return;
+            d.settled = true;
+            if (signal) signal.removeEventListener('abort', onAbort);
+            ok ? d.resolve(v) : d.reject(v);
+          };
+          const onAbort = () => {
+            if (d.settled) return;
+            settle(false, signal.reason);
+            // After the rejection's reactions: abort the tool's own signal, then
+            // tell listeners the call was cancelled.
+            queueMicrotask(() => queueMicrotask(() => { ctl.abort(); fire(this, new ToolCancelEvent('toolcancel', { toolName: entry.name })); }));
+          };
+          if (signal) signal.addEventListener('abort', onAbort);
+          queueMicrotask(() => {
+            if (d.settled) return;
+            if (realmGone()) { settle(false, notActive('executeTool', 'ModelContext')); return; }
+            let r;
+            try { r = entry.execute(JSON.parse(json), client); } catch (e) { settle(false, toolError(e)); return; }
+            fire(this, new ToolActivatedEvent('toolactivated', { toolName: entry.name }));
+            Promise.resolve(r).then((v) => {
+              let out;
+              if (typeof v === 'string') out = v === '' ? 'Operation succeeded' : v;
+              else if (v === undefined) out = 'undefined';
+              else {
+                try { out = JSON.stringify(v); } catch (e) { settle(false, toolError(e)); return; }
+                if (out === undefined) out = 'undefined';
+              }
+              settle(true, out);
+            }, (e) => settle(false, toolError(e)));
+          });
+          return d.promise;
+        } catch (e) {
+          return Promise.reject(e);
+        }
       }
     }
+    tag(ModelContext, 'ModelContext');
+    handlers(ModelContext, ['toolchange', 'toolactivated', 'toolcancel']);
+    const modelContexts = new WeakMap();
+    const modelContextFor = (doc) => {
+      let m = modelContexts.get(doc);
+      if (!m) { m = new ModelContext(KEY); modelContexts.set(doc, m); }
+      return m;
+    };
+    getter(Document.prototype, 'modelContext', function () { return modelContextFor(this); });
+    Object.defineProperty(Navigator.prototype, 'modelContext', { get() { return modelContextFor(document); }, configurable: true, enumerable: true });
+    for (const [n, c] of [['ModelContext', ModelContext], ['ModelContextClient', ModelContextClient], ['ToolActivatedEvent', ToolActivatedEvent], ['ToolCancelEvent', ToolCancelEvent]]) defineGlobal(n, c);
   }
-  tag(ModelContext, 'ModelContext');
-  handlers(ModelContext, ['toolchange', 'toolactivated', 'toolcancel']);
-  const modelContexts = new WeakMap();
-  const modelContextFor = (doc) => {
-    let m = modelContexts.get(doc);
-    if (!m) { m = new ModelContext(KEY); modelContexts.set(doc, m); }
-    return m;
-  };
-  getter(Document.prototype, 'modelContext', function () { return modelContextFor(this); });
-  Object.defineProperty(Navigator.prototype, 'modelContext', { get() { return modelContextFor(document); }, configurable: true, enumerable: true });
-  for (const [n, c] of [['ModelContext', ModelContext], ['ModelContextClient', ModelContextClient], ['ToolActivatedEvent', ToolActivatedEvent], ['ToolCancelEvent', ToolCancelEvent]]) defineGlobal(n, c);
 
   // ---------------------------------------------------------------- Payment Request
   // No payment handler is available: show() rejects with NotSupportedError.
@@ -2030,7 +2035,7 @@
       }
     }
     tag(PaymentRequest, 'PaymentRequest');
-    handlers(PaymentRequest, ['shippingaddresschange', 'shippingoptionchange', 'paymentmethodchange', 'merchantvalidation']);
+    handlers(PaymentRequest, ['shippingaddresschange', 'shippingoptionchange', 'paymentmethodchange']);
     class PaymentResponse extends EventTarget {
       constructor(key) { if (key !== KEY) illegal(); super(); }
     }

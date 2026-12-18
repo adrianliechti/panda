@@ -8,7 +8,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"panda/browser"
+	"scout/browser"
 )
 
 // inputState holds the session's input sources (Perform Actions).

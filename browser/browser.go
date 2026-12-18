@@ -18,11 +18,11 @@ import (
 
 	"golang.org/x/net/publicsuffix"
 
-	"panda"
+	"scout"
 )
 
 // DefaultUserAgent is used when Options.UserAgent is empty.
-const DefaultUserAgent = panda.UserAgent
+const DefaultUserAgent = scout.UserAgent
 
 // Options configure a Browser.
 type Options struct {
@@ -53,6 +53,10 @@ type Options struct {
 	// images are not fetched: they fire load with no natural size
 	// (html_image.go).
 	LoadImages bool
+	// WebMCP exposes document.modelContext and its interfaces, with which a
+	// page offers tools to an agent. Chrome keeps WebMCP behind a flag, so
+	// by default pages do not see it.
+	WebMCP bool
 }
 
 // Browser holds state shared by its pages: the HTTP client, cookies and
@@ -62,11 +66,13 @@ type Browser struct {
 	client *http.Client
 	log    *slog.Logger
 
-	mu           sync.Mutex
-	localStorage map[string]*storageArea // by origin
-	pages        map[string]*Page
-	contexts     map[string]bool
-	blobs        sync.Map // blob URL store: URL -> blobEntry (blob_urls.go)
+	mu       sync.Mutex
+	origins  map[string]*originStorage // by origin: localStorage, IndexedDB, OPFS (storage.go)
+	sw       swRegistry                // service workers (serviceworker.go)
+	wasm     *wasmStore                // WebAssembly runtime (wasm.go)
+	pages    map[string]*Page
+	contexts map[string]bool
+	blobs    sync.Map // blob URL store: URL -> blobEntry (blob_urls.go)
 }
 
 // New creates a Browser.
@@ -86,7 +92,7 @@ func New(opts Options) *Browser {
 	if opts.ViewportHeight == 0 {
 		opts.ViewportHeight = 1080
 	}
-	if opts.Logger == nil && os.Getenv("PANDA_LOG") != "" {
+	if opts.Logger == nil && os.Getenv("SCOUT_LOG") != "" {
 		opts.Logger = slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	}
 	if opts.Logger == nil {
@@ -98,12 +104,12 @@ func New(opts Options) *Browser {
 		client = &http.Client{Jar: newCookieJar(jar), Timeout: opts.NavigationTimeout, Transport: opts.Transport}
 	}
 	return &Browser{
-		opts:         opts,
-		client:       client,
-		log:          opts.Logger,
-		localStorage: map[string]*storageArea{},
-		pages:        map[string]*Page{},
-		contexts:     map[string]bool{},
+		opts:     opts,
+		client:   client,
+		log:      opts.Logger,
+		origins:  map[string]*originStorage{},
+		pages:    map[string]*Page{},
+		contexts: map[string]bool{},
 	}
 }
 
@@ -136,18 +142,17 @@ func (b *Browser) Close() {
 	for _, p := range b.Pages() {
 		p.Close()
 	}
+	b.sw.mu.Lock()
+	hosts := b.sw.hosts
+	b.sw.hosts = nil
+	b.sw.mu.Unlock()
+	for _, p := range hosts {
+		p.Close()
+	}
 }
 
-func (b *Browser) storageFor(origin string) *storageArea {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	s := b.localStorage[origin]
-	if s == nil {
-		s = newStorageArea()
-		b.localStorage[origin] = s
-	}
-	return s
-}
+// storageFor is the localStorage area of origin.
+func (b *Browser) storageFor(origin string) *storageArea { return b.originStorage(origin).local }
 
 func newID() string {
 	var buf [16]byte

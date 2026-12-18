@@ -1,6 +1,6 @@
 package browser
 
-import "panda/js"
+import "scout/js"
 
 // storageQuota is the per-origin Web Storage quota, in UTF-16 code units
 // of the stored values.
@@ -31,6 +31,22 @@ func (c *Context) installNavNatives(n *js.Object) {
 	vm := c.realm
 	// nativeFn(fn) wraps a JS function in a native one (its source text is
 	// "[native code]", like the platform's own functions).
+	// implementsInterface(o, name): o is a platform object (of any realm)
+	// implementing the interface name, WebIDL's receiver check for members
+	// written in JavaScript.
+	_ = n.Set("implementsInterface", newFn(vm, "implementsInterface", func(call *js.Call) (js.Value, error) {
+		o := call.Arg(0).Object()
+		if o == nil {
+			return js.False, nil
+		}
+		name := call.Arg(1).String()
+		for k := o.Class(); k != nil; k = k.Parent() {
+			if k.Name() == name {
+				return js.True, nil
+			}
+		}
+		return js.False, nil
+	}))
 	_ = n.Set("nativeFn", newFn(vm, "nativeFn", func(call *js.Call) (js.Value, error) {
 		fn, ok := assertFunction(call.Arg(0))
 		if !ok {

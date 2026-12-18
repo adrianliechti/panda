@@ -1,7 +1,8 @@
 (function (N) {
   'use strict';
-  // Media data types that need no decoder: MediaError, VTTRegion (WebVTT)
-  // and VideoColorSpace (WebCodecs).
+  // Media data types that need no decoder: MediaError, VTTRegion (WebVTT;
+  // the parser's, as Chrome exposes no VTTRegion) and VideoColorSpace
+  // (WebCodecs).
   const G = globalThis;
   const define = (obj, name, value) =>
     Object.defineProperty(obj, name, { value, writable: true, configurable: true, enumerable: false });
@@ -56,7 +57,6 @@
     });
   }
   tag(VTTRegion, 'VTTRegion');
-  defineGlobal('VTTRegion', VTTRegion);
 
   // ---------------------------------------------------------------- VideoColorSpace
   const enums = {
@@ -1661,7 +1661,6 @@
     const MODES = ['disabled', 'hidden', 'showing'];
     const ALIGN = ['start', 'center', 'end', 'left', 'right'];
     const LINE_ALIGN = ['start', 'center', 'end'];
-    const POS_ALIGN = ['line-left', 'center', 'line-right', 'auto'];
     const DIRECTION = ['', 'rl', 'lr'];
 
     // ---- cues
@@ -1716,29 +1715,18 @@
         super(KEY);
         CUES.set(this, newCueState(st, et, tx));
       }
-      get region() { return cueSlot(this).region; }
-      set region(v) {
-        const s = cueSlot(this);
-        if (v === null || v === undefined) { s.region = null; return; }
-        if (!(v instanceof G.VTTRegion) || !slots.has(v)) throw new TypeError("Failed to set the 'region' property on 'VTTCue': The provided value is not of type 'VTTRegion'.");
-        s.region = v;
-      }
       get vertical() { return cueSlot(this).vertical; }
       set vertical(v) { const s = cueSlot(this); v = String(v); if (DIRECTION.includes(v)) s.vertical = v; }
       get snapToLines() { return cueSlot(this).snapToLines; }
       set snapToLines(v) { cueSlot(this).snapToLines = !!v; }
       get line() { return cueSlot(this).line; }
       set line(v) { const s = cueSlot(this); s.line = lineOrPosition(v, 'line'); }
-      get lineAlign() { return cueSlot(this).lineAlign; }
-      set lineAlign(v) { const s = cueSlot(this); v = String(v); if (LINE_ALIGN.includes(v)) s.lineAlign = v; }
       get position() { return cueSlot(this).position; }
       set position(v) {
         const s = cueSlot(this);
         const p = lineOrPosition(v, 'position');
         s.position = p === 'auto' ? p : percentSetting(p, 'position');
       }
-      get positionAlign() { return cueSlot(this).positionAlign; }
-      set positionAlign(v) { const s = cueSlot(this); v = String(v); if (POS_ALIGN.includes(v)) s.positionAlign = v; }
       get size() { return cueSlot(this).size; }
       set size(v) { const s = cueSlot(this); s.size = percentSetting(toDouble(v, "set the 'size' property on 'VTTCue'"), 'size'); }
       get align() { return cueSlot(this).align; }
@@ -1801,7 +1789,6 @@
       get label() { const s = trackSlot(this); return s.el ? s.el.label : s.label; }
       get language() { const s = trackSlot(this); return s.el ? s.el.srclang : s.language; }
       get id() { const s = trackSlot(this); return s.el ? s.el.id : ''; }
-      get inBandMetadataTrackDispatchType() { trackSlot(this); return ''; }
       get mode() { return trackSlot(this).mode; }
       set mode(v) {
         const s = trackSlot(this);
@@ -2317,5 +2304,123 @@
     defineGlobal('TextTrackCueList', TextTrackCueList);
     defineGlobal('TextTrack', TextTrack);
     defineGlobal('TextTrackList', TextTrackList);
+  }
+
+  // ---------------------------------------------------------------- Chrome's media extras
+  // Remote Playback (no remote devices: prompt() is dismissed), the
+  // playback quality of a video that decodes no frames, Picture-in-Picture
+  // (never entered: no video has metadata) and video frame callbacks (no
+  // frame is presented). html_media.go has the plain attributes.
+  if (G.HTMLMediaElement && G.HTMLVideoElement && typeof N.implementsInterface === 'function') {
+    const is = (o, iface, what) => { if (!N.implementsInterface(o, iface)) throw new TypeError('Illegal invocation'); return o; };
+    const reject = (e) => Promise.reject(e);
+    const members = (proto, obj) => {
+      for (const [k, d] of Object.entries(Object.getOwnPropertyDescriptors(obj))) {
+        Object.defineProperty(proto, k, d.get ? { get: d.get, set: d.set, enumerable: true, configurable: true } : { value: d.value, writable: true, enumerable: true, configurable: true });
+      }
+    };
+    const hasAttr = Element.prototype.hasAttribute;
+
+    const RP = new WeakMap(); // RemotePlayback -> { el, watchers, next }
+    const rpOf = (o) => RP.get(o) || (() => { throw new TypeError('Illegal invocation'); })();
+    class RemotePlayback extends EventTarget {
+      constructor() { throw new TypeError("Failed to construct 'RemotePlayback': Illegal constructor"); }
+    }
+    const disabled = (r, method) => hasAttr.call(r.el, 'disableremoteplayback')
+      ? new DOMException(`Failed to execute '${method}' on 'RemotePlayback': disableRemotePlayback attribute is present.`, 'InvalidStateError') : null;
+    members(RemotePlayback.prototype, {
+      get state() { rpOf(this); return 'disconnected'; },
+      cancelWatchAvailability(id) {
+        let r;
+        try { r = rpOf(this); } catch (e) { return reject(e); }
+        const e = disabled(r, 'cancelWatchAvailability');
+        if (e) return reject(e);
+        if (id === undefined) { r.watchers.clear(); return Promise.resolve(); }
+        const n = Number(id) | 0;
+        if (!r.watchers.delete(n)) return reject(new DOMException("Failed to execute 'cancelWatchAvailability' on 'RemotePlayback': A callback with the given id is not found.", 'NotFoundError'));
+        return Promise.resolve();
+      },
+      prompt() {
+        let r;
+        try { r = rpOf(this); } catch (e) { return reject(e); }
+        return reject(disabled(r, 'prompt') || new DOMException('The prompt was dismissed.', 'NotAllowedError'));
+      },
+      watchAvailability(callback) {
+        let r;
+        try { r = rpOf(this); } catch (e) { return reject(e); }
+        if (typeof callback !== 'function') return reject(new TypeError("Failed to execute 'watchAvailability' on 'RemotePlayback': The callback provided as parameter 1 is not a function."));
+        const e = disabled(r, 'watchAvailability');
+        if (e) return reject(e);
+        const id = r.next++;
+        r.watchers.set(id, callback);
+        return Promise.resolve(id);
+      },
+    });
+    if (N.defineHandlerProps) N.defineHandlerProps(RemotePlayback.prototype, ['connecting', 'connect', 'disconnect']);
+    tag(RemotePlayback, 'RemotePlayback');
+    const remotes = new WeakMap();
+    Object.defineProperty(HTMLMediaElement.prototype, 'remote', {
+      get: { get remote() {
+        is(this, 'HTMLMediaElement');
+        let r = remotes.get(this);
+        if (!r) {
+          r = Object.create(RemotePlayback.prototype);
+          RP.set(r, { el: this, watchers: new Map(), next: 1 });
+          remotes.set(this, r);
+        }
+        return r;
+      } }.__lookupGetter__('remote'),
+      enumerable: true, configurable: true,
+    });
+
+    const VQ = new WeakMap();
+    const vqOf = (o) => VQ.get(o) || (() => { throw new TypeError('Illegal invocation'); })();
+    class VideoPlaybackQuality {
+      constructor() { throw new TypeError("Failed to construct 'VideoPlaybackQuality': Illegal constructor"); }
+    }
+    members(VideoPlaybackQuality.prototype, {
+      get creationTime() { return vqOf(this).creationTime; },
+      get totalVideoFrames() { vqOf(this); return 0; },
+      get droppedVideoFrames() { vqOf(this); return 0; },
+      get corruptedVideoFrames() { vqOf(this); return 0; },
+    });
+    tag(VideoPlaybackQuality, 'VideoPlaybackQuality');
+
+    const frameCallbacks = new WeakMap(); // video -> { next, ids }
+    members(HTMLVideoElement.prototype, {
+      getVideoPlaybackQuality() {
+        is(this, 'HTMLVideoElement');
+        const q = Object.create(VideoPlaybackQuality.prototype);
+        VQ.set(q, { creationTime: G.performance ? G.performance.now() : 0 });
+        return q;
+      },
+      requestPictureInPicture() {
+        try { is(this, 'HTMLVideoElement'); } catch (e) { return reject(e); }
+        if (hasAttr.call(this, 'disablepictureinpicture')) {
+          return reject(new DOMException("Failed to execute 'requestPictureInPicture' on 'HTMLVideoElement': \"disablePictureInPicture\" attribute is present.", 'InvalidStateError'));
+        }
+        return reject(new DOMException("Failed to execute 'requestPictureInPicture' on 'HTMLVideoElement': Metadata for the video element are not loaded yet.", 'InvalidStateError'));
+      },
+      requestVideoFrameCallback(callback) {
+        is(this, 'HTMLVideoElement');
+        if (typeof callback !== 'function') throw new TypeError("Failed to execute 'requestVideoFrameCallback' on 'HTMLVideoElement': The callback provided as parameter 1 is not a function.");
+        let f = frameCallbacks.get(this);
+        if (!f) frameCallbacks.set(this, f = { next: 1, ids: new Map() });
+        const id = f.next++;
+        f.ids.set(id, callback); // runs when a frame is presented: never
+        return id;
+      },
+      cancelVideoFrameCallback(handle) {
+        is(this, 'HTMLVideoElement');
+        if (arguments.length < 1) throw new TypeError("Failed to execute 'cancelVideoFrameCallback' on 'HTMLVideoElement': 1 argument required, but only 0 present.");
+        const f = frameCallbacks.get(this);
+        if (f) f.ids.delete(Number(handle) >>> 0);
+      },
+    });
+    for (const k of ['requestPictureInPicture', 'getVideoPlaybackQuality']) {
+      Object.defineProperty(HTMLVideoElement.prototype[k], 'length', { value: 0 });
+    }
+    defineGlobal('RemotePlayback', RemotePlayback);
+    defineGlobal('VideoPlaybackQuality', VideoPlaybackQuality);
   }
 })

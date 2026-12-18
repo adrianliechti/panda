@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"panda/paint"
+	"scout/paint"
 )
 
 func TestCanvasDrawsBlobImage(t *testing.T) {

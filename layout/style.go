@@ -6,7 +6,7 @@ import (
 
 	"golang.org/x/net/html"
 
-	"panda/layout/font"
+	"scout/layout/font"
 )
 
 // Styler supplies the computed style of elements. Style returns nil for an
@@ -725,7 +725,7 @@ type Style struct {
 	// inset(top right bottom left).
 	ClipKind ClipKind
 	ClipBox  [4]Length
-	// IconFont: the text is in an icon web font panda does not load;
+	// IconFont: the text is in an icon web font scout does not load;
 	// each word (ligature name) takes 1em and paints nothing.
 	IconFont bool
 	// NativeAppearance: a form control painted in the platform's look

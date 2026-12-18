@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"panda/browser"
+	"scout/browser"
 )
 
 const indexHTML = `<!doctype html>

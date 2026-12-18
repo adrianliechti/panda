@@ -5,7 +5,7 @@ package browser
 // Selector strings are tokenized per CSS Syntax 3, parsed into an immutable
 // selectorList (cached per string and shared by all contexts) and matched
 // right-to-left against the x/net/html tree. Matching takes the *Context so
-// pseudo-classes can consult state panda keeps outside attributes (form
+// pseudo-classes can consult state scout keeps outside attributes (form
 // state, focus, hover, custom elements, dialogs, popovers...).
 //
 // Entry points:
@@ -28,7 +28,7 @@ import (
 	"unicode/utf8"
 
 	"golang.org/x/net/html"
-	"panda/js"
+	"scout/js"
 )
 
 // ---------------------------------------------------------------------------

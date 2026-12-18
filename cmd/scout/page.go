@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"flag"
@@ -14,15 +15,18 @@ import (
 	"path/filepath"
 	"runtime/pprof"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
-	"panda/agent"
-	"panda/browser"
+	"scout/agent"
+	"scout/browser"
+	"scout/js"
 )
 
 type options struct {
 	selector, waitFor, until, userAgent, timeZone, viewport, logLevel, cpuProfile string
+	traceProbes                                                                   string
 	out                                                                           string
 	links, images, verbose, noJS, full                                            bool
 	wait, timeout                                                                 time.Duration
@@ -57,7 +61,7 @@ func runPage(cmd string, args []string) {
 	}
 	if len(pos) != want {
 		if cmd == "eval" {
-			fatalf("eval needs a page and an expression: panda eval URL 'document.title'")
+			fatalf("eval needs a page and an expression: scout eval URL 'document.title'")
 		}
 		fatalf("%s needs exactly one page (URL, file or -)", cmd)
 	}
@@ -74,7 +78,30 @@ func runPage(cmd string, args []string) {
 		}
 		defer pprof.StopCPUProfile()
 	}
+	closeTrace := func() {}
+	if o.traceProbes != "" {
+		f, err := os.Create(o.traceProbes)
+		if err != nil {
+			fatalf("%v", err)
+		}
+		tw := bufio.NewWriter(f)
+		var mu sync.Mutex
+		js.Trace = func(line string) {
+			mu.Lock()
+			tw.WriteString(line)
+			tw.WriteByte('\n')
+			mu.Unlock()
+		}
+		closeTrace = func() {
+			mu.Lock()
+			js.Trace = nil
+			tw.Flush()
+			f.Close()
+			mu.Unlock()
+		}
+	}
 	out, err := run(ctx, cmd, pos, o)
+	closeTrace() // before fatalf exits: a failed navigation is what one traces
 	if errors.Is(err, context.Canceled) {
 		fatalf("interrupted")
 	}
@@ -88,7 +115,7 @@ func runPage(cmd string, args []string) {
 }
 
 func newFlags(o *options) *flag.FlagSet {
-	fs := flag.NewFlagSet("panda", flag.ContinueOnError)
+	fs := flag.NewFlagSet("scout", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	fs.StringVar(&o.selector, "selector", "", "only this element (CSS selector): markdown, text, html, screenshot")
 	fs.StringVar(&o.out, "o", "screenshot.png", "screenshot: output file (.png, .jpg or .jpeg; - for stdout)")
@@ -103,12 +130,13 @@ func newFlags(o *options) *flag.FlagSet {
 	fs.DurationVar(&o.wait, "wait", 0, "extra time to let the page run after loading, e.g. 2s")
 	fs.BoolVar(&o.noJS, "no-js", false, "do not run the page's JavaScript (fastest for server-rendered pages)")
 	fs.DurationVar(&o.timeout, "timeout", 30*time.Second, "navigation and wait timeout")
-	fs.StringVar(&o.userAgent, "user-agent", "", "user agent (default: panda.UserAgent, Chrome on macOS)")
+	fs.StringVar(&o.userAgent, "user-agent", "", "user agent (default: scout.UserAgent, Chrome on macOS)")
 	fs.StringVar(&o.timeZone, "timezone", "", "time zone, an IANA name such as Europe/Zurich (default: the system's)")
 	fs.StringVar(&o.viewport, "viewport", "1440x900", "viewport size WxH")
 	fs.BoolVar(&o.verbose, "v", false, "print what happened (navigation, dialogs, page errors) to stderr")
 	fs.StringVar(&o.logLevel, "log", "error", "browser log level (stderr): debug, info, warn, error")
 	fs.StringVar(&o.cpuProfile, "cpuprofile", "", "write a CPU profile to this file (go tool pprof)")
+	fs.StringVar(&o.traceProbes, "trace-probes", "", "write what the page's scripts probe (native calls, computed property reads and 'in' tests on browser objects) to this file, to see what a bot check looks at")
 	return fs
 }
 
@@ -180,7 +208,7 @@ func run(ctx context.Context, cmd string, pos []string, o options) (string, erro
 	}
 	t := s.Active()
 	if o.verbose {
-		defer func() { fmt.Fprintf(os.Stderr, "panda: %s done (%.2fs)\n", cmd, time.Since(start).Seconds()) }()
+		defer func() { fmt.Fprintf(os.Stderr, "scout: %s done (%.2fs)\n", cmd, time.Since(start).Seconds()) }()
 	}
 
 	switch cmd {
@@ -223,7 +251,7 @@ func screenshot(ctx context.Context, p *browser.Page, o options) (string, error)
 		return "", err
 	}
 	if o.verbose {
-		fmt.Fprintf(os.Stderr, "panda: rendered in %.0fms\n", time.Since(t0).Seconds()*1000)
+		fmt.Fprintf(os.Stderr, "scout: rendered in %.0fms\n", time.Since(t0).Seconds()*1000)
 	}
 	return fmt.Sprintf("wrote %s (%d bytes)", o.out, len(data)), nil
 }
@@ -300,9 +328,9 @@ func report(o options, res agent.Result) {
 		return
 	}
 	if res.Summary != "" {
-		fmt.Fprintf(os.Stderr, "panda: %s (%.2fs)\n", res.Summary, time.Since(start).Seconds())
+		fmt.Fprintf(os.Stderr, "scout: %s (%.2fs)\n", res.Summary, time.Since(start).Seconds())
 	}
 	for _, n := range res.Notes {
-		fmt.Fprintln(os.Stderr, "panda: note:", n)
+		fmt.Fprintln(os.Stderr, "scout: note:", n)
 	}
 }

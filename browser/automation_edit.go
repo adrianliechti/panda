@@ -9,7 +9,7 @@ import (
 
 	"golang.org/x/net/html"
 
-	"panda/js"
+	"scout/js"
 )
 
 // Native DOM edits for automation front-ends: CDP's DOM.setAttributeValue,
@@ -236,7 +236,7 @@ func inputFileType(p string) string {
 }
 
 // Native input for automation front-ends that act like a user without
-// keystrokes (panda's agent): the events are the trusted ones a user's
+// keystrokes (scout's agent): the events are the trusted ones a user's
 // pick or wheel causes, and no page script is called to make them.
 
 // CommitValue sets the value of the form control n as a user's pick from

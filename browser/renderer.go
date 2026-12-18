@@ -13,8 +13,8 @@ import (
 	"sync"
 	"time"
 
-	"panda/layout"
-	"panda/paint"
+	"scout/layout"
+	"scout/paint"
 )
 
 // A Renderer paints a page's viewport again and again into one image, as

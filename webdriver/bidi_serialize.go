@@ -7,9 +7,9 @@ import (
 	"strconv"
 	"time"
 
-	"panda/browser"
-	"panda/internal/jsport"
-	"panda/js"
+	"scout/browser"
+	"scout/internal/jsport"
+	"scout/js"
 
 	"golang.org/x/net/html"
 )

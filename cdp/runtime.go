@@ -11,10 +11,10 @@ import (
 	"strings"
 
 	"golang.org/x/net/html"
-	"panda/js"
-	"panda/js/parser"
+	"scout/js"
+	"scout/js/parser"
 
-	"panda/browser"
+	"scout/browser"
 )
 
 func init() {

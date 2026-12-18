@@ -6,7 +6,7 @@ import (
 
 	"golang.org/x/net/html"
 
-	"panda/browser"
+	"scout/browser"
 )
 
 func windowHandle(_ *Server, ss *Session, _ *request) (any, error) {

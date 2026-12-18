@@ -1,8 +1,8 @@
 package browser
 
 import (
-	"panda/internal/jsport"
-	"panda/js"
+	"scout/internal/jsport"
+	"scout/js"
 )
 
 // Helpers emitted by tools/gojaport (implemented in internal/jsport).

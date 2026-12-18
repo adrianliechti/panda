@@ -8,7 +8,7 @@ import (
 	_ "embed"
 	"strconv"
 
-	"panda/js"
+	"scout/js"
 )
 
 //go:embed svg.js

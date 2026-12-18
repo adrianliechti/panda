@@ -7,7 +7,7 @@ import (
 	"math"
 	"strings"
 
-	"panda/js"
+	"scout/js"
 )
 
 // cssMediaList is a parsed media query list.

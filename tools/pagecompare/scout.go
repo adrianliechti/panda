@@ -10,12 +10,12 @@ import (
 	"strings"
 	"sync"
 
-	"panda/browser"
-	"panda/js"
+	"scout/browser"
+	"scout/js"
 )
 
-// pandaPage is one panda page, loaded the way chrome.load loads Chrome's.
-type pandaPage struct {
+// scoutPage is one scout page, loaded the way chrome.load loads Chrome's.
+type scoutPage struct {
 	b *browser.Browser
 	p *browser.Page
 
@@ -23,14 +23,14 @@ type pandaPage struct {
 	errors []pageError
 }
 
-func newPanda(o options) *pandaPage {
+func newScout(o options) *scoutPage {
 	b := browser.New(browser.Options{
 		ViewportWidth:     o.w,
 		ViewportHeight:    o.h,
 		NavigationTimeout: o.timeout,
 		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
-	pp := &pandaPage{b: b, p: b.NewPage()}
+	pp := &scoutPage{b: b, p: b.NewPage()}
 	pp.p.Subscribe(func(ev browser.Event) {
 		if e, ok := ev.(browser.ExceptionEvent); ok {
 			stack := e.Stack
@@ -48,15 +48,15 @@ func newPanda(o options) *pandaPage {
 	return pp
 }
 
-func (pp *pandaPage) pageErrors() []pageError {
+func (pp *scoutPage) pageErrors() []pageError {
 	pp.mu.Lock()
 	defer pp.mu.Unlock()
 	return append([]pageError(nil), pp.errors...)
 }
 
-func (pp *pandaPage) close() { pp.b.Close() }
+func (pp *scoutPage) close() { pp.b.Close() }
 
-func (pp *pandaPage) load(ctx context.Context, o options, url string) error {
+func (pp *scoutPage) load(ctx context.Context, o options, url string) error {
 	if o.noJS {
 		pp.p.SetScriptsEnabled(false)
 	}
@@ -64,7 +64,7 @@ func (pp *pandaPage) load(ctx context.Context, o options, url string) error {
 	err := pp.p.Navigate(lctx, url)
 	cancel()
 	if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
-		fmt.Fprintf(errOut, "pagecompare: panda: no load event after %s, comparing anyway\n", o.timeout)
+		fmt.Fprintf(errOut, "pagecompare: scout: no load event after %s, comparing anyway\n", o.timeout)
 	} else if err != nil {
 		return err
 	}
@@ -73,12 +73,12 @@ func (pp *pandaPage) load(ctx context.Context, o options, url string) error {
 
 // eval evaluates an expression that returns a string. It works with the
 // page's scripts disabled, like CDP's Runtime.evaluate.
-func (pp *pandaPage) eval(expr string) (string, error) {
+func (pp *scoutPage) eval(expr string) (string, error) {
 	var out string
 	var evalErr error
 	err := pp.p.Do(func(c *browser.Context) {
 		if c == nil {
-			evalErr = errors.New("panda: no document")
+			evalErr = errors.New("scout: no document")
 			return
 		}
 		var v js.Value
@@ -93,7 +93,7 @@ func (pp *pandaPage) eval(expr string) (string, error) {
 	return out, evalErr
 }
 
-func (pp *pandaPage) screenshot(ctx context.Context, o options) ([]byte, error) {
+func (pp *scoutPage) screenshot(ctx context.Context, o options) ([]byte, error) {
 	return pp.p.Screenshot(ctx, browser.ScreenshotOptions{Format: "png", FullPage: o.full, MaxHeight: o.maxHeight, Scale: 1})
 }
 
@@ -102,7 +102,7 @@ func (pp *pandaPage) screenshot(ctx context.Context, o options) ([]byte, error) 
 // pointing at the original page, style sheets that scripts filled through
 // the CSSOM (CSS-in-JS libraries call insertRule) get their rules written
 // out as text, and linked style sheets become <style> elements with the
-// rules panda loaded (their url()s made absolute), so Chrome needs none
+// rules scout loaded (their url()s made absolute), so Chrome needs none
 // of the site's files but images (bot protection may refuse it them).
 // It is a function of scripted: whether the page was loaded with scripts,
 // whose <noscript> content must then not show once both browsers render
@@ -153,9 +153,9 @@ const snapshotJS = `((scripted) => {
   return dt + document.documentElement.outerHTML;
 })`
 
-// snapshot loads url in panda (scripts per o.noJS) and returns static HTML.
+// snapshot loads url in scout (scripts per o.noJS) and returns static HTML.
 func snapshot(ctx context.Context, o options, url string) (string, error) {
-	pp := newPanda(o)
+	pp := newScout(o)
 	defer pp.close()
 	if err := pp.load(ctx, o, url); err != nil {
 		return "", err

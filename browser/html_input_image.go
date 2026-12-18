@@ -5,7 +5,7 @@ import (
 	"strconv"
 
 	"golang.org/x/net/html"
-	"panda/js"
+	"scout/js"
 )
 
 // The image of an input element in the Image Button state (type=image):

@@ -5,7 +5,7 @@ import (
 	"strings"
 
 	"golang.org/x/net/html"
-	"panda/layout"
+	"scout/layout"
 )
 
 // Container queries (css-conditional-5 §2, css-contain-3): @container

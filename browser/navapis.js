@@ -68,7 +68,14 @@
 
   if (typeof G.Navigator !== 'function' || !G.navigator) return;
   const NP = G.Navigator.prototype;
-  const accessor = (name, get) => Object.defineProperty(NP, name, { get: native(get), set: undefined, enumerable: true, configurable: true });
+  const isNavigator = (o) => (typeof N.implementsInterface === 'function' ? N.implementsInterface(o, 'Navigator') : o === G.navigator);
+  const accessor = (name, get) => Object.defineProperty(NP, name, {
+    get: native(function () {
+      if (!isNavigator(this)) throw new TypeError('Illegal invocation');
+      return get.call(this);
+    }),
+    set: undefined, enumerable: true, configurable: true,
+  });
   const ua = String(G.navigator.userAgent || '');
   const chrome = /Chrome\/(\d+)/.exec(ua);
 
@@ -485,7 +492,7 @@
       brands = [{ brand: 'Chromium', version: v }, { brand: 'Not_A Brand', version: '24' }, { brand: 'Google Chrome', version: v }];
       fullVersions = [{ brand: 'Chromium', version: full }, { brand: 'Not_A Brand', version: '24.0.0.0' }, { brand: 'Google Chrome', version: full }];
     } else if (lp) {
-      brands = [{ brand: 'Lightpanda', version: '1.1.0-panda' }];
+      brands = [{ brand: 'Lightpanda', version: '1.1.0-scout' }];
       fullVersions = brands;
     } else {
       brands = [];
@@ -573,12 +580,472 @@
     accessor('geolocation', function () { return geolocation; });
   }
 
+  // WebIDL members as Chrome defines them: attributes are enumerable
+  // accessors, operations enumerable data properties, in the given order.
+  const attributes = (proto, members) => {
+    for (const [k, d] of Object.entries(Object.getOwnPropertyDescriptors(members))) {
+      Object.defineProperty(proto, k, d.get ? { get: native(d.get), set: d.set && native(d.set), enumerable: true, configurable: true } : { value: native(d.value), writable: true, enumerable: true, configurable: true });
+    }
+  };
+  const illegalInvocation = () => { throw new TypeError('Illegal invocation'); };
+
+  // ---------------------------------------------------------------- NetworkInformation
+  // navigator.connection of desktop Chrome on a fast network: no `type`
+  // (Android and ChromeOS only), Chrome's rounded estimates.
+  {
+    const own = new WeakSet();
+    const check = (o) => own.has(o) || illegalInvocation();
+    class NetworkInformation extends EventTarget {
+      constructor(k) { if (k !== KEY) illegal(); super(); own.add(this); }
+    }
+    if (N.defineEventHandler) N.defineEventHandler(NetworkInformation.prototype, 'change');
+    attributes(NetworkInformation.prototype, {
+      get effectiveType() { check(this); return '4g'; },
+      get rtt() { check(this); return 50; },
+      get downlink() { check(this); return 10; },
+      get saveData() { check(this); return false; },
+    });
+    tag(NetworkInformation, 'NetworkInformation');
+    defineGlobal('NetworkInformation', NetworkInformation);
+    const connection = new NetworkInformation(KEY);
+    accessor('connection', function () { return connection; });
+  }
+
+  // ---------------------------------------------------------------- UserActivation
+  // Sticky and transient activation from trusted input (activation.go).
+  {
+    const own = new WeakSet();
+    const check = (o) => own.has(o) || illegalInvocation();
+    const state = () => (typeof N.userActivation === 'function' ? N.userActivation() : 0);
+    class UserActivation {
+      constructor(k) { if (k !== KEY) illegal(); own.add(this); }
+    }
+    attributes(UserActivation.prototype, {
+      get hasBeenActive() { check(this); return (state() & 1) !== 0; },
+      get isActive() { check(this); return (state() & 2) !== 0; },
+    });
+    tag(UserActivation, 'UserActivation');
+    defineGlobal('UserActivation', UserActivation);
+    const userActivation = new UserActivation(KEY);
+    accessor('userActivation', function () { return userActivation; });
+  }
+
+  // ---------------------------------------------------------------- MediaDevices
+  // A Mac's built-in microphone, camera and speakers, as Chrome lists them
+  // before the page has a permission: one device of each kind, without
+  // ids or labels. Capture is never granted.
+  {
+    const own = new WeakSet();
+    const check = (o) => own.has(o) || illegalInvocation();
+    const info = new WeakMap();
+    const fields = (o) => info.get(o) || illegalInvocation();
+    class MediaDeviceInfo {
+      constructor(k, kind) { if (k !== KEY) illegal(); info.set(this, { kind }); }
+    }
+    attributes(MediaDeviceInfo.prototype, {
+      get deviceId() { fields(this); return ''; },
+      get kind() { return fields(this).kind; },
+      get label() { fields(this); return ''; },
+      get groupId() { fields(this); return ''; },
+      toJSON() { const f = fields(this); return { deviceId: '', kind: f.kind, label: '', groupId: '' }; },
+    });
+    tag(MediaDeviceInfo, 'MediaDeviceInfo');
+    class InputDeviceInfo extends MediaDeviceInfo {
+      constructor(k, kind) { if (k !== KEY) illegal(); super(k, kind); }
+    }
+    attributes(InputDeviceInfo.prototype, {
+      getCapabilities() { fields(this); return {}; },
+    });
+    tag(InputDeviceInfo, 'InputDeviceInfo');
+    const notAllowed = () => Promise.reject(new DOMException('Permission denied', 'NotAllowedError'));
+    const constraints = ['aspectRatio', 'autoGainControl', 'brightness', 'channelCount', 'colorTemperature', 'contrast', 'deviceId',
+      'displaySurface', 'echoCancellation', 'exposureCompensation', 'exposureMode', 'exposureTime', 'facingMode', 'focusDistance',
+      'focusMode', 'frameRate', 'groupId', 'height', 'iso', 'latency', 'noiseSuppression', 'pan', 'pointsOfInterest', 'resizeMode',
+      'restrictOwnAudio', 'sampleRate', 'sampleSize', 'saturation', 'sharpness', 'suppressLocalAudioPlayback', 'tilt', 'torch',
+      'voiceIsolation', 'whiteBalanceMode', 'width', 'zoom'];
+    class MediaDevices extends EventTarget {
+      constructor(k) { if (k !== KEY) illegal(); super(); own.add(this); }
+    }
+    if (N.defineEventHandler) N.defineEventHandler(MediaDevices.prototype, 'devicechange');
+    attributes(MediaDevices.prototype, {
+      enumerateDevices() {
+        if (!own.has(this)) return Promise.reject(new TypeError('Illegal invocation'));
+        return Promise.resolve([new InputDeviceInfo(KEY, 'audioinput'), new InputDeviceInfo(KEY, 'videoinput'), new MediaDeviceInfo(KEY, 'audiooutput')]);
+      },
+      getSupportedConstraints() {
+        check(this);
+        const o = {};
+        for (const c of constraints) o[c] = true;
+        return o;
+      },
+      getUserMedia() {
+        if (!own.has(this)) return Promise.reject(new TypeError('Illegal invocation'));
+        const c = arguments[0];
+        if (c === undefined || c === null || typeof c !== 'object' || (!c.audio && !c.video)) {
+          return Promise.reject(new TypeError("Failed to execute 'getUserMedia' on 'MediaDevices': At least one of audio and video must be requested"));
+        }
+        return notAllowed();
+      },
+      getDisplayMedia() {
+        if (!own.has(this)) return Promise.reject(new TypeError('Illegal invocation'));
+        return notAllowed();
+      },
+      setCaptureHandleConfig() { check(this); },
+    });
+    tag(MediaDevices, 'MediaDevices');
+    for (const [n, c] of Object.entries({ MediaDevices, MediaDeviceInfo, InputDeviceInfo })) defineGlobal(n, c);
+    const mediaDevices = new MediaDevices(KEY);
+    accessor('mediaDevices', function () { return mediaDevices; });
+  }
+
+  // ---------------------------------------------------------------- Chrome's other navigator members
+  // The devices, sessions and system integrations of a desktop Chrome with
+  // nothing attached and nothing granted: no GPU adapter, no HID, serial or
+  // USB devices, no XR session, no key systems, no MIDI; [SecureContext]
+  // ones only in secure contexts.
+  {
+    const secure = !!G.isSecureContext;
+    const reject = (e) => Promise.reject(e);
+    const typeError = (m) => new TypeError(m);
+    const domError = (m, name) => new DOMException(m, name);
+    const fail = (method, iface, m) => `Failed to execute '${method}' on '${iface}': ${m}`;
+    const required = (n, args, method, iface) => {
+      if (args.length < n) throw typeError(fail(method, iface, `${n} argument${n > 1 ? 's' : ''} required, but only ${args.length} present.`));
+    };
+    const enumValue = (v, values, method, iface, type) => {
+      const s = String(v);
+      if (!values.includes(s)) throw typeError(fail(method, iface, `The provided value '${s}' is not a valid enum value of type ${type}.`));
+      return s;
+    };
+    // promise operations: their exceptions are rejections
+    const async = (fn) => function () { try { return Promise.resolve(fn.apply(this, arguments)); } catch (e) { return reject(e); } };
+    const sized = (fn, n) => Object.defineProperty(fn, 'length', { value: n });
+    // iface makes an interface whose objects only the browser makes; members
+    // get the receiver check; handlers adds onX attributes.
+    const iface = (name, parent, members, handlers = []) => {
+      const own = new WeakSet();
+      const cls = parent
+        ? { [name]: class extends parent { constructor(k) { if (k !== KEY) throw typeError(`Failed to construct '${name}': Illegal constructor`); super(); own.add(this); } } }[name]
+        : { [name]: class { constructor(k) { if (k !== KEY) throw typeError(`Failed to construct '${name}': Illegal constructor`); own.add(this); } } }[name];
+      const check = (o) => own.has(o) || illegalInvocation();
+      const wrapped = {};
+      for (const [k, d] of Object.entries(Object.getOwnPropertyDescriptors(members))) {
+        if (d.get) {
+          const g = d.get, s = d.set;
+          Object.defineProperty(wrapped, k, {
+            get: { get [k]() { check(this); return g.call(this); } }.__lookupGetter__(k),
+            set: s && { set [k](v) { check(this); s.call(this, v); } }.__lookupSetter__(k),
+            enumerable: true, configurable: true,
+          });
+        } else {
+          const f = d.value, isAsync = f.async;
+          const m = { [k]() { if (!own.has(this)) { if (isAsync) return reject(typeError('Illegal invocation')); illegalInvocation(); } return f.apply(this, arguments); } }[k];
+          wrapped[k] = sized(m, f.len === undefined ? f.length : f.len);
+        }
+      }
+      if (N.defineEventHandler) for (const h of handlers) N.defineEventHandler(cls.prototype, h);
+      attributes(cls.prototype, wrapped);
+      tag(cls, name);
+      defineGlobal(name, cls);
+      return cls;
+    };
+    // op marks a promise operation of length n
+    const op = (n, fn) => Object.assign(async(fn), { async: true, len: n });
+    const navMethod = (name, n, fn, promise) => {
+      const m = { [name]() {
+        if (!isNavigator(this)) { if (promise) return reject(typeError('Illegal invocation')); illegalInvocation(); }
+        return fn.apply(this, arguments);
+      } }[name];
+      Object.defineProperty(NP, name, { value: native(sized(m, n)), writable: true, enumerable: true, configurable: true });
+    };
+    const navPromise = (name, n, fn) => navMethod(name, n, async(fn), true);
+    const one = (cls, ...args) => { let o; return () => o || (o = new cls(KEY, ...args)); };
+    const rect = () => new DOMRect(0, 0, 0, 0);
+
+    accessor('cpuPerformance', function () { return 2; });
+    const scheduling = one(iface('Scheduling', null, { isInputPending() { return false; } }));
+    accessor('scheduling', function () { return scheduling(); });
+
+    // Media Session
+    const MM = new WeakMap();
+    const mmOf = (o) => MM.get(o) || illegalInvocation();
+    const artwork = (list) => Object.freeze(Array.from(list || [], (a) => {
+      if (!isObject(a) || a.src === undefined) throw typeError("Failed to construct 'MediaMetadata': Failed to read the 'src' property from 'MediaImage': Required member is undefined.");
+      return { src: new URL(String(a.src), document.baseURI).href, sizes: a.sizes === undefined ? '' : String(a.sizes), type: a.type === undefined ? '' : String(a.type) };
+    }));
+    class MediaMetadata {
+      constructor(init = undefined) {
+        const o = init === undefined || init === null ? {} : init;
+        const str = (k) => (o[k] === undefined ? '' : String(o[k]));
+        MM.set(this, { title: str('title'), artist: str('artist'), album: str('album'), artwork: artwork(o.artwork), chapterInfo: Object.freeze([]) });
+      }
+    }
+    attributes(MediaMetadata.prototype, {
+      get title() { return mmOf(this).title; }, set title(v) { mmOf(this).title = String(v); },
+      get artist() { return mmOf(this).artist; }, set artist(v) { mmOf(this).artist = String(v); },
+      get album() { return mmOf(this).album; }, set album(v) { mmOf(this).album = String(v); },
+      get artwork() { return mmOf(this).artwork; }, set artwork(v) { mmOf(this).artwork = artwork(v); },
+      get chapterInfo() { return mmOf(this).chapterInfo; },
+    });
+    tag(MediaMetadata, 'MediaMetadata');
+    defineGlobal('MediaMetadata', MediaMetadata);
+    const sessionState = { metadata: null, playbackState: 'none', handlers: new Map() };
+    const ACTIONS = ['play', 'pause', 'seekbackward', 'seekforward', 'previoustrack', 'nexttrack', 'skipad', 'stop', 'seekto',
+      'togglemicrophone', 'togglecamera', 'hangup', 'previousslide', 'nextslide', 'enterpictureinpicture', 'voiceactivity'];
+    const mediaSession = one(iface('MediaSession', null, {
+      get metadata() { return sessionState.metadata; },
+      set metadata(v) {
+        if (v !== null && v !== undefined && !MM.has(v)) throw typeError("Failed to set the 'metadata' property on 'MediaSession': Failed to convert value to 'MediaMetadata'.");
+        sessionState.metadata = v === undefined ? null : v;
+      },
+      get playbackState() { return sessionState.playbackState; },
+      set playbackState(v) { const s = String(v); if (['none', 'paused', 'playing'].includes(s)) sessionState.playbackState = s; },
+      setActionHandler(action, handler) {
+        required(2, arguments, 'setActionHandler', 'MediaSession');
+        const a = enumValue(action, ACTIONS, 'setActionHandler', 'MediaSession', 'MediaSessionAction');
+        if (handler !== null && typeof handler !== 'function') throw typeError(fail('setActionHandler', 'MediaSession', 'The callback provided as parameter 2 is not a function.'));
+        if (handler === null) sessionState.handlers.delete(a); else sessionState.handlers.set(a, handler);
+      },
+      setCameraActive: op(1, (active) => {}),
+      setMicrophoneActive: op(1, (active) => {}),
+      setPositionState(state = undefined) {},
+    }));
+    accessor('mediaSession', function () { return mediaSession(); });
+
+    // Media Capabilities: what the media elements play (canPlayType)
+    const canPlay = (type) => { try { return document.createElement('video').canPlayType(type) !== ''; } catch (e) { return false; } };
+    const WEBRTC = /^(video\/(vp8|vp9|h264|av1)|audio\/(opus|pcmu|pcma|g722|isac|ilbc))$/i;
+    const mediaInfo = (method, dict, types, c, keySystem) => {
+      if (!isObject(c) || c.type === undefined) throw typeError(fail(method, 'MediaCapabilities', `Failed to read the 'type' property from '${dict}': Required member is undefined.`));
+      const type = enumValue(c.type, types, method, 'MediaCapabilities', dict === 'MediaDecodingConfiguration' ? 'MediaDecodingType' : 'MediaEncodingType');
+      if (c.video === undefined && c.audio === undefined) throw typeError(fail(method, 'MediaCapabilities', 'The configuration dictionary has neither |video| nor |audio| specified.'));
+      for (const [k, cfg] of [['video', 'VideoConfiguration'], ['audio', 'AudioConfiguration']]) {
+        if (c[k] !== undefined && (!isObject(c[k]) || c[k].contentType === undefined)) {
+          throw typeError(fail(method, 'MediaCapabilities', `Failed to read the 'contentType' property from '${cfg}': Required member is undefined.`));
+        }
+      }
+      const ok = (cfg) => cfg === undefined || (type === 'webrtc' ? WEBRTC.test(String(cfg.contentType).split(';')[0].trim()) : canPlay(String(cfg.contentType)));
+      const supported = ok(c.video) && ok(c.audio);
+      const r = { powerEfficient: supported && c.video === undefined, smooth: supported, supported };
+      if (keySystem) r.keySystemAccess = null;
+      return r;
+    };
+    const mediaCapabilities = one(iface('MediaCapabilities', null, {
+      decodingInfo: op(1, function (config) { required(1, arguments, 'decodingInfo', 'MediaCapabilities'); return mediaInfo('decodingInfo', 'MediaDecodingConfiguration', ['file', 'media-source', 'webrtc'], config, true); }),
+      encodingInfo: op(1, function (config) { required(1, arguments, 'encodingInfo', 'MediaCapabilities'); return mediaInfo('encodingInfo', 'MediaEncodingConfiguration', ['webrtc'], config, false); }),
+    }));
+    accessor('mediaCapabilities', function () { return mediaCapabilities(); });
+
+    // the legacy callback getUserMedia: mediaDevices' answer
+    for (const name of ['getUserMedia', 'webkitGetUserMedia']) {
+      navMethod(name, 3, function (constraints, success, error) {
+        required(3, arguments, name, 'Navigator');
+        for (const [i, f] of [[2, success], [3, error]]) {
+          if (typeof f !== 'function') throw typeError(fail(name, 'Navigator', `The callback provided as parameter ${i} is not a function.`));
+        }
+        const md = this.mediaDevices;
+        (md ? md.getUserMedia(constraints) : reject(domError('Requested device not found', 'NotFoundError'))).then(success, error);
+      });
+    }
+
+    if (secure) {
+      navPromise('clearAppBadge', 0, () => {});
+      navPromise('setAppBadge', 0, function (contents = undefined) {
+        if (contents !== undefined) {
+          const n = Number(contents);
+          if (!Number.isFinite(n) || n < 0 || n > Number.MAX_SAFE_INTEGER) throw typeError(fail('setAppBadge', 'Navigator', "Value is outside the 'unsigned long long' value range."));
+        }
+      });
+      navPromise('getInstalledRelatedApps', 0, () => []);
+      navPromise('install', 0, function () {
+        if (arguments.length && arguments[0] !== undefined && arguments[0] !== null && !isObject(arguments[0])) throw typeError(fail('install', 'Navigator', "The provided value is not of type 'InstallParams'."));
+        throw domError('The data provided does not meet requirements.', 'DataError');
+      });
+      navPromise('requestMIDIAccess', 0, () => { throw domError('Permission to use Web MIDI API was not granted.', 'NotAllowedError'); });
+      navPromise('requestMediaKeySystemAccess', 2, function (keySystem, configs) {
+        required(2, arguments, 'requestMediaKeySystemAccess', 'Navigator');
+        if (String(keySystem) === '') throw typeError(fail('requestMediaKeySystemAccess', 'Navigator', 'The keySystem parameter is empty.'));
+        if (!isObject(configs) || Array.from(configs).length === 0) throw typeError(fail('requestMediaKeySystemAccess', 'Navigator', 'The supportedConfigurations parameter is empty.'));
+        throw domError('Unsupported keySystem or supportedConfigurations.', 'NotSupportedError');
+      });
+      navMethod('unregisterProtocolHandler', 2, function (scheme, url) { required(2, arguments, 'unregisterProtocolHandler', 'Navigator'); });
+
+      const credentials = one(iface('CredentialsContainer', null, {
+        create: op(0, (options = undefined) => {
+          if (isObject(options) && options.publicKey !== undefined) throw domError('The operation either timed out or was not allowed. See: https://www.w3.org/TR/webauthn-2/#sctn-privacy-considerations-client.', 'NotAllowedError');
+          throw domError("Only exactly one of 'password', 'federated', and 'publicKey' credential types are currently supported.", 'NotSupportedError');
+        }),
+        get: op(0, (options = undefined) => {
+          if (isObject(options) && options.publicKey !== undefined) throw domError('The operation either timed out or was not allowed. See: https://www.w3.org/TR/webauthn-2/#sctn-privacy-considerations-client.', 'NotAllowedError');
+          if (isObject(options) && (options.password || options.federated !== undefined)) return null; // nothing saved
+          throw domError('No credential type was specified in the request.', 'NotSupportedError');
+        }),
+        preventSilentAccess: op(0, () => {}),
+        store: op(1, function (credential) {
+          required(1, arguments, 'store', 'CredentialsContainer');
+          throw typeError(fail('store', 'CredentialsContainer', "parameter 1 is not of type 'Credential'."));
+        }),
+      }));
+      accessor('credentials', function () { return credentials(); });
+
+      const devicePosture = one(iface('DevicePosture', EventTarget, { get type() { return 'continuous'; } }, ['change']));
+      accessor('devicePosture', function () { return devicePosture(); });
+
+      // WebGPU without an adapter
+      const WGSL = ['packed_4x8_integer_dot_product', 'subgroup_uniformity', 'immediate_address_space', 'linear_indexing', 'subgroup_id',
+        'readonly_and_readwrite_storage_textures', 'swizzle_assignment', 'unrestricted_pointer_parameters', 'buffer_view',
+        'texture_formats_tier1', 'pointer_composite_access', 'texture_and_sampler_let', 'uniform_buffer_standard_layout'];
+      const features = new Set(WGSL);
+      const WGSLLanguageFeatures = iface('WGSLLanguageFeatures', null, {
+        get size() { return features.size; },
+        entries() { return features.entries(); },
+        forEach(callback, thisArg = undefined) { features.forEach((v) => callback.call(thisArg, v, v, this)); },
+        has(name) { return features.has(String(name)); },
+        keys() { return features.keys(); },
+        values() { return features.values(); },
+      });
+      Object.defineProperty(WGSLLanguageFeatures.prototype, Symbol.iterator, { value: WGSLLanguageFeatures.prototype.values, writable: true, configurable: true });
+      const wgsl = one(WGSLLanguageFeatures);
+      const canvasFormat = /Macintosh|Windows/.test(ua) ? 'bgra8unorm' : 'rgba8unorm';
+      const gpu = one(iface('GPU', null, {
+        get wgslLanguageFeatures() { return wgsl(); },
+        getPreferredCanvasFormat() { return canvasFormat; },
+        requestAdapter: op(0, (options = undefined) => null),
+      }));
+      accessor('gpu', function () { return gpu(); });
+
+      // device APIs with no device (a chooser the user dismisses)
+      const devices = (name, list, request, n, requestBody) => one(iface(name, EventTarget, {
+        [list]: op(0, () => []),
+        [request]: op(n, function () { if (n) required(n, arguments, request, name); return requestBody(); }),
+      }, ['connect', 'disconnect']));
+      const hid = devices('HID', 'getDevices', 'requestDevice', 1, () => []);
+      const serial = devices('Serial', 'getPorts', 'requestPort', 0, () => { throw domError("Failed to execute 'requestPort' on 'Serial': No port selected by the user.", 'NotFoundError'); });
+      const usb = devices('USB', 'getDevices', 'requestDevice', 1, () => { throw domError("Failed to execute 'requestDevice' on 'USB': No device selected.", 'NotFoundError'); });
+      accessor('hid', function () { return hid(); });
+      accessor('serial', function () { return serial(); });
+      accessor('usb', function () { return usb(); });
+
+      const presenter = iface('DelegatedInkTrailPresenter', null, {
+        get presentationArea() { return null; },
+        updateInkTrailStartPoint(event, style) { required(2, arguments, 'updateInkTrailStartPoint', 'DelegatedInkTrailPresenter'); },
+      });
+      const ink = one(iface('Ink', null, { requestPresenter: op(0, (param = undefined) => new presenter(KEY)) }));
+      accessor('ink', function () { return ink(); });
+
+      // a US keyboard
+      const LAYOUT = [['IntlYen', '¥'], ['KeyK', 'k'], ['KeyG', 'g'], ['Digit2', '2'], ['Digit0', '0'], ['KeyV', 'v'], ['KeyA', 'a'],
+        ['Backquote', '`'], ['KeyL', 'l'], ['IntlBackslash', '<'], ['Quote', "'"], ['KeyW', 'w'], ['Digit8', '8'], ['KeyM', 'm'],
+        ['KeyH', 'h'], ['Period', '.'], ['Digit7', '7'], ['Digit1', '1'], ['KeyP', 'p'], ['KeyD', 'd'], ['KeyF', 'f'], ['KeyO', 'o'],
+        ['KeyQ', 'q'], ['KeyC', 'c'], ['KeyN', 'n'], ['BracketLeft', '['], ['KeyZ', 'z'], ['KeyY', 'y'], ['Digit3', '3'],
+        ['Digit6', '6'], ['Digit5', '5'], ['KeyX', 'x'], ['Slash', '/'], ['Backslash', '\\'], ['Comma', ','], ['Minus', '-'],
+        ['Digit4', '4'], ['KeyB', 'b'], ['KeyT', 't'], ['Digit9', '9'], ['KeyS', 's'], ['KeyI', 'i'], ['KeyU', 'u'], ['Equal', '='],
+        ['KeyJ', 'j'], ['Semicolon', ';'], ['KeyR', 'r'], ['BracketRight', ']'], ['KeyE', 'e']];
+      const layout = new Map(LAYOUT);
+      const KeyboardLayoutMap = iface('KeyboardLayoutMap', null, {
+        get size() { return layout.size; },
+        entries() { return layout.entries(); },
+        forEach(callback, thisArg = undefined) { layout.forEach((v, k) => callback.call(thisArg, v, k, this)); },
+        get(key) { return layout.get(String(key)); },
+        has(key) { return layout.has(String(key)); },
+        keys() { return layout.keys(); },
+        values() { return layout.values(); },
+      });
+      Object.defineProperty(KeyboardLayoutMap.prototype, Symbol.iterator, { value: KeyboardLayoutMap.prototype.entries, writable: true, configurable: true });
+      const layoutMap = one(KeyboardLayoutMap);
+      const keyboard = one(iface('Keyboard', null, {
+        getLayoutMap: op(0, () => layoutMap()),
+        lock: op(0, (keyCodes = undefined) => {}),
+        unlock() {},
+      }));
+      accessor('keyboard', function () { return keyboard(); });
+
+      const login = one(iface('NavigatorLogin', null, {
+        setStatus: op(1, function (status) {
+          required(1, arguments, 'setStatus', 'NavigatorLogin');
+          enumValue(status, ['logged-in', 'logged-out'], 'setStatus', 'NavigatorLogin', 'LoginStatus');
+        }),
+      }));
+      accessor('login', function () { return login(); });
+
+      const managed = one(iface('NavigatorManagedData', EventTarget, {
+        getManagedConfiguration: op(1, function (keys) {
+          required(1, arguments, 'getManagedConfiguration', 'NavigatorManagedData');
+          throw domError('Service connection error. This API is available only for managed apps.', 'NotAllowedError');
+        }),
+      }, ['managedconfigurationchange']));
+      accessor('managed', function () { return managed(); });
+
+      let defaultRequest = null;
+      const presentation = one(iface('Presentation', null, {
+        get defaultRequest() { return defaultRequest; },
+        set defaultRequest(v) { defaultRequest = v === undefined ? null : v; },
+        get receiver() { return null; },
+      }));
+      accessor('presentation', function () { return presentation(); });
+
+      let overlaysContent = false;
+      const virtualKeyboard = one(iface('VirtualKeyboard', EventTarget, {
+        get boundingRect() { return rect(); },
+        get overlaysContent() { return overlaysContent; },
+        set overlaysContent(v) { overlaysContent = !!v; },
+        hide() {},
+        show() {},
+      }, ['geometrychange']));
+      accessor('virtualKeyboard', function () { return virtualKeyboard(); });
+
+      // Screen Wake Lock: granted, released by release()
+      const WS = new WeakMap();
+      const WakeLockSentinel = iface('WakeLockSentinel', EventTarget, {
+        get released() { return WS.get(this).released; },
+        get type() { return 'screen'; },
+        release: op(0, function () {
+          const s = WS.get(this);
+          if (!s.released) {
+            s.released = true;
+            const ev = new Event('release');
+            if (N.dispatchTrusted) N.dispatchTrusted(this, ev); else this.dispatchEvent(ev);
+          }
+        }),
+      }, ['release']);
+      const wakeLock = one(iface('WakeLock', null, {
+        request: op(0, function (type = 'screen') {
+          enumValue(type, ['screen'], 'request', 'WakeLock', 'WakeLockType');
+          const s = new WakeLockSentinel(KEY);
+          WS.set(s, { released: false });
+          return s;
+        }),
+      }));
+      accessor('wakeLock', function () { return wakeLock(); });
+
+      const windowControlsOverlay = one(iface('WindowControlsOverlay', EventTarget, {
+        get visible() { return false; },
+        getTitlebarAreaRect() { return rect(); },
+      }, ['geometrychange']));
+      accessor('windowControlsOverlay', function () { return windowControlsOverlay(); });
+
+      const MODES = ['inline', 'immersive-vr', 'immersive-ar'];
+      const xr = one(iface('XRSystem', EventTarget, {
+        isSessionSupported: op(1, function (mode) {
+          required(1, arguments, 'isSessionSupported', 'XRSystem');
+          return enumValue(mode, MODES, 'isSessionSupported', 'XRSystem', 'XRSessionMode') === 'inline';
+        }),
+        requestSession: op(1, function (mode, options = undefined) {
+          required(1, arguments, 'requestSession', 'XRSystem');
+          enumValue(mode, MODES, 'requestSession', 'XRSystem', 'XRSessionMode');
+          throw domError('The specified session configuration is not supported.', 'NotSupportedError');
+        }),
+      }, ['devicechange']));
+      accessor('xr', function () { return xr(); });
+    }
+  }
+
   // ---------------------------------------------------------------- Service Worker interfaces
-  // Service workers are not supported: navigator.serviceWorker is absent
-  // (feature checks use `'serviceWorker' in navigator`), but the interfaces
-  // are exposed, as in browsers with service workers turned off.
+  // A secure document that is no service worker client (serviceworker.js:
+  // one not in a tab) still has the interfaces, as Chrome exposes them in
+  // every secure context.
   for (const name of ['ServiceWorker', 'ServiceWorkerContainer', 'ServiceWorkerRegistration']) {
-    if (name in G) continue;
+    if (name in G || !G.isSecureContext) continue;
     const cls = { [name]: class extends EventTarget { constructor() { illegal(); super(); } } }[name];
     tag(cls, name);
     defineGlobal(name, cls);

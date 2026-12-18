@@ -1,6 +1,6 @@
 # chromecompare
 
-Runs the same WebDriver client suites against `panda driver` and against
+Runs the same WebDriver client suites against `scout driver` and against
 Chromium (through chromedriver), then reports the two side by side:
 
 - `py/sel_smoke.py`: Selenium, WebDriver classic (64 checks)
@@ -9,7 +9,7 @@ Chromium (through chromedriver), then reports the two side by side:
 - `js/pptr_smoke.mjs`: Puppeteer over WebDriver BiDi
 - `js/bench.mjs`: one Puppeteer workload timed on both, plus memory (PSS)
 - `js/shots.mjs` + `compose.py`: full-page screenshots of `site/*.html`,
-  composed as panda | Chromium | differing pixels
+  composed as scout | Chromium | differing pixels
 
 Chromium runs twice: as shipped, and with the back/forward cache off,
 because its BiDi layer loses a page restored from that cache.
@@ -33,6 +33,6 @@ Results go to `tools/chromecompare/results/`: `report.md` (pass counts,
 timings and every check whose outcome or value differs), per-suite JSON and
 logs, `bench-*.json` and `compare-*.png`.
 
-Ports (`SITE_PORT` 8765, `PANDA_PORT` 4444, `CHROMEDRIVER_PORT` 9515) and
+Ports (`SITE_PORT` 8765, `SCOUT_PORT` 4444, `CHROMEDRIVER_PORT` 9515) and
 `PYTHON` can be overridden. A single suite runs on its own once the servers
 are up, e.g. `cd js && TARGET=chrome node pptr_smoke.mjs`.

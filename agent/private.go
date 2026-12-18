@@ -3,8 +3,8 @@ package agent
 import (
 	"golang.org/x/net/html"
 
-	"panda/browser"
-	"panda/js"
+	"scout/browser"
+	"scout/js"
 )
 
 // helperCall calls the function fn with this = the node n in c's private

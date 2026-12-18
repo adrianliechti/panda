@@ -5,8 +5,8 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"panda/browser"
-	"panda/js"
+	"scout/browser"
+	"scout/js"
 )
 
 // bidiState is a session's WebDriver BiDi state.
@@ -99,7 +99,7 @@ func (ss *Session) idOfLocked(f browser.Frame, def string) string {
 		return id
 	}
 	if def == "" {
-		def = newHexID() // like Chrome's frame ids (and panda's page ids)
+		def = newHexID() // like Chrome's frame ids (and scout's page ids)
 	}
 	if len(ss.frameIDs) >= ss.frameIDsSweep {
 		// forget discarded frames (a Frame holds on to its documents)

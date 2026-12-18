@@ -14,7 +14,7 @@ import (
 	"unicode/utf16"
 	"unsafe"
 
-	"panda/browser"
+	"scout/browser"
 )
 
 func init() {
@@ -33,7 +33,7 @@ func main() {
 	defer tab.Close()
 
 	if err := ui.create(); err != nil {
-		fmt.Fprintln(os.Stderr, "panda:", err)
+		fmt.Fprintln(os.Stderr, "scout:", err)
 		os.Exit(1)
 	}
 	if len(os.Args) > 1 {
@@ -164,7 +164,7 @@ func (w *window) create() error {
 		icon:       icon,
 		cursor:     loadCursor(idcArrow),
 		background: colorBtnFace + 1,
-		className:  wstr("PandaWindow"),
+		className:  wstr("ScoutWindow"),
 	}); err != nil {
 		return err
 	}
@@ -172,12 +172,12 @@ func (w *window) create() error {
 		style:     csDblClks,
 		wndProc:   syscall.NewCallback(w.pageProc),
 		instance:  instance,
-		className: wstr("PandaPage"),
+		className: wstr("ScoutPage"),
 	}); err != nil {
 		return err
 	}
 
-	w.main = createWindow(0, "PandaWindow", "panda", wsOverlappedWindow|wsClipChildren,
+	w.main = createWindow(0, "ScoutWindow", "scout", wsOverlappedWindow|wsClipChildren,
 		cwUseDefault, cwUseDefault, width, height, 0, 0, instance)
 	if w.main == 0 {
 		return lastError("CreateWindowEx")
@@ -189,7 +189,7 @@ func (w *window) create() error {
 	w.forward = child("BUTTON", "\ue72a", bsPushButton, 0, idForward)
 	w.reload = child("BUTTON", "\ue72c", bsPushButton, 0, idReload)
 	w.address = child("EDIT", "", esAutoHScroll|wsTabStop, wsExClientEdge, idAddress)
-	w.page = child("PandaPage", "", 0, 0, idPage)
+	w.page = child("ScoutPage", "", 0, 0, idPage)
 	if w.back == 0 || w.address == 0 || w.page == 0 {
 		return lastError("CreateWindowEx")
 	}
@@ -577,7 +577,7 @@ func (w *window) showLocation() {
 		title = loc.URL
 	}
 	if title == "" {
-		title = "panda"
+		title = "scout"
 	}
 	pSetWindowTextW.Call(w.main, uintptr(unsafe.Pointer(wstr(title))))
 	// Don't overwrite what is being typed.
@@ -857,7 +857,7 @@ const visualStylesManifest = `<?xml version="1.0" encoding="UTF-8" standalone="y
 // application asks for in its manifest. This one has no resources, so it
 // activates the manifest from a temporary file.
 func enableVisualStyles() {
-	f, err := os.CreateTemp("", "panda-*.manifest")
+	f, err := os.CreateTemp("", "scout-*.manifest")
 	if err != nil {
 		return
 	}

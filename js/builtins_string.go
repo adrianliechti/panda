@@ -5,7 +5,7 @@ import (
 	"strings"
 	"unicode/utf16"
 
-	"panda/js/internal/uni"
+	"scout/js/internal/uni"
 )
 
 // String builtins (§22.1) and String exotic objects (§10.4.3).
@@ -93,7 +93,7 @@ func (r *Runtime) thisStr(this Value, method string) *String {
 		return this.str()
 	}
 	if this.IsNullish() {
-		panic(r.newTypeError("String.prototype.%s called on %s", method, r.typeofString(this)))
+		panic(r.newTypeError("String.prototype.%s called on null or undefined", method))
 	}
 	return r.toString(this)
 }
@@ -154,7 +154,7 @@ func (r *Runtime) initString() {
 		for _, a := range args {
 			n := r.toNumber(a)
 			if n != math.Trunc(n) || n < 0 || n > 0x10ffff || math.IsNaN(n) {
-				panic(r.newRangeError("invalid code point"))
+				panic(r.newRangeError("Invalid code point %s", r.noSideEffectsToString(a)))
 			}
 			b.writeRune(rune(n))
 		}
@@ -303,7 +303,7 @@ func (r *Runtime) initString() {
 		switch f {
 		case "NFC", "NFD", "NFKC", "NFKD":
 		default:
-			panic(r.newRangeError("invalid normalization form"))
+			panic(r.newRangeError("The normalization form should be one of NFC, NFD, NFKC, NFKD."))
 		}
 		return strVal(normalizeString(s, f))
 	})
@@ -322,7 +322,7 @@ func (r *Runtime) initString() {
 			}
 			fillLen := int(maxLen) - s.Len()
 			if maxLen > 1<<30 {
-				panic(r.newRangeError("invalid string length"))
+				panic(r.newRangeError("Invalid string length"))
 			}
 			var b stringBuilder
 			for b.len() < fillLen {
@@ -340,13 +340,13 @@ func (r *Runtime) initString() {
 	def("repeat", 1, func(s *String, args []Value) Value {
 		n := r.toIntegerOrInfinity(arg(args, 0))
 		if n < 0 || math.IsInf(n, 1) {
-			panic(r.newRangeError("invalid repeat count"))
+			panic(r.newRangeError("Invalid count value: %s", r.numberToString(n)))
 		}
 		if n == 0 || s.Len() == 0 {
 			return strVal(emptyString)
 		}
 		if float64(s.Len())*n > 1<<30 {
-			panic(r.newRangeError("invalid string length"))
+			panic(r.newRangeError("Invalid string length"))
 		}
 		s.flatten()
 		if s.u == nil {

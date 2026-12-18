@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"os"
 
-	"panda/js/parser"
+	"scout/js/parser"
 )
 
 // compile compiles a parsed program for this runtime.
@@ -48,7 +48,7 @@ func (r *Runtime) evalCall(fr *frame, this, fn Value, args []Value, scopeIdx int
 		}
 		return r.callObj(fn.obj(), this, args)
 	}
-	x := arg(args, 0)
+	x := r.evalCode(arg(args, 0))
 	if x.k != KindString {
 		return x
 	}
@@ -90,8 +90,19 @@ func (r *Runtime) evalCall(fr *frame, this, fn Value, args []Value, scopeIdx int
 	return r.runProgramWithCells(fc, thisv, cells)
 }
 
+// evalCode is the source eval compiles for x: a code-like object
+// (SetCodeLike) stands for its string value (HostGetCodeForEval of the
+// Dynamic Code Brand Checks proposal); any other value is returned as is.
+func (r *Runtime) evalCode(x Value) Value {
+	if x.k == KindObject && x.obj().flags&objCodeLike != 0 {
+		return strVal(r.toString(x))
+	}
+	return x
+}
+
 // indirectEval implements the global eval function (§19.2.1).
 func (r *Runtime) indirectEval(x Value) Value {
+	x = r.evalCode(x)
 	if x.k != KindString {
 		return x
 	}

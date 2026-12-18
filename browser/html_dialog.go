@@ -5,7 +5,7 @@ package browser
 
 import (
 	"golang.org/x/net/html"
-	"panda/js"
+	"scout/js"
 )
 
 // dialogFocusDelegate returns the element the dialog focusing steps focus:

@@ -8,10 +8,10 @@ import (
 	"strconv"
 	"strings"
 
-	"panda/js"
+	"scout/js"
 )
 
-// A Profile is the device panda presents to pages and servers. All of its
+// A Profile is the device scout presents to pages and servers. All of its
 // values are derived from the user agent (and the viewport), so that
 // navigator.platform, navigator.userAgentData, the Sec-CH-UA request headers,
 // the screen and the window sizes agree with each other, as they do in a
@@ -237,6 +237,41 @@ func potentiallyTrustworthy(u *url.URL) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
+// isSecureContext reports whether the document is a secure context: its
+// URL is potentially trustworthy, and so are its ancestors' (as Chrome
+// checks the frame tree). about:blank, about:srcdoc and data: documents
+// count as trustworthy themselves, so a hidden iframe of an https page is
+// secure, as in Chrome.
+func (c *Context) isSecureContext() bool {
+	if !trustworthyDocumentURL(c.url) {
+		return false
+	}
+	if c.fr != nil && c.fr.frame != nil {
+		for f := c.fr.frame.parent; f != nil; f = f.parent {
+			if f.ctx != nil && f.ctx != c && !trustworthyDocumentURL(f.ctx.url) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// trustworthyDocumentURL is "Is url potentially trustworthy?" of Secure
+// Contexts for a document's URL.
+func trustworthyDocumentURL(u *url.URL) bool {
+	if u == nil {
+		return false
+	}
+	switch u.Scheme {
+	case "about", "data":
+		return true
+	case "blob":
+		inner, err := url.Parse(urlOrigin(u))
+		return err == nil && potentiallyTrustworthy(inner)
+	}
+	return potentiallyTrustworthy(u)
+}
+
 // profile returns the page's current profile.
 func (p *Page) profile() Profile {
 	ua := p.userAgentString()
@@ -282,7 +317,7 @@ func (p *Page) identify(u *url.URL, h http.Header) {
 // installUAData defines navigator.userAgentData (secure contexts only, as in
 // Chromium) on the Navigator class.
 func (c *Context) installUAData(nav *class, prof Profile) {
-	if !prof.Chromium || !potentiallyTrustworthy(c.url) {
+	if !prof.Chromium || !c.isSecureContext() {
 		return
 	}
 	vm := c.realm

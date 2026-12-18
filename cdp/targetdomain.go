@@ -158,9 +158,9 @@ func init() {
 		return map[string]any{
 			"protocolVersion": "1.3",
 			"product":         r.s.conn.srv.product(),
-			"revision":        "@panda",
+			"revision":        "@scout",
 			"userAgent":       r.s.conn.srv.b.Options().UserAgent,
-			"jsVersion":       "panda/js",
+			"jsVersion":       "scout/js",
 		}, nil
 	}
 	handlers["Browser.close"] = func(r *request) (any, error) {
@@ -225,7 +225,7 @@ func targetSetAutoAttach(r *request) (any, error) {
 		return nil, err
 	}
 	if r.s.target != nil {
-		// Page sessions: panda has no child targets (iframes, workers).
+		// Page sessions: scout has no child targets (iframes, workers).
 		return nil, nil
 	}
 	c := r.s.conn

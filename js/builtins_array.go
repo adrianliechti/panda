@@ -55,14 +55,14 @@ func (r *Runtime) setLength(o *Object, n int64) {
 func (r *Runtime) deleteIdx(o *Object, i int64) {
 	k := r.keyOf(i)
 	if !r.deleteProperty(o, k) {
-		panic(r.newTypeError("cannot delete property '%s'", r.atoms.goString(k)))
+		panic(r.newTypeError("Cannot delete property '%s' of %s", r.keyDesc(k), r.noSideEffectsToString(objVal(o))))
 	}
 }
 
 // arrayCreate implements §10.4.2.2 ArrayCreate.
 func (r *Runtime) arrayCreate(n int64, proto *Object) *Object {
 	if n > maxArrayIndex {
-		panic(r.newRangeError("invalid array length"))
+		panic(r.newRangeError("Invalid array length"))
 	}
 	if proto == nil {
 		proto = r.arrayProto
@@ -111,7 +111,7 @@ func (r *Runtime) arraySpeciesCreate(orig *Object, n int64) *Object {
 func (r *Runtime) callbackArg(args []Value, name string) Value {
 	f := arg(args, 0)
 	if !f.isCallable() {
-		panic(r.newTypeError("%s: callback is not a function", name))
+		panic(r.newTypeError("%s is not a function", r.callbackDesc(f)))
 	}
 	return f
 }
@@ -149,7 +149,7 @@ func (r *Runtime) initArray() {
 			}
 			n := toUint32f(l.n)
 			if float64(n) != l.n {
-				panic(r.newRangeError("invalid array length"))
+				panic(r.newRangeError("Invalid array length"))
 			}
 			return objVal(r.arrayCreate(int64(n), p))
 		}
@@ -616,7 +616,7 @@ func (r *Runtime) initArray() {
 					}
 				}
 				if !found {
-					panic(r.newTypeError("reduce of empty array with no initial value"))
+					panic(r.newTypeError("Reduce of empty array with no initial value"))
 				}
 			}
 			for ; k != end; k += step {
@@ -742,7 +742,7 @@ func (r *Runtime) initArray() {
 	r.defineFunc(proto, "sort", 1, func(r *Runtime, this Value, args []Value) Value {
 		cmp := arg(args, 0)
 		if cmp.k != KindUndefined && !cmp.isCallable() {
-			panic(r.newTypeError("comparator must be a function"))
+			panic(r.newTypeError("The comparison function must be either a function or undefined: %s", r.noSideEffectsToString(cmp)))
 		}
 		o := r.toObject(this)
 		n := r.lengthOf(o)
@@ -825,7 +825,7 @@ func (r *Runtime) initArray() {
 	r.defineFunc(proto, "toSorted", 1, func(r *Runtime, this Value, args []Value) Value {
 		cmp := arg(args, 0)
 		if cmp.k != KindUndefined && !cmp.isCallable() {
-			panic(r.newTypeError("comparator must be a function"))
+			panic(r.newTypeError("The comparison function must be either a function or undefined: %s", r.noSideEffectsToString(cmp)))
 		}
 		o := r.toObject(this)
 		n := r.lengthOf(o)

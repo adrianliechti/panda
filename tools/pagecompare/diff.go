@@ -24,12 +24,12 @@ import (
 // pixelDiff compares two screenshots. A pixel differs when a channel differs
 // by more than tol (anti-aliasing and font hinting stay under it); pixels
 // that only one image has differ too. It returns the share of differing
-// pixels and a composite: panda | Chrome | differences (in red over a faded
+// pixels and a composite: scout | Chrome | differences (in red over a faded
 // Chrome).
-func pixelDiff(pandaPNG, chromePNG []byte, tol int) (float64, image.Image, error) {
-	a, err := png.Decode(bytes.NewReader(pandaPNG))
+func pixelDiff(scoutPNG, chromePNG []byte, tol int) (float64, image.Image, error) {
+	a, err := png.Decode(bytes.NewReader(scoutPNG))
 	if err != nil {
-		return 0, nil, fmt.Errorf("panda screenshot: %v", err)
+		return 0, nil, fmt.Errorf("scout screenshot: %v", err)
 	}
 	b, err := png.Decode(bytes.NewReader(chromePNG))
 	if err != nil {
@@ -68,7 +68,7 @@ func pixelDiff(pandaPNG, chromePNG []byte, tol int) (float64, image.Image, error
 			out.SetRGBA(d.X+x, d.Y+y, color.RGBA{g, g, g, 0xff})
 		}
 	}
-	label(out, 4, 14, "panda")
+	label(out, 4, 14, "scout")
 	label(out, w+gap+4, 14, "Chrome")
 	share := float64(diffs) / float64(w*h)
 	label(out, 2*(w+gap)+4, 14, fmt.Sprintf("differences: %.1f%% of pixels", share*100))
@@ -127,17 +127,17 @@ type boxDiff struct {
 // document order, those whose size or position relative to the parent
 // differs by more than tol CSS px. Elements whose tag differs (the DOMs
 // diverged) are skipped with their subtrees and counted in mismatched.
-func diffBoxes(panda, chrome []elem, tol float64) (diffs []boxDiff, mismatched, missing int) {
+func diffBoxes(scout, chrome []elem, tol float64) (diffs []boxDiff, mismatched, missing int) {
 	cm := make(map[string]elem, len(chrome))
 	for _, e := range chrome {
 		cm[e.Path] = e
 	}
-	pm := make(map[string]elem, len(panda))
-	for _, e := range panda {
+	pm := make(map[string]elem, len(scout))
+	for _, e := range scout {
 		pm[e.Path] = e
 	}
 	var skip []string
-	for _, e := range panda {
+	for _, e := range scout {
 		if len(skip) > 0 && strings.HasPrefix(e.Path, skip[len(skip)-1]+"/") {
 			continue
 		}
@@ -186,7 +186,7 @@ func diffBoxes(panda, chrome []elem, tol float64) (diffs []boxDiff, mismatched, 
 }
 
 // ignoreStyleDiff drops differences that follow from the layout difference
-// itself (used values such as width), from fonts panda does not load, and
+// itself (used values such as width), from fonts scout does not load, and
 // lengths within tol of each other (text metrics round differently).
 func ignoreStyleDiff(k, a, b string, tol float64) bool {
 	switch k {
@@ -212,7 +212,7 @@ func ignoreStyleDiff(k, a, b string, tol float64) bool {
 
 func (d boxDiff) String() string {
 	r := func(v [4]float64) string { return fmt.Sprintf("%g,%g %gx%g", v[0], v[1], v[2], v[3]) }
-	s := fmt.Sprintf("%-*s%s %s  panda %s  chrome %s", 2*min(d.depth, 20), "", d.e.Path, d.e.Sel, r(d.e.Rect), r(d.c.Rect))
+	s := fmt.Sprintf("%-*s%s %s  scout %s  chrome %s", 2*min(d.depth, 20), "", d.e.Path, d.e.Sel, r(d.e.Rect), r(d.c.Rect))
 	for _, st := range d.styles {
 		s += "\n" + strings.Repeat(" ", 2*min(d.depth, 20)+4) + st
 	}

@@ -9,7 +9,7 @@ import (
 	"strings"
 
 	"golang.org/x/net/html"
-	"panda/js"
+	"scout/js"
 )
 
 var inputTypes = map[string]bool{
@@ -979,7 +979,7 @@ func (c *Context) installFormElements() {
 			c.mutationVersion++
 			return nil
 		})
-	for _, a := range []string{"placeholder", "min", "max", "step", "pattern", "accept", "alt", "autocomplete", "dirName", "inputMode"} {
+	for _, a := range []string{"placeholder", "min", "max", "step", "pattern", "accept", "alt", "autocomplete", "dirName"} { // inputMode: HTMLElement's
 		c.reflectString(input, a, strings.ToLower(a))
 	}
 	c.reflectURL(input, "src", "src")

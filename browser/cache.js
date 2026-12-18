@@ -1,7 +1,9 @@
 (function (N) {
   'use strict';
-  // Cache API (Service Workers spec: CacheStorage and Cache), kept in
-  // memory for the life of the document.
+  // Cache API (Service Workers spec: CacheStorage and Cache). The caches are
+  // the origin's, in the browser's storage (storage.go), so its pages and
+  // service workers share them for the browser's lifetime; an opaque
+  // origin's live in the realm.
   const G = globalThis;
   if (typeof G.Request !== 'function' || typeof G.Response !== 'function' || !N.responseParts) return;
   const define = (obj, name, value) =>
@@ -50,8 +52,20 @@
   });
   const respond = (e) => N.responseFromParts(e.parts, e.bytes);
 
-  const CS = new WeakMap(); // Cache -> entries [{ url, method, headers, parts, bytes }]
-  const entries = (c) => CS.get(c) || (() => { throw new TypeError('Illegal invocation'); })();
+  // Entries are { url, method, headers, parts, bytes }.
+  const backed = typeof N.cacheNames === 'function' && N.cacheNames() !== undefined;
+  const local = new Map(); // name -> entries, without the browser's storage
+  const toStored = (e) => ({ url: e.url, method: e.method, headers: e.headers, parts: e.parts, bytes: e.bytes === null ? null : e.bytes.slice().buffer });
+  const fromStored = (s) => ({ url: s.url, method: s.method, headers: s.headers, parts: s.parts, bytes: s.bytes === null ? null : new Uint8Array(s.bytes) });
+  const loadCache = (name) => (backed ? (N.cacheGet(name) || []).map(fromStored) : local.get(name) || []);
+  const saveCache = (name, list) => { if (backed) N.cacheSet(name, list.map(toStored)); else if (local.has(name)) local.set(name, list); };
+  const cacheNames = () => (backed ? N.cacheNames() : [...local.keys()]);
+  const cacheHas = (name) => (backed ? N.cacheHas(name) : local.has(name));
+  const cacheOpen = (name) => { if (backed) N.cacheOpen(name); else if (!local.has(name)) local.set(name, []); };
+  const cacheDelete = (name) => (backed ? N.cacheDelete(name) : local.delete(name));
+  const CS = new WeakMap(); // Cache -> its name
+  const nameOf = (c) => { const n = CS.get(c); if (n === undefined) throw new TypeError('Illegal invocation'); return n; };
+  const entries = (c) => loadCache(nameOf(c));
   function query(list, request, o) {
     if (request === undefined) return list.slice();
     const r = toRequest(request, 'match');
@@ -95,7 +109,7 @@
       return this.addAll([request]);
     }),
     addAll: promising(async function (requests) {
-      const list = entries(this);
+      const name = nameOf(this);
       const reqs = Array.from(requests, (r) => toRequest(r, 'addAll'));
       for (const r of reqs) {
         if (!isHTTP(r.url)) throw new TypeError(`Failed to execute 'addAll' on 'Cache': Request scheme '${r.url.split(':')[0]}' is unsupported`);
@@ -108,23 +122,30 @@
         if (res.type === 'error' || !res.ok || res.status === 206) throw new TypeError("Failed to execute 'addAll' on 'Cache': Request failed");
         items.push(await storedOf(reqs[i], res, 'addAll'));
       }
+      const list = loadCache(name);
       store(list, items);
+      saveCache(name, list);
       return undefined;
     }),
     put: promising(async function (request, response) {
       if (arguments.length < 2) throw new TypeError(`Failed to execute 'put' on 'Cache': 2 arguments required, but only ${arguments.length} present.`);
-      const list = entries(this);
-      store(list, [await storedOf(request, response, 'put')]);
+      const name = nameOf(this);
+      const item = await storedOf(request, response, 'put');
+      const list = loadCache(name);
+      store(list, [item]);
+      saveCache(name, list);
       return undefined;
     }),
     delete: promising(function (request, o) {
-      const list = entries(this);
+      const name = nameOf(this);
+      const list = loadCache(name);
       const opts = options(o);
       const r = toRequest(request, 'delete');
       if (!opts.ignoreMethod && r.method !== 'GET') return false;
       const q = queryOf(r);
       let removed = false;
       for (let i = list.length - 1; i >= 0; i--) if (matches(q, list[i], opts)) { list.splice(i, 1); removed = true; }
+      if (removed) saveCache(name, list);
       return removed;
     }),
     keys: promising(function (request, o) {
@@ -134,7 +155,12 @@
   for (const [k, fn] of Object.entries(cacheMethods)) define(Cache.prototype, k, fn);
   tag(Cache, 'Cache');
 
-  const names = new Map(); // name -> Cache, in creation order
+  const cacheObjects = new Map(); // name -> this realm's Cache
+  const cacheObject = (name) => {
+    let c = cacheObjects.get(name);
+    if (!c) { c = new Cache(KEY); CS.set(c, name); cacheObjects.set(name, c); }
+    return c;
+  };
   class CacheStorage {
     constructor(k) { if (k !== KEY) illegal(); }
   }
@@ -142,28 +168,26 @@
     match: promising(function (request, o) {
       const opts = options(o);
       if (opts.cacheName !== undefined) {
-        const c = names.get(opts.cacheName);
-        return c ? c.match(request, o) : undefined;
+        return cacheHas(opts.cacheName) ? cacheObject(opts.cacheName).match(request, o) : undefined;
       }
-      for (const c of names.values()) {
-        const found = query(entries(c), request, opts);
+      for (const name of cacheNames()) {
+        const found = query(loadCache(name), request, opts);
         if (found.length) return respond(found[0]);
       }
       return undefined;
     }),
-    has: promising(function (name) { return names.has(String(name)); }),
+    has: promising(function (name) { return cacheHas(String(name)); }),
     open: promising(function (name) {
       name = String(name);
-      let c = names.get(name);
-      if (!c) {
-        c = new Cache(KEY);
-        CS.set(c, []);
-        names.set(name, c);
-      }
-      return c;
+      cacheOpen(name);
+      return cacheObject(name);
     }),
-    delete: promising(function (name) { return names.delete(String(name)); }),
-    keys: promising(function () { return [...names.keys()]; }),
+    delete: promising(function (name) {
+      name = String(name);
+      cacheObjects.delete(name);
+      return cacheDelete(name);
+    }),
+    keys: promising(function () { return cacheNames(); }),
   };
   for (const [k, fn] of Object.entries(storageMethods)) define(CacheStorage.prototype, k, fn);
   tag(CacheStorage, 'CacheStorage');

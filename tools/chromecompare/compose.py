@@ -1,4 +1,4 @@
-"""Puts panda's and Chromium's screenshots side by side, with a third panel
+"""Puts scout's and Chromium's screenshots side by side, with a third panel
 marking the pixels that differ in red: results/compare-<page>.png."""
 import os
 import sys
@@ -20,7 +20,7 @@ def font(size):
 
 
 def compose(name, label_font):
-    a = Image.open(os.path.join(RESULTS, f"shot-{name}-panda.png")).convert("RGB")
+    a = Image.open(os.path.join(RESULTS, f"shot-{name}-scout.png")).convert("RGB")
     b = Image.open(os.path.join(RESULTS, f"shot-{name}-chrome.png")).convert("RGB")
     w, h = max(a.width, b.width), max(a.height, b.height)
     pa = Image.new("RGB", (w, h), "white")
@@ -34,7 +34,7 @@ def compose(name, label_font):
     gap, top = 16, 44
     out = Image.new("RGB", (w * 3 + gap * 2, h + top), (40, 44, 52))
     d = ImageDraw.Draw(out)
-    panels = [(pa, f"panda  ({a.width}x{a.height})"),
+    panels = [(pa, f"scout  ({a.width}x{a.height})"),
               (pb, f"Chromium  ({b.width}x{b.height})"),
               (overlay, f"differing pixels: {changed:.1f}%")]
     for i, (img, label) in enumerate(panels):

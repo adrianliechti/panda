@@ -1703,7 +1703,6 @@
   lengths('SVGRadialGradientElement', [['cx', 'x', '50%'], ['cy', 'y', '50%'], ['r', '', '50%'], ['fx', 'x', '50%'], ['fy', 'y', '50%'], ['fr', '', '0%']]);
   enums('SVGClipPathElement', [['clipPathUnits', UNITS_KW, 1]]);
   transformProp('SVGClipPathElement', 'transform');
-  testsProps('SVGClipPathElement');
   lengths('SVGMaskElement', [['x', 'x', '-10%'], ['y', 'y', '-10%'], ['width', 'x', '120%'], ['height', 'y', '120%']]);
   enums('SVGMaskElement', [['maskUnits', UNITS_KW, 2], ['maskContentUnits', UNITS_KW, 1]]);
   testsProps('SVGMaskElement');

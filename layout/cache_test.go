@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	"panda/layout"
-	"panda/layout/layouttest"
+	"scout/layout"
+	"scout/layout/layouttest"
 )
 
 // nestedPage nests depth containers, cycling through a column flex

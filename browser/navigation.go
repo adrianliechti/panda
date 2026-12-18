@@ -11,7 +11,7 @@ import (
 	"weak"
 
 	"golang.org/x/net/html"
-	"panda/js"
+	"scout/js"
 )
 
 // Session history (HTML "session history", "History interface") and the

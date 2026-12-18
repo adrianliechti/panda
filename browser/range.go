@@ -17,7 +17,7 @@ import (
 	"weak"
 
 	"golang.org/x/net/html"
-	"panda/js"
+	"scout/js"
 )
 
 type boundary struct {
@@ -926,12 +926,15 @@ func plural(n int) string {
 func (c *Context) installRanges() {
 	rs := c.rangeReg()
 	abstract := c.defineClass("AbstractRange", nil, nil)
-	rng := c.defineClass("Range", abstract, func(call *js.Call, this *js.Object) (*js.Object, error) {
+	// Chrome's NodeRange, between AbstractRange and Range or StaticRange,
+	// has the containers
+	nodeRange := c.defineClass("NodeRange", abstract, nil)
+	rng := c.defineClass("Range", nodeRange, func(call *js.Call, this *js.Object) (*js.Object, error) {
 		c.registerRange(this, &liveRange{start: boundary{c.doc, 0}, end: boundary{c.doc, 0}})
 		return nil, nil
 	})
 	rs.rangeCls = rng
-	static := c.defineClass("StaticRange", abstract, func(call *js.Call, this *js.Object) (*js.Object, error) {
+	static := c.defineClass("StaticRange", nodeRange, func(call *js.Call, this *js.Object) (*js.Object, error) {
 		const pre = "Failed to construct 'StaticRange': "
 		if call.Len() == 0 {
 			return nil, js.TypeError(pre + "1 argument required, but only 0 present.")
@@ -994,9 +997,9 @@ func (c *Context) installRanges() {
 		c.throwType("Illegal invocation")
 		return nil
 	}
-	abstract.getter("startContainer", func(this js.Value) (js.Value, error) { return c.wrap(anyRange(this).start.node), nil })
+	nodeRange.getter("startContainer", func(this js.Value) (js.Value, error) { return c.wrap(anyRange(this).start.node), nil })
 	abstract.getter("startOffset", func(this js.Value) (js.Value, error) { return js.Int(int64(anyRange(this).start.off)), nil })
-	abstract.getter("endContainer", func(this js.Value) (js.Value, error) { return c.wrap(anyRange(this).end.node), nil })
+	nodeRange.getter("endContainer", func(this js.Value) (js.Value, error) { return c.wrap(anyRange(this).end.node), nil })
 	abstract.getter("endOffset", func(this js.Value) (js.Value, error) { return js.Int(int64(anyRange(this).end.off)), nil })
 	abstract.getter("collapsed", func(this js.Value) (js.Value, error) { return js.Bool(anyRange(this).collapsed()), nil })
 

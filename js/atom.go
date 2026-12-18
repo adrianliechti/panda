@@ -5,7 +5,7 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"panda/js/parser"
+	"scout/js/parser"
 )
 
 // Atom is an interned property key: a string, a symbol or an array index.

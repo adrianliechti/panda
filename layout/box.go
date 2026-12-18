@@ -5,7 +5,7 @@ import (
 
 	"golang.org/x/net/html"
 
-	"panda/layout/font"
+	"scout/layout/font"
 )
 
 // Rect is a rectangle in CSS px.

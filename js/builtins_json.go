@@ -3,6 +3,7 @@ package js
 import (
 	"math"
 	"strconv"
+	"strings"
 	"unicode/utf16"
 )
 
@@ -420,6 +421,7 @@ type jsonState struct {
 	gap      *String
 	indent   *String
 	stack    []*Object
+	keys     []Atom // keys[i]: the key of stack[i] being serialized
 	b        stringBuilder
 }
 
@@ -543,7 +545,7 @@ func (r *Runtime) serializeJSONValue(st *jsonState, key Atom, holder *Object, va
 		}
 		return true
 	case KindBigInt:
-		panic(r.newTypeError("BigInt value can't be serialized in JSON"))
+		panic(r.newTypeError("Do not know how to serialize a BigInt"))
 	case KindObject:
 		if value.isCallable() {
 			return false
@@ -606,15 +608,51 @@ func quoteJSONString(b *stringBuilder, s *String) {
 }
 
 func (r *Runtime) jsonCheckCycle(st *jsonState, o *Object) {
-	for _, x := range st.stack {
+	for i, x := range st.stack {
 		if x == o {
-			panic(r.newTypeError("circular reference"))
+			panic(r.newTypeError("%s", r.jsonCircularMessage(st, i)))
 		}
 	}
 	if len(st.stack) > 1000 || len(r.frames)+len(st.stack) > r.maxDepth {
 		panic(r.newRangeError("Maximum call stack size exceeded"))
 	}
 	st.stack = append(st.stack, o)
+	st.keys = append(st.keys, 0)
+}
+
+// jsonCircularMessage is V8's message for a cycle that closes back at
+// st.stack[start]: the path from there, with long middles elided.
+func (r *Runtime) jsonCircularMessage(st *jsonState, start int) string {
+	ctor := func(o *Object) string {
+		if c, ok := r.dataPropNoSideEffects(o, atomConstructor); ok && c.k == KindObject && c.obj().flags&objCallable != 0 {
+			if n := r.functionNameOf(c.obj()); n != "" {
+				return "object with constructor '" + n + "'"
+			}
+		}
+		return "Object"
+	}
+	key := func(o *Object, k Atom) string {
+		if o.class == classArray && k.isIndex() {
+			return "index " + r.atoms.goString(k)
+		}
+		return "property '" + r.keyDesc(k) + "'"
+	}
+	var b strings.Builder
+	b.WriteString("Converting circular structure to JSON\n    --> starting at ")
+	b.WriteString(ctor(st.stack[start]))
+	var mid []string
+	for j := start + 1; j < len(st.stack); j++ {
+		mid = append(mid, "\n    |     "+key(st.stack[j-1], st.keys[j-1])+" -> "+ctor(st.stack[j]))
+	}
+	if len(mid) > 3 {
+		mid = append(mid[:2:2], "\n    |     ...", mid[len(mid)-1])
+	}
+	for _, m := range mid {
+		b.WriteString(m)
+	}
+	last := len(st.stack) - 1
+	b.WriteString("\n    --- " + key(st.stack[last], st.keys[last]) + " closes the circle")
+	return b.String()
 }
 
 func (r *Runtime) serializeJSONObject(st *jsonState, o *Object) {
@@ -643,6 +681,7 @@ func (r *Runtime) serializeJSONObject(st *jsonState, o *Object) {
 		if st.gap.Len() > 0 {
 			st.b.writeUnit(' ')
 		}
+		st.keys[len(st.keys)-1] = k
 		if !r.serializeJSONProperty(st, k, o) {
 			st.b.truncate(mark)
 			continue
@@ -655,6 +694,7 @@ func (r *Runtime) serializeJSONObject(st *jsonState, o *Object) {
 	}
 	st.b.writeUnit('}')
 	st.stack = st.stack[:len(st.stack)-1]
+	st.keys = st.keys[:len(st.keys)-1]
 	st.indent = stepback
 }
 
@@ -672,7 +712,9 @@ func (r *Runtime) serializeJSONArray(st *jsonState, o *Object) {
 			st.b.writeUnit('\n')
 			st.b.writeString(st.indent)
 		}
-		if !r.serializeJSONProperty(st, r.keyOf(i), o) {
+		k := r.keyOf(i)
+		st.keys[len(st.keys)-1] = k
+		if !r.serializeJSONProperty(st, k, o) {
 			st.b.writeASCII("null")
 		}
 	}
@@ -682,5 +724,6 @@ func (r *Runtime) serializeJSONArray(st *jsonState, o *Object) {
 	}
 	st.b.writeUnit(']')
 	st.stack = st.stack[:len(st.stack)-1]
+	st.keys = st.keys[:len(st.keys)-1]
 	st.indent = stepback
 }

@@ -1,5 +1,5 @@
 // Command wpttest runs web-platform-tests (https://web-platform-tests.org)
-// testharness.js tests against panda.
+// testharness.js tests against scout.
 //
 // The tests are not vendored. It needs a WPT checkout (-dir or WPT_DIR) with
 // a MANIFEST.json (./wpt manifest) and a running WPT server for it:
@@ -42,11 +42,11 @@ import (
 	"sync/atomic"
 	"time"
 
-	"panda/browser"
-	"panda/webdriver"
+	"scout/browser"
+	"scout/webdriver"
 )
 
-// defaultDirs is the "basic" set: the parts of the platform panda implements
+// defaultDirs is the "basic" set: the parts of the platform scout implements
 // (DOM, HTML, networking, storage, workers, events, CSSOM and selectors).
 var defaultDirs = []string{
 	"dom", "html", "url", "encoding", "webidl", "console", "FileAPI", "xhr",
@@ -60,7 +60,7 @@ var defaultDirs = []string{
 }
 
 // outOfScope are parts of the default directories that are not "basic":
-// process-isolation and embedding policies, and media playback (panda has
+// process-isolation and embedding policies, and media playback (scout has
 // no audio or video decoding).
 var outOfScope = []string{
 	"html/cross-origin-opener-policy/",
@@ -312,7 +312,7 @@ func main() {
 	summarize(os.Stdout, selected, results, time.Since(start))
 	if *jsonOut != "" {
 		b, _ := json.Marshal(map[string]any{
-			"run_info":   map[string]any{"product": "panda", "os": runtime.GOOS},
+			"run_info":   map[string]any{"product": "scout", "os": runtime.GOOS},
 			"time_start": start.UnixMilli(),
 			"time_end":   time.Now().UnixMilli(),
 			"results":    results,

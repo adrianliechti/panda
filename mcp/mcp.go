@@ -1,4 +1,4 @@
-// Package mcp exposes panda as Model Context Protocol tools (browser_navigate,
+// Package mcp exposes scout as Model Context Protocol tools (browser_navigate,
 // browser_state, browser_click, …), built on the official Go SDK
 // github.com/modelcontextprotocol/go-sdk (imported here as sdk).
 //
@@ -24,8 +24,8 @@ import (
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"panda/agent"
-	"panda/browser"
+	"scout/agent"
+	"scout/browser"
 )
 
 // Options configure the MCP server.
@@ -42,7 +42,7 @@ type Options struct {
 }
 
 // Instructions are sent to clients as the server's usage guide.
-const Instructions = `panda is a headless browser for agents.
+const Instructions = `scout is a headless browser for agents.
 
 Workflow: browser_navigate to a URL, read browser_state, then act on elements by their [id] with browser_click, browser_type and browser_select. Every action reports what happened ("navigated to …", "page changed", "no change") and, when the page changed, includes the new state, so you rarely need to call browser_state yourself.
 
@@ -83,7 +83,7 @@ func Handler(b *browser.Browser, ao agent.Options, o Options) http.Handler {
 
 func newServer(s *agent.Session, o Options, onSession func(*sdk.ServerSession)) *sdk.Server {
 	if o.Name == "" {
-		o.Name = "panda"
+		o.Name = "scout"
 	}
 	if o.Version == "" {
 		o.Version = "0.1.0"
@@ -92,7 +92,7 @@ func newServer(s *agent.Session, o Options, onSession func(*sdk.ServerSession)) 
 		o.CallTimeout = 45 * time.Second
 	}
 	h := &handlers{s: s, o: o, onSession: onSession}
-	srv := sdk.NewServer(&sdk.Implementation{Name: o.Name, Title: "panda headless browser", Version: o.Version},
+	srv := sdk.NewServer(&sdk.Implementation{Name: o.Name, Title: "scout headless browser", Version: o.Version},
 		&sdk.ServerOptions{
 			Instructions: Instructions,
 			Logger:       o.Logger,

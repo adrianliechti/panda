@@ -1,8 +1,8 @@
 (function (N) {
   'use strict';
   const G = globalThis;
-  const P = G.__pandaCSS;
-  delete G.__pandaCSS;
+  const P = G.__scoutCSS;
+  delete G.__scoutCSS;
   const define = (obj, name, value) =>
     Object.defineProperty(obj, name, { value, writable: true, configurable: true, enumerable: false });
   const defineGlobal = (name, value) => define(G, name, value);
@@ -114,7 +114,7 @@
   };
   class FontFace {
     #family; #state;
-    // A url() or local() source loads on load() (panda fetches no fonts:
+    // A url() or local() source loads on load() (scout fetches no fonts:
     // it pretends they load); a buffer is parsed at once. The stand-ins
     // of FontFaceSet.load are made loaded (arguments[3]).
     constructor(family, source, descriptors) {

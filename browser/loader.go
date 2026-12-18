@@ -28,7 +28,8 @@ type fetchedDocument struct {
 	// a Cross-Origin-Embedder-Policy that enables cross-origin isolation
 	// (window_surface.go).
 	coop, coep bool
-	loaderID   string // the navigation, for documents of child frames and popups
+	controller *swVersion // the service worker that controls the document
+	loaderID   string     // the navigation, for documents of child frames and popups
 	// Character encoding (encoding.go): the canonical name, whether the
 	// document declared none, and then its non-ASCII original bytes.
 	encoding   string
@@ -56,6 +57,12 @@ type resourceRequest struct {
 	dest, mode string
 	initiator  *url.URL
 	userNav    bool
+	// client is the document (or worker) the request is for: a document a
+	// service worker controls sends it through its fetch event
+	// (serviceworker.go). controller is set for a navigation a worker took.
+	client     *Context
+	controller *swVersion
+	noWorker   bool // goes to the network (a navigation preload)
 }
 
 type resourceResponse struct {
@@ -65,7 +72,8 @@ type resourceResponse struct {
 	headers    http.Header
 	body       []byte
 	redirected bool
-	urlList    []string // the redirect chain, first to last (netreq.go)
+	urlList    []string   // the redirect chain, first to last (netreq.go)
+	controller *swVersion // the service worker that handled a navigation
 }
 
 var requestSeq atomic.Int64
@@ -106,6 +114,9 @@ func (p *Page) fetchDocument(req *navRequest, loaderID string) (*fetchedDocument
 		return nil, err
 	}
 	timing.responseEnd = time.Now()
+	if res.controller == nil {
+		res.controller = p.b.swNavigationControllerFor(req.url, req.dest(), req.initiatorURL)
+	}
 	ct := res.headers.Get("Content-Type")
 	body := res.body
 	mediaType, _, _ := mime.ParseMediaType(ct)
@@ -136,12 +147,15 @@ func (p *Page) fetchDocument(req *navRequest, loaderID string) (*fetchedDocument
 	}
 	coop, coep := isolationHeaders(res.headers)
 	return &fetchedDocument{url: res.url, status: res.status, body: body, contentType: mediaType, timing: timing,
-		encoding: dec.encoding, undeclared: dec.undeclared, raw: dec.raw, coop: coop, coep: coep}, nil
+		encoding: dec.encoding, undeclared: dec.undeclared, raw: dec.raw, coop: coop, coep: coep, controller: res.controller}, nil
 }
 
 // doRequest performs a request on behalf of the page and reports it through
 // page events. It is safe to call from any goroutine.
 func (p *Page) doRequest(ctx context.Context, r resourceRequest) (*resourceResponse, error) {
+	if res, ok, err := p.swIntercept(&r); ok { // serviceworker.go
+		return res, err
+	}
 	id := fmt.Sprintf("%d", requestSeq.Add(1))
 	if r.method == "" {
 		r.method = http.MethodGet

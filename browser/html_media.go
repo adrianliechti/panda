@@ -8,7 +8,7 @@ import (
 	"strings"
 
 	"golang.org/x/net/html"
-	"panda/js"
+	"scout/js"
 )
 
 type mediaState struct {
@@ -20,6 +20,7 @@ type mediaState struct {
 	muted         bool
 	rate, defRate float64
 	preservePitch bool
+	sinkID        string // the audio output device (setSinkId)
 }
 
 func (c *Context) media(n *html.Node) *mediaState {
@@ -119,7 +120,6 @@ func codecSupport(list []string, cd string) string {
 }
 
 func (c *Context) installHTMLMedia(media, audio, video *class) {
-	vm := c.realm
 	for i, k := range []string{"NETWORK_EMPTY", "NETWORK_IDLE", "NETWORK_LOADING", "NETWORK_NO_SOURCE"} {
 		media.constant(k, i)
 	}
@@ -151,7 +151,7 @@ func (c *Context) installHTMLMedia(media, audio, video *class) {
 		}
 		return js.Str(""), nil
 	})
-	// srcObject takes a MediaStream or MediaSourceHandle, which panda has
+	// srcObject takes a MediaStream or MediaSourceHandle, which scout has
 	// neither of: it stays null.
 	media.accessor("srcObject", func(this js.Value) (js.Value, error) { return js.Null, nil }, func(this js.Value, v js.Value) error {
 		if isNullish(v) {
@@ -258,19 +258,66 @@ func (c *Context) installHTMLMedia(media, audio, video *class) {
 		return js.Undefined, nil
 	})
 	media.method("canPlayType", func(call *js.Call) (js.Value, error) { return js.Str(canPlayType(call.String(0))), nil })
-	media.method("fastSeek", func(call *js.Call) (js.Value, error) {
-		c.media(c.thisElement(call.This())).currentTime = c.finiteDouble(call.Arg(0))
-		return js.Undefined, nil
+	// Chrome's: controlsList, Remote Playback's attribute, lazy loading,
+	// Encrypted Media (no key systems) and Audio Output Devices (only the
+	// default output); remote is media.js's.
+	media.accessor("controlsList", func(this js.Value) (js.Value, error) {
+		return c.tokenList(c.thisElement(this), "controlslist"), nil
+	}, func(this js.Value, v js.Value) error { // [PutForwards=value]
+		c.setAttribute(c.thisElement(this), "controlslist", toStr(v))
+		return nil
 	})
-	media.method("getStartDate", func(call *js.Call) (js.Value, error) {
-		v, _ := jsConstruct(jsGet(vm.Global(), "Date"), js.Number(math.NaN()))
-		return v.Value(), nil
+	c.reflectBool(media, "disableRemotePlayback", "disableremoteplayback")
+	c.reflectEnumerated(media, "loading", "loading", []string{"lazy", "eager"}, "eager", "eager")
+	media.getter("mediaKeys", func(this js.Value) (js.Value, error) {
+		c.thisElement(this)
+		return js.Null, nil
 	})
+	media.method("setMediaKeys", func(call *js.Call) (js.Value, error) {
+		c.thisElement(call.This())
+		if call.Len() < 1 {
+			return c.rejectedPromise(c.realm.NewError(js.KindTypeError, "Failed to execute 'setMediaKeys' on 'HTMLMediaElement': 1 argument required, but only 0 present.").Value()), nil
+		}
+		if !call.Arg(0).IsNull() {
+			return c.rejectedPromise(c.realm.NewError(js.KindTypeError, "Failed to execute 'setMediaKeys' on 'HTMLMediaElement': parameter 1 is not of type 'MediaKeys'.").Value()), nil
+		}
+		return c.resolvedPromise(js.Undefined), nil
+	})
+	media.getter("sinkId", func(this js.Value) (js.Value, error) {
+		return js.Str(c.media(c.thisElement(this)).sinkID), nil
+	})
+	media.method("setSinkId", func(call *js.Call) (js.Value, error) {
+		m := c.media(c.thisElement(call.This()))
+		if call.Len() < 1 {
+			return c.rejectedPromise(c.realm.NewError(js.KindTypeError, "Failed to execute 'setSinkId' on 'HTMLMediaElement': 1 argument required, but only 0 present.").Value()), nil
+		}
+		id := call.String(0)
+		if id != "" && id != "default" {
+			return c.rejectedPromise(c.domExceptionValue("SecurityError", "No permission to use requested device")), nil
+		}
+		m.sinkID = id
+		return c.resolvedPromise(js.Undefined), nil
+	})
+	for _, k := range []string{"webkitAudioDecodedByteCount", "webkitVideoDecodedByteCount"} {
+		media.getter(k, func(this js.Value) (js.Value, error) {
+			c.thisElement(this)
+			return js.Int(0), nil
+		})
+	}
+	c.defineHandlerProps(media.proto, []string{"encrypted", "waitingforkey"})
 
 	c.reflectURL(video, "poster", "poster")
 	c.reflectULong(video, "width", "width", 0, false)
 	c.reflectULong(video, "height", "height", 0, false)
 	c.reflectBool(video, "playsInline", "playsinline")
+	c.reflectBool(video, "disablePictureInPicture", "disablepictureinpicture")
+	for _, k := range []string{"webkitDecodedFrameCount", "webkitDroppedFrameCount"} {
+		video.getter(k, func(this js.Value) (js.Value, error) {
+			c.thisElement(this)
+			return js.Int(0), nil
+		})
+	}
+	c.defineHandlerProps(video.proto, []string{"enterpictureinpicture", "leavepictureinpicture"})
 	video.getter("videoWidth", func(this js.Value) (js.Value, error) { return js.Int(0), nil })
 	video.getter("videoHeight", func(this js.Value) (js.Value, error) { return js.Int(0), nil })
 

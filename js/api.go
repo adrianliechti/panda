@@ -5,7 +5,7 @@ import (
 	"math"
 	"time"
 
-	"panda/js/parser"
+	"scout/js/parser"
 )
 
 // ---------------------------------------------------------------------------
@@ -620,6 +620,15 @@ func (v Value) AsString() (string, bool) {
 		return "", false
 	}
 	return v.str().String(), true
+}
+
+// WTF8 returns the string, losslessly (lone surrogates included), as WTF-8
+// when v is a string; StringValue turns it back.
+func (v Value) WTF8() (string, bool) {
+	if v.k != KindString {
+		return "", false
+	}
+	return v.str().WTF8(), true
 }
 
 // Truthy implements ToBoolean.

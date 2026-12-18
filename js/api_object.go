@@ -4,7 +4,7 @@ import (
 	"slices"
 	"sort"
 
-	"panda/js/parser"
+	"scout/js/parser"
 )
 
 func numberToGoString(f float64) string { return parser.NumberToString(f) }
@@ -61,7 +61,7 @@ func (o *Object) SetAtom(key Atom, v Value) error {
 	r := o.shape.rt
 	return r.enter(nil, func() {
 		if !r.set(o, key, v, objVal(o)) {
-			panic(r.newTypeError("cannot assign to read only property '%s'", r.atoms.goString(key)))
+			panic(r.setFailure(o, key))
 		}
 	})
 }
@@ -104,7 +104,7 @@ func (o *Object) DeleteAtom(key Atom) error {
 	r := o.shape.rt
 	return r.enter(nil, func() {
 		if !r.deleteProperty(o, key) {
-			panic(r.newTypeError("cannot delete property '%s'", r.atoms.goString(key)))
+			panic(r.newTypeError("Cannot delete property '%s' of %s", r.keyDesc(key), r.noSideEffectsToString(objVal(o))))
 		}
 	})
 }
@@ -368,6 +368,10 @@ func (o *Object) Host() any {
 }
 
 // SetHost replaces the host slot of a host object.
+// SetCodeLike marks o as code-like: eval(o) evaluates ToString(o), as V8
+// does for objects of a template marked with SetCodeLike (TrustedScript).
+func (o *Object) SetCodeLike() { o.flags |= objCodeLike }
+
 func (o *Object) SetHost(v any) {
 	if o.hclass != nil {
 		o.internal = v

@@ -10,10 +10,10 @@ import (
 
 	"golang.org/x/net/html"
 
-	"panda/ax"
-	"panda/browser"
-	"panda/internal/jsport"
-	"panda/js"
+	"scout/ax"
+	"scout/browser"
+	"scout/internal/jsport"
+	"scout/js"
 )
 
 // Web element, shadow root, window and frame reference keys.

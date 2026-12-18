@@ -3,7 +3,7 @@ package browser
 import (
 	"golang.org/x/net/html"
 
-	"panda/js"
+	"scout/js"
 )
 
 // Isolated worlds.

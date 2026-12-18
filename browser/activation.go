@@ -1,0 +1,32 @@
+package browser
+
+import "time"
+
+// transientActivationDuration is how long a user activation stays
+// transient (navigator.userActivation.isActive): Chrome's 5 seconds.
+const transientActivationDuration = 5 * time.Second
+
+// notifyActivation is HTML's activation notification, run for a trusted
+// activation-triggering input event (mousedown, pointerdown, keydown other
+// than Escape): the document's window and its ancestors' get sticky and
+// transient activation.
+func (c *Context) notifyActivation() {
+	now := time.Now()
+	c.activation = now
+	if c.fr != nil && c.fr.frame != nil {
+		for f := c.fr.frame.parent; f != nil; f = f.parent {
+			if f.ctx != nil {
+				f.ctx.activation = now
+			}
+		}
+	}
+}
+
+// activationState reports sticky activation (hasBeenActive) and
+// transient activation (isActive).
+func (c *Context) activationState() (sticky, transient bool) {
+	if c.activation.IsZero() {
+		return false, false
+	}
+	return true, time.Since(c.activation) < transientActivationDuration
+}

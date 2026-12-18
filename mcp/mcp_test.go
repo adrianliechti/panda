@@ -13,8 +13,8 @@ import (
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"panda/agent"
-	"panda/browser"
+	"scout/agent"
+	"scout/browser"
 )
 
 const loginPage = `<!doctype html><html><head><title>Sign in</title></head><body>

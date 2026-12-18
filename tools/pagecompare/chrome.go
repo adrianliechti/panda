@@ -282,7 +282,7 @@ func (c *chrome) load(ctx context.Context, o options, url string) error {
 		"width": o.w, "height": o.h, "deviceScaleFactor": 1, "mobile": false}, nil); err != nil {
 		return err
 	}
-	// panda's preferences: light, no reduced motion.
+	// scout's preferences: light, no reduced motion.
 	if err := c.call(ctx, "Emulation.setEmulatedMedia", map[string]any{"features": []map[string]string{
 		{"name": "prefers-color-scheme", "value": "light"},
 		{"name": "prefers-reduced-motion", "value": "no-preference"},

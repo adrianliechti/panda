@@ -538,54 +538,6 @@
       }
       return result;
     }
-    static compareComponent(component, left, right) {
-      if (!COMPONENTS.includes(component)) throw typeError(`Failed to execute 'compareComponent' on 'URLPattern': Invalid component '${component}'.`);
-      return compareParts(left.#c[component].parts, right.#c[component].parts);
-    }
-    generate(component, groups) {
-      if (!COMPONENTS.includes(component)) throw typeError(`Failed to execute 'generate' on 'URLPattern': Invalid component '${component}'.`);
-      const comp = this.#c[component];
-      let out = '';
-      for (const part of comp.parts) {
-        if (part.type === 'fixed-text') {
-          if (part.modifier === 'none' || part.modifier === 'one-or-more') out += part.value;
-          continue;
-        }
-        if (part.type === 'regexp') throw typeError("Failed to execute 'generate' on 'URLPattern': cannot generate a regexp group.");
-        const v = groups == null ? undefined : groups[part.name];
-        if (v === undefined) {
-          if (part.modifier === 'optional' || part.modifier === 'zero-or-more') continue;
-          throw typeError(`Failed to execute 'generate' on 'URLPattern': missing value for group '${part.name}'.`);
-        }
-        const encoded = comp.encode(usv(v));
-        if (part.type === 'segment-wildcard') {
-          const re = new RegExp('^(?:' + segmentWildcard(comp.opts) + ')$', 'u');
-          if (!re.test(encoded)) throw typeError(`Failed to execute 'generate' on 'URLPattern': invalid value for group '${part.name}'.`);
-        }
-        out += part.prefix + encoded + part.suffix;
-      }
-      return out;
-    }
-  }
-
-  // Ordering of parts by specificity: fixed text is the most specific, a
-  // full wildcard the least; a mandatory part beats an optional one.
-  const TYPE_RANK = { 'full-wildcard': 0, 'segment-wildcard': 1, regexp: 2, 'fixed-text': 3 };
-  const MOD_RANK = { 'zero-or-more': 0, optional: 1, 'one-or-more': 2, none: 3 };
-  const cmpStr = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
-  const EMPTY_PART = { type: 'fixed-text', value: '', modifier: 'none', prefix: '', suffix: '' };
-  function compareParts(l, r) {
-    const n = Math.max(l.length, r.length);
-    for (let i = 0; i < n; i++) {
-      const a = l[i] || EMPTY_PART, b = r[i] || EMPTY_PART;
-      let d = TYPE_RANK[a.type] - TYPE_RANK[b.type];
-      if (!d) d = MOD_RANK[a.modifier] - MOD_RANK[b.modifier];
-      if (!d) d = cmpStr(a.prefix, b.prefix);
-      if (!d) d = cmpStr(a.value, b.value);
-      if (!d) d = cmpStr(a.suffix, b.suffix);
-      if (d) return d < 0 ? -1 : 1;
-    }
-    return 0;
   }
 
   // Browsers run URLPattern regexps on a backtracking engine with a

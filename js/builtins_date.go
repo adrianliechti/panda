@@ -366,7 +366,7 @@ func (r *Runtime) initDate() {
 	r.defineFunc(proto, "toISOString", 0, func(r *Runtime, this Value, args []Value) Value {
 		_, t := r.thisTimeValue(this, "toISOString")
 		if math.IsNaN(t) {
-			panic(r.newRangeError("invalid date"))
+			panic(r.newRangeError("Invalid time value"))
 		}
 		return StringValue(dateToISO(t))
 	})

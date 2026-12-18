@@ -31,7 +31,7 @@ import (
 	"time"
 
 	"golang.org/x/net/html"
-	"panda/js"
+	"scout/js"
 )
 
 const cssFrameMs = 1000.0 / 60

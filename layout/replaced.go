@@ -191,7 +191,7 @@ func collapseSpace(s string) string { return strings.Join(strings.Fields(s), " "
 
 // charWidths returns the character width text fields size by and the
 // maximum character width that adds to a text input's, as Blink on macOS
-// takes them (panda presents as Chrome on a Mac; SimpleFontData's
+// takes them (scout presents as Chrome on a Mac; SimpleFontData's
 // PlatformInit and LayoutTextControl's GetAvgCharWidth): the advance of
 // "x" and the larger of it and the ascent, both rounded. A font family
 // Blink deems to have no valid average width sizes by the width of "0"

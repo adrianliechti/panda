@@ -11,11 +11,11 @@ import (
 	"unicode"
 
 	"golang.org/x/net/html"
-	"panda/js"
+	"scout/js"
 
-	"panda/ax"
-	"panda/browser"
-	"panda/markdown"
+	"scout/ax"
+	"scout/browser"
+	"scout/markdown"
 )
 
 // Click clicks the element with the given id.

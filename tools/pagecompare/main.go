@@ -1,4 +1,4 @@
-// Command pagecompare renders pages in panda and in a local Chrome and shows
+// Command pagecompare renders pages in scout and in a local Chrome and shows
 // where they differ: a side-by-side image with the differing pixels, and the
 // elements whose boxes differ, with the computed styles that differ on them.
 //
@@ -55,8 +55,8 @@ func main() {
 	flag.BoolVar(&o.full, "full", false, "compare the whole page, not just the viewport")
 	flag.Float64Var(&o.maxHeight, "max-height", 6000, "with -full: compare at most this many CSS px")
 	flag.BoolVar(&o.noJS, "no-js", false, "disable the page's JavaScript in both browsers")
-	flag.BoolVar(&o.snapshot, "snapshot", false, "load the page in panda once, then show both browsers that DOM as static HTML\n(scripts removed): same input, so only rendering differs; for live sites")
-	flag.StringVar(&o.font, "font", "", "force this font family on every element in both browsers (e.g. Arial), to\nfactor out web fonts panda does not load")
+	flag.BoolVar(&o.snapshot, "snapshot", false, "load the page in scout once, then show both browsers that DOM as static HTML\n(scripts removed): same input, so only rendering differs; for live sites")
+	flag.StringVar(&o.font, "font", "", "force this font family on every element in both browsers (e.g. Arial), to\nfactor out web fonts scout does not load")
 	flag.DurationVar(&o.wait, "wait", time.Second, "time to let the page run after the load event")
 	flag.DurationVar(&o.timeout, "timeout", 30*time.Second, "load timeout")
 	flag.StringVar(&o.out, "o", "pagecompare-out", "output directory")
@@ -145,9 +145,9 @@ func compare(ctx context.Context, o options, ch *chrome, srv *server, page strin
 	var pd, cd side
 	var wg sync.WaitGroup
 	wg.Add(1)
-	go func() { // panda
+	go func() { // scout
 		defer wg.Done()
-		pp := newPanda(o)
+		pp := newScout(o)
 		defer pp.close()
 		if pd.err = pp.load(ctx, o, u); pd.err != nil {
 			return
@@ -176,14 +176,14 @@ func compare(ctx context.Context, o options, ch *chrome, srv *server, page strin
 	}()
 	wg.Wait()
 	if pd.err != nil {
-		return fmt.Errorf("panda: %v", pd.err)
+		return fmt.Errorf("scout: %v", pd.err)
 	}
 	if cd.err != nil {
 		return fmt.Errorf("chrome: %v", cd.err)
 	}
 
 	base := filepath.Join(o.out, name)
-	os.WriteFile(base+"-panda.png", pd.shot, 0o644)
+	os.WriteFile(base+"-scout.png", pd.shot, 0o644)
 	os.WriteFile(base+"-chrome.png", cd.shot, 0o644)
 	share, img, err := pixelDiff(pd.shot, cd.shot, o.pixTol)
 	if err != nil {
@@ -201,7 +201,7 @@ func compare(ctx context.Context, o options, ch *chrome, srv *server, page strin
 
 	pe, err := parseDump(pd.dump)
 	if err != nil {
-		return fmt.Errorf("panda element dump: %v", err)
+		return fmt.Errorf("scout element dump: %v", err)
 	}
 	ce, err := parseDump(cd.dump)
 	if err != nil {
@@ -224,13 +224,13 @@ func compare(ctx context.Context, o options, ch *chrome, srv *server, page strin
 		fmt.Fprintf(&sb, " (%s)", strings.Join(mode, ", "))
 	}
 	fmt.Fprintf(&sb, "\n  pixels: %.1f%% differ\n", share*100)
-	fmt.Fprintf(&sb, "  elements: panda %d, chrome %d; %d boxes differ by more than %gpx", len(pe), len(ce), len(diffs), o.tol)
+	fmt.Fprintf(&sb, "  elements: scout %d, chrome %d; %d boxes differ by more than %gpx", len(pe), len(ce), len(diffs), o.tol)
 	if mismatched > 0 || missing > 0 {
-		fmt.Fprintf(&sb, "; DOMs differ (%d tag mismatches, %d elements only in panda)", mismatched, missing)
+		fmt.Fprintf(&sb, "; DOMs differ (%d tag mismatches, %d elements only in scout)", mismatched, missing)
 	}
 	sb.WriteString("\n")
 	if len(pd.errors)+len(cd.errors) > 0 {
-		fmt.Fprintf(&sb, "  page errors: panda %d, chrome %d\n", len(pd.errors), len(cd.errors))
+		fmt.Fprintf(&sb, "  page errors: scout %d, chrome %d\n", len(pd.errors), len(cd.errors))
 		inChrome := map[string]bool{}
 		for _, e := range cd.errors {
 			inChrome[e.msg] = true
@@ -239,7 +239,7 @@ func compare(ctx context.Context, o options, ch *chrome, srv *server, page strin
 			if inChrome[e.msg] {
 				continue
 			}
-			fmt.Fprintf(&sb, "    panda only: %s\n", e.msg)
+			fmt.Fprintf(&sb, "    scout only: %s\n", e.msg)
 			for i, l := range strings.Split(strings.TrimSpace(e.stack), "\n") {
 				if i == 3 || l == "" {
 					break
@@ -260,7 +260,7 @@ func compare(ctx context.Context, o options, ch *chrome, srv *server, page strin
 	if len(diffs) > o.top {
 		fmt.Fprintf(&sb, "  … %d more in %s-boxes.txt\n", len(diffs)-o.top, base)
 	}
-	fmt.Fprintf(&sb, "  wrote %s.png (panda | Chrome | differences)\n", base)
+	fmt.Fprintf(&sb, "  wrote %s.png (scout | Chrome | differences)\n", base)
 	os.WriteFile(base+"-boxes.txt", []byte(full.String()), 0o644)
 	fmt.Print(sb.String())
 	return nil

@@ -15,8 +15,8 @@ import (
 
 	"golang.org/x/net/html"
 	"golang.org/x/net/html/charset"
-	"panda/internal/htmlparse"
-	"panda/js"
+	"scout/internal/htmlparse"
+	"scout/js"
 )
 
 // ---------------------------------------------------------------------------
@@ -214,6 +214,26 @@ func (c *Context) installNetwork() {
 		c.helpers.structuredClone = fn("structuredClone")
 		return js.Undefined, nil
 	}))
+	// userActivation() is 0 without activation, 1 for sticky activation
+	// only, 3 for sticky and transient (navigator.userActivation).
+	_ = n.Set("userActivation", newFn(vm, "userActivation", func(call *js.Call) (js.Value, error) {
+		sticky, transient := c.activationState()
+		switch {
+		case transient:
+			return js.Number(3), nil
+		case sticky:
+			return js.Number(1), nil
+		}
+		return js.Number(0), nil
+	}))
+	// codeLike(o) marks o code-like: eval compiles its string value
+	// (Blink's TrustedScript).
+	_ = n.Set("codeLike", newFn(vm, "codeLike", func(call *js.Call) (js.Value, error) {
+		if o := call.Arg(0).Object(); o != nil {
+			o.SetCodeLike()
+		}
+		return js.Undefined, nil
+	}))
 	_ = n.Set("isNode", newFn(vm, "isNode", func(call *js.Call) (js.Value, error) { return js.Bool(c.nodeArg(call.Arg(0)) != nil), nil }))
 	// hiddenSymbol keys the polyfills' internal hooks (structured clone,
 	// transfer) on platform prototypes without pages seeing them.
@@ -346,7 +366,7 @@ func (c *Context) nativeFetch(call *js.Call) (js.Value, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), p.b.opts.NavigationTimeout)
 		defer cancel()
 		res, err := p.doRequest(ctx, resourceRequest{url: u, method: method, headers: headers, body: body,
-			typ: typ, loaderID: c.loaderID, referrer: referrer, redirect: redirect})
+			typ: typ, loaderID: c.loaderID, referrer: referrer, redirect: redirect, client: c})
 		p.post(func() {
 			p.requestFinished()
 			if c.disposed {

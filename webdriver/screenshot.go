@@ -7,7 +7,7 @@ import (
 
 	"golang.org/x/net/html"
 
-	"panda/browser"
+	"scout/browser"
 )
 
 func (ss *Session) capture(o browser.ScreenshotOptions) (any, error) {
@@ -25,7 +25,7 @@ func (ss *Session) capture(o browser.ScreenshotOptions) (any, error) {
 	return base64.StdEncoding.EncodeToString(data), nil
 }
 
-// topLevelOnly fails for popup windows: panda renders a page's own
+// topLevelOnly fails for popup windows: scout renders a page's own
 // top-level document only.
 func (ss *Session) topLevelOnly() error {
 	return ss.inTop(func(c *browser.Context) error {

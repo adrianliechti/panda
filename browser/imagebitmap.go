@@ -9,7 +9,7 @@ import (
 	"image"
 	"math"
 
-	"panda/js"
+	"scout/js"
 )
 
 func (c *Context) installImageBitmap(n *js.Object) {

@@ -11,7 +11,7 @@ import (
 	"unicode"
 
 	"golang.org/x/net/html"
-	"panda/js"
+	"scout/js"
 )
 
 var htmlTagClass = map[string]string{
@@ -223,8 +223,26 @@ func (c *Context) installHTMLClasses() {
 	c.reflectString(he, "inputMode", "inputmode")
 	c.reflectNullableString(he, "popover", "popover")
 	c.reflectBool(he, "inert", "inert")
-	c.reflectBool(he, "headingReset", "headingreset")
-	c.reflectULongRange(he, "headingOffset", "headingoffset", 0, false, 0, 8)
+	// Chrome's: EditContext (none can be made here), focusgroup and the
+	// virtual keyboard policy
+	he.accessor("editContext", func(this js.Value) (js.Value, error) {
+		c.thisElement(this)
+		return js.Null, nil
+	}, func(this js.Value, v js.Value) error {
+		c.thisElement(this)
+		if !v.IsNull() {
+			return js.TypeError("Failed to set the 'editContext' property on 'HTMLElement': Failed to convert value to 'EditContext'.")
+		}
+		return nil
+	})
+	he.accessor("focusGroup", func(this js.Value) (js.Value, error) {
+		return c.tokenList(c.thisElement(this), "focusgroup"), nil
+	}, func(this js.Value, v js.Value) error { // [PutForwards=value]
+		c.setAttribute(c.thisElement(this), "focusgroup", toStr(v))
+		return nil
+	})
+	c.reflectBool(he, "focusGroupStart", "focusgroupstart")
+	c.reflectEnumerated(he, "virtualKeyboardPolicy", "virtualkeyboardpolicy", []string{"auto", "manual"}, "", "")
 	c.reflectEnum(he, "dir", "dir", []string{"ltr", "rtl", "auto"}, "", "")
 	he.accessor("hidden", func(this js.Value) (js.Value, error) {
 		n := c.thisElement(this)
@@ -440,7 +458,8 @@ func (c *Context) installHTMLClasses() {
 	gfx.method("getScreenCTM", func(call *js.Call) (js.Value, error) { return js.Null, nil })
 	c.defineClass("SVGSVGElement", gfx, nil)
 	c.installSVGClasses(svg, gfx) // svg.go
-	c.defineHandlerProps(c.classes["Document"].proto, append(globalEventHandlers, "readystatechange", "visibilitychange", "fullscreenchange", "fullscreenerror", "pointerlockchange", "pointerlockerror"))
+	c.defineHandlerProps(c.classes["Document"].proto, slices.Concat(globalEventHandlers, documentEventHandlers, elementEventHandlers))
+	c.defineHandlerProps(c.classes["Element"].proto, elementEventHandlers)
 
 	// Specific HTML elements
 	sub := func(name string) *class {
@@ -459,8 +478,8 @@ func (c *Context) installHTMLClasses() {
 	c.defineClass("HTMLAudioElement", media, nil)
 	c.defineClass("HTMLVideoElement", media, nil)
 
-	c.installAnchor(sub("HTMLAnchorElement"))
-	c.installAnchor(sub("HTMLAreaElement"))
+	c.installAnchor(sub("HTMLAnchorElement"), true)
+	c.installAnchor(sub("HTMLAreaElement"), false)
 	c.installFormElements()
 	c.installMiscElements(sub)
 	c.installHTMLElementsExtra(sub)
@@ -468,21 +487,27 @@ func (c *Context) installHTMLClasses() {
 	c.installMutationObserver()
 }
 
-func (c *Context) installAnchor(cl *class) {
+// installAnchor adds the members <a> and <area> share; anchor adds <a>'s
+// hreflang, type and text (Chrome's <area> has none).
+func (c *Context) installAnchor(cl *class, anchor bool) {
 	c.reflectURL(cl, "href", "href")
 	c.reflectString(cl, "target", "target")
 	c.reflectString(cl, "rel", "rel")
 	c.reflectString(cl, "download", "download")
-	c.reflectString(cl, "hreflang", "hreflang")
-	c.reflectString(cl, "type", "type")
+	if anchor {
+		c.reflectString(cl, "hreflang", "hreflang")
+		c.reflectString(cl, "type", "type")
+	}
 	c.reflectString(cl, "ping", "ping")
 	c.reflectString(cl, "referrerPolicy", "referrerpolicy")
 	cl.getter("relList", func(this js.Value) (js.Value, error) { return c.tokenList(c.thisElement(this), "rel"), nil })
-	cl.accessor("text", func(this js.Value) (js.Value, error) { return js.Str(textContent(c.thisElement(this))), nil },
-		func(this js.Value, v js.Value) error {
-			c.setTextContent(c.thisElement(this), toStr(v))
-			return nil
-		})
+	if anchor {
+		cl.accessor("text", func(this js.Value) (js.Value, error) { return js.Str(textContent(c.thisElement(this))), nil },
+			func(this js.Value, v js.Value) error {
+				c.setTextContent(c.thisElement(this), toStr(v))
+				return nil
+			})
+	}
 	cl.method("toString", func(call *js.Call) (js.Value, error) {
 		return js.Str(c.resolveAttrURL(c.thisElement(call.This()), "href")), nil
 	})
@@ -1082,6 +1107,8 @@ func supportedTokens(n *html.Node, attrName string) map[string]bool {
 	switch attrName {
 	case "blocking":
 		return set("render")
+	case "controlslist":
+		return set("nodownload", "nofullscreen", "noplaybackrate", "noremoteplayback")
 	case "sandbox":
 		return set("allow-downloads", "allow-forms", "allow-modals", "allow-orientation-lock",
 			"allow-pointer-lock", "allow-popups", "allow-popups-to-escape-sandbox", "allow-presentation",

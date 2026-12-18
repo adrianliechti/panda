@@ -1,4 +1,4 @@
-// Package markdown converts the visible content of a panda document to
+// Package markdown converts the visible content of a scout document to
 // Markdown for language models: headings, paragraphs, lists, links, tables,
 // code and quotes. Hidden elements, scripts and styles are skipped and open
 // shadow roots are rendered in place of their host's children.
@@ -13,7 +13,7 @@ import (
 
 	"golang.org/x/net/html"
 
-	"panda/browser"
+	"scout/browser"
 )
 
 // Options select what is rendered.

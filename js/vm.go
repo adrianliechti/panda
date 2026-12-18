@@ -256,7 +256,7 @@ func (r *Runtime) runInner(fr *frame) (ret Value, susp bool, exc *Exception) {
 			stack[sp] = Bool(r.deleteGlobalVar(Atom(in.a)))
 			sp++
 		case OpThrowConst:
-			panic(r.newTypeError("'%s' is read-only", r.atoms.goString(Atom(in.a))))
+			panic(r.newTypeError("Assignment to constant variable."))
 		case OpThrowIfInit:
 			sp--
 			if stack[sp].k != kindUninit {
@@ -264,7 +264,7 @@ func (r *Runtime) runInner(fr *frame) (ret Value, susp bool, exc *Exception) {
 			}
 		case OpCheckThisInit:
 			if stack[sp-1].k == kindUninit {
-				panic(r.newReferenceError("this is not initialized"))
+				panic(r.newReferenceError("Must call super constructor in derived class before accessing 'this' or returning from derived constructor"))
 			}
 		case OpGlobalDecl:
 			r.globalDeclInstantiation(code.globalDecls[in.a])
@@ -296,7 +296,7 @@ func (r *Runtime) runInner(fr *frame) (ret Value, susp bool, exc *Exception) {
 			if r.withHas(obj, Atom(in.a)) {
 				sp--
 				if !r.set(obj, Atom(in.a), stack[sp], objVal(obj)) && strict {
-					panic(r.newTypeError("cannot assign to read only property '%s'", r.atoms.goString(Atom(in.a))))
+					panic(r.setFailure(obj, Atom(in.a)))
 				}
 				pc = int(in.b)
 			}
@@ -398,7 +398,7 @@ func (r *Runtime) runInner(fr *frame) (ret Value, susp bool, exc *Exception) {
 			sp--
 			obj := stack[sp-1]
 			if obj.IsNullish() {
-				panic(r.newTypeError("cannot convert %s to object", r.typeofString(obj)))
+				panic(r.newTypeError("Cannot convert undefined or null to object"))
 			}
 			stack[sp-1] = Bool(r.deleteRef(obj, r.toPropertyKey(stack[sp]), strict))
 		case OpGetSuper:
@@ -649,7 +649,7 @@ func (r *Runtime) runInner(fr *frame) (ret Value, susp bool, exc *Exception) {
 				panic(r.newTypeError("derived class constructor must return an object or undefined"))
 			}
 			if this.k == kindUninit {
-				panic(r.newReferenceError("this is not initialized"))
+				panic(r.newReferenceError("Must call super constructor in derived class before accessing 'this' or returning from derived constructor"))
 			}
 			return this, false, nil
 
@@ -985,7 +985,14 @@ func (r *Runtime) runInner(fr *frame) (ret Value, susp bool, exc *Exception) {
 			sp--
 			obj := stack[sp]
 			if obj.k != KindObject {
-				panic(r.newTypeError("invalid 'in' operand"))
+				panic(r.newTypeError("Cannot use 'in' operator to search for '%s' in %s", r.noSideEffectsToString(stack[sp-1]), r.noSideEffectsToString(obj)))
+			}
+			if Trace != nil {
+				k := r.toPropertyKey(stack[sp-1])
+				v := Bool(r.hasProperty(obj.obj(), k))
+				r.traceGet("in", obj.obj(), k, v)
+				stack[sp-1] = v
+				break
 			}
 			stack[sp-1] = Bool(r.hasProperty(obj.obj(), r.toPropertyKey(stack[sp-1])))
 		case OpToString:
@@ -1057,7 +1064,10 @@ const opYieldRawAsync = OpLast + 1
 
 func (r *Runtime) throwUninit(atom int32) {
 	name := r.atoms.goString(Atom(atom))
-	panic(r.newReferenceError("%s is not initialized", name))
+	if name == "this" {
+		panic(r.newReferenceError("Must call super constructor in derived class before accessing 'this' or returning from derived constructor"))
+	}
+	panic(r.newReferenceError("Cannot access '%s' before initialization", name))
 }
 
 // exprRefText resolves an expression reference made by the compiler's
@@ -1288,6 +1298,12 @@ func (r *Runtime) getElem(obj, key Value) Value {
 				return v
 			}
 		}
+		if Trace != nil {
+			k := r.toPropertyKey(key)
+			v := r.get(o, k, obj)
+			r.traceGet("get", o, k, v)
+			return v
+		}
 		return r.get(o, r.toPropertyKey(key), obj)
 	}
 	if obj.k == KindString && key.k == KindNumber {
@@ -1316,7 +1332,49 @@ func (r *Runtime) putField(obj Value, key Atom, v Value, strict bool) {
 }
 
 func (r *Runtime) throwReadOnly(o *Object, key Atom) {
-	panic(r.newTypeError("cannot assign to read only property '%s'", r.atoms.goString(key)))
+	panic(r.setFailure(o, key))
+}
+
+// keyDesc renders a property key the way V8's messages do.
+func (r *Runtime) keyDesc(key Atom) string {
+	if r.atoms.isSymbol(key) {
+		return r.symbolDescriptiveString(r.atoms.symbol(key))
+	}
+	return r.atoms.goString(key)
+}
+
+// setFailure is V8's TypeError for a failed strict-mode [[Set]] of key on
+// o: a read-only data property, a getter without a setter, or a new
+// property on a non-extensible object.
+func (r *Runtime) setFailure(o *Object, key Atom) *Exception {
+	k := r.keyDesc(key)
+	if o.class == classProxy {
+		return r.newTypeError("'set' on proxy: trap returned falsish for property '%s'", k)
+	}
+	for p, depth := o, 0; p != nil && depth < 100; p, depth = p.proto, depth+1 {
+		if p.exotic != nil && p.class == classProxy {
+			break
+		}
+		d, ok := r.getOwnProperty(p, key)
+		if !ok {
+			continue
+		}
+		if d.isAccessor() {
+			return r.newTypeError("Cannot set property %s of %s which has only a getter", k, r.noSideEffectsToString(objVal(o)))
+		}
+		if !d.Writable {
+			kind := "object"
+			if o.flags&objCallable != 0 {
+				kind = "function"
+			}
+			return r.newTypeError("Cannot assign to read only property '%s' of %s '%s'", k, kind, r.noSideEffectsToString(objVal(o)))
+		}
+		break
+	}
+	if !r.isExtensible(o) {
+		return r.newTypeError("Cannot add property %s, object is not extensible", k)
+	}
+	return r.newTypeError("Cannot assign to read only property '%s' of object '%s'", k, r.noSideEffectsToString(objVal(o)))
 }
 
 func (r *Runtime) putPrimitive(obj Value, key Atom, v Value, strict bool) {
@@ -1370,7 +1428,7 @@ func (r *Runtime) deleteRef(obj Value, key Atom, strict bool) bool {
 	o := r.toObject(obj)
 	ok := r.deleteProperty(o, key)
 	if !ok && strict {
-		panic(r.newTypeError("cannot delete property '%s'", r.atoms.goString(key)))
+		panic(r.newTypeError("Cannot delete property '%s' of %s", r.keyDesc(key), r.noSideEffectsToString(objVal(o))))
 	}
 	return ok
 }
@@ -1385,7 +1443,7 @@ func (r *Runtime) superBase(home Value) *Object {
 
 func (r *Runtime) getSuper(this, home, key Value) Value {
 	if this.k == kindUninit {
-		panic(r.newReferenceError("this is not initialized"))
+		panic(r.newReferenceError("Must call super constructor in derived class before accessing 'this' or returning from derived constructor"))
 	}
 	k := r.toPropertyKey(key)
 	p := r.superBase(home)
@@ -1397,7 +1455,7 @@ func (r *Runtime) getSuper(this, home, key Value) Value {
 
 func (r *Runtime) putSuper(this, home, key, v Value) {
 	if this.k == kindUninit {
-		panic(r.newReferenceError("this is not initialized"))
+		panic(r.newReferenceError("Must call super constructor in derived class before accessing 'this' or returning from derived constructor"))
 	}
 	k := r.toPropertyKey(key)
 	p := r.superBase(home)
@@ -1405,7 +1463,10 @@ func (r *Runtime) putSuper(this, home, key, v Value) {
 		panic(r.newTypeError("Cannot set properties of null (setting '%s')", r.atoms.goString(k)))
 	}
 	if !r.set(p, k, v, this) {
-		panic(r.newTypeError("cannot assign to read only property '%s'", r.atoms.goString(k)))
+		if t := this.Object(); t != nil {
+			panic(r.setFailure(t, k))
+		}
+		panic(r.setFailure(p, k))
 	}
 }
 
@@ -1446,15 +1507,28 @@ func (r *Runtime) privateDesc(sym *Symbol) string {
 	return "#<private>"
 }
 
+// privateBrandError is the TypeError for a private member access on an
+// object that lacks it: V8's message in page code, but Blink's "Illegal
+// invocation" in the embedder's platform code (CompileBuiltin), where a
+// private field is an interface's brand check.
+func (r *Runtime) privateBrandError(format string, args ...any) *Exception {
+	if n := len(r.frames); n > 0 {
+		if c := r.frames[n-1].code; c != nil && c.source != nil && c.source.builtin {
+			return r.newTypeError("Illegal invocation")
+		}
+	}
+	return r.newTypeError(format, args...)
+}
+
 func (r *Runtime) getPrivate(obj, symv Value) Value {
 	sym := symv.sym()
 	if obj.k != KindObject {
-		panic(r.newTypeError("invalid brand on %s", r.privateDesc(sym)))
+		panic(r.privateBrandError("Cannot read private member %s from an object whose class did not declare it", r.privateDesc(sym)))
 	}
 	o := obj.obj()
 	i := o.shape.find(sym.atom)
 	if i < 0 {
-		panic(r.newTypeError("invalid brand on %s", r.privateDesc(sym)))
+		panic(r.privateBrandError("Cannot read private member %s from an object whose class did not declare it", r.privateDesc(sym)))
 	}
 	v := o.slots[i]
 	if v.k == kindAccessor {
@@ -1470,12 +1544,12 @@ func (r *Runtime) getPrivate(obj, symv Value) Value {
 func (r *Runtime) putPrivate(obj, symv, v Value) {
 	sym := symv.sym()
 	if obj.k != KindObject {
-		panic(r.newTypeError("invalid brand on %s", r.privateDesc(sym)))
+		panic(r.privateBrandError("Cannot write private member %s to an object whose class did not declare it", r.privateDesc(sym)))
 	}
 	o := obj.obj()
 	i := o.shape.find(sym.atom)
 	if i < 0 {
-		panic(r.newTypeError("invalid brand on %s", r.privateDesc(sym)))
+		panic(r.privateBrandError("Cannot write private member %s to an object whose class did not declare it", r.privateDesc(sym)))
 	}
 	cur := o.slots[i]
 	if cur.k == kindAccessor {
@@ -1521,7 +1595,7 @@ func (r *Runtime) installPrivateMethods(obj, symv Value) {
 
 func (r *Runtime) hasPrivate(symv, obj Value) Value {
 	if obj.k != KindObject {
-		panic(r.newTypeError("invalid 'in' operand"))
+		panic(r.newTypeError("Cannot use 'in' operator to search for '%s' in %s", r.privateDesc(symv.sym()), r.noSideEffectsToString(obj)))
 	}
 	return Bool(obj.obj().shape.find(symv.sym().atom) >= 0)
 }
@@ -1716,7 +1790,7 @@ func (r *Runtime) putGlobal(key Atom, v Value, mode int32) {
 				r.throwUninit(int32(key))
 			}
 			if b.isConst {
-				panic(r.newTypeError("'%s' is read-only", r.atoms.goString(key)))
+				panic(r.newTypeError("Assignment to constant variable."))
 			}
 		}
 		b.v = v
@@ -1733,7 +1807,7 @@ func (r *Runtime) putGlobal(key Atom, v Value, mode int32) {
 		panic(r.newReferenceError("%s is not defined", r.atoms.goString(key)))
 	}
 	if !r.set(g, key, v, objVal(g)) && mode == 1 {
-		panic(r.newTypeError("cannot assign to read only property '%s'", r.atoms.goString(key)))
+		panic(r.setFailure(g, key))
 	}
 }
 

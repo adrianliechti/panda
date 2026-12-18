@@ -4,7 +4,7 @@ import (
 	"strings"
 
 	"golang.org/x/net/html"
-	"panda/internal/htmlparse"
+	"scout/internal/htmlparse"
 )
 
 // liveParser runs the incremental HTML parser (internal/htmlparse) on input

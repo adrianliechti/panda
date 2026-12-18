@@ -1,4 +1,4 @@
-// Command pjs runs JavaScript files with the panda/js engine, or starts a
+// Command sjs runs JavaScript files with the scout/js engine, or starts a
 // simple REPL when no file is given.
 package main
 
@@ -10,7 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"panda/js"
+	"scout/js"
 )
 
 func main() {

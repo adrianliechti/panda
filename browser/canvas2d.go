@@ -18,7 +18,7 @@ import (
 	"sync"
 
 	"golang.org/x/net/html"
-	"panda/js"
+	"scout/js"
 )
 
 // Canvas objects canvas.js holds as opaque handles.

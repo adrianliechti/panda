@@ -4,7 +4,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"panda/browser"
+	"scout/browser"
 )
 
 // TestSessionForgetsDiscardedDocuments checks that a session does not

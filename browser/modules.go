@@ -5,7 +5,7 @@ import (
 	"net/url"
 	"strings"
 
-	"panda/js"
+	"scout/js"
 )
 
 // ES modules run natively in the engine. The engine's module fetcher
@@ -16,7 +16,7 @@ import (
 
 // inlineModuleTag marks the URL fragment that makes an inline module's
 // name unique (runModule); import.meta.url leaves it out.
-const inlineModuleTag = "panda-inline-"
+const inlineModuleTag = "scout-inline-"
 
 // fetchModule implements js.ModuleFetcher.
 func (p *Page) fetchModule(re *js.Realm, specifier, referrer string, done func(name, src string, err error)) {

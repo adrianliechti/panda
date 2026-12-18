@@ -20,7 +20,7 @@ import (
 	"runtime"
 	"unsafe"
 
-	"panda/browser"
+	"scout/browser"
 )
 
 func init() {

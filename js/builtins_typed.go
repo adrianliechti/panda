@@ -370,7 +370,7 @@ func (r *Runtime) initTypedArrays() {
 	abp := r.newObjectProto(r.objectProto, classObject)
 	r.arrayBufferProto = abp
 	abc := r.newNativeCtor("ArrayBuffer", 1, nil, func(r *Runtime, args []Value, nt *Object) Value {
-		n := r.toIndex(arg(args, 0))
+		n := r.toIndexMsg(arg(args, 0), "Invalid array buffer length")
 		maxLen := r.getMaxByteLengthOption(arg(args, 1))
 		return objVal(r.allocateArrayBuffer(nt, n, maxLen, false))
 	}, abp)
@@ -530,7 +530,7 @@ func (r *Runtime) initTypedArrays() {
 	sabp := r.newObjectProto(r.objectProto, classObject)
 	r.sharedArrayBufferProto = sabp
 	sabc := r.newNativeCtor("SharedArrayBuffer", 1, nil, func(r *Runtime, args []Value, nt *Object) Value {
-		n := r.toIndex(arg(args, 0))
+		n := r.toIndexMsg(arg(args, 0), "Invalid array buffer length")
 		maxLen := r.getMaxByteLengthOption(arg(args, 1))
 		return objVal(r.allocateArrayBuffer(nt, n, maxLen, true))
 	}, sabp)
@@ -594,7 +594,7 @@ func (r *Runtime) thisTA(v Value, method string) (*Object, *typedArray) {
 			return v.obj(), ta
 		}
 	}
-	panic(r.newTypeError("%%TypedArray%%.prototype.%s called on incompatible receiver", method))
+	panic(r.newTypeError("this is not a typed array."))
 }
 
 // validateTypedArray implements §23.2.4.4 ValidateTypedArray.
@@ -746,7 +746,7 @@ func (r *Runtime) initTypedArrayCtors() {
 func (r *Runtime) constructTypedArray(kind taKind, args []Value, nt *Object) *Object {
 	first := arg(args, 0)
 	if first.k != KindObject {
-		n := r.toIndex(first)
+		n := r.toIndexMsg(first, "Invalid typed array length: %s")
 		return r.allocateTypedArray(kind, nt, n)
 	}
 	fo := first.obj()
@@ -759,7 +759,7 @@ func (r *Runtime) constructTypedArray(kind taKind, args []Value, nt *Object) *Ob
 		}
 		n := src.length(r)
 		if src.kind.isBigInt() != kind.isBigInt() {
-			panic(r.newTypeError("cannot mix BigInt and other types"))
+			panic(r.newTypeError("Cannot mix BigInt and other types, use explicit conversions"))
 		}
 		buf := r.allocateArrayBuffer(r.arrayBufferCtor, int64(n*size), -1, false)
 		o := r.newTypedArrayObject(kind, proto, buf, 0, n, false)
@@ -773,7 +773,7 @@ func (r *Runtime) constructTypedArray(kind taKind, args []Value, nt *Object) *Ob
 		}
 		return o
 	case *arrayBuffer:
-		offset := r.toIndex(arg(args, 1))
+		offset := r.toIndexMsg(arg(args, 1), "Start offset %s is outside the bounds of the buffer")
 		if offset%int64(size) != 0 {
 			panic(r.newRangeError("start offset of %s should be a multiple of %d", taNames[kind], size))
 		}
@@ -788,7 +788,7 @@ func (r *Runtime) constructTypedArray(kind taKind, args []Value, nt *Object) *Ob
 		bufLen := int64(len(src.data))
 		if lenArg.k == KindUndefined && src.resizable {
 			if offset > bufLen {
-				panic(r.newRangeError("invalid offset"))
+				panic(r.newRangeError("Start offset %d is outside the bounds of the buffer", offset))
 			}
 			return r.newTypedArrayObject(kind, proto, fo, int(offset), 0, true)
 		}
@@ -797,7 +797,7 @@ func (r *Runtime) constructTypedArray(kind taKind, args []Value, nt *Object) *Ob
 				panic(r.newRangeError("byte length of %s should be a multiple of %d", taNames[kind], size))
 			}
 			if offset > bufLen {
-				panic(r.newRangeError("invalid offset"))
+				panic(r.newRangeError("Start offset %d is outside the bounds of the buffer", offset))
 			}
 			newLen = (bufLen - offset) / int64(size)
 		} else if offset+newLen*int64(size) > bufLen {
@@ -1074,7 +1074,7 @@ func (r *Runtime) initTypedArrayMethods(tap *Object) {
 				acc = args[1]
 			} else {
 				if n == 0 {
-					panic(r.newTypeError("reduce of empty array with no initial value"))
+					panic(r.newTypeError("Reduce of empty array with no initial value"))
 				}
 				acc = get(ta, k)
 				k += step
@@ -1124,7 +1124,7 @@ func (r *Runtime) initTypedArrayMethods(tap *Object) {
 					panic(r.newRangeError("offset is out of bounds"))
 				}
 				if sta.kind.isBigInt() != ta.kind.isBigInt() {
-					panic(r.newTypeError("cannot mix BigInt and other types"))
+					panic(r.newTypeError("Cannot mix BigInt and other types, use explicit conversions"))
 				}
 				vals := make([]Value, slen)
 				for i := range vals {
@@ -1219,7 +1219,7 @@ func (r *Runtime) initTypedArrayMethods(tap *Object) {
 	r.defineFunc(tap, "sort", 1, func(r *Runtime, this Value, args []Value) Value {
 		cmp := arg(args, 0)
 		if cmp.k != KindUndefined && !cmp.isCallable() {
-			panic(r.newTypeError("comparator must be a function"))
+			panic(r.newTypeError("The comparison function must be either a function or undefined: %s", r.noSideEffectsToString(cmp)))
 		}
 		o, ta, n := r.validateTA(this, "sort")
 		vals := sortTA(ta, n, cmp)
@@ -1232,7 +1232,7 @@ func (r *Runtime) initTypedArrayMethods(tap *Object) {
 	r.defineFunc(tap, "toSorted", 1, func(r *Runtime, this Value, args []Value) Value {
 		cmp := arg(args, 0)
 		if cmp.k != KindUndefined && !cmp.isCallable() {
-			panic(r.newTypeError("comparator must be a function"))
+			panic(r.newTypeError("The comparison function must be either a function or undefined: %s", r.noSideEffectsToString(cmp)))
 		}
 		_, ta, n := r.validateTA(this, "toSorted")
 		a := r.allocateTypedArray(ta.kind, r.typedArrayCtors[ta.kind], int64(n))
@@ -1345,13 +1345,13 @@ func (r *Runtime) initDataView() {
 		if ab == nil {
 			panic(r.newTypeError("DataView: argument is not an ArrayBuffer"))
 		}
-		off := r.toIndex(arg(args, 1))
+		off := r.toIndexMsg(arg(args, 1), "Start offset %s is outside the bounds of the buffer")
 		if ab.detached {
 			panic(r.newTypeError("ArrayBuffer is detached"))
 		}
 		bl := int64(len(ab.data))
 		if off > bl {
-			panic(r.newRangeError("start offset is outside the bounds of the buffer"))
+			panic(r.newRangeError("Start offset %d is outside the bounds of the buffer", off))
 		}
 		lenArg := arg(args, 2)
 		tracking := false

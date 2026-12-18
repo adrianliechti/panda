@@ -4,7 +4,7 @@ import (
 	_ "embed"
 	"fmt"
 
-	"panda/js"
+	"scout/js"
 )
 
 // The JavaScript part of the platform is split by area. Each file is a
@@ -50,6 +50,12 @@ var (
 	cssomPolyfillSource string
 	//go:embed worker.js
 	workerSource string
+	//go:embed serviceworker.js
+	serviceWorkerSource string
+	//go:embed opfs.js
+	opfsSource string
+	//go:embed wasm.js
+	wasmSource string
 )
 
 type polyfillFile struct {
@@ -80,11 +86,14 @@ var polyfillPrograms = func() []polyfillFile {
 		{"dom.js", domPolyfillSource},
 		{"cssom.js", cssomPolyfillSource},
 		{"svg.js", svgSource},
-		{"navigation.js", navigationSource}, // navigation.go
-		{"worker.js", workerSource},         // reshapes a worker realm's global
-		{"idl.js", idlFixupSource},          // last: WebIDL shape of the interfaces above
+		{"navigation.js", navigationSource},       // navigation.go
+		{"worker.js", workerSource},               // reshapes a worker realm's global
+		{"serviceworker.js", serviceWorkerSource}, // after worker.js too
+		{"opfs.js", opfsSource},                   // after worker.js: it needs the shaped worker globals
+		{"wasm.js", wasmSource},                   // wasm.go
+		{"idl.js", idlFixupSource},                // last: WebIDL shape of the interfaces above
 	} {
-		p, err := js.CompileBuiltin("panda:"+f.name, f.src)
+		p, err := js.CompileBuiltin("scout:"+f.name, f.src)
 		if err != nil {
 			panic(fmt.Sprintf("%s: %v", f.name, err))
 		}
@@ -130,9 +139,12 @@ func (c *Context) runPolyfill() {
 	c.installWebAPIHelpers(c.native)
 	c.installClipboardNatives(c.native)
 	c.installWorkerNatives(c.native)
-	c.installNavigationNatives(c.native)  // navigation.go
-	c.installTimeZoneNatives(c.native)    // timezone.go
-	c.installCustomStateNatives(c.native) // internals.go
+	c.installStorageNatives(c.native)       // storage_natives.go
+	c.installServiceWorkerNatives(c.native) // serviceworker_natives.go
+	c.installWasmNatives(c.native)          // wasm_natives.go
+	c.installNavigationNatives(c.native)    // navigation.go
+	c.installTimeZoneNatives(c.native)      // timezone.go
+	c.installCustomStateNatives(c.native)   // internals.go
 	for _, f := range polyfillPrograms {
 		fn, err := c.realm.Run(f.prg)
 		if err != nil {

@@ -6,7 +6,7 @@
 // formatting contexts, margin collapsing, floats, relative and absolute
 // positioning), css-flexbox-1, css-grid-1 (basics) and the automatic table
 // layout (approximately). Text is measured with the metric-compatible fonts
-// of panda/layout/font.
+// of scout/layout/font.
 //
 // Layout runs on demand: Layout lays out a whole document; the result is
 // immutable and can be queried (boxes, rectangles, hit testing) and

@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"golang.org/x/net/html"
-	"panda/js"
+	"scout/js"
 )
 
 var validFloatRe = regexp.MustCompile(`^-?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$`)

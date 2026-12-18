@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"panda"
+	"scout"
 )
 
 func TestDeriveProfileBrands(t *testing.T) {
@@ -100,12 +100,12 @@ func TestProfileInPage(t *testing.T) {
 }
 
 func TestDefaultAndSafariProfiles(t *testing.T) {
-	c := DeriveProfile(panda.UserAgent, nil, 1440, 900)
+	c := DeriveProfile(scout.UserAgent, nil, 1440, 900)
 	if !c.Chromium || c.FullVersion != "159.0.8154.59" ||
 		c.SecCHUA() != `"Google Chrome";v="159", "Not/A)Brand";v="8", "Chromium";v="159"` {
 		t.Errorf("default profile: %s %s", c.FullVersion, c.SecCHUA())
 	}
-	s := DeriveProfile(panda.SafariUserAgent, nil, 1440, 900)
+	s := DeriveProfile(scout.SafariUserAgent, nil, 1440, 900)
 	if s.Chromium || s.Engine != "webkit" || s.Vendor != "Apple Computer, Inc." || s.DeviceMemory != 0 || s.SecCHUA() != "" {
 		t.Errorf("safari profile: %+v", s)
 	}
@@ -122,7 +122,7 @@ func TestSafariInPage(t *testing.T) {
 		w.Write([]byte(`<!doctype html><title>s</title>`))
 	}))
 	defer srv.Close()
-	b := New(Options{UserAgent: panda.SafariUserAgent})
+	b := New(Options{UserAgent: scout.SafariUserAgent})
 	defer b.Close()
 	p := b.NewPage()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -133,7 +133,7 @@ func TestSafariInPage(t *testing.T) {
 	mu.Lock()
 	h := got
 	mu.Unlock()
-	if h.Get("Sec-Ch-Ua") != "" || h.Get("User-Agent") != panda.SafariUserAgent {
+	if h.Get("Sec-Ch-Ua") != "" || h.Get("User-Agent") != scout.SafariUserAgent {
 		t.Errorf("request headers: %v", h)
 	}
 	for expr, want := range map[string]string{

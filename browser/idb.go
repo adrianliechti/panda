@@ -1,6 +1,6 @@
 package browser
 
-import "panda/js"
+import "scout/js"
 
 // Script-implemented event targets can have an event parent, the way the
 // IndexedDB spec's "get the parent" makes request events propagate to the
@@ -22,6 +22,26 @@ func (c *Context) installEventParents() {
 			c.eventParents[child] = p
 		} else {
 			delete(c.eventParents, child)
+		}
+		return js.Undefined, nil
+	}))
+	// N.hasEventListeners(target): whether target has a listener added
+	// with addEventListener (XHR's upload listener flag)
+	_ = c.native.Set("hasEventListeners", newFn(c.realm, "hasEventListeners", func(call *js.Call) (js.Value, error) {
+		if t, ok := asObj(call.Arg(0)); ok {
+			for _, l := range c.listeners[t] {
+				if !l.removed {
+					return js.Bool(true), nil
+				}
+			}
+		}
+		return js.Bool(false), nil
+	}))
+	// N.setMessageData(event, data): a message's data as sent, undefined
+	// included (MessageEventInit's data defaults to null)
+	_ = c.native.Set("setMessageData", newFn(c.realm, "setMessageData", func(call *js.Call) (js.Value, error) {
+		if ev, ok := asObj(call.Arg(0)); ok {
+			c.setEventField(ev, "data", call.Arg(1))
 		}
 		return js.Undefined, nil
 	}))

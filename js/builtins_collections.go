@@ -168,7 +168,7 @@ func (r *Runtime) thisMap(v Value, class classID, method string) *orderedMap {
 	if class == classSet {
 		name = "Set"
 	}
-	panic(r.newTypeError("%s.prototype.%s called on incompatible receiver", name, method))
+	panic(r.newTypeError("Method %s.prototype.%s called on incompatible receiver %s", name, method, r.noSideEffectsToString(v)))
 }
 
 func (r *Runtime) initMapSet() {
@@ -409,7 +409,7 @@ func (r *Runtime) addEntriesFromIterable(target *Object, iterable, adder Value) 
 	r.forEachIter(iter, func(item Value) {
 		exc := r.tryCall(func() {
 			if item.k != KindObject {
-				panic(r.newTypeError("iterator value %s is not an entry object", r.safeToString(item)))
+				panic(r.newTypeError("Iterator value %s is not an entry object", r.noSideEffectsToString(item)))
 			}
 			k := r.getIdx(item.obj(), 0)
 			v := r.getIdx(item.obj(), 1)
@@ -724,7 +724,7 @@ func (r *Runtime) thisWeak(v Value, class classID, method string) *weakColl {
 	if class == classWeakSet {
 		name = "WeakSet"
 	}
-	panic(r.newTypeError("%s.prototype.%s called on incompatible receiver", name, method))
+	panic(r.newTypeError("Method %s.prototype.%s called on incompatible receiver %s", name, method, r.noSideEffectsToString(v)))
 }
 
 func (r *Runtime) initWeak() {
@@ -760,7 +760,7 @@ func (r *Runtime) initWeak() {
 		w := r.thisWeak(this, classWeakMap, "set")
 		k := arg(args, 0)
 		if !canBeHeldWeakly(r, k) {
-			panic(r.newTypeError("invalid value used as WeakMap key"))
+			panic(r.newTypeError("Invalid value used as weak map key"))
 		}
 		w.set(k, arg(args, 1))
 		return this
@@ -769,7 +769,7 @@ func (r *Runtime) initWeak() {
 		w := r.thisWeak(this, classWeakMap, "getOrInsert")
 		k := arg(args, 0)
 		if !canBeHeldWeakly(r, k) {
-			panic(r.newTypeError("invalid value used as WeakMap key"))
+			panic(r.newTypeError("Invalid value used as weak map key"))
 		}
 		if v, ok := w.get(k); ok {
 			return v
@@ -781,7 +781,7 @@ func (r *Runtime) initWeak() {
 		w := r.thisWeak(this, classWeakMap, "getOrInsertComputed")
 		k := arg(args, 0)
 		if !canBeHeldWeakly(r, k) {
-			panic(r.newTypeError("invalid value used as WeakMap key"))
+			panic(r.newTypeError("Invalid value used as weak map key"))
 		}
 		f := arg(args, 1)
 		if !f.isCallable() {
@@ -822,7 +822,7 @@ func (r *Runtime) initWeak() {
 		w := r.thisWeak(this, classWeakSet, "add")
 		k := arg(args, 0)
 		if !canBeHeldWeakly(r, k) {
-			panic(r.newTypeError("invalid value used as WeakSet key"))
+			panic(r.newTypeError("Invalid value used in weak set"))
 		}
 		w.set(k, True)
 		return this
@@ -841,7 +841,7 @@ func (r *Runtime) initWeak() {
 	wrc := r.newNativeCtor("WeakRef", 1, nil, func(r *Runtime, args []Value, nt *Object) Value {
 		t := arg(args, 0)
 		if !canBeHeldWeakly(r, t) {
-			panic(r.newTypeError("invalid target for WeakRef"))
+			panic(r.newTypeError("WeakRef: invalid target"))
 		}
 		o := r.ordinaryCreateFromConstructor(nt, r.weakRefProto, classWeakRef)
 		o.internal = newWeakTarget(t)

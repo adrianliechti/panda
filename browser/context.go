@@ -12,8 +12,8 @@ import (
 	"time"
 
 	"golang.org/x/net/html"
-	"panda/internal/htmlparse"
-	"panda/js"
+	"scout/internal/htmlparse"
+	"scout/js"
 )
 
 var contextSeq atomic.Int64
@@ -42,6 +42,8 @@ type Context struct {
 	onDispose []func()
 	// worker is set in a dedicated worker's realm (worker.go).
 	worker          *workerState
+	swController    *swVersion  // the service worker controlling the document (serviceworker.go)
+	swID            string      // its client id
 	rt              *js.Runtime // shared by every realm of the page (Page.jsRuntime)
 	realm           *js.Realm
 	isolated        bool // cross-origin isolated: SharedArrayBuffer (window_surface.go)
@@ -201,6 +203,7 @@ type docState struct {
 	mouse                   mouseState  // input_mouse.go
 	focusSource             bool        // focus moves by mouse or keyboard (FocusEvent.sourceCapabilities)
 	clickEvent              *eventState // the click whose activation behavior runs
+	activation              time.Time   // the last activation notification (zero: none); activation.go
 	spaceTarget             *html.Node  // the control Space went down on
 	target                  *html.Node
 	scrollRestoration       string
@@ -209,7 +212,13 @@ type docState struct {
 	sel                     selectorState // selector.go
 
 	listeners map[*js.Object][]*listener
-	events    map[*js.Object]*eventState
+	wasm      wasmRealm // WebAssembly (wasm.go)
+	// interactions counts the user's taps, clicks and key presses
+	// (performance.interactionCount)
+	interactions int
+	// docLocation is the getter and setter of documents' own location
+	docLocation [2]js.Value
+	events      map[*js.Object]*eventState
 	// eventParents links script-implemented event targets to their parent
 	// in the event path (idb.go).
 	eventParents map[*js.Object]*js.Object
@@ -230,7 +239,8 @@ type docState struct {
 	templateContent                map[*html.Node]*html.Node
 	handlerCache                   map[*html.Node]map[string]js.Value
 	shadowRoots                    map[*html.Node]*html.Node
-	attrElements                   map[attrElemKey]*html.Node // explicitly set attr-elements (popover.go)
+	attrElements                   map[attrElemKey]*html.Node   // explicitly set attr-elements (popover.go)
+	attrElementLists               map[attrElemKey][]*html.Node // explicitly set ARIA element lists (chrome_members.go)
 	shadowHosts                    map[*html.Node]*html.Node
 	mutationVersion                int
 	layoutCache                    *layoutState
@@ -476,6 +486,7 @@ func (c *Context) installRealm() {
 	c.installHTMLClasses()
 	c.installWindow()
 	c.installNetwork()
+	c.installChromeMembers() // chrome_members.go
 	c.installFrameHelpers()
 	c.installPutForwards()
 	c.tagClasses()
@@ -665,6 +676,9 @@ func (cl *class) method(name string, fn js.Func) *class {
 		if d := c.foreignOwner(call); d != nil {
 			return c.forwardMember(d, cl, call, name, memberMethod)
 		}
+		if !c.implements(call, cl) {
+			return c.illegalInvocation(name)
+		}
 		c.calls = append(c.calls, domCall{cl.name, name, false})
 		defer c.popCall()
 		c.ce.stack = append(c.ce.stack, nil)
@@ -674,6 +688,88 @@ func (cl *class) method(name string, fn js.Func) *class {
 	self = cl.proto.DefineFunc(name, idlMethodLength[name], wrapped, js.FlagsDefault)
 	cl.member(name).method = wrapped
 	return cl
+}
+
+// absorb makes cl's members names serve child's instances too (is picks
+// them out) with child's implementations, and removes child's own: Chrome
+// has them only on cl (Attr's nodeName is Node's).
+func (cl *class) absorb(child *class, is func(js.Value) bool, names ...string) {
+	pick := func(own, inherited js.Func) js.Func {
+		switch {
+		case own == nil:
+			return inherited
+		case inherited == nil:
+			return own
+		}
+		return func(call *js.Call) (js.Value, error) {
+			if is(call.This()) {
+				return own(call)
+			}
+			return inherited(call)
+		}
+	}
+	for _, name := range names {
+		pm, cm := cl.member(name), child.member(name)
+		if cm.method != nil {
+			pm.method = pick(cm.method, pm.method)
+			cl.proto.DefineFunc(name, idlMethodLength[name], pm.method, js.FlagsDefault)
+		} else {
+			pm.get, pm.set = pick(cm.get, pm.get), pick(cm.set, pm.set)
+			cl.proto.DefineGetter(name, pm.get, pm.set, js.Enumerable|js.Configurable)
+		}
+		_ = child.proto.Delete(name)
+		delete(child.members, name)
+	}
+}
+
+// implements is WebIDL's receiver check for a member of cl: the receiver
+// must be a platform object implementing cl, or, for an interface the
+// global object implements (Window, EventTarget), the global object, which
+// an undefined or null receiver stands for. Members called on anything
+// else throw "Illegal invocation", as in Chrome.
+func (c *Context) implements(call *js.Call, cl *class) bool {
+	this := call.This()
+	o := this.Object()
+	if o != nil {
+		if k := o.Class(); k != nil && (k.Is(cl.js) || inheritsFrom(o, cl.proto)) {
+			return true // dynamic objects (newDynamic) have a class of their own
+		}
+		if c.page.globals[o] == nil {
+			return false
+		}
+	}
+	w := c.classes["Window"]
+	if w == nil || !w.js.Is(cl.js) {
+		return false
+	}
+	if o == nil {
+		if !this.IsUndefined() && !this.IsNull() {
+			return false
+		}
+		if c.window != nil {
+			call.SetThis(c.window.Value())
+		}
+	}
+	return true
+}
+
+// promiseMembers are the operations and attributes that return a promise:
+// for them a failed receiver check rejects the promise instead of
+// throwing, as WebIDL turns their exceptions into rejections.
+var promiseMembers = map[string]bool{
+	"exitFullscreen": true, "requestFullscreen": true, "requestPointerLock": true,
+	"scroll": true, "scrollBy": true, "scrollTo": true, "scrollIntoView": true,
+	"getHighEntropyValues": true, "decode": true, "play": true, "whenDefined": true,
+	"ready": true, "loaded": true, "finished": true, "closed": true,
+}
+
+// illegalInvocation is the result of a member called on a receiver that
+// does not implement its interface.
+func (c *Context) illegalInvocation(name string) (js.Value, error) {
+	if promiseMembers[name] {
+		return c.rejectedPromise(c.realm.NewError(js.KindTypeError, "Illegal invocation").Value()), nil
+	}
+	return js.Undefined, js.TypeError("Illegal invocation")
 }
 
 // domCall is a DOM method or attribute setter that is running.
@@ -793,6 +889,9 @@ func (cl *class) accessor(name string, get getterFunc, set setterFunc) *class {
 			if d := c.foreignOwner(call); d != nil {
 				return c.forwardMember(d, cl, call, name, memberGet)
 			}
+			if !c.implements(call, cl) {
+				return c.illegalInvocation(name)
+			}
 			return get(call.This())
 		}
 	}
@@ -802,6 +901,9 @@ func (cl *class) accessor(name string, get getterFunc, set setterFunc) *class {
 			c.unwrapProxyThis(call)
 			if d := c.foreignOwner(call); d != nil {
 				return c.forwardMember(d, cl, call, name, memberSet)
+			}
+			if !c.implements(call, cl) {
+				return js.Undefined, js.TypeError("Illegal invocation")
 			}
 			c.calls = append(c.calls, domCall{cl.name, name, true})
 			defer c.popCall()

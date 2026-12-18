@@ -9,7 +9,7 @@ import (
 	"time"
 
 	"golang.org/x/net/html"
-	"panda/js"
+	"scout/js"
 )
 
 // listener is an event listener; handler marks the slot of the target's
@@ -342,13 +342,14 @@ func (c *Context) installEventClasses() {
 			name := f.name
 			floor := d.name == "MouseEvent" && isMouseCoord(name)
 			isRelated := name == "relatedTarget"
+			anyType := f.conv == 'a' // keeps an undefined set on purpose (a message's data)
 			cl.getter(name, func(this js.Value) (js.Value, error) {
 				es := st(this)
 				if isRelated && es.dispatching && !es.relatedTarget.IsUndefined() {
 					return c.own(es.relatedTarget), nil
 				}
 				v, ok := es.fields[name]
-				if !ok || v.IsUndefined() {
+				if !ok || (v.IsUndefined() && !anyType) {
 					return js.Null, nil
 				}
 				switch {
@@ -407,9 +408,11 @@ func (c *Context) installEventClasses() {
 					return related(this), nil
 				})
 			}
-			cl.method("getModifierState", func(call *js.Call) (js.Value, error) {
-				return js.Bool(c.modifierState(st(call.This()), call.String(0))), nil
-			})
+			if d.name != "TouchEvent" { // Chrome's TouchEvent has none
+				cl.method("getModifierState", func(call *js.Call) (js.Value, error) {
+					return js.Bool(c.modifierState(st(call.This()), call.String(0))), nil
+				})
+			}
 			if d.name == "KeyboardEvent" {
 				for i, n := range []string{"DOM_KEY_LOCATION_STANDARD", "DOM_KEY_LOCATION_LEFT", "DOM_KEY_LOCATION_RIGHT", "DOM_KEY_LOCATION_NUMPAD"} {
 					cl.constant(n, i)
@@ -1476,8 +1479,18 @@ seeking select slotchange stalled submit suspend timeupdate toggle volumechange 
 animationiteration animationend animationcancel transitionrun transitionstart transitionend transitioncancel
 pointerover pointerenter pointerdown pointermove pointerup pointercancel pointerout pointerleave gotpointercapture
 lostpointercapture selectstart selectionchange beforexrselect contentvisibilityautostatechange mousewheel
-pointerrawupdate scrollsnapchange scrollsnapchanging search webkitanimationend webkitanimationiteration
-webkitanimationstart webkittransitionend`)
+pointerrawupdate scrollsnapchange scrollsnapchanging webkitanimationend webkitanimationiteration
+webkitanimationstart webkittransitionend command installresult`)
+
+// elementEventHandlers are the onX attributes Chrome has on Element (all
+// elements) rather than on HTMLElement, SVGElement and MathMLElement;
+// documentEventHandlers are the Document's own besides the global ones.
+var (
+	elementEventHandlers = strings.Fields(`search beforecopy beforecut beforepaste fullscreenchange fullscreenerror
+webkitfullscreenchange webkitfullscreenerror`)
+	documentEventHandlers = strings.Fields(`readystatechange visibilitychange pointerlockchange pointerlockerror
+freeze resume prerenderingchange`)
+)
 
 // windowEventHandlers are the WindowEventHandlers of Window, <body> and
 // <frameset>.
@@ -1499,7 +1512,7 @@ func windowHandlerNames() []string {
 
 // chromeWindowHandlers are the window-only onX attributes Chrome adds.
 var chromeWindowHandlers = strings.Fields(`pagereveal pageswap appinstalled beforeinstallprompt devicemotion
-deviceorientation deviceorientationabsolute gamepadconnected gamepaddisconnected`)
+deviceorientation deviceorientationabsolute gamepadconnected gamepaddisconnected search`)
 
 // body/frameset event handler attributes that map to the window.
 var bodyForwarded = map[string]bool{"blur": true, "error": true, "focus": true, "load": true, "resize": true, "scroll": true}
@@ -1512,9 +1525,12 @@ func (c *Context) defineHandlerProps(obj *js.Object, names []string) {
 				if v, ok := c.forwardGet(this, "on"+typ); ok { // another realm's object (membrane.go)
 					return v, nil
 				}
-				t, ok := asObj(this)
+				t, ok := c.handlerReceiver(this, obj)
 				if !ok {
-					t = c.window
+					if lenientThisHandlers[typ] {
+						return js.Undefined, nil
+					}
+					return js.Undefined, js.TypeError("Illegal invocation")
 				}
 				if w, ok := c.reflectingWindow(t, typ); ok { // <body>'s window-reflecting handlers
 					if w == nil {
@@ -1531,9 +1547,12 @@ func (c *Context) defineHandlerProps(obj *js.Object, names []string) {
 				if c.forwardSet(this, "on"+typ, v) {
 					return nil
 				}
-				t, ok := asObj(this)
+				t, ok := c.handlerReceiver(this, obj)
 				if !ok {
-					t = c.window
+					if lenientThisHandlers[typ] {
+						return nil
+					}
+					return js.TypeError("Illegal invocation")
 				}
 				if w, ok := c.reflectingWindow(t, typ); ok {
 					if w == nil {
@@ -1545,6 +1564,43 @@ func (c *Context) defineHandlerProps(obj *js.Object, names []string) {
 				return nil
 			})
 	}
+}
+
+// lenientThisHandlers are the handler attributes Chrome declares
+// [LegacyLenientThis]: on a wrong receiver they read as undefined and
+// ignore writes instead of throwing.
+var lenientThisHandlers = map[string]bool{"mouseenter": true, "mouseleave": true, "readystatechange": true}
+
+// handlerReceiver is WebIDL's receiver check for an onX attribute defined
+// on obj: the receiver must be a platform object (or the global object)
+// inheriting from obj; an undefined or null receiver stands for the window
+// when obj is one of its. Anything else is an "Illegal invocation".
+func (c *Context) handlerReceiver(this js.Value, obj *js.Object) (*js.Object, bool) {
+	t, ok := asObj(this)
+	if !ok {
+		if (this.IsUndefined() || this.IsNull()) && c.window != nil && inheritsFrom(c.window, obj) {
+			return c.window, true
+		}
+		return nil, false
+	}
+	if f := c.page.proxyFrames[t]; f != nil && f.ctx != nil && f.ctx.window != nil {
+		t = f.ctx.window
+	}
+	if t.Class() == nil && c.page.globals[t] == nil {
+		return nil, false
+	}
+	return t, inheritsFrom(t, obj)
+}
+
+// inheritsFrom reports whether p is o or on o's prototype chain (read
+// without running proxy traps).
+func inheritsFrom(o, p *js.Object) bool {
+	for i := 0; o != nil && i < 64; i, o = i+1, o.PeekProto() {
+		if o == p {
+			return true
+		}
+	}
+	return false
 }
 
 // handlerSlot returns t's event handler listener entry for typ, if any.
@@ -1797,7 +1853,7 @@ func (c *Context) callerPosition() (string, int, int) {
 	}
 	for _, line := range strings.Split(toStr(v), "\n") {
 		file, l, col := errorPosition(line)
-		if l == 0 || !strings.Contains(file, ":") || strings.HasPrefix(file, "panda:") {
+		if l == 0 || !strings.Contains(file, ":") || strings.HasPrefix(file, "scout:") {
 			continue
 		}
 		return file, l, col

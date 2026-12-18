@@ -3,7 +3,7 @@ package js
 import (
 	"slices"
 
-	"panda/js/parser"
+	"scout/js/parser"
 )
 
 type varKind uint8

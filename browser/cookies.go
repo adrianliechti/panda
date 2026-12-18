@@ -171,7 +171,7 @@ func (j *CookieJar) Clear() {
 }
 
 // Jar returns the browser's cookie jar (nil if a custom client without a
-// panda jar was supplied).
+// scout jar was supplied).
 func (b *Browser) Jar() *CookieJar {
 	j, _ := b.client.Jar.(*CookieJar)
 	return j

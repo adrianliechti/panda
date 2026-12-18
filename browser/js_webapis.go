@@ -6,8 +6,8 @@ import (
 
 	"golang.org/x/net/html"
 	"golang.org/x/net/html/atom"
-	"panda/internal/htmlparse"
-	"panda/js"
+	"scout/internal/htmlparse"
+	"scout/js"
 )
 
 // installWebAPIHelpers adds the native helpers used by webapis.js to the
@@ -16,6 +16,9 @@ import (
 func (c *Context) installWebAPIHelpers(n *js.Object) {
 	vm := c.realm
 	c.installAnimNatives(n) // css_anim.go
+	// webMCP() reports whether document.modelContext is on (Options.WebMCP).
+	webMCP := c.page != nil && c.page.b != nil && c.page.b.opts.WebMCP
+	_ = n.Set("webMCP", newFn(vm, "webMCP", func(*js.Call) (js.Value, error) { return js.Bool(webMCP), nil }))
 	// dispatchTrusted(target, event) dispatches event as a user-agent
 	// (isTrusted) event and returns dispatchEvent's result.
 	_ = n.Set("dispatchTrusted", newFn(vm, "dispatchTrusted", func(call *js.Call) (js.Value, error) {

@@ -143,22 +143,8 @@
   }
   tag(XMLHttpRequestEventTarget, 'XMLHttpRequestEventTarget');
 
-  const uploadListeners = new WeakMap();
   class XMLHttpRequestUpload extends XMLHttpRequestEventTarget {
     constructor(k) { if (k !== KEY) illegal(); super(KEY); }
-  }
-  {
-    const add = EventTarget.prototype.addEventListener, remove = EventTarget.prototype.removeEventListener;
-    define(XMLHttpRequestUpload.prototype, 'addEventListener', function addEventListener(type, cb, opts) {
-      const r = add.apply(this, arguments);
-      if (cb) uploadListeners.set(this, (uploadListeners.get(this) || 0) + 1);
-      return r;
-    });
-    define(XMLHttpRequestUpload.prototype, 'removeEventListener', function removeEventListener(type, cb, opts) {
-      const r = remove.apply(this, arguments);
-      if (cb) uploadListeners.set(this, Math.max(0, (uploadListeners.get(this) || 0) - 1));
-      return r;
-    });
   }
   tag(XMLHttpRequestUpload, 'XMLHttpRequestUpload');
 
@@ -463,7 +449,7 @@
         }
       }
       s.body = bytes;
-      s.uploadListener = (uploadListeners.get(s.upload) || 0) > 0;
+      s.uploadListener = N.hasEventListeners(s.upload);
       s.uploadComplete = bytes === null;
       s.timedOut = false;
       s.send = true;

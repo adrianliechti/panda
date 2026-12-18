@@ -5,7 +5,7 @@ import (
 
 	"golang.org/x/net/html"
 	"golang.org/x/net/html/atom"
-	"panda/internal/htmlparse"
+	"scout/internal/htmlparse"
 )
 
 // HTML fragment serialization as specified for innerHTML/outerHTML.

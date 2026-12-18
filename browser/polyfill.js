@@ -82,6 +82,7 @@
   // Crossing realms (worker.js): [N.realmCloneSym]() returns { type, data }
   // (data structured-cloneable); N.realmDecoders[type](data) rebuilds it.
   N.realmCloneSym = N.hiddenSymbol('realmClone'); N.realmDecoders = {};
+  N.realmCloneOf = (v) => (v !== null && typeof v === 'object' && typeof v[N.realmCloneSym] === 'function' ? v[N.realmCloneSym]() : undefined);
   // DOMException is the engine's; serializable through cloneSym.
   const DOMException = globalThis.DOMException;
   Object.defineProperty(DOMException.prototype, cloneSym, {
@@ -126,8 +127,13 @@
         if (typeof v.stack === 'string') Object.defineProperty(e, 'stack', { value: v.stack, writable: true, configurable: true, enumerable: false });
         return e;
       }
-      default:
+      default: {
         if (/^(Big)?(Ui|I)nt(8|16|32|64)(Clamped)?Array$|^Float(32|64)Array$/.test(brand) && typeof globalThis[brand] === 'function') return new globalThis[brand](N.foreignBytes(v));
+        // a platform object with realm-crossing hooks: its realm describes
+        // it, this realm rebuilds it
+        const rc = N.foreignNative(v, 'realmCloneOf');
+        if (rc && typeof rc.type === 'string' && typeof N.realmDecoders[rc.type] === 'function') return N.realmDecoders[rc.type](rc.data);
+      }
     }
     throw cloneError(brand);
   };
@@ -1180,23 +1186,9 @@
   // crypto, Crypto, SubtleCrypto, CryptoKey: webcrypto.js
 
   // ---------------------------------------------------------------- navigator extras
+  // permissions, storage, plugins, mimeTypes, geolocation, connection,
+  // userActivation and mediaDevices: navapis.js; locks: webapis.js.
   {
-    const nav = navigator;
-    const extra = {
-      permissions: { query: (d) => Promise.resolve({ name: d && d.name, state: 'prompt', onchange: null, addEventListener() {}, removeEventListener() {} }) },
-      mediaDevices: { enumerateDevices: () => Promise.resolve([]), getUserMedia: () => Promise.reject(new DOMException('Permission denied', 'NotAllowedError')), addEventListener() {}, removeEventListener() {} },
-      storage: { estimate: () => Promise.resolve({ quota: 1e9, usage: 0 }), persist: () => Promise.resolve(false), persisted: () => Promise.resolve(false), getDirectory: () => Promise.reject(new DOMException('Not supported', 'NotSupportedError')) },
-      locks: {
-        request(name, opts, cb) { if (typeof opts === 'function') cb = opts; return Promise.resolve().then(() => cb({ name, mode: 'exclusive' })); },
-        query: () => Promise.resolve({ held: [], pending: [] }),
-      },
-      geolocation: { getCurrentPosition(s, e) { if (e) setTimeout(() => e({ code: 1, message: 'User denied Geolocation' })); }, watchPosition() { return 0; }, clearWatch() {} },
-      userActivation: { hasBeenActive: true, isActive: false },
-      connection: { effectiveType: '4g', downlink: 10, rtt: 50, saveData: false, addEventListener() {}, removeEventListener() {} },
-      plugins: Object.assign([], { item: () => null, namedItem: () => null, refresh() {} }),
-      mimeTypes: Object.assign([], { item: () => null, namedItem: () => null }),
-    };
-    for (const [k, v] of Object.entries(extra)) Object.defineProperty(Navigator.prototype, k, { get() { return v; }, configurable: true, enumerable: true });
     // operations are data properties of the prototype, as WebIDL defines them
     const ops = {
       vibrate: () => true,
@@ -1255,7 +1247,7 @@
       static supportedLocalesOf(l) { return [].concat(l || []); }
     }
     const pad = (n) => String(n).padStart(2, '0');
-    // Month and day names, and how dates read, for the languages panda
+    // Month and day names, and how dates read, for the languages scout
     // formats; others get en-US.
     const NAMES = {
       en: { months: ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'],
@@ -1267,7 +1259,7 @@
       it: { months: ['gennaio', 'febbraio', 'marzo', 'aprile', 'maggio', 'giugno', 'luglio', 'agosto', 'settembre', 'ottobre', 'novembre', 'dicembre'],
         days: ['domenica', 'lunedì', 'martedì', 'mercoledì', 'giovedì', 'venerdì', 'sabato'] },
     };
-    // pickLocale returns the first requested locale panda has names for.
+    // pickLocale returns the first requested locale scout has names for.
     const pickLocale = (locales) => {
       for (const l of locales === undefined ? [] : [].concat(locales)) {
         const [lang = '', region = ''] = String(l).split(/[-_]/);
@@ -1519,7 +1511,7 @@
       return C;
     };
     const TrustedHTML = trusted('TrustedHTML'), TrustedScript = trusted('TrustedScript'), TrustedScriptURL = trusted('TrustedScriptURL');
-    const make = (C, s) => { const o = new C(TT); values.set(o, s); return o; };
+    const make = (C, s) => { const o = new C(TT); values.set(o, s); if (C === TrustedScript) N.codeLike(o); return o; };
     const is = (C, v) => v instanceof C && values.has(v);
     const policies = new WeakMap(); // TrustedTypePolicy -> { name, options }
     const policyOf = (o) => { const p = policies.get(o); if (!p) throw new TypeError('Illegal invocation'); return p; };

@@ -91,7 +91,7 @@
     constructor(k) { if (k !== KEY) illegal(); }
   }
   for (const k of ['width', 'actualBoundingBoxLeft', 'actualBoundingBoxRight', 'fontBoundingBoxAscent', 'fontBoundingBoxDescent',
-    'actualBoundingBoxAscent', 'actualBoundingBoxDescent', 'emHeightAscent', 'emHeightDescent', 'hangingBaseline',
+    'actualBoundingBoxAscent', 'actualBoundingBoxDescent', 'hangingBaseline',
     'alphabeticBaseline', 'ideographicBaseline']) {
     Object.defineProperty(TextMetrics.prototype, k, {
       get: Object.getOwnPropertyDescriptor({ get [k]() { const m = METRICS.get(this); if (!m) throw new TypeError('Illegal invocation'); return m[k]; } }, k).get,
@@ -499,7 +499,7 @@
     miterLimit: 10, lineDash: [], lineDashOffset: 0, shadowOffsetX: 0, shadowOffsetY: 0, shadowBlur: 0,
     shadowColor: 'rgba(0, 0, 0, 0)', filter: 'none', font: '10px sans-serif', fontPx: 10, textAlign: 'start',
     textBaseline: 'alphabetic', direction: 'inherit', letterSpacing: '0px', wordSpacing: '0px', fontKerning: 'auto',
-    fontStretch: 'normal', fontVariantCaps: 'normal', textRendering: 'auto', matrix: [1, 0, 0, 1, 0, 0], clip: null,
+    fontStretch: 'normal', fontVariantCaps: 'normal', textRendering: 'auto', lang: 'inherit', matrix: [1, 0, 0, 1, 0, 0], clip: null,
   });
   const copyState = (s) => Object.assign({}, s, { lineDash: s.lineDash.slice(), matrix: s.matrix.slice() });
 
@@ -607,6 +607,7 @@
         set(v) { const st = ctxOf(this).state; const n = Number(v); if (Number.isFinite(n) && n >= 0) st.shadowBlur = n; },
       },
       filter: { get: styleGetter('filter'), set(v) { ctxOf(this).state.filter = String(v); } },
+      lang: { get: styleGetter('lang'), set(v) { ctxOf(this).state.lang = String(v); } },
       font: {
         get: styleGetter('font'),
         set(v) {
@@ -880,12 +881,9 @@
   class CanvasRenderingContext2D { constructor(k) { if (k !== KEY) illegal(); } }
   installContext(CanvasRenderingContext2D, 'CanvasRenderingContext2D', {
     drawFocusIfNeeded(a, b = undefined) { need(arguments, 1, 'drawFocusIfNeeded', 'CanvasRenderingContext2D'); },
-    scrollPathIntoView(path = undefined) {},
   });
   class OffscreenCanvasRenderingContext2D { constructor(k) { if (k !== KEY) illegal(); } }
-  installContext(OffscreenCanvasRenderingContext2D, 'OffscreenCanvasRenderingContext2D', {
-    commit() {},
-  });
+  installContext(OffscreenCanvasRenderingContext2D, 'OffscreenCanvasRenderingContext2D', {});
   // ctxSettings converts getContext()'s options to a
   // CanvasRenderingContext2DSettings dictionary.
   const COLOR_SPACES = ['srgb', 'display-p3', 'srgb-linear', 'display-p3-linear'];

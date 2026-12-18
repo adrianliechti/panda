@@ -1,4 +1,4 @@
-// Package bench measures the panda/js engine on binding-heavy and general
+// Package bench measures the scout/js engine on binding-heavy and general
 // workloads and on browser page startup. Run with:
 //
 //	CGO_ENABLED=0 go test ./js/bench -bench . -benchmem
@@ -17,7 +17,7 @@ import (
 	"strings"
 	"testing"
 
-	"panda/js"
+	"scout/js"
 )
 
 // node is a stand-in for *html.Node.
@@ -29,7 +29,7 @@ type node struct {
 }
 
 // ---------------------------------------------------------------------------
-// panda/js bindings (declared once per process)
+// scout/js bindings (declared once per process)
 
 var (
 	pNodeClass, pElemClass *js.Class
@@ -111,13 +111,13 @@ func init() {
 	})
 }
 
-type pandaPage struct {
+type scoutPage struct {
 	rt       *js.Runtime
 	realm    *js.Realm
 	wrappers map[*node]*js.Object
 }
 
-func (p *pandaPage) wrap(n *node) js.Value {
+func (p *scoutPage) wrap(n *node) js.Value {
 	if o := p.wrappers[n]; o != nil {
 		return js.ObjectValue(o)
 	}
@@ -126,9 +126,9 @@ func (p *pandaPage) wrap(n *node) js.Value {
 	return js.ObjectValue(o)
 }
 
-func newPanda(tb testing.TB) *pandaPage {
+func newScout(tb testing.TB) *scoutPage {
 	rt := js.New()
-	p := &pandaPage{rt: rt, realm: rt.Realm(), wrappers: map[*node]*js.Object{}}
+	p := &scoutPage{rt: rt, realm: rt.Realm(), wrappers: map[*node]*js.Object{}}
 	p.realm.Install(pNodeClass, pElemClass)
 	doc := p.realm.NewObject()
 	doc.DefineFunc("createElement", 1, func(c *js.Call) (js.Value, error) {
@@ -139,7 +139,7 @@ func newPanda(tb testing.TB) *pandaPage {
 	return p
 }
 
-func (p *pandaPage) bench(b *testing.B, src string) {
+func (p *scoutPage) bench(b *testing.B, src string) {
 	if _, err := p.realm.RunScript("bench.js", src); err != nil {
 		b.Fatal(err)
 	}
@@ -185,9 +185,9 @@ var workloads = []struct{ name, src string }{
 	{"RegExpURL", `const urls = ["https://example.com/path/to/page?x=1&y=2#frag", "http://localhost:8080/", "ftp://files.example.org/pub/file.txt", "not a url at all"]; const re = /^([a-z][a-z0-9+.-]*):\/\/([^\/?#:]+)(?::(\d+))?(\/[^?#]*)?(?:\?([^#]*))?(?:#(.*))?$/i; function run(n) { let c = 0; for (let i = 0; i < n; i++) { const m = re.exec(urls[i & 3]); if (m) c += m[2].length } return c }`},
 }
 
-func BenchmarkPanda(b *testing.B) {
+func BenchmarkScout(b *testing.B) {
 	for _, w := range workloads {
-		b.Run(w.name, func(b *testing.B) { newPanda(b).bench(b, w.src) })
+		b.Run(w.name, func(b *testing.B) { newScout(b).bench(b, w.src) })
 	}
 }
 
@@ -227,7 +227,7 @@ var startupClasses = func() []*js.Class {
 	return out
 }()
 
-func BenchmarkStartupPanda(b *testing.B) {
+func BenchmarkStartupScout(b *testing.B) {
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
 		rt := js.New()
@@ -254,7 +254,7 @@ func polyfillSources(b *testing.B) map[string]string {
 	return out
 }
 
-func BenchmarkPolyfillCompilePanda(b *testing.B) {
+func BenchmarkPolyfillCompileScout(b *testing.B) {
 	srcs := polyfillSources(b)
 	b.ReportAllocs()
 	b.ResetTimer()
@@ -276,7 +276,7 @@ func BenchmarkPolyfillCompilePanda(b *testing.B) {
 
 // Per-page cost when the compiled scripts are cached process-wide (the
 // browser's situation): each runtime runs the shared bytecode.
-func BenchmarkPolyfillCachedPanda(b *testing.B) {
+func BenchmarkPolyfillCachedScout(b *testing.B) {
 	srcs := polyfillSources(b)
 	var scripts []*js.Script
 	for name, src := range srcs {
@@ -301,7 +301,7 @@ func BenchmarkPolyfillCachedPanda(b *testing.B) {
 // TestWorkloadsRun checks that every workload runs.
 func TestWorkloadsRun(t *testing.T) {
 	for _, w := range workloads {
-		p := newPanda(t)
+		p := newScout(t)
 		if _, err := p.realm.RunScript("w.js", w.src); err != nil {
 			t.Fatalf("%s: %v", w.name, err)
 		}

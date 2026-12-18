@@ -4,7 +4,7 @@ import (
 	"net/http"
 	"strings"
 
-	"panda/js"
+	"scout/js"
 )
 
 // The global object's own properties as Chrome shows them, which scripts

@@ -1,0 +1,871 @@
+package browser
+
+import (
+	"mime"
+	"net/url"
+	"path"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"scout/js"
+)
+
+// Origin storage: what an origin keeps in the browser, shared by all its
+// pages and kept for the life of the Browser: localStorage, IndexedDB
+// databases and the origin private file system (OPFS). Values cross
+// runtimes as plain Go data (storeValue), so any page's realm can
+// read what another wrote. The structures are plain Go data, for a profile
+// on disk to back later.
+type originStorage struct {
+	local *storageArea
+
+	mu     sync.Mutex
+	idb    map[string]*idbDatabase
+	opfs   *opfsNode // the root directory, created on first use
+	caches []*cacheList
+
+	nextID   int64
+	writes   map[int64]*opfsWritable
+	syncs    map[int64]*opfsSyncHandle
+	writeIDs map[*opfsNode]int // open writable streams per file (a shared lock)
+	syncIDs  map[*opfsNode]int // open sync access handles per file (exclusive)
+}
+
+func newOriginStorage() *originStorage {
+	return &originStorage{
+		local:    newStorageArea(),
+		idb:      map[string]*idbDatabase{},
+		writes:   map[int64]*opfsWritable{},
+		syncs:    map[int64]*opfsSyncHandle{},
+		writeIDs: map[*opfsNode]int{},
+		syncIDs:  map[*opfsNode]int{},
+	}
+}
+
+// originStorage returns the storage of origin, creating it.
+func (b *Browser) originStorage(origin string) *originStorage {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	s := b.origins[origin]
+	if s == nil {
+		s = newOriginStorage()
+		b.origins[origin] = s
+	}
+	return s
+}
+
+// storage returns the origin storage of c (its storage key), or nil for
+// an opaque origin, whose IndexedDB and file system then live and die
+// with its realm.
+func (c *Context) storage() *originStorage {
+	key := c.storageKey()
+	if key == "" {
+		return nil
+	}
+	return c.page.b.originStorage(key)
+}
+
+// storageKey is c's origin, partitioned by the top-level site when a
+// frame above it is cross-site (Storage Partitioning, as Chrome keys
+// storage): a site embedded by another gets storage of its own there.
+// A worker has its owner's key; an opaque origin has none.
+func (c *Context) storageKey() string {
+	if c.worker != nil && c.worker.service != nil {
+		return c.worker.service.reg.key
+	}
+	for c.worker != nil && c.worker.owner != nil && c.worker.owner != c {
+		c = c.worker.owner
+	}
+	o := c.origin()
+	if o == "null" || o == "" {
+		return ""
+	}
+	if c.fr == nil || c.fr.frame == nil {
+		return o
+	}
+	site := siteOf(c.url)
+	top, cross := "", false
+	for f := c.fr.frame.parent; f != nil; f = f.parent {
+		if f.ctx == nil {
+			continue
+		}
+		s := siteOf(f.ctx.url)
+		if s != site {
+			cross = true
+		}
+		top = s
+	}
+	if !cross {
+		return o
+	}
+	return o + " ^" + top
+}
+
+// siteOf is the site (scheme and registrable domain) of a document URL.
+func siteOf(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	if u.Scheme == "blob" {
+		if inner, err := url.Parse(urlOrigin(u)); err == nil {
+			u = inner
+		}
+	}
+	return u.Scheme + "://" + registrable(u.Hostname())
+}
+
+// ---------------------------------------------------------------------------
+// IndexedDB (idb.js keeps the API and its transactions; this keeps the data)
+
+// idbDatabase is a committed database: its schema and records. Records are
+// keyed by idb.js's canonical key string; keys and values are neutral.
+type idbDatabase struct {
+	version any // a number
+	nextSid any
+	gen     int64 // bumped by every commit
+	stores  map[int64]*idbStore
+}
+
+type idbStore struct {
+	spec    any // {sid, name, keyPath, autoIncrement, indexes}, as idb.js sent it
+	current any // the key generator
+	records map[string]idbRecord
+}
+
+type idbRecord struct{ key, value any }
+
+// Stored values are plain Go data, independent of any runtime (a string
+// value carries its runtime's interned atoms): nil (null), storedUndefined,
+// bool, float64, string (WTF-8), []byte (an ArrayBuffer), []any (an
+// array) and *neutralObj (a plain object).
+type storedUndefinedT struct{}
+
+var storedUndefined = storedUndefinedT{}
+
+// storeValue copies a record tree built by a script (plain objects, arrays,
+// primitives and ArrayBuffers) out of its runtime.
+func storeValue(v js.Value) any {
+	switch {
+	case v.IsUndefined():
+		return storedUndefined
+	case v.IsNull():
+		return nil
+	case v.IsString():
+		s, _ := v.WTF8()
+		return s
+	case v.IsNumber():
+		return v.Float()
+	case v.IsBool():
+		return v.Truthy()
+	}
+	o, ok := asObj(v)
+	if !ok {
+		return storedUndefined // symbols and bigints are not in record trees
+	}
+	if o.ClassName() == "Array" {
+		n := int(toInt(jsGet(o, "length")))
+		out := make([]any, n)
+		for i := 0; i < n; i++ {
+			out[i] = storeValue(jsGet(o, strconv.Itoa(i)))
+		}
+		return out
+	}
+	if b, ok := arrayBufferBytes(o.Value()); ok {
+		return append([]byte{}, b...)
+	}
+	keys := keysOf(o)
+	out := &neutralObj{keys: keys, vals: make([]any, len(keys))}
+	for i, k := range keys {
+		out.vals[i] = storeValue(jsGet(o, k))
+	}
+	return out
+}
+
+// loadValue builds a stored value in vm.
+func loadValue(vm *js.Realm, x any) js.Value {
+	switch v := x.(type) {
+	case nil:
+		return js.Null
+	case storedUndefinedT:
+		return js.Undefined
+	case bool:
+		return js.Bool(v)
+	case float64:
+		return js.Number(v)
+	case int64:
+		return js.Number(float64(v))
+	case string:
+		return js.StringValue(v)
+	case []byte:
+		return vm.NewArrayBuffer(append([]byte{}, v...)).Value()
+	case []any:
+		items := make([]any, len(v))
+		for i, e := range v {
+			items[i] = loadValue(vm, e)
+		}
+		return toValue(vm, items).Object().Value()
+	case *neutralObj:
+		o := vm.NewObject()
+		for i, k := range v.keys {
+			_ = o.Set(k, loadValue(vm, v.vals[i]))
+		}
+		return o.Value()
+	}
+	return js.Undefined
+}
+
+// nget reads key of a stored object.
+func nget(x any, key string) any {
+	o, ok := x.(*neutralObj)
+	if !ok {
+		return nil
+	}
+	for i, k := range o.keys {
+		if k == key {
+			return o.vals[i]
+		}
+	}
+	return nil
+}
+
+func nlist(x any) []any { l, _ := x.([]any); return l }
+
+func nnum(x any) float64 { f, _ := x.(float64); return f }
+
+func nstr(x any) string { s, _ := x.(string); return s }
+
+func nobj(keys []string, vals ...any) *neutralObj { return &neutralObj{keys: keys, vals: vals} }
+
+// idbCommit applies a transaction: a new schema (a versionchange
+// transaction), then each store's changed records.
+func (s *originStorage) idbCommit(name string, p any) int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	db := s.idb[name]
+	if db == nil {
+		db = &idbDatabase{stores: map[int64]*idbStore{}}
+		s.idb[name] = db
+	}
+	db.version = nget(p, "version")
+	db.nextSid = nget(p, "nextSid")
+	if schema, ok := nget(p, "schema").([]any); ok {
+		keep := map[int64]bool{}
+		for _, spec := range schema {
+			sid := int64(nnum(nget(spec, "sid")))
+			keep[sid] = true
+			st := db.stores[sid]
+			if st == nil {
+				st = &idbStore{records: map[string]idbRecord{}}
+				db.stores[sid] = st
+			}
+			st.spec = spec
+		}
+		for sid := range db.stores {
+			if !keep[sid] {
+				delete(db.stores, sid)
+			}
+		}
+	}
+	for _, ch := range nlist(nget(p, "stores")) {
+		st := db.stores[int64(nnum(nget(ch, "sid")))]
+		if st == nil {
+			continue
+		}
+		st.current = nget(ch, "current")
+		for _, d := range nlist(nget(ch, "dels")) {
+			delete(st.records, nstr(d))
+		}
+		for _, put := range nlist(nget(ch, "puts")) {
+			if r := nlist(put); len(r) == 3 {
+				st.records[nstr(r[0])] = idbRecord{key: r[1], value: r[2]}
+			}
+		}
+	}
+	db.gen++
+	return db.gen
+}
+
+// idbLoad is the committed state of a database, nil if there is none.
+func (s *originStorage) idbLoad(name string) any {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	db := s.idb[name]
+	if db == nil {
+		return nil
+	}
+	sids := make([]int64, 0, len(db.stores))
+	for sid := range db.stores {
+		sids = append(sids, sid)
+	}
+	sort.Slice(sids, func(i, j int) bool { return sids[i] < sids[j] })
+	stores := make([]any, 0, len(sids))
+	for _, sid := range sids {
+		st := db.stores[sid]
+		recs := make([]any, 0, len(st.records))
+		for _, r := range st.records {
+			recs = append(recs, []any{r.key, r.value})
+		}
+		stores = append(stores, nobj([]string{"spec", "current", "records"}, st.spec, st.current, recs))
+	}
+	return nobj([]string{"version", "nextSid", "gen", "stores"}, db.version, db.nextSid, float64(db.gen), stores)
+}
+
+func (s *originStorage) idbGen(name string) int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if db := s.idb[name]; db != nil {
+		return db.gen
+	}
+	return -1
+}
+
+func (s *originStorage) idbDelete(name string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.idb, name)
+}
+
+// idbList is IDBFactory.databases(): the names and versions, by name.
+func (s *originStorage) idbList() []any {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	names := make([]string, 0, len(s.idb))
+	for n := range s.idb {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	out := make([]any, len(names))
+	for i, n := range names {
+		out[i] = nobj([]string{"name", "version"}, n, s.idb[n].version)
+	}
+	return out
+}
+
+// ---------------------------------------------------------------------------
+// Cache API (cache.js keeps the matching; this keeps the entries)
+
+// cacheList is a named cache: its entries, stored values ({url, method,
+// headers, parts, bytes}) in insertion order.
+type cacheList struct {
+	name    string
+	entries []any
+}
+
+func (s *originStorage) cache(name string) *cacheList {
+	for _, c := range s.caches {
+		if c.name == name {
+			return c
+		}
+	}
+	return nil
+}
+
+func (s *originStorage) cacheNames() []any {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]any, len(s.caches))
+	for i, c := range s.caches {
+		out[i] = c.name
+	}
+	return out
+}
+
+func (s *originStorage) cacheOpen(name string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cache(name) == nil {
+		s.caches = append(s.caches, &cacheList{name: name})
+	}
+}
+
+func (s *originStorage) cacheDelete(name string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, c := range s.caches {
+		if c.name == name {
+			s.caches = append(s.caches[:i:i], s.caches[i+1:]...)
+			return true
+		}
+	}
+	return false
+}
+
+// cacheGet is a cache's entries, nil when there is no such cache.
+func (s *originStorage) cacheGet(name string) []any {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if c := s.cache(name); c != nil {
+		return append([]any{}, c.entries...)
+	}
+	return nil
+}
+
+func (s *originStorage) cacheSet(name string, entries []any) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if c := s.cache(name); c != nil {
+		c.entries = entries
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Origin private file system
+
+// opfsNode is a file or a directory. Handles name entries by path, as
+// Chrome's do: a handle to a removed file works again once a file of that
+// name is back.
+type opfsNode struct {
+	name     string
+	dir      bool
+	parent   *opfsNode
+	kids     []*opfsNode // in creation order
+	data     []byte
+	modified time.Time
+}
+
+// opfsWritable is an open FileSystemWritableFileStream: writes go to a
+// swap copy that replaces the file's data when the stream closes.
+type opfsWritable struct {
+	node *opfsNode
+	data []byte
+	pos  int64
+}
+
+// opfsSyncHandle is an open FileSystemSyncAccessHandle: it reads and
+// writes the file directly.
+type opfsSyncHandle struct{ node *opfsNode }
+
+// OPFS errors, which opfs.js turns into Chrome's DOMExceptions.
+const (
+	opfsNotFound       = "NotFoundError"
+	opfsTypeMismatch   = "TypeMismatchError"
+	opfsInvalidMod     = "InvalidModificationError"
+	opfsNoModification = "NoModificationAllowedError"
+	opfsAccessHandle   = "AccessHandleLocked"
+	opfsInvalidState   = "InvalidStateError"
+)
+
+func (s *originStorage) root() *opfsNode {
+	if s.opfs == nil {
+		s.opfs = &opfsNode{dir: true, modified: time.Now()}
+	}
+	return s.opfs
+}
+
+func (n *opfsNode) child(name string) *opfsNode {
+	for _, k := range n.kids {
+		if k.name == name {
+			return k
+		}
+	}
+	return nil
+}
+
+// lookup resolves a path of names from the root.
+func (s *originStorage) lookup(p []string) *opfsNode {
+	n := s.root()
+	for _, name := range p {
+		if !n.dir {
+			return nil
+		}
+		if n = n.child(name); n == nil {
+			return nil
+		}
+	}
+	return n
+}
+
+// lookupKind resolves a path to an entry of the kind its handle has.
+func (s *originStorage) lookupKind(p []string, dir bool) (*opfsNode, string) {
+	n := s.lookup(p)
+	if n == nil {
+		return nil, opfsNotFound
+	}
+	if n.dir != dir {
+		return nil, opfsTypeMismatch
+	}
+	return n, ""
+}
+
+// locked reports whether n, or an entry under it, has an open writable
+// stream or sync access handle.
+func (s *originStorage) locked(n *opfsNode) bool {
+	if s.writeIDs[n] > 0 || s.syncIDs[n] > 0 {
+		return true
+	}
+	for _, k := range n.kids {
+		if s.locked(k) {
+			return true
+		}
+	}
+	return false
+}
+
+// opfsGet is getFileHandle/getDirectoryHandle on the directory at dir.
+func (s *originStorage) opfsGet(dir []string, name string, wantDir, create bool) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	d, e := s.lookupKind(dir, true)
+	if e != "" {
+		return e
+	}
+	if n := d.child(name); n != nil {
+		if n.dir != wantDir {
+			return opfsTypeMismatch
+		}
+		return ""
+	}
+	if !create {
+		return opfsNotFound
+	}
+	d.kids = append(d.kids, &opfsNode{name: name, dir: wantDir, parent: d, modified: time.Now()})
+	return ""
+}
+
+// opfsList is the entries of the directory at dir: [name, kind] pairs.
+func (s *originStorage) opfsList(dir []string) ([][2]string, string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	d, e := s.lookupKind(dir, true)
+	if e != "" {
+		return nil, e
+	}
+	out := make([][2]string, len(d.kids))
+	for i, k := range d.kids {
+		kind := "file"
+		if k.dir {
+			kind = "directory"
+		}
+		out[i] = [2]string{k.name, kind}
+	}
+	return out, ""
+}
+
+func (n *opfsNode) detach() {
+	p := n.parent
+	for i, k := range p.kids {
+		if k == n {
+			p.kids = append(p.kids[:i:i], p.kids[i+1:]...)
+			break
+		}
+	}
+	n.parent = nil
+	p.modified = time.Now()
+}
+
+// opfsRemove is removeEntry(name) on the directory at dir.
+func (s *originStorage) opfsRemove(dir []string, name string, recursive bool) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	d, e := s.lookupKind(dir, true)
+	if e != "" {
+		return e
+	}
+	n := d.child(name)
+	if n == nil {
+		return opfsNotFound
+	}
+	return s.remove(n, recursive)
+}
+
+func (s *originStorage) remove(n *opfsNode, recursive bool) string {
+	if n.dir && len(n.kids) > 0 && !recursive {
+		return opfsInvalidMod
+	}
+	if s.locked(n) {
+		return opfsNoModification
+	}
+	n.detach()
+	return ""
+}
+
+// opfsRemoveSelf is FileSystemHandle.remove(): the entry at p, recursively.
+func (s *originStorage) opfsRemoveSelf(p []string, dir, recursive bool) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n, e := s.lookupKind(p, dir)
+	if e != "" {
+		return e
+	}
+	if n.parent == nil {
+		return opfsNoModification // the root
+	}
+	return s.remove(n, recursive)
+}
+
+// opfsMove renames or moves the file at p into the directory to (nil:
+// where it is) as name.
+func (s *originStorage) opfsMove(p []string, to []string, name string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n, e := s.lookupKind(p, false)
+	if e != "" {
+		return e
+	}
+	d := n.parent
+	if to != nil {
+		if d, e = s.lookupKind(to, true); e != "" {
+			return e
+		}
+	}
+	if s.locked(n) {
+		return opfsNoModification
+	}
+	if x := d.child(name); x != nil && x != n {
+		if x.dir || s.locked(x) {
+			return opfsInvalidMod
+		}
+		x.detach()
+	}
+	n.detach()
+	n.name, n.parent = name, d
+	d.kids = append(d.kids, n)
+	d.modified = time.Now()
+	return ""
+}
+
+// opfsResolve is the path from the directory at dir to the entry at p,
+// nil if it is not inside it.
+func opfsResolve(dir, p []string) []string {
+	if len(p) < len(dir) {
+		return nil
+	}
+	for i := range dir {
+		if dir[i] != p[i] {
+			return nil
+		}
+	}
+	return append([]string{}, p[len(dir):]...)
+}
+
+// opfsFile is getFile(): the file's bytes, modification time and type.
+func (s *originStorage) opfsFile(p []string) ([]byte, time.Time, string, string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n, e := s.lookupKind(p, false)
+	if e != "" {
+		return nil, time.Time{}, "", e
+	}
+	typ := ""
+	if ext := path.Ext(n.name); ext != "" {
+		if t := mime.TypeByExtension(strings.ToLower(ext)); t != "" {
+			typ, _, _ = strings.Cut(t, ";")
+		}
+	}
+	return append([]byte{}, n.data...), n.modified, typ, ""
+}
+
+func (s *originStorage) id() int64 {
+	s.nextID++
+	return s.nextID
+}
+
+// opfsOpenWritable is createWritable(): a swap copy of the file (empty
+// unless keepExistingData).
+func (s *originStorage) opfsOpenWritable(p []string, keep bool) (int64, string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n, e := s.lookupKind(p, false)
+	if e != "" {
+		return 0, e
+	}
+	if s.syncIDs[n] > 0 {
+		return 0, opfsNoModification
+	}
+	w := &opfsWritable{node: n}
+	if keep {
+		w.data = append([]byte{}, n.data...)
+	}
+	id := s.id()
+	s.writes[id] = w
+	s.writeIDs[n]++
+	return id, ""
+}
+
+// opfsWrite writes data at position (or the stream's position when it is
+// negative), padding with zeros past the end.
+func (s *originStorage) opfsWrite(id, position int64, data []byte) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	w := s.writes[id]
+	if w == nil {
+		return opfsInvalidState
+	}
+	if position >= 0 {
+		w.pos = position
+	}
+	w.data = writeAt(w.data, w.pos, data)
+	w.pos += int64(len(data))
+	return ""
+}
+
+func writeAt(buf []byte, at int64, data []byte) []byte {
+	if end := at + int64(len(data)); end > int64(len(buf)) {
+		buf = append(buf, make([]byte, end-int64(len(buf)))...)
+	}
+	copy(buf[at:], data)
+	return buf
+}
+
+func truncateTo(buf []byte, size int64) []byte {
+	if size <= int64(len(buf)) {
+		return buf[:size:size]
+	}
+	return append(buf, make([]byte, size-int64(len(buf)))...)
+}
+
+func (s *originStorage) opfsSeek(id, pos int64) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	w := s.writes[id]
+	if w == nil {
+		return opfsInvalidState
+	}
+	w.pos = pos
+	return ""
+}
+
+func (s *originStorage) opfsTruncate(id, size int64) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	w := s.writes[id]
+	if w == nil {
+		return opfsInvalidState
+	}
+	w.data = truncateTo(w.data, size)
+	if w.pos > size {
+		w.pos = size
+	}
+	return ""
+}
+
+// opfsCloseWritable ends a writable stream: commit replaces the file's
+// data with the swap copy (close), or drops it (abort).
+func (s *originStorage) opfsCloseWritable(id int64, commit bool) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	w := s.writes[id]
+	if w == nil {
+		return ""
+	}
+	delete(s.writes, id)
+	if s.writeIDs[w.node]--; s.writeIDs[w.node] <= 0 {
+		delete(s.writeIDs, w.node)
+	}
+	if !commit {
+		return ""
+	}
+	if w.node.parent == nil && w.node != s.opfs {
+		return opfsNotFound // removed meanwhile
+	}
+	w.node.data = w.data
+	w.node.modified = time.Now()
+	return ""
+}
+
+// opfsOpenSync is createSyncAccessHandle(): an exclusive handle.
+func (s *originStorage) opfsOpenSync(p []string) (int64, string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n, e := s.lookupKind(p, false)
+	if e != "" {
+		return 0, e
+	}
+	if s.syncIDs[n] > 0 || s.writeIDs[n] > 0 {
+		return 0, opfsAccessHandle
+	}
+	id := s.id()
+	s.syncs[id] = &opfsSyncHandle{node: n}
+	s.syncIDs[n]++
+	return id, ""
+}
+
+func (s *originStorage) syncHandle(id int64) *opfsSyncHandle {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.syncs[id]
+}
+
+// opfsSyncRead reads up to n bytes at at.
+func (s *originStorage) opfsSyncRead(id, at, n int64) ([]byte, string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	h := s.syncs[id]
+	if h == nil {
+		return nil, opfsInvalidState
+	}
+	d := h.node.data
+	if at >= int64(len(d)) {
+		return nil, ""
+	}
+	end := min(at+n, int64(len(d)))
+	return append([]byte{}, d[at:end]...), ""
+}
+
+func (s *originStorage) opfsSyncWrite(id, at int64, data []byte) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	h := s.syncs[id]
+	if h == nil {
+		return opfsInvalidState
+	}
+	h.node.data = writeAt(h.node.data, at, data)
+	h.node.modified = time.Now()
+	return ""
+}
+
+func (s *originStorage) opfsSyncTruncate(id, size int64) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	h := s.syncs[id]
+	if h == nil {
+		return opfsInvalidState
+	}
+	h.node.data = truncateTo(h.node.data, size)
+	h.node.modified = time.Now()
+	return ""
+}
+
+func (s *originStorage) opfsSyncSize(id int64) (int64, string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	h := s.syncs[id]
+	if h == nil {
+		return 0, opfsInvalidState
+	}
+	return int64(len(h.node.data)), ""
+}
+
+func (s *originStorage) opfsSyncClose(id int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	h := s.syncs[id]
+	if h == nil {
+		return
+	}
+	delete(s.syncs, id)
+	if s.syncIDs[h.node]--; s.syncIDs[h.node] <= 0 {
+		delete(s.syncIDs, h.node)
+	}
+}
+
+// opfsUsage is the bytes the origin's files take (StorageManager.estimate).
+func (s *originStorage) opfsUsage() int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var walk func(n *opfsNode) int64
+	walk = func(n *opfsNode) int64 {
+		t := int64(len(n.data))
+		for _, k := range n.kids {
+			t += walk(k)
+		}
+		return t
+	}
+	if s.opfs == nil {
+		return 0
+	}
+	return walk(s.opfs)
+}

@@ -2,8 +2,8 @@ package browser
 
 import (
 	"golang.org/x/net/html"
-	"panda/internal/htmlparse"
-	"panda/js"
+	"scout/internal/htmlparse"
+	"scout/js"
 )
 
 // The script-created parser: document.open() empties the document and

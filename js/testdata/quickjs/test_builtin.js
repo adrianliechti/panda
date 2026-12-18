@@ -575,7 +575,7 @@ function test_eval2()
     } catch (_e) {
         e = _e;
     }
-    assert(e?.message, "this is not initialized");
+    assert(e?.message, "Must call super constructor in derived class before accessing 'this' or returning from derived constructor");
 }
 
 function test_eval()
@@ -987,7 +987,7 @@ function test_regexp()
     } catch (_ex) {
         ex = _ex;
     }
-    // panda reports V8's message (upstream: "invalid character in class in regular expression")
+    // scout reports V8's message (upstream: "invalid character in class in regular expression")
     assert(ex?.message, "Invalid regular expression: /[a-]/v: Invalid character in character class");
 
     eval("/[\\-]/");
@@ -1093,7 +1093,7 @@ function test_weak_map()
             e = _e;
         }
         assert(!!e);
-        assert(e.message, "invalid value used as WeakMap key");
+        assert(e.message, "Invalid value used as weak map key");
     }
     for(i = 0; i < n; i++) {
         v = { };
@@ -1196,7 +1196,7 @@ function test_weak_set()
             e = _e;
         }
         assert(!!e);
-        assert(e.message, "invalid value used as WeakSet key");
+        assert(e.message, "Invalid value used in weak set");
     }
 }
 
