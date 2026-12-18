@@ -7,8 +7,8 @@ import (
 
 	"golang.org/x/net/html"
 
-	"panda/layout"
-	"panda/layout/layouttest"
+	"scout/layout"
+	"scout/layout/layouttest"
 )
 
 // newsPage builds a news-site-like page of about n elements: a flex

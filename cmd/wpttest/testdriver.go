@@ -1,7 +1,7 @@
 package main
 
 // The testdriver bridge. Tests that use testdriver.js (user input, cookies,
-// window rects) run in a WebDriver session of an in-process panda WebDriver
+// window rects) run in a WebDriver session of an in-process scout WebDriver
 // server, like wptrunner's WebDriver executors run them: the runner's
 // testdriver-vendor.js queues each test_driver_internal call in the test
 // window, the runner polls the queue with Execute Script, performs the
@@ -33,8 +33,8 @@ const testdriverVendor = `(function () {
   const TD = window.test_driver_internal;
   if (!TD) return;
   let hub = null;
-  try { if (window.top !== window && window.top.__pandaTD) hub = window.top.__pandaTD; } catch (e) {}
-  try { if (!hub && window.opener && window.opener.top.__pandaTD) hub = window.opener.top.__pandaTD; } catch (e) {}
+  try { if (window.top !== window && window.top.__scoutTD) hub = window.top.__scoutTD; } catch (e) {}
+  try { if (!hub && window.opener && window.opener.top.__scoutTD) hub = window.opener.top.__scoutTD; } catch (e) {}
   if (!hub) {
     const queue = [], pending = new Map();
     let seq = 0;
@@ -43,7 +43,7 @@ const testdriverVendor = `(function () {
       send(cmd, settle) { const id = ++seq; pending.set(id, settle); cmd.id = id; queue.push(cmd); },
       done(id, ok, result) { const s = pending.get(id); if (s) { pending.delete(id); s(ok, result); } },
     };
-    window.__pandaTD = hub;
+    window.__scoutTD = hub;
   }
   const framePath = (win) => {
     const path = [];
@@ -72,7 +72,7 @@ const testdriverVendor = `(function () {
     let id = '';
     try {
       if (win.top !== window.top) {
-        id = win.top.__pandaTDWin || (win.top.__pandaTDWin = 'w' + Math.random().toString(36).slice(2));
+        id = win.top.__scoutTDWin || (win.top.__scoutTDWin = 'w' + Math.random().toString(36).slice(2));
       }
     } catch (e) { throw new Error(name + ': the browsing context is not same-origin'); }
     hub.send({ name, params, frames, window: id }, (ok, result) => ok ? resolve(result) : reject(new Error(result)));
@@ -109,7 +109,7 @@ const testdriverVendor = `(function () {
 // pollScript reports the test's results (once it completed) and the
 // testdriver commands queued since the last poll.
 const pollScript = `return [typeof window.__wptResults === 'string' ? window.__wptResults : null,
-  window.__pandaTD ? window.__pandaTD.take() : []];`
+  window.__scoutTD ? window.__scoutTD.take() : []];`
 
 // wdClient calls an in-process WebDriver server.
 type wdClient struct {
@@ -205,7 +205,7 @@ func (w *wdClient) switchToWindow(id string) (string, error) {
 		if _, err := w.call(wait, "POST", "/window", map[string]any{"handle": h}); err != nil {
 			continue
 		}
-		r, err := w.call(wait, "POST", "/execute/sync", map[string]any{"script": "return window.__pandaTDWin || null", "args": []any{}})
+		r, err := w.call(wait, "POST", "/execute/sync", map[string]any{"script": "return window.__scoutTDWin || null", "args": []any{}})
 		var got string
 		if err == nil && json.Unmarshal(r, &got) == nil && got == id {
 			return orig, nil
@@ -336,7 +336,7 @@ func runOneWebDriver(t testCase, rawURL string, timeout time.Duration, srv http.
 					ok, result = false, err.Error()
 				}
 				_, _ = w.call(5*time.Second, "POST", "/execute/sync", map[string]any{
-					"script": "window.__pandaTD.done(arguments[0], arguments[1], arguments[2])",
+					"script": "window.__scoutTD.done(arguments[0], arguments[1], arguments[2])",
 					"args":   []any{cmd.ID, ok, result},
 				})
 			}

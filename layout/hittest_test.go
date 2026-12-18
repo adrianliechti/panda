@@ -5,8 +5,8 @@ import (
 
 	"golang.org/x/net/html"
 
-	"panda/layout"
-	"panda/layout/layouttest"
+	"scout/layout"
+	"scout/layout/layouttest"
 )
 
 func hitID(t *layout.Tree, x, y float64) string {

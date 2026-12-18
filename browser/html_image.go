@@ -19,7 +19,7 @@ import (
 	"strings"
 
 	"golang.org/x/net/html"
-	"panda/js"
+	"scout/js"
 )
 
 // imgState is an img element's current image request.
@@ -363,7 +363,7 @@ func (c *Context) imgSelectSource(n *html.Node) (string, bool) {
 }
 
 // imgPaintFallback returns, for an img whose selected source is an AVIF
-// image (which panda cannot decode), the image the img would show without
+// image (which scout cannot decode), the image the img would show without
 // its AVIF sources: what screenshots paint in its place ("" when none).
 func (c *Context) imgPaintFallback(n *html.Node) string {
 	if !isHTMLTag(n.Parent, "picture") {

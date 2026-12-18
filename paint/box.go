@@ -10,7 +10,7 @@ import (
 	xdraw "golang.org/x/image/draw"
 	"golang.org/x/net/html"
 
-	"panda/layout"
+	"scout/layout"
 )
 
 // radii are corner radii in device pixels: top-left, top-right,

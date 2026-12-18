@@ -1,5 +1,5 @@
 // Command test262 runs the ECMAScript conformance suite (tc39/test262,
-// BSD-3) against panda/js:
+// BSD-3) against scout/js:
 //
 //	CGO_ENABLED=0 go run ./js/test262 -dir /path/to/test262 [-j 8] [-timeout 10s] \
 //	    [-out results.json] [path prefixes, e.g. test/built-ins/Array]
@@ -30,8 +30,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"panda/js"
-	"panda/js/parser"
+	"scout/js"
+	"scout/js/parser"
 )
 
 type meta struct {

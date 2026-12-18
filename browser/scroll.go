@@ -4,7 +4,7 @@ import (
 	"math"
 	"time"
 
-	"panda/js"
+	"scout/js"
 )
 
 // Window scrolling (CSSOM View "scroll", "scrollTo", "scrollBy", scrollX/Y)

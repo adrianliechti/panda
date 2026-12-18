@@ -1,4 +1,4 @@
-// Package webdriver exposes panda over the W3C WebDriver protocols, so that
+// Package webdriver exposes scout over the W3C WebDriver protocols, so that
 // Selenium, WebdriverIO, Nightwatch, Puppeteer and other WebDriver clients
 // can drive it like they drive chromedriver or geckodriver:
 //
@@ -34,8 +34,8 @@ import (
 	"sync"
 	"time"
 
-	"panda"
-	"panda/browser"
+	"scout"
+	"scout/browser"
 )
 
 // Options configures a Server.
@@ -52,7 +52,7 @@ type Options struct {
 	// AllowOrigins lists Origin header values accepted ("*" allows all).
 	// Requests without an Origin header (as sent by Selenium, WebdriverIO
 	// and other clients) are always accepted; browsers send one, so this
-	// keeps web pages from driving panda.
+	// keeps web pages from driving scout.
 	AllowOrigins []string
 	// AllowHosts lists extra Host header values accepted besides IP
 	// addresses and localhost (protects against DNS rebinding).
@@ -384,9 +384,9 @@ func errorf(code, format string, args ...any) *Error {
 
 func status(s *Server, _ *Session, _ *request) (any, error) {
 	ready := s.opts.MaxSessions <= 0 || s.Sessions() < s.opts.MaxSessions
-	msg := "panda is ready to create a session"
+	msg := "scout is ready to create a session"
 	if !ready {
-		msg = "panda is at its session limit"
+		msg = "scout is at its session limit"
 	}
 	return map[string]any{
 		"ready":   ready,
@@ -396,15 +396,15 @@ func status(s *Server, _ *Session, _ *request) (any, error) {
 	}, nil
 }
 
-// productVersion is the Chrome version panda presents (that of the
-// configured user agent, or panda.ChromeUserAgent's).
+// productVersion is the Chrome version scout presents (that of the
+// configured user agent, or scout.ChromeUserAgent's).
 func productVersion(ua string) string {
 	if ua == "" {
-		ua = panda.UserAgent
+		ua = scout.UserAgent
 	}
 	prof := browser.DeriveProfile(ua, nil, 0, 0)
 	if !prof.Chromium {
-		prof = browser.DeriveProfile(panda.ChromeUserAgent, nil, 0, 0)
+		prof = browser.DeriveProfile(scout.ChromeUserAgent, nil, 0, 0)
 	}
 	return prof.FullVersion
 }

@@ -12,8 +12,8 @@ import (
 	"time"
 
 	"golang.org/x/net/html"
-	"panda/internal/jsport"
-	"panda/js"
+	"scout/internal/jsport"
+	"scout/js"
 )
 
 // Nested browsing contexts.
@@ -873,7 +873,7 @@ const windowProxyFactory = `'use strict'; (function (get, set, has, del, keys, t
 func (c *Context) newWindowProxy(w *windowProxy) *js.Object {
 	r := c.fx()
 	if r.proxyFactory == nil {
-		v, err := c.realm.RunBuiltin("panda:windowproxy", windowProxyFactory)
+		v, err := c.realm.RunBuiltin("scout:windowproxy", windowProxyFactory)
 		if err != nil {
 			panic(err)
 		}

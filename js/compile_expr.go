@@ -5,8 +5,8 @@ import (
 	"slices"
 	"strconv"
 
-	"panda/js/parser"
-	"panda/js/regexp"
+	"scout/js/parser"
+	"scout/js/regexp"
 )
 
 // method definition flags (OpDefineMethod B operand)

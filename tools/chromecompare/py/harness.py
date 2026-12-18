@@ -1,4 +1,4 @@
-"""Shared by the Selenium suites: TARGET=panda|chrome picks the browser,
+"""Shared by the Selenium suites: TARGET=scout|chrome picks the browser,
 RESULTS=<file> receives every check's outcome and timing as JSON."""
 import json
 import os
@@ -6,10 +6,10 @@ import time
 
 from selenium import webdriver
 
-TARGET = os.environ.get("TARGET", "panda")
+TARGET = os.environ.get("TARGET", "scout")
 CHROME = os.environ.get("CHROME_BIN", "/opt/pw-browsers/chromium")
 BASE = f"http://127.0.0.1:{os.environ.get('SITE_PORT', 8765)}/"
-PANDA_URL = f"http://127.0.0.1:{os.environ.get('PANDA_PORT', 4444)}"
+SCOUT_URL = f"http://127.0.0.1:{os.environ.get('SCOUT_PORT', 4444)}"
 DRIVER_URL = f"http://127.0.0.1:{os.environ.get('CHROMEDRIVER_PORT', 9515)}"
 results = []
 
@@ -44,7 +44,7 @@ def options():
 
 
 def remote(opts):
-    url = DRIVER_URL if TARGET == "chrome" else PANDA_URL
+    url = DRIVER_URL if TARGET == "chrome" else SCOUT_URL
     return webdriver.Remote(url, options=opts)
 
 

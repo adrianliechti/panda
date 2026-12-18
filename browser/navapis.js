@@ -492,7 +492,7 @@
       brands = [{ brand: 'Chromium', version: v }, { brand: 'Not_A Brand', version: '24' }, { brand: 'Google Chrome', version: v }];
       fullVersions = [{ brand: 'Chromium', version: full }, { brand: 'Not_A Brand', version: '24.0.0.0' }, { brand: 'Google Chrome', version: full }];
     } else if (lp) {
-      brands = [{ brand: 'Lightpanda', version: '1.1.0-panda' }];
+      brands = [{ brand: 'Lightpanda', version: '1.1.0-scout' }];
       fullVersions = brands;
     } else {
       brands = [];

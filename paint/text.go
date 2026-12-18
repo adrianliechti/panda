@@ -12,8 +12,8 @@ import (
 	"golang.org/x/image/math/fixed"
 	"golang.org/x/image/vector"
 
-	"panda/layout"
-	"panda/layout/font"
+	"scout/layout"
+	"scout/layout/font"
 )
 
 // Glyphs are rasterized once per font, size (1/64 px), horizontal
@@ -196,7 +196,7 @@ func (p *painter) text(dst *image.RGBA, b *layout.Box, fr *layout.Frag) {
 		defer p.ellipsis(dst, b, fr, e)
 	}
 	if fr.Text == "" || st.IconFont {
-		return // icon fonts: panda has no glyphs for their ligatures
+		return // icon fonts: scout has no glyphs for their ligatures
 	}
 	text, w := fr.Text, fr.W
 	if fr.Trunc {

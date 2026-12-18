@@ -5,7 +5,7 @@ import (
 	"unicode/utf16"
 	"unicode/utf8"
 
-	"panda/js/parser"
+	"scout/js/parser"
 )
 
 // String is an immutable JavaScript string (a sequence of UTF-16 code

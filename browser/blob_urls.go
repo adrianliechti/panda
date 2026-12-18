@@ -5,7 +5,7 @@ import (
 	"net/url"
 	"strings"
 
-	"panda/js"
+	"scout/js"
 )
 
 // Blob URL store (File API "blob URL store"): URL.createObjectURL registers

@@ -1,5 +1,5 @@
 // The Cocoa side of the browser: a window with a toolbar (back, forward,
-// reload, address bar) above a view that shows the frames panda paints and
+// reload, address bar) above a view that shows the frames scout paints and
 // sends it the mouse and keyboard input. Everything else happens in Go.
 
 #import <Cocoa/Cocoa.h>
@@ -16,31 +16,31 @@ extern void goScroll(double x, double y, double dx, double dy);
 extern void goKey(int down, int keyCode, char *chars, unsigned long flags);
 extern void goPaste(char *text);
 
-// PandaPageView shows the page and forwards its input. Its coordinates are
+// ScoutPageView shows the page and forwards its input. Its coordinates are
 // flipped, like the page's: y grows downwards from the top left.
-@interface PandaPageView : NSView
+@interface ScoutPageView : NSView
 @property(strong) NSImage *frameImage;
 @property(strong) NSCursor *pageCursor;
 - (void)reportSize;
 - (void)showCursor:(NSCursor *)cursor;
 @end
 
-@interface PandaApp : NSObject <NSApplicationDelegate, NSTextFieldDelegate>
+@interface ScoutApp : NSObject <NSApplicationDelegate, NSTextFieldDelegate>
 @property(strong) NSWindow *window;
 @property(strong) NSTextField *address;
 @property(strong) NSButton *backButton;
 @property(strong) NSButton *forwardButton;
 @property(strong) NSButton *reloadButton;
 @property(strong) NSProgressIndicator *spinner;
-@property(strong) PandaPageView *page;
+@property(strong) ScoutPageView *page;
 @property(copy) NSString *url;
 - (void)buildWindowWithWidth:(CGFloat)width height:(CGFloat)height;
 - (void)showURL:(NSString *)url title:(NSString *)title back:(BOOL)back forward:(BOOL)forward loading:(BOOL)loading;
 @end
 
-static PandaApp *gApp;
+static ScoutApp *gApp;
 
-@implementation PandaPageView {
+@implementation ScoutPageView {
     NSTrackingArea *_tracking;
 }
 
@@ -223,7 +223,7 @@ static NSButton *ToolbarButton(NSString *symbol, NSString *label, SEL action, id
     return button;
 }
 
-@implementation PandaApp
+@implementation ScoutApp
 
 - (void)buildWindowWithWidth:(CGFloat)width height:(CGFloat)height {
     NSWindow *window = [[NSWindow alloc]
@@ -232,7 +232,7 @@ static NSButton *ToolbarButton(NSString *symbol, NSString *label, SEL action, id
                     backing:NSBackingStoreBuffered
                       defer:NO];
     window.releasedWhenClosed = NO;
-    window.title = @"panda";
+    window.title = @"scout";
     window.contentMinSize = NSMakeSize(480, 320);
 
     // The toolbar sits in the title bar, below the title.
@@ -275,7 +275,7 @@ static NSButton *ToolbarButton(NSString *symbol, NSString *label, SEL action, id
     accessory.layoutAttribute = NSLayoutAttributeBottom;
     [window addTitlebarAccessoryViewController:accessory];
 
-    self.page = [[PandaPageView alloc] initWithFrame:NSMakeRect(0, 0, width, height)];
+    self.page = [[ScoutPageView alloc] initWithFrame:NSMakeRect(0, 0, width, height)];
     window.contentView = self.page;
     self.window = window;
 }
@@ -286,7 +286,7 @@ static NSButton *ToolbarButton(NSString *symbol, NSString *label, SEL action, id
     if (self.address.currentEditor == nil) {
         self.address.stringValue = url;
     }
-    self.window.title = title.length > 0 ? title : (url.length > 0 ? url : @"panda");
+    self.window.title = title.length > 0 ? title : (url.length > 0 ? url : @"scout");
     self.backButton.enabled = back;
     self.forwardButton.enabled = forward;
     if (loading) {
@@ -349,7 +349,7 @@ static NSMenuItem *MenuItem(NSString *title, SEL action, NSString *key, id targe
     return item;
 }
 
-static void BuildMenu(PandaApp *app) {
+static void BuildMenu(ScoutApp *app) {
     NSString *name = NSProcessInfo.processInfo.processName;
 
     NSMenu *appMenu = [[NSMenu alloc] initWithTitle:name];
@@ -398,7 +398,7 @@ void appRun(int width, int height, int focusAddress) {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
 
-        gApp = [PandaApp new];
+        gApp = [ScoutApp new];
         NSApp.delegate = gApp;
         BuildMenu(gApp);
         [gApp buildWindowWithWidth:width height:height];

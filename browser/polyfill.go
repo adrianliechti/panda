@@ -4,7 +4,7 @@ import (
 	_ "embed"
 	"fmt"
 
-	"panda/js"
+	"scout/js"
 )
 
 // The JavaScript part of the platform is split by area. Each file is a
@@ -87,7 +87,7 @@ var polyfillPrograms = func() []polyfillFile {
 		{"opfs.js", opfsSource},             // after worker.js: it needs the shaped worker globals
 		{"idl.js", idlFixupSource},          // last: WebIDL shape of the interfaces above
 	} {
-		p, err := js.CompileBuiltin("panda:"+f.name, f.src)
+		p, err := js.CompileBuiltin("scout:"+f.name, f.src)
 		if err != nil {
 			panic(fmt.Sprintf("%s: %v", f.name, err))
 		}

@@ -3,8 +3,8 @@ package layout_test
 import (
 	"testing"
 
-	"panda/layout"
-	"panda/layout/layouttest"
+	"scout/layout"
+	"scout/layout/layouttest"
 )
 
 // A sticky box moves with the viewport's scroll position (Tree.Scroll),

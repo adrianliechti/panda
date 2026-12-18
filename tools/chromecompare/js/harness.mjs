@@ -1,13 +1,13 @@
-// Shared by the smoke suites: TARGET=panda|chrome picks the browser,
+// Shared by the smoke suites: TARGET=scout|chrome picks the browser,
 // RESULTS=<file> receives every check's outcome and timing as JSON.
 import fs from 'node:fs';
 import puppeteer from 'puppeteer-core';
 
-export const TARGET = process.env.TARGET || 'panda';
+export const TARGET = process.env.TARGET || 'scout';
 export const CHROME = process.env.CHROME_BIN || '/opt/pw-browsers/chromium';
 export const BASE = `http://127.0.0.1:${process.env.SITE_PORT || 8765}/`;
 export const RESULTS_DIR = process.env.RESULTS_DIR || 'results';
-const PANDA_PORT = process.env.PANDA_PORT || 4444;
+const SCOUT_PORT = process.env.SCOUT_PORT || 4444;
 const DRIVER_PORT = process.env.CHROMEDRIVER_PORT || 9515;
 const CHROME_ARGS = ['--headless=new', '--no-sandbox', '--window-size=1280,800', ...(process.env.NO_BFCACHE ? ['--disable-features=BackForwardCache'] : [])];
 const results = [];
@@ -33,7 +33,7 @@ export async function check(name, fn) {
 export const eq = (a, b) => { if (JSON.stringify(a) !== JSON.stringify(b)) throw new Error(`${JSON.stringify(a)} != ${JSON.stringify(b)}`); return a; };
 
 // Puppeteer over WebDriver BiDi on both sides.
-// TARGET=chrome goes through chromedriver's BiDi endpoint, as panda's does;
+// TARGET=chrome goes through chromedriver's BiDi endpoint, as scout's does;
 // TARGET=chrome-launch uses puppeteer.launch and its in-process BiDi mapper.
 export async function pptrBrowser() {
   if (TARGET === 'chrome-launch') {
@@ -45,15 +45,15 @@ export async function pptrBrowser() {
       capabilities: { alwaysMatch: { 'goog:chromeOptions': { binary: CHROME, args: CHROME_ARGS } } },
     });
   }
-  return puppeteer.connect({ browserWSEndpoint: `ws://127.0.0.1:${PANDA_PORT}/session`, protocol: 'webDriverBiDi', protocolTimeout: 15000 });
+  return puppeteer.connect({ browserWSEndpoint: `ws://127.0.0.1:${SCOUT_PORT}/session`, protocol: 'webDriverBiDi', protocolTimeout: 15000 });
 }
 
-// WebdriverIO remote() options: panda driver or chromedriver.
+// WebdriverIO remote() options: scout driver or chromedriver.
 export function wdioOpts(caps = {}, extra = {}) {
   if (TARGET === 'chrome') {
     return { hostname: '127.0.0.1', port: +DRIVER_PORT, ...extra, capabilities: { browserName: 'chrome', ...caps, 'goog:chromeOptions': { binary: CHROME, args: CHROME_ARGS } } };
   }
-  return { hostname: '127.0.0.1', port: +PANDA_PORT, ...extra, capabilities: { browserName: 'chrome', ...caps } };
+  return { hostname: '127.0.0.1', port: +SCOUT_PORT, ...extra, capabilities: { browserName: 'chrome', ...caps } };
 }
 
 export function finish(extra = {}) {

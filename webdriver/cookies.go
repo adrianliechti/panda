@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"panda/browser"
+	"scout/browser"
 )
 
 // cookieURL is the address of the current document, if it can have cookies.

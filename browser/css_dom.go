@@ -9,7 +9,7 @@ import (
 	"strings"
 
 	"golang.org/x/net/html"
-	"panda/js"
+	"scout/js"
 )
 
 var cssRuleTypeNumbers = map[cssRuleKind]int{
@@ -1033,7 +1033,7 @@ func (c *Context) cssInstall() {
 	})
 
 	c.cssInstallStyleDecl()
-	_ = defineData(c.window, "__pandaCSS", c.cssNatives().Value(), true, true, false)
+	_ = defineData(c.window, "__scoutCSS", c.cssNatives().Value(), true, true, false)
 }
 
 func toObject(v js.Value) *js.Object {

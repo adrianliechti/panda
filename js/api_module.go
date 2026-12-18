@@ -3,7 +3,7 @@ package js
 import (
 	"errors"
 
-	"panda/js/parser"
+	"scout/js/parser"
 )
 
 // ModuleFetcher loads the source of an imported module asynchronously (the

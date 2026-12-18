@@ -11,9 +11,9 @@ import (
 
 	"golang.org/x/net/html"
 
-	"panda/ax"
-	"panda/browser"
-	"panda/js"
+	"scout/ax"
+	"scout/browser"
+	"scout/js"
 )
 
 // ---------------------------------------------------------------------------
@@ -379,7 +379,7 @@ func init() {
 	}
 	for _, m := range []string{"network.addIntercept", "network.continueWithAuth", "network.provideResponse"} {
 		bidiHandlers[m] = func(ss *Session, r *bidiRequest) (any, error) {
-			return nil, errorf(errUnsupportedOperation, "unsupported operation: panda does not intercept requests")
+			return nil, errorf(errUnsupportedOperation, "unsupported operation: scout does not intercept requests")
 		}
 	}
 	bidiHandlers["network.removeIntercept"] = func(ss *Session, r *bidiRequest) (any, error) {
@@ -743,7 +743,7 @@ func init() {
 		}
 		return nil, nil
 	}
-	// panda's screen has no orientation to change: accepted and ignored
+	// scout's screen has no orientation to change: accepted and ignored
 	// (Puppeteer sets it with every viewport)
 	bidiHandlers["emulation.setScreenOrientationOverride"] = func(ss *Session, r *bidiRequest) (any, error) {
 		if _, err := ss.pagesFor(r); err != nil {
@@ -778,7 +778,7 @@ func init() {
 		"emulation.setNetworkConditions", "emulation.setTouchOverride",
 		"emulation.setForcedColorsModeThemeOverride", "emulation.setScreenSettingsOverride", "permissions.setPermission"} {
 		bidiHandlers[m] = func(ss *Session, r *bidiRequest) (any, error) {
-			return nil, errorf(errUnsupportedOperation, "unsupported operation: %s is not supported by panda", r.method)
+			return nil, errorf(errUnsupportedOperation, "unsupported operation: %s is not supported by scout", r.method)
 		}
 	}
 }

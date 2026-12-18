@@ -1,4 +1,4 @@
-// Package cdp exposes a panda browser over the Chrome DevTools Protocol so
+// Package cdp exposes a scout browser over the Chrome DevTools Protocol so
 // that Puppeteer, Playwright (connectOverCDP), chromedp and similar clients
 // can drive it.
 package cdp
@@ -19,8 +19,8 @@ import (
 
 	"github.com/coder/websocket"
 
-	"panda"
-	"panda/browser"
+	"scout"
+	"scout/browser"
 )
 
 // Options configures a Server.
@@ -28,7 +28,7 @@ type Options struct {
 	// AllowOrigins lists Origin header values accepted for WebSocket
 	// connections ("*" allows all). Requests without an Origin header (as
 	// sent by Node, Go and Python clients) are always accepted. Browsers
-	// send an Origin, so this keeps web pages from driving panda.
+	// send an Origin, so this keeps web pages from driving scout.
 	AllowOrigins []string
 	// AllowHosts lists extra Host header values accepted besides IP
 	// addresses and localhost (protects against DNS rebinding).
@@ -109,7 +109,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case path == "/json/version":
 		writeJSON(w, map[string]any{
-			"Browser":              s.product() + " (Panda/0.1)",
+			"Browser":              s.product() + " (Scout/0.1)",
 			"Protocol-Version":     "1.3",
 			"User-Agent":           s.b.Options().UserAgent,
 			"V8-Version":           "0.0",
@@ -336,11 +336,11 @@ func (s *Server) BrowserID() string { return s.id }
 
 // product is the browser version CDP clients see, e.g.
 // "Chrome/143.0.7499.192": the Chrome version of the configured user agent,
-// or of panda.ChromeUserAgent when that is not a Chromium user agent.
+// or of scout.ChromeUserAgent when that is not a Chromium user agent.
 func (s *Server) product() string {
 	prof := browser.DeriveProfile(s.b.Options().UserAgent, nil, 0, 0)
 	if !prof.Chromium {
-		prof = browser.DeriveProfile(panda.ChromeUserAgent, nil, 0, 0)
+		prof = browser.DeriveProfile(scout.ChromeUserAgent, nil, 0, 0)
 	}
 	return "Chrome/" + prof.FullVersion
 }

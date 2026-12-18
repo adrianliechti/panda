@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-// TestCSSChromeCompat checks parsing details where panda followed neither
+// TestCSSChromeCompat checks parsing details where scout followed neither
 // Chrome nor the specs (found with css3test.com).
 func TestCSSChromeCompat(t *testing.T) {
 	_, p := newTestPage(t)

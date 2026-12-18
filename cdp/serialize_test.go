@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"panda/browser"
+	"scout/browser"
 )
 
 // Describing values for Runtime.consoleAPICalled and evaluate results runs
@@ -59,7 +59,7 @@ func TestRemoteObjectsInvisible(t *testing.T) {
 	}
 	got := strings.Join(desc, " | ")
 	// V8 names th's class from the constructor recorded in its map
-	// ("Thing"); panda reads the prototype's constructor data property and,
+	// ("Thing"); scout reads the prototype's constructor data property and,
 	// finding a getter there, does not call it.
 	want := " | Object | error:Error: boom | Object | proxy:Proxy(Array) | regexp:/x+/g | Object | map:Map(1) | array:Array(2)"
 	if got != want {

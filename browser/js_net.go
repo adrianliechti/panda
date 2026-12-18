@@ -15,8 +15,8 @@ import (
 
 	"golang.org/x/net/html"
 	"golang.org/x/net/html/charset"
-	"panda/internal/htmlparse"
-	"panda/js"
+	"scout/internal/htmlparse"
+	"scout/js"
 )
 
 // ---------------------------------------------------------------------------

@@ -1,6 +1,6 @@
 // Describes every element of the page for pagecompare: its path from <body>
 // (child indexes), tag and classes, border box in document coordinates, and
-// the computed styles that decide layout. Runs unchanged in panda and Chrome.
+// the computed styles that decide layout. Runs unchanged in scout and Chrome.
 (() => {
   const keys = [
     'display', 'position', 'float', 'box-sizing', 'width', 'height', 'min-width', 'max-width',

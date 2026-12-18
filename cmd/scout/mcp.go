@@ -15,30 +15,30 @@ import (
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"panda/agent"
-	"panda/browser"
-	"panda/mcp"
+	"scout/agent"
+	"scout/browser"
+	"scout/mcp"
 )
 
-// runMCP serves panda as a Model Context Protocol server, giving AI agents
+// runMCP serves scout as a Model Context Protocol server, giving AI agents
 // a headless browser through tools (browser_navigate, browser_state,
 // browser_click, browser_type, …).
 //
 // By default it speaks MCP over stdin/stdout, for clients that launch it:
 //
-//	{"mcpServers": {"panda": {"command": "/path/to/panda", "args": ["mcp"]}}}
+//	{"mcpServers": {"scout": {"command": "/path/to/scout", "args": ["mcp"]}}}
 //
 // With -port it serves streamable HTTP at http://127.0.0.1:PORT/mcp
 // instead; every client session then gets its own tabs.
 func runMCP(args []string) {
-	fs := flag.NewFlagSet("panda mcp", flag.ExitOnError)
+	fs := flag.NewFlagSet("scout mcp", flag.ExitOnError)
 	fs.Usage = func() {
-		fmt.Fprintln(os.Stderr, "usage: panda mcp [flags]\n\nServes Model Context Protocol tools for AI agents over stdio, or streamable HTTP with -port.\n\nflags:")
+		fmt.Fprintln(os.Stderr, "usage: scout mcp [flags]\n\nServes Model Context Protocol tools for AI agents over stdio, or streamable HTTP with -port.\n\nflags:")
 		fs.PrintDefaults()
 	}
 	port := fs.Int("port", 0, "serve streamable HTTP at http://HOST:PORT/mcp instead of stdio")
 	host := fs.String("host", "127.0.0.1", "address to bind with -port")
-	ua := fs.String("user-agent", "", "user agent (default: panda.UserAgent, Chrome on macOS)")
+	ua := fs.String("user-agent", "", "user agent (default: scout.UserAgent, Chrome on macOS)")
 	tz := fs.String("timezone", "", "time zone, an IANA name such as Europe/Zurich (default: the system's)")
 	viewport := fs.String("viewport", "1440x900", "viewport size WxH")
 	navTimeout := fs.Duration("nav-timeout", 30*time.Second, "navigation timeout")
@@ -95,7 +95,7 @@ func runMCP(args []string) {
 		fatalf("%v", err)
 	}
 	warnPublic(logger, addr)
-	fmt.Fprintf(os.Stderr, "panda MCP server on http://%s/mcp\n", ln.Addr())
+	fmt.Fprintf(os.Stderr, "scout MCP server on http://%s/mcp\n", ln.Addr())
 	hs := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	go func() {
 		<-ctx.Done()

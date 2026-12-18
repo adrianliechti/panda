@@ -5,7 +5,7 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"panda/js/regexp"
+	"scout/js/regexp"
 )
 
 // RegExp objects (§22.2).

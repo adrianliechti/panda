@@ -12,22 +12,22 @@ import (
 	"syscall"
 	"time"
 
-	"panda/browser"
-	"panda/cdp"
+	"scout/browser"
+	"scout/cdp"
 )
 
-// runCDP serves panda over the Chrome DevTools Protocol, so that Puppeteer
+// runCDP serves scout over the Chrome DevTools Protocol, so that Puppeteer
 // (puppeteer.connect), Playwright (chromium.connectOverCDP), chromedp and
 // other CDP clients can drive it. Clients discover the browser endpoint at
 // http://127.0.0.1:9222/json/version.
 func runCDP(args []string) {
-	fs := flag.NewFlagSet("panda cdp", flag.ExitOnError)
+	fs := flag.NewFlagSet("scout cdp", flag.ExitOnError)
 	fs.Usage = func() {
-		fmt.Fprintln(os.Stderr, "usage: panda cdp [flags]\n\nServes the Chrome DevTools Protocol (Puppeteer, Playwright connectOverCDP, chromedp).\n\nflags:")
+		fmt.Fprintln(os.Stderr, "usage: scout cdp [flags]\n\nServes the Chrome DevTools Protocol (Puppeteer, Playwright connectOverCDP, chromedp).\n\nflags:")
 		fs.PrintDefaults()
 	}
 	addr := fs.String("addr", "127.0.0.1:9222", "listen address (host:port)")
-	ua := fs.String("user-agent", "", "user agent (default: panda.UserAgent, Chrome on macOS)")
+	ua := fs.String("user-agent", "", "user agent (default: scout.UserAgent, Chrome on macOS)")
 	tz := fs.String("timezone", "", "time zone, an IANA name such as Europe/Zurich (default: the system's)")
 	viewport := fs.String("viewport", "1920x1080", "viewport size WxH")
 	navTimeout := fs.Duration("nav-timeout", 30*time.Second, "navigation and request timeout")

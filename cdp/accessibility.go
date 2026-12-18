@@ -6,8 +6,8 @@ import (
 
 	"golang.org/x/net/html"
 
-	"panda/ax"
-	"panda/browser"
+	"scout/ax"
+	"scout/browser"
 )
 
 func init() {

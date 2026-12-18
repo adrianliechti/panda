@@ -10,7 +10,7 @@ import (
 	"crypto/rand"
 	"encoding/asn1"
 
-	"panda/js"
+	"scout/js"
 )
 
 // pqScheme is one algorithm; the KEMs set encaps/decaps, the signature

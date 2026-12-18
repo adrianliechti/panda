@@ -13,8 +13,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"panda/browser"
-	"panda/js"
+	"scout/browser"
+	"scout/js"
 )
 
 // View is the window that shows a Tab. Its methods are called from the
@@ -38,7 +38,7 @@ type Location struct {
 	Loading                 bool
 }
 
-// Tab is one panda page shown in a View. The window's input goes through
+// Tab is one scout page shown in a View. The window's input goes through
 // its methods, which never block: they queue the work for a goroutine that
 // drives the page, and another goroutine paints the page whenever it
 // changed.
@@ -233,7 +233,7 @@ func (t *Tab) post(fn func()) {
 	select {
 	case t.tasks <- fn:
 	default:
-		log.Print("panda: page busy, input dropped")
+		log.Print("scout: page busy, input dropped")
 	}
 }
 
@@ -510,7 +510,7 @@ const startPage = `<!doctype html>
 <html>
 <head>
 <meta charset="utf-8">
-<title>panda</title>
+<title>scout</title>
 <style>
   body { margin: 0; font: 16px/1.5 -apple-system, "Helvetica Neue", Helvetica, Arial, sans-serif; color: #1d1d1f; background: #f5f5f7; }
   main { max-width: 560px; margin: 0 auto; padding: 72px 24px; }
@@ -526,7 +526,7 @@ const startPage = `<!doctype html>
 </head>
 <body>
 <main>
-  <h1>panda</h1>
+  <h1>scout</h1>
   <p>A browser engine in pure Go, in a native window.</p>
   <form action="https://html.duckduckgo.com/html/">
     <input name="q" placeholder="Search DuckDuckGo">
@@ -536,7 +536,7 @@ const startPage = `<!doctype html>
     <li><a href="https://example.com">example.com</a></li>
     <li><a href="https://go.dev">go.dev</a></li>
     <li><a href="https://news.ycombinator.com">Hacker News</a></li>
-    <li><a href="https://en.wikipedia.org/wiki/Giant_panda">Wikipedia: Giant panda</a></li>
+    <li><a href="https://en.wikipedia.org/wiki/Giant_panda">Wikipedia: Giant scout</a></li>
   </ul>
 </main>
 </body>

@@ -12,8 +12,8 @@ import (
 
 	"golang.org/x/net/html"
 
-	"panda/layout"
-	"panda/layout/font"
+	"scout/layout"
+	"scout/layout/font"
 )
 
 // cssPx formats a pixel length like Chrome (6 significant digits).

@@ -2,7 +2,7 @@ package browser
 
 import (
 	"golang.org/x/net/html"
-	"panda/js"
+	"scout/js"
 )
 
 // mediaTrackMutation runs the <track> insertion steps: when a track element

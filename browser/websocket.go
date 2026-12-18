@@ -16,7 +16,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"panda/js"
+	"scout/js"
 )
 
 // WebSocket client (RFC 6455) behind net.js. The opening handshake goes
@@ -252,7 +252,7 @@ func (s *wsSocket) enqueue(frame []byte, n int) {
 func (p *Page) wsRun(ctx context.Context, s *wsSocket, u *url.URL, protocols []string, origin string, deliver func(args ...any)) {
 	conn, br, protocol, err := p.wsHandshake(ctx, u, protocols, origin)
 	if err != nil {
-		p.b.log.Debug("panda: websocket handshake failed", "url", u.String(), "err", err)
+		p.b.log.Debug("scout: websocket handshake failed", "url", u.String(), "err", err)
 		deliver("fail")
 		s.shutdown()
 		return

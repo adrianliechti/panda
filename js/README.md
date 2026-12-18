@@ -1,6 +1,6 @@
-# panda/js
+# scout/js
 
-A pure-Go (no cgo) JavaScript engine for the panda headless browser. Its
+A pure-Go (no cgo) JavaScript engine for the scout headless browser. Its
 design follows [QuickJS-ng](https://github.com/quickjs-ng/quickjs) (MIT):
 source → AST → stack-machine bytecode → interpreter. ECMA-262 is the
 normative reference; functions implementing abstract operations are named
@@ -9,7 +9,7 @@ after them and cite the section. Only the standard library is used.
 The embedding API is our own, designed for a browser host (DOM classes with
 thousands of natives, wrappers mapping back to Go objects, several realms per
 page, an HTML event loop, ES modules). It is documented in [doc.go](doc.go)
-(`go doc panda/js`).
+(`go doc scout/js`).
 
 ## Layout
 
@@ -30,7 +30,7 @@ page, an HTML event loop, ES modules). It is documented in [doc.go](doc.go)
 | `api*.go`, `host.go`, `doc.go` | embedding API (values, objects, host classes, exotic objects, realms, modules, errors, console) |
 | `bench/` | benchmarks: binding-heavy workloads, startup, browser page startup |
 | `testdata/quickjs/` | QuickJS-ng test files (MIT, see LICENSE there) |
-| `../cmd/pjs` | small CLI: `go run ./cmd/pjs [-m] [-d] file.js` (no file: REPL) |
+| `../cmd/sjs` | small CLI: `go run ./cmd/sjs [-m] [-d] file.js` (no file: REPL) |
 
 ## Language and library
 
@@ -149,7 +149,7 @@ page, an HTML event loop, ES modules). It is documented in [doc.go](doc.go)
 The QuickJS-ng test files in `testdata/quickjs` run as subtests of
 `TestQuickJS`:
 
-    cd /Users/adrian/Projects/panda && CGO_ENABLED=0 go test ./js/ -run TestQuickJS -v
+    cd /Users/adrian/Projects/scout && CGO_ENABLED=0 go test ./js/ -run TestQuickJS -v
 
 | File | Pass | Fail |
 |---|---|---|
@@ -168,22 +168,22 @@ The QuickJS-ng test files in `testdata/quickjs` run as subtests of
 | test_queue_microtask.js | 4 | 0 |
 | **Total** | **91** | **9** |
 
-Six failures are deliberate, because panda follows V8 (what pages see in
+Six failures are deliberate, because scout follows V8 (what pages see in
 Chrome) where QuickJS has its own conventions:
 
 - `null_or_undefined.js` expects QuickJS's wording "cannot read property
-  'x' of null". panda says "Cannot read properties of null (reading 'x')".
+  'x' of null". scout says "Cannot read properties of null (reading 'x')".
 - `test_builtin.js` / `test_exception_source_pos`,
   `test_exception_prepare_stack` and `test_exception_stack_size_limit`
-  expect the position of `throw new Error()` at `Error`. V8, and panda,
+  expect the position of `throw new Error()` at `Error`. V8, and scout,
   report the `new` token.
 - `test_builtin.js` / `test_function` expects QuickJS's multi-line
-  `function () {\n    [native code]\n}`. panda prints V8's one line,
+  `function () {\n    [native code]\n}`. scout prints V8's one line,
   `function max() { [native code] }`, with the function's name. Functions
   of the embedder's own scripts (`CompileBuiltin`, `RunBuiltin`) read as
   native too, and their frames stay out of stack traces.
 - `test_builtin.js` / `test_number` expects QuickJS's digits for
-  `(1.3).toString(7)`. panda gives V8's, `1.204620462046204621`.
+  `(1.3).toString(7)`. scout gives V8's, `1.204620462046204621`.
 
 One assertion of `test_builtin.js` / `test_regexp` is changed to V8's
 message for `/[a-]/v` ("Invalid regular expression: /[a-]/v: Invalid
@@ -193,10 +193,10 @@ The other three:
 
 - `array-sort-identical-values.js`: expects QuickJS's order for a
   comparator that always returns 0.5. That order is implementation-defined.
-  panda keeps the input order, as V8's binary insertion sort would.
+  scout keeps the input order, as V8's binary insertion sort would.
 - `test_builtin.js` / `test_typed_array`: expects a TypeError when a species
   getter shrinks a resizable ArrayBuffer during `slice`. ES2024 allows the
-  shrink and copies only what is left, and panda follows ES2024.
+  shrink and copies only what is left, and scout follows ES2024.
 - `test_language.js` / `test_argument_scope`: a sloppy `eval("var x")` in a
   parameter default should declare `x` in a parameter scope separate from
   the body's `var x`.
@@ -245,7 +245,7 @@ are ns/op on an Apple M-series machine, from the last side-by-side run with
 goja (since removed from the module; see the git history of
 js/bench/goja_test.go to rerun it).
 
-| Workload | panda | goja |
+| Workload | scout | goja |
 |---|---|---|
 | getter loop (native accessor) | 42 | 88 |
 | method with string argument | 78 | 130 |

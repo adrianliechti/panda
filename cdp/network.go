@@ -8,7 +8,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"panda/browser"
+	"scout/browser"
 )
 
 func init() {

@@ -12,17 +12,17 @@ import (
 	"syscall"
 	"time"
 
-	"panda/browser"
-	"panda/webdriver"
+	"scout/browser"
+	"scout/webdriver"
 )
 
-// runDriver serves panda over WebDriver: the classic HTTP protocol
+// runDriver serves scout over WebDriver: the classic HTTP protocol
 // (Selenium, WebdriverIO, Nightwatch: like chromedriver or geckodriver) and
 // WebDriver BiDi on the same port.
 func runDriver(args []string) {
-	fs := flag.NewFlagSet("panda driver", flag.ExitOnError)
+	fs := flag.NewFlagSet("scout driver", flag.ExitOnError)
 	fs.Usage = func() {
-		fmt.Fprintln(os.Stderr, `usage: panda driver [flags]
+		fmt.Fprintln(os.Stderr, `usage: scout driver [flags]
 
 Serves WebDriver: the classic HTTP protocol and WebDriver BiDi on one port.
 Every session gets its own browser.
@@ -43,7 +43,7 @@ flags:`)
 	port := fs.Int("port", 0, "listen on this port of the -addr host (chromedriver's flag)")
 	urlBase := fs.String("url-base", "", "path prefix of every endpoint, e.g. /wd/hub")
 	maxSessions := fs.Int("max-sessions", 0, "maximum number of concurrent sessions (0: no limit)")
-	ua := fs.String("user-agent", "", "default user agent (default: panda.UserAgent, Chrome on macOS)")
+	ua := fs.String("user-agent", "", "default user agent (default: scout.UserAgent, Chrome on macOS)")
 	tz := fs.String("timezone", "", "time zone, an IANA name such as Europe/Zurich (default: the system's)")
 	viewport := fs.String("viewport", "1920x1080", "default viewport (window) size WxH")
 	navTimeout := fs.Duration("nav-timeout", 60*time.Second, "network timeout of a request")
@@ -104,7 +104,7 @@ flags:`)
 		fatalf("%v", err)
 	}
 	warnPublic(logger, *addr)
-	fmt.Fprintf(os.Stderr, "panda WebDriver server on http://%s%s\n", ln.Addr(), *urlBase)
+	fmt.Fprintf(os.Stderr, "scout WebDriver server on http://%s%s\n", ln.Addr(), *urlBase)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

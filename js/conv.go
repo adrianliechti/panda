@@ -6,7 +6,7 @@ import (
 	"strconv"
 	"strings"
 
-	"panda/js/parser"
+	"scout/js/parser"
 )
 
 // toBoolean implements §7.1.2 ToBoolean.

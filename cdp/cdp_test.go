@@ -18,7 +18,7 @@ import (
 
 	"github.com/coder/websocket"
 
-	"panda/browser"
+	"scout/browser"
 )
 
 type client struct {

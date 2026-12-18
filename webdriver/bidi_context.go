@@ -11,10 +11,10 @@ import (
 
 	"golang.org/x/net/html"
 
-	"panda/ax"
-	"panda/browser"
-	"panda/internal/jsport"
-	"panda/js"
+	"scout/ax"
+	"scout/browser"
+	"scout/internal/jsport"
+	"scout/js"
 )
 
 // ctxArg resolves a browsing context parameter.
@@ -356,7 +356,7 @@ func init() {
 	}
 	bidiHandlers["browsingContext.captureScreenshot"] = bidiScreenshot
 	bidiHandlers["browsingContext.print"] = func(ss *Session, r *bidiRequest) (any, error) {
-		return nil, errorf(errUnsupportedOperation, "unsupported operation: panda cannot print to PDF")
+		return nil, errorf(errUnsupportedOperation, "unsupported operation: scout cannot print to PDF")
 	}
 	bidiHandlers["browsingContext.locateNodes"] = bidiLocateNodes
 }
@@ -461,7 +461,7 @@ func bidiScreenshot(ss *Session, r *bidiRequest) (any, error) {
 		return nil, err
 	}
 	if b.parent != nil || b.frame.IsPopup() {
-		return nil, errorf(errUnsupportedOperation, "unsupported operation: panda captures the top-level document of a tab only")
+		return nil, errorf(errUnsupportedOperation, "unsupported operation: scout captures the top-level document of a tab only")
 	}
 	origin, err := r.str("origin", false)
 	if err != nil {

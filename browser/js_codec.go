@@ -18,7 +18,7 @@ import (
 	"golang.org/x/text/encoding/charmap"
 	"golang.org/x/text/encoding/htmlindex"
 	"golang.org/x/text/transform"
-	"panda/js"
+	"scout/js"
 )
 
 // Natives behind CompressionStream / DecompressionStream, TextDecoder and

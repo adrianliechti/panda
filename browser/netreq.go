@@ -16,7 +16,7 @@ import (
 	"strings"
 	"time"
 
-	"panda/js"
+	"scout/js"
 )
 
 // The network primitive behind fetch(), XMLHttpRequest and EventSource:

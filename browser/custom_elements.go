@@ -4,7 +4,7 @@ import (
 	"strings"
 
 	"golang.org/x/net/html"
-	"panda/js"
+	"scout/js"
 )
 
 // Custom elements (HTML §4.13): the registry, element creation and

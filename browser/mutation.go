@@ -2,7 +2,7 @@ package browser
 
 import (
 	"golang.org/x/net/html"
-	"panda/js"
+	"scout/js"
 )
 
 // All DOM mutations made through the JavaScript API go through these

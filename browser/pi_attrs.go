@@ -4,8 +4,8 @@ import (
 	"strings"
 
 	"golang.org/x/net/html"
-	"panda/internal/htmlparse"
-	"panda/js"
+	"scout/internal/htmlparse"
+	"scout/js"
 )
 
 // Processing instruction attributes (DOM): a processing instruction's

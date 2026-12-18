@@ -4,7 +4,7 @@ import (
 	"sync"
 	"time"
 
-	"panda/js"
+	"scout/js"
 )
 
 // Navigation Timing: the fetch timing of a document's navigation, and the

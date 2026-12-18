@@ -5,7 +5,7 @@ import (
 	"strings"
 
 	"golang.org/x/net/html"
-	"panda/js"
+	"scout/js"
 )
 
 // ElementInternals and form-associated custom elements (HTML §4.13.7,

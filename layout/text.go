@@ -6,7 +6,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"panda/layout/font"
+	"scout/layout/font"
 )
 
 // Text processing for inline layout (css-text-3): white space collapsing

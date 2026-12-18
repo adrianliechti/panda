@@ -4,7 +4,7 @@ import (
 	"errors"
 	"sync/atomic"
 
-	"panda/js"
+	"scout/js"
 )
 
 // errFrozen is returned by JavaScript entry points of a frozen page.
@@ -41,7 +41,7 @@ func (p *Page) ScriptsEnabled() bool { return !p.js.disabled.Load() }
 // interrupted, and timers, listeners, promise jobs and scripts no longer
 // run (nor does the load event's internal work). The DOM stays readable at
 // once, however busy the page's scripts kept the event loop. Meant for
-// taking a final snapshot (cmd/panda); any goroutine may call it.
+// taking a final snapshot (cmd/scout); any goroutine may call it.
 func (p *Page) Freeze() {
 	p.js.frozen.Store(true)
 	p.interruptScript("page frozen")

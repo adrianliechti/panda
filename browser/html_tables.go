@@ -5,7 +5,7 @@ package browser
 
 import (
 	"golang.org/x/net/html"
-	"panda/js"
+	"scout/js"
 )
 
 // tableRows returns a table's rows collection: thead rows, then rows that

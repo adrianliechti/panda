@@ -1,4 +1,4 @@
-module panda
+module scout
 
 go 1.27.5
 

@@ -4,7 +4,7 @@ import (
 	"strings"
 
 	"golang.org/x/net/html"
-	"panda/js"
+	"scout/js"
 )
 
 // docNamed backs the named properties of an HTML document (HTML "DOM tree

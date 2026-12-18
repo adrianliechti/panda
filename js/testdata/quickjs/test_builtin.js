@@ -987,7 +987,7 @@ function test_regexp()
     } catch (_ex) {
         ex = _ex;
     }
-    // panda reports V8's message (upstream: "invalid character in class in regular expression")
+    // scout reports V8's message (upstream: "invalid character in class in regular expression")
     assert(ex?.message, "Invalid regular expression: /[a-]/v: Invalid character in character class");
 
     eval("/[\\-]/");

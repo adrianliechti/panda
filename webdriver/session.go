@@ -13,8 +13,8 @@ import (
 	"sync"
 	"time"
 
-	"panda/browser"
-	"panda/js"
+	"scout/browser"
+	"scout/js"
 )
 
 // Session is a WebDriver session: one browser with its windows.
@@ -617,15 +617,15 @@ func (s *Server) startSession(req map[string]any, host string, bidiOnly bool) (*
 		ss.bidiOnly = bidiOnly
 	}
 
-	// panda:options and the useful goog:chromeOptions arguments
-	if po, ok := req["panda:options"].(map[string]any); ok {
+	// scout:options and the useful goog:chromeOptions arguments
+	if po, ok := req["scout:options"].(map[string]any); ok {
 		if v, ok := po["userAgent"].(string); ok {
 			bo.UserAgent = v
 		}
 		if v, ok := po["viewport"].(string); ok {
 			w, h, err := parseSize(v)
 			if err != nil {
-				return nil, errorf(errInvalidArgument, "panda:options viewport: %v", err)
+				return nil, errorf(errInvalidArgument, "scout:options viewport: %v", err)
 			}
 			bo.ViewportWidth, bo.ViewportHeight = w, h
 		}
@@ -693,7 +693,7 @@ func (s *Server) startSession(req map[string]any, host string, bidiOnly bool) (*
 	opts := ss.b.Options()
 	name, _ := req["browserName"].(string)
 	if name == "" {
-		name = "panda"
+		name = "scout"
 	}
 	prompts := any("dismiss and notify")
 	if len(ss.prompts) > 0 {
@@ -719,7 +719,7 @@ func (s *Server) startSession(req map[string]any, host string, bidiOnly bool) (*
 		"timeouts":                  ss.timeouts.json(),
 		"unhandledPromptBehavior":   prompts,
 		"userAgent":                 opts.UserAgent,
-		"panda:options": map[string]any{
+		"scout:options": map[string]any{
 			"userAgent": opts.UserAgent,
 			"viewport":  fmt.Sprintf("%dx%d", opts.ViewportWidth, opts.ViewportHeight),
 		},
@@ -818,10 +818,10 @@ func parseTimeouts(obj map[string]json.RawMessage, t timeouts) (timeouts, error)
 
 var promptBehaviors = map[string]bool{"dismiss": true, "accept": true, "dismiss and notify": true, "accept and notify": true, "ignore": true}
 
-var browserNames = map[string]bool{"panda": true, "chrome": true, "chromium": true, "chrome-headless-shell": true, "headless chrome": true}
+var browserNames = map[string]bool{"scout": true, "chrome": true, "chromium": true, "chrome-headless-shell": true, "headless chrome": true}
 
 // processCapabilities validates and merges the requested capabilities and
-// returns the first set panda matches.
+// returns the first set scout matches.
 func processCapabilities(r *request) (map[string]any, error) {
 	var always map[string]json.RawMessage
 	var first []map[string]json.RawMessage
@@ -976,10 +976,10 @@ func validateCap(name string, raw json.RawMessage) (any, error) {
 	return nil, errorf(errInvalidArgument, "unrecognized capability: %s", name)
 }
 
-// matchCaps returns why panda cannot satisfy caps ("" if it can).
+// matchCaps returns why scout cannot satisfy caps ("" if it can).
 func matchCaps(caps map[string]any) string {
 	if n, ok := caps["browserName"].(string); ok && !browserNames[strings.ToLower(n)] {
-		return fmt.Sprintf("browserName %q (panda answers to panda, chrome and chromium)", n)
+		return fmt.Sprintf("browserName %q (scout answers to scout, chrome and chromium)", n)
 	}
 	return ""
 }

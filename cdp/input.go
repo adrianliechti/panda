@@ -1,7 +1,7 @@
 package cdp
 
 import (
-	"panda/browser"
+	"scout/browser"
 )
 
 func init() {

@@ -3,9 +3,9 @@ package js
 import (
 	"fmt"
 	"math"
-	"panda/js/regexp"
 	"reflect"
 	"runtime/debug"
+	"scout/js/regexp"
 	"strings"
 	"sync"
 	"sync/atomic"

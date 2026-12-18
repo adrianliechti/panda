@@ -1,10 +1,10 @@
-// Command panda is panda's command line: it loads web pages from the shell
+// Command scout is scout's command line: it loads web pages from the shell
 // and serves the browser to automation clients.
 //
 // Usage:
 //
-//	panda <command> [flags] <url|file|-> [args]
-//	panda <server> [flags]
+//	scout <command> [flags] <url|file|-> [args]
+//	scout <server> [flags]
 //
 // Page commands:
 //
@@ -12,8 +12,8 @@
 //	text          page content as plain text
 //	html          the DOM serialized as HTML, after scripts ran
 //	state         what an AI agent sees: content plus interactive [id]s
-//	eval          evaluate a JavaScript expression in the page: panda eval URL 'document.title'
-//	screenshot    render the page to PNG or JPEG: panda screenshot URL -o page.png [-full] [-selector X] [-scale 2]
+//	eval          evaluate a JavaScript expression in the page: scout eval URL 'document.title'
+//	screenshot    render the page to PNG or JPEG: scout screenshot URL -o page.png [-full] [-selector X] [-scale 2]
 //
 // Servers:
 //
@@ -23,7 +23,7 @@
 //
 // The page can be a URL (https:// is added when the scheme is missing), a
 // local HTML file, or - to read HTML from stdin. Flags may come before or
-// after the URL; run "panda help" or "panda <server> -h" for the lists.
+// after the URL; run "scout help" or "scout <server> -h" for the lists.
 package main
 
 import (
@@ -34,21 +34,21 @@ import (
 	"strings"
 )
 
-const usage = `panda is a headless browser: it loads web pages from the shell and serves
+const usage = `scout is a headless browser: it loads web pages from the shell and serves
 the browser to automation clients.
 
-usage: panda <command> [flags] <url|file|-> [args]
-       panda <server> [flags]
+usage: scout <command> [flags] <url|file|-> [args]
+       scout <server> [flags]
 
 page commands:
   markdown, md   page content as Markdown
   text           page content as plain text
   html           the DOM serialized as HTML, after scripts ran
   state          what an AI agent sees: content plus interactive [id]s
-  eval           evaluate JavaScript in the page: panda eval URL 'document.title'
-  screenshot     render the page to an image: panda screenshot URL -o page.png
+  eval           evaluate JavaScript in the page: scout eval URL 'document.title'
+  screenshot     render the page to an image: scout screenshot URL -o page.png
 
-servers (run "panda <server> -h" for their flags):
+servers (run "scout <server> -h" for their flags):
   cdp            Chrome DevTools Protocol on 127.0.0.1:9222 (Puppeteer, Playwright, chromedp)
   driver         WebDriver classic and BiDi on 127.0.0.1:4444 (Selenium, WebdriverIO,
                  Puppeteer with protocol: 'webDriverBiDi')
@@ -60,14 +60,14 @@ DOMContentLoaded and then stop its scripts; for pages that render late use
 -until load, -until idle, -wait 2s or -wait-for SELECTOR.
 
 examples:
-  panda md example.com
-  panda md -selector main -images https://go.dev/doc/
-  panda state -wait-for '#results' https://duckduckgo.com/html/?q=panda
-  panda eval https://example.com 'document.querySelectorAll("a").length'
-  panda screenshot -full -scale 2 -o go.png https://go.dev
-  curl -s https://example.com | panda text -
-  panda driver -addr 127.0.0.1:4444
-  panda cdp -addr 127.0.0.1:9222
+  scout md example.com
+  scout md -selector main -images https://go.dev/doc/
+  scout state -wait-for '#results' https://duckduckgo.com/html/?q=scout
+  scout eval https://example.com 'document.querySelectorAll("a").length'
+  scout screenshot -full -scale 2 -o go.png https://go.dev
+  curl -s https://example.com | scout text -
+  scout driver -addr 127.0.0.1:4444
+  scout cdp -addr 127.0.0.1:9222
 
 page command flags:
 `
@@ -92,7 +92,7 @@ func main() {
 	case "md", "markdown", "text", "html", "state", "eval", "screenshot":
 		runPage(cmd, args)
 	default:
-		fatalf("unknown command %q (run \"panda help\")", cmd)
+		fatalf("unknown command %q (run \"scout help\")", cmd)
 	}
 }
 
@@ -123,7 +123,7 @@ func parseSize(s string) (int, int, error) {
 }
 
 func fatalf(format string, args ...any) {
-	fmt.Fprintln(os.Stderr, "panda: "+fmt.Sprintf(format, args...))
+	fmt.Fprintln(os.Stderr, "scout: "+fmt.Sprintf(format, args...))
 	pprof.StopCPUProfile()
 	os.Exit(1)
 }

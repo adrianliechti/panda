@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"sort"
 
-	"panda/browser"
+	"scout/browser"
 )
 
 func init() {
@@ -12,7 +12,7 @@ func init() {
 		if ss != nil {
 			return map[string]any{"ready": false, "message": "already connected to a session"}, nil
 		}
-		return map[string]any{"ready": true, "message": "panda is ready to create a session"}, nil
+		return map[string]any{"ready": true, "message": "scout is ready to create a session"}, nil
 	}
 	bidiHandlers["session.new"] = bidiNewSession
 	bidiHandlers["session.end"] = func(ss *Session, r *bidiRequest) (any, error) {

@@ -5,9 +5,9 @@ import (
 	"strings"
 
 	"golang.org/x/net/html"
-	"panda/js"
+	"scout/js"
 
-	"panda/browser"
+	"scout/browser"
 )
 
 // Node is one accessibility node.

@@ -1,8 +1,8 @@
-// Package agent is panda's AI-facing browser API: a compact text view of the
+// Package agent is scout's AI-facing browser API: a compact text view of the
 // page whose interactive elements carry short [id]s, and actions on those ids
 // that report what happened ("navigated to …", "page changed", "no change").
 //
-// It is used as a library and by panda/mcp ("panda mcp"). The design follows the lessons of
+// It is used as a library and by scout/mcp ("scout mcp"). The design follows the lessons of
 // browser-use 1.0 (accessibility-tree state, one-line outcomes, precise
 // failure reasons, dialogs surfaced in the result).
 package agent
@@ -19,7 +19,7 @@ import (
 
 	"golang.org/x/net/html"
 
-	"panda/browser"
+	"scout/browser"
 )
 
 // Options configure a Session.
@@ -45,10 +45,10 @@ type Options struct {
 	// Navigate considers it loaded (WaitUntil "load" or "domcontentloaded",
 	// then at most 500ms of settling), so reading the page does not wait for
 	// scripts that keep the event loop busy (ads, trackers). For read-only
-	// use such as cmd/panda: actions that need JavaScript stop working.
+	// use such as cmd/scout: actions that need JavaScript stop working.
 	StopScriptsAfterLoad bool
 	// AllowFileURLs permits navigating to file: URLs. Only for local tools
-	// (cmd/panda): an agent driving a remote session must not read the
+	// (cmd/scout): an agent driving a remote session must not read the
 	// server's files.
 	AllowFileURLs bool
 }

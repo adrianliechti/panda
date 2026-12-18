@@ -1,5 +1,5 @@
 // Package jsport holds the helpers between Go code ported from goja and the
-// panda/js engine (see browser/ENGINE.md). Packages use them through the
+// scout/js engine (see browser/ENGINE.md). Packages use them through the
 // unexported wrappers tools/gojaport emits (browser/jsbind.go, cdp/jsport.go...).
 package jsport
 
@@ -9,10 +9,10 @@ import (
 	"strconv"
 	"strings"
 
-	"panda/js"
+	"scout/js"
 )
 
-// Helpers between the browser and the JavaScript engine (panda/js). See
+// Helpers between the browser and the JavaScript engine (scout/js). See
 // ENGINE.md for the design. Most of them keep the shape the bindings had on
 // the previous engine, so that tools/gojaport can translate code
 // mechanically.

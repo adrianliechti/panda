@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"golang.org/x/net/html"
-	"panda/js"
+	"scout/js"
 )
 
 // Page is a browser tab. All document and JavaScript state is owned by the
@@ -866,13 +866,13 @@ func (p *Page) SetViewport(w, h int) {
 	})
 }
 
-// runTask runs one event-loop task. A panic (a bug in panda or in a Go
+// runTask runs one event-loop task. A panic (a bug in scout or in a Go
 // callback) is logged and reported instead of killing the process.
 func (p *Page) runTask(fn func()) {
 	defer func() {
 		if r := recover(); r != nil {
 			stack := string(debug.Stack())
-			p.b.log.Error("panda: panic in page task", "page", p.ID, "panic", r, "stack", stack)
+			p.b.log.Error("scout: panic in page task", "page", p.ID, "panic", r, "stack", stack)
 			c := p.ctx
 			p.jsDepth = 0
 			if c != nil {

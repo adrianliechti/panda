@@ -8,10 +8,10 @@ import (
 	"strconv"
 	"strings"
 
-	"panda/js"
+	"scout/js"
 )
 
-// A Profile is the device panda presents to pages and servers. All of its
+// A Profile is the device scout presents to pages and servers. All of its
 // values are derived from the user agent (and the viewport), so that
 // navigator.platform, navigator.userAgentData, the Sec-CH-UA request headers,
 // the screen and the window sizes agree with each other, as they do in a

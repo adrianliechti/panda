@@ -9,11 +9,11 @@ import (
 
 	"golang.org/x/net/html"
 
-	"panda/layout"
-	"panda/paint"
+	"scout/layout"
+	"scout/paint"
 )
 
-// The bridge to panda/layout: computed styles mapped to layout.Style (cached
+// The bridge to scout/layout: computed styles mapped to layout.Style (cached
 // per element style: an element's entry is reused while the cascade keeps
 // its cssElemStyle), the flat tree, generated content and scroll offsets.
 
@@ -1927,7 +1927,7 @@ func (s *lyStyler) clip(st *layout.Style, es *cssElemStyle, get func(string) str
 }
 
 // lyIsIconFont reports whether a font family is an icon web font (whose
-// ligatures and private-use glyphs panda cannot draw).
+// ligatures and private-use glyphs scout cannot draw).
 func lyIsIconFont(f string) bool {
 	f = strings.ToLower(f)
 	for _, k := range []string{"icon", "material symbols", "awesome", "glyph", "fontello", "icomoon", "feather", "ionicons", "bootstrap-icons", "remixicon", "codicon", "dashicons"} {

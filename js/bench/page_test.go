@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"panda/js"
+	"scout/js"
 )
 
 // End-to-end page startup: a new runtime, ~600 native members on DOM-named
@@ -44,7 +44,7 @@ var pageClasses = [][2]string{
 
 const pageMembers = 4 + 4 + 2
 
-var pagePandaClasses = func() map[string]*js.Class {
+var pageScoutClasses = func() map[string]*js.Class {
 	noop := func(c *js.Call) (js.Value, error) { return js.Undefined, nil }
 	out := map[string]*js.Class{}
 	for _, pc := range pageClasses {
@@ -74,19 +74,19 @@ func loadPolyfills(tb testing.TB) [][2]string {
 	return out
 }
 
-var pandaPolyfillScripts []*js.Script
+var scoutPolyfillScripts []*js.Script
 
-func pandaScripts(tb testing.TB) []*js.Script {
-	if pandaPolyfillScripts == nil {
+func scoutScripts(tb testing.TB) []*js.Script {
+	if scoutPolyfillScripts == nil {
 		for _, f := range loadPolyfills(tb) {
-			s, err := js.Compile("panda:"+f[0], f[1])
+			s, err := js.Compile("scout:"+f[0], f[1])
 			if err != nil {
 				tb.Fatalf("%s: %v", f[0], err)
 			}
-			pandaPolyfillScripts = append(pandaPolyfillScripts, s)
+			scoutPolyfillScripts = append(scoutPolyfillScripts, s)
 		}
 	}
-	return pandaPolyfillScripts
+	return scoutPolyfillScripts
 }
 
 var nativeNames = []string{"bcDeliver", "bcPost", "blobBytes", "blobLookup", "blobURLs", "callbackInterface", "canvasColor", "clipboardData", "clipboardRead", "clipboardWrite", "cloneSym", "codeLike", "compressor", "countEvent", "createDocument", "decode", "decompressor", "defineEventHandler", "defineHandlerProps", "detachDataTransfer", "detachedSym", "dispatchTrusted", "documentContentType", "documentURL", "encodeInto", "encodingName", "extractBody", "fetch", "formData", "formDataEntries", "globalConnect", "globalMessage", "hiddenSymbol", "importScriptFetch", "indexedList", "isForbiddenRequestHeader", "isIdentCodePoint", "isNode", "isWorker", "makeFileList", "makeRectList", "nativeFn", "newCustomStateSet", "newMediaError", "ownerBlob", "parseHTMLDocument", "parseMime", "parseURL", "parseXMLDocument", "permissionState", "policyAllows", "portBridgeAttach", "portBridgeNew", "portBridgeSend", "portInternals", "prepareWindowMessage", "proxyKind", "realmCloneSym", "realmDecoders", "request", "requestAbort", "requestStream", "resourceTimingsReady", "responseFromParts", "responseParts", "serialize", "serializeWithTransfer", "setEventParent", "setHelpers", "setWorkerLocation", "sharedWorkerConnect", "stateOfPermission", "streamFromBytes", "streamIsDisturbed", "streamReadAllBytesCb", "takeResourceTimings", "textDecoder", "trackInserted", "transferArg", "transferSym", "urlCanon", "urlSet", "utf8Encode", "visible", "wc", "wcAesCbc", "wcAesCtr", "wcAesGcm", "wcAesKw", "wcB64Decode", "wcB64Encode", "wcDerive", "wcDeserialize", "wcDigest", "wcEcGenerate", "wcEcSign", "wcEcVerify", "wcEdGenerate", "wcEdSign", "wcEdVerify", "wcExport", "wcHkdf", "wcHmac", "wcHmacVerify", "wcImportEcJwk", "wcImportEcRaw", "wcImportOkpJwk", "wcImportOkpRaw", "wcImportPkcs8", "wcImportRsaJwk", "wcImportSpki", "wcPbkdf2", "wcRandom", "wcRsaGenerate", "wcRsaInfo", "wcRsaOaep", "wcRsaPkcs1Sign", "wcRsaPkcs1Verify", "wcRsaPssSign", "wcRsaPssVerify", "wcSerialize", "wcXGenerate", "workerClose", "workerGlobalPost", "workerInfo", "workerMessage", "workerNew", "workerPost", "workerRunScript", "workerTerminate", "wsAbort", "wsClose", "wsConnect", "wsSend"}
@@ -140,19 +140,19 @@ globalThis.DOMImplementation = function DOMImplementation() {};
 var crypto = { randomUUID() { return '00000000-0000-4000-8000-000000000000' }, getRandomValues(a) { return a }, subtle: {} };
 `
 
-// pandaPage builds one page; it returns the first polyfill error.
-func pandaPageStartup(scripts []*js.Script) error {
+// scoutPage builds one page; it returns the first polyfill error.
+func scoutPageStartup(scripts []*js.Script) error {
 	rt := js.New()
 	re := rt.Realm()
 	for _, pc := range pageClasses {
-		re.Install(pagePandaClasses[pc[0]])
+		re.Install(pageScoutClasses[pc[0]])
 	}
 	g := re.Global()
 	g.Set("window", js.ObjectValue(g))
 	g.Set("self", js.ObjectValue(g))
-	g.Set("document", js.ObjectValue(re.NewInstance(pagePandaClasses["Document"], nil)))
-	g.Set("navigator", js.ObjectValue(re.NewInstance(pagePandaClasses["Navigator"], nil)))
-	g.Set("location", js.ObjectValue(re.NewInstance(pagePandaClasses["Location"], nil)))
+	g.Set("document", js.ObjectValue(re.NewInstance(pageScoutClasses["Document"], nil)))
+	g.Set("navigator", js.ObjectValue(re.NewInstance(pageScoutClasses["Navigator"], nil)))
+	g.Set("location", js.ObjectValue(re.NewInstance(pageScoutClasses["Location"], nil)))
 	if _, err := re.RunScript("prelude.js", pagePrelude); err != nil {
 		return err
 	}
@@ -177,20 +177,20 @@ func pandaPageStartup(scripts []*js.Script) error {
 	return nil
 }
 
-// TestPageStartup checks that panda runs all polyfills against the stub
+// TestPageStartup checks that scout runs all polyfills against the stub
 // environment.
 func TestPageStartup(t *testing.T) {
-	if err := pandaPageStartup(pandaScripts(t)); err != nil {
-		t.Errorf("panda: %v", err)
+	if err := scoutPageStartup(scoutScripts(t)); err != nil {
+		t.Errorf("scout: %v", err)
 	}
 }
 
-func BenchmarkPageStartupPanda(b *testing.B) {
-	scripts := pandaScripts(b)
+func BenchmarkPageStartupScout(b *testing.B) {
+	scripts := scoutScripts(b)
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if err := pandaPageStartup(scripts); err != nil {
+		if err := scoutPageStartup(scripts); err != nil {
 			b.Fatal(err)
 		}
 	}

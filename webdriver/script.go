@@ -11,10 +11,10 @@ import (
 
 	"golang.org/x/net/html"
 
-	"panda/browser"
-	"panda/internal/jsport"
-	"panda/js"
-	"panda/js/parser"
+	"scout/browser"
+	"scout/internal/jsport"
+	"scout/js"
+	"scout/js/parser"
 )
 
 func executeSync(_ *Server, ss *Session, r *request) (any, error)  { return ss.execute(r, false) }

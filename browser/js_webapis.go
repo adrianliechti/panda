@@ -6,8 +6,8 @@ import (
 
 	"golang.org/x/net/html"
 	"golang.org/x/net/html/atom"
-	"panda/internal/htmlparse"
-	"panda/js"
+	"scout/internal/htmlparse"
+	"scout/js"
 )
 
 // installWebAPIHelpers adds the native helpers used by webapis.js to the

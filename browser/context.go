@@ -12,8 +12,8 @@ import (
 	"time"
 
 	"golang.org/x/net/html"
-	"panda/internal/htmlparse"
-	"panda/js"
+	"scout/internal/htmlparse"
+	"scout/js"
 )
 
 var contextSeq atomic.Int64

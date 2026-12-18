@@ -11,14 +11,14 @@ import (
 	"math"
 
 	"golang.org/x/net/html"
-	"panda/js"
+	"scout/js"
 )
 
 //go:embed xpath.js
 var xpathSource string
 
 var xpathProgram = func() *js.Script {
-	p, err := js.CompileBuiltin("panda:xpath.js", xpathSource)
+	p, err := js.CompileBuiltin("scout:xpath.js", xpathSource)
 	if err != nil {
 		panic(fmt.Sprintf("xpath.js: %v", err))
 	}

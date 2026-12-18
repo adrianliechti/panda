@@ -1247,7 +1247,7 @@
       static supportedLocalesOf(l) { return [].concat(l || []); }
     }
     const pad = (n) => String(n).padStart(2, '0');
-    // Month and day names, and how dates read, for the languages panda
+    // Month and day names, and how dates read, for the languages scout
     // formats; others get en-US.
     const NAMES = {
       en: { months: ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'],
@@ -1259,7 +1259,7 @@
       it: { months: ['gennaio', 'febbraio', 'marzo', 'aprile', 'maggio', 'giugno', 'luglio', 'agosto', 'settembre', 'ottobre', 'novembre', 'dicembre'],
         days: ['domenica', 'lunedì', 'martedì', 'mercoledì', 'giovedì', 'venerdì', 'sabato'] },
     };
-    // pickLocale returns the first requested locale panda has names for.
+    // pickLocale returns the first requested locale scout has names for.
     const pickLocale = (locales) => {
       for (const l of locales === undefined ? [] : [].concat(locales)) {
         const [lang = '', region = ''] = String(l).split(/[-_]/);

@@ -1,8 +1,8 @@
-module panda/examples/desktop
+module scout/examples/desktop
 
 go 1.27.5
 
-require panda v0.0.0
+require scout v0.0.0
 
 require (
 	golang.org/x/image v0.49.0 // indirect
@@ -11,4 +11,4 @@ require (
 	golang.org/x/text v0.45.0 // indirect
 )
 
-replace panda => ../..
+replace scout => ../..

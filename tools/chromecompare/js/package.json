@@ -1,8 +1,8 @@
 {
-  "name": "panda-chromecompare",
+  "name": "scout-chromecompare",
   "private": true,
   "type": "module",
-  "description": "Puppeteer and WebdriverIO suites run against panda and Chromium",
+  "description": "Puppeteer and WebdriverIO suites run against scout and Chromium",
   "dependencies": {
     "puppeteer-core": "25.19.0",
     "webdriverio": "10.2.0"

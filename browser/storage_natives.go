@@ -1,7 +1,7 @@
 package browser
 
 import (
-	"panda/js"
+	"scout/js"
 )
 
 // installStorageNatives adds the helpers idb.js and opfs.js use to reach

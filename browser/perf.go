@@ -8,7 +8,7 @@ import (
 	"sync"
 	"time"
 
-	"panda/js"
+	"scout/js"
 )
 
 // Resource Timing: the requests a document makes (scripts, fetch, XHR,

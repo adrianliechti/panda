@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"panda/browser"
+	"scout/browser"
 )
 
 // TestNavigateFollowsReplacedDocument checks every WaitUntil mode against

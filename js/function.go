@@ -3,7 +3,7 @@ package js
 import (
 	"strings"
 
-	"panda/js/parser"
+	"scout/js/parser"
 )
 
 // closure is the internal data of a bytecode function object.

@@ -1,6 +1,6 @@
 package browser
 
-import "panda/js"
+import "scout/js"
 
 // Script-implemented event targets can have an event parent, the way the
 // IndexedDB spec's "get the parent" makes request events propagate to the

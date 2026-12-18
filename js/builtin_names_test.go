@@ -7,7 +7,7 @@ import "testing"
 func TestBuiltinScripts(t *testing.T) {
 	rt := New()
 	re := rt.Realm()
-	s, err := CompileBuiltin("panda:test.js", `
+	s, err := CompileBuiltin("scout:test.js", `
 	  class Thing { constructor() { this.v = 1; } m() { return 1; } }
 	  globalThis.Thing = Thing;
 	  const define = (o, k, v) => Object.defineProperty(o, k, { value: v, writable: true, configurable: true });

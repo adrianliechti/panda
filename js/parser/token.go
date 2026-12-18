@@ -1,5 +1,5 @@
 // Package parser implements the lexer, abstract syntax tree and
-// recursive-descent parser for the panda JavaScript engine.
+// recursive-descent parser for the scout JavaScript engine.
 //
 // The parser targets ECMAScript 2023 (plus a few later additions such as
 // `using` declarations). It produces an AST (see ast.go) that is consumed by

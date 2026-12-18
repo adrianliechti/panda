@@ -3,8 +3,8 @@ package webdriver
 import (
 	"golang.org/x/net/html"
 
-	"panda/browser"
-	"panda/js"
+	"scout/browser"
+	"scout/js"
 )
 
 // The driver's own helper scripts (an element's rectangle, an XPath

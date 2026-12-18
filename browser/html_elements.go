@@ -8,7 +8,7 @@ import (
 	"strings"
 
 	"golang.org/x/net/html"
-	"panda/js"
+	"scout/js"
 )
 
 // htmlState is per-document state of HTML elements that isn't stored in

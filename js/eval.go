@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"os"
 
-	"panda/js/parser"
+	"scout/js/parser"
 )
 
 // compile compiles a parsed program for this runtime.

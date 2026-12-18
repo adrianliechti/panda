@@ -5,7 +5,7 @@ import (
 	"strings"
 	"unicode/utf16"
 
-	"panda/js/internal/uni"
+	"scout/js/internal/uni"
 )
 
 // String builtins (§22.1) and String exotic objects (§10.4.3).

@@ -3,7 +3,7 @@ package main
 import (
 	"unicode"
 
-	"panda/browser"
+	"scout/browser"
 )
 
 // macOS modifier flags (NSEventModifierFlags).
@@ -14,7 +14,7 @@ const (
 	macCommand = 1 << 20
 )
 
-// modifiers converts macOS modifier flags to panda's (CDP's) bit field:
+// modifiers converts macOS modifier flags to scout's (CDP's) bit field:
 // Alt 1, Ctrl 2, Meta 4, Shift 8.
 func modifiers(flags uint64) int {
 	m := 0
@@ -68,7 +68,7 @@ var macCodes = map[int]string{
 
 // macKey describes a macOS key event as a DOM one: keyCode is the event's
 // virtual key code, chars the text it types and flags its modifier flags.
-// It reports false for keys panda has no use for, such as dead keys.
+// It reports false for keys scout has no use for, such as dead keys.
 func macKey(keyCode int, chars string, flags uint64) (browser.KeyInit, bool) {
 	mods := modifiers(flags)
 	if k, ok := macNamedKeys[keyCode]; ok {

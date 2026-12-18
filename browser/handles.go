@@ -4,7 +4,7 @@ import (
 	"strconv"
 	"sync"
 
-	"panda/js"
+	"scout/js"
 )
 
 // HandleTable maps remote object ids (as used by CDP) to JavaScript values

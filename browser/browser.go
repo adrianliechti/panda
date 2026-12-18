@@ -18,11 +18,11 @@ import (
 
 	"golang.org/x/net/publicsuffix"
 
-	"panda"
+	"scout"
 )
 
 // DefaultUserAgent is used when Options.UserAgent is empty.
-const DefaultUserAgent = panda.UserAgent
+const DefaultUserAgent = scout.UserAgent
 
 // Options configure a Browser.
 type Options struct {
@@ -86,7 +86,7 @@ func New(opts Options) *Browser {
 	if opts.ViewportHeight == 0 {
 		opts.ViewportHeight = 1080
 	}
-	if opts.Logger == nil && os.Getenv("PANDA_LOG") != "" {
+	if opts.Logger == nil && os.Getenv("SCOUT_LOG") != "" {
 		opts.Logger = slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	}
 	if opts.Logger == nil {

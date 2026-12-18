@@ -5,8 +5,8 @@ import (
 	"strings"
 
 	"golang.org/x/net/html"
-	"panda/js"
-	"panda/layout"
+	"scout/js"
+	"scout/layout"
 )
 
 // Trusted mouse input. A mouse at a viewport point produces Chrome's

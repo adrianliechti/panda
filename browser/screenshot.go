@@ -17,11 +17,11 @@ import (
 
 	"golang.org/x/net/html"
 
-	"panda/layout"
-	"panda/paint"
+	"scout/layout"
+	"scout/paint"
 )
 
-// Screenshots: the layout painted by panda/paint. Images the page shows
+// Screenshots: the layout painted by scout/paint. Images the page shows
 // (img, backgrounds, list markers, inline and external SVG) are fetched
 // when a screenshot needs them, decoded and kept per document.
 
@@ -52,7 +52,7 @@ type ScreenshotOptions struct {
 // Rect is a rectangle in CSS px.
 type Rect struct{ X, Y, Width, Height float64 }
 
-var shotDebug = os.Getenv("PANDA_SHOTDEBUG") != ""
+var shotDebug = os.Getenv("SCOUT_SHOTDEBUG") != ""
 
 // errNoElement is returned when Selector matches nothing.
 var errNoElement = errors.New("screenshot: no element matches the selector")
@@ -479,7 +479,7 @@ func (ly *lyState) paintable(u string) image.Image {
 	return im
 }
 
-// undecodedImage stands for an image panda cannot decode (AVIF): it has
+// undecodedImage stands for an image scout cannot decode (AVIF): it has
 // the image's size, for layout, and no pixels.
 type undecodedImage struct{ r image.Rectangle }
 
@@ -555,7 +555,7 @@ func (p *Page) fetchImages(ctx context.Context, urls []string, base *url.URL, ti
 				return
 			}
 			defer func() { <-sem }()
-			// no AVIF: panda decodes PNG, JPEG, GIF, WebP, BMP and SVG
+			// no AVIF: scout decodes PNG, JPEG, GIF, WebP, BMP and SVG
 			res, err := p.doRequest(ctx, resourceRequest{url: u, typ: "Image", referrer: referrer,
 				headers: http.Header{"Accept": {"image/webp,image/png,image/jpeg,image/gif,image/svg+xml,image/*;q=0.5"}}})
 			if err != nil || res.status == 0 || res.status >= 400 || len(res.body) == 0 {
@@ -570,7 +570,7 @@ func (p *Page) fetchImages(ctx context.Context, urls []string, base *url.URL, ti
 			}
 			im := decodeImage(res.body, res.headers.Get("Content-Type"))
 			if im == nil {
-				// a format panda doesn't decode (AVIF): its size alone
+				// a format scout doesn't decode (AVIF): its size alone
 				if w, h, ok := imageSize(res.body, res.headers.Get("Content-Type")); ok && w > 0 && h > 0 {
 					im = undecodedImage{image.Rect(0, 0, w, h)}
 				}

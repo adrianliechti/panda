@@ -9,7 +9,7 @@ import (
 	"time"
 
 	"golang.org/x/net/html"
-	"panda/js"
+	"scout/js"
 )
 
 // listener is an event listener; handler marks the slot of the target's
@@ -1840,7 +1840,7 @@ func (c *Context) callerPosition() (string, int, int) {
 	}
 	for _, line := range strings.Split(toStr(v), "\n") {
 		file, l, col := errorPosition(line)
-		if l == 0 || !strings.Contains(file, ":") || strings.HasPrefix(file, "panda:") {
+		if l == 0 || !strings.Contains(file, ":") || strings.HasPrefix(file, "scout:") {
 			continue
 		}
 		return file, l, col

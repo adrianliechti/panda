@@ -7,7 +7,7 @@ import (
 	"strconv"
 	"sync"
 
-	"panda/js"
+	"scout/js"
 )
 
 // Dedicated workers (HTML "Web workers"). Each worker runs its script in a

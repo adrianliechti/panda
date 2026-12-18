@@ -9,7 +9,7 @@ import (
 	"strings"
 
 	"golang.org/x/net/html"
-	"panda/js"
+	"scout/js"
 )
 
 // selectionAPIApplies reports whether selectionStart, selectionEnd,

@@ -4,7 +4,7 @@ import (
 	"math"
 
 	"golang.org/x/net/html"
-	"panda/js"
+	"scout/js"
 )
 
 // Event interface details beyond the plain attribute tables of

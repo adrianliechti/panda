@@ -1,4 +1,4 @@
-// Command lptest runs Lightpanda's HTML web API tests against panda.
+// Command lptest runs Lightpanda's HTML web API tests against scout.
 //
 // The tests are not vendored (Lightpanda is AGPL): point -dir (or
 // LIGHTPANDA_DIR) at a checkout of https://github.com/lightpanda-io/browser.
@@ -30,7 +30,7 @@ import (
 	"sync"
 	"time"
 
-	"panda/browser"
+	"scout/browser"
 )
 
 const testRoot = "src/browser/tests"

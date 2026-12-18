@@ -2,7 +2,7 @@ package browser
 
 import (
 	"golang.org/x/net/html"
-	"panda/js"
+	"scout/js"
 )
 
 // windowNamed is the WindowProperties object of the window's prototype

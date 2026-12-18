@@ -10,9 +10,9 @@ import (
 	"time"
 
 	"golang.org/x/net/html"
-	"panda/js"
+	"scout/js"
 
-	"panda/browser"
+	"scout/browser"
 )
 
 var execSeq atomic.Int64

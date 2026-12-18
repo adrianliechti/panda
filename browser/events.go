@@ -4,7 +4,7 @@ import (
 	"net/http"
 	"time"
 
-	"panda/js"
+	"scout/js"
 )
 
 // Event is emitted by a Page to its subscribers (see Page.Subscribe).
