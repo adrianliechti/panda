@@ -9,6 +9,8 @@ import (
 	"image/color"
 	"image/draw"
 	"math"
+	"sync"
+	"sync/atomic"
 
 	xdraw "golang.org/x/image/draw"
 	"golang.org/x/image/font/sfnt"
@@ -46,10 +48,16 @@ type Options struct {
 	// MaxPixels bounds the image size (default 16384×16384); a larger
 	// area is cut at the bottom.
 	MaxPixels int
+	// Parallel is the most goroutines that paint parts of the image at
+	// once (0 or 1: the calling goroutine alone). Image, URLImage and
+	// Checked are called by one goroutine at a time all the same.
+	Parallel int
 }
 
 type painter struct {
-	dst    *image.RGBA
+	dst    *image.RGBA     // the area this painter paints, of the image
+	full   image.Rectangle // the whole image's bounds
+	sh     *shared
 	opt    Options
 	s      float64
 	ox, oy float64 // document position of the image origin (CSS px)
@@ -58,23 +66,24 @@ type painter struct {
 	stack  []float64
 	rz     vector.Rasterizer
 	buf    sfnt.Buffer
+
+	canvasBox *layout.Box // the box whose background paints the canvas
 }
 
 // Paint renders a laid-out document.
 func Paint(t *layout.Tree, opt Options) *image.RGBA {
-	if opt.Scale <= 0 || math.IsNaN(opt.Scale) {
-		opt.Scale = 1
-	}
-	clip := opt.Clip
-	if clip.W <= 0 || clip.H <= 0 {
-		if opt.FullPage {
-			clip = layout.Rect{X: 0, Y: 0, W: t.Width, H: t.Height}
-		} else {
-			clip = layout.Rect{X: opt.ScrollX, Y: opt.ScrollY, W: t.Viewport.W, H: t.Viewport.H}
-		}
-	}
-	w := int(math.Ceil(clip.W*opt.Scale - 0.001))
-	h := int(math.Ceil(clip.H*opt.Scale - 0.001))
+	w, h := Size(t, opt)
+	dst := image.NewRGBA(image.Rect(0, 0, w, h))
+	PaintInto(dst, dst.Bounds(), t, opt)
+	return dst
+}
+
+// Size returns the size in device pixels of the image Paint renders.
+func Size(t *layout.Tree, opt Options) (w, h int) {
+	opt.normalize()
+	clip := opt.area(t)
+	w = int(math.Ceil(clip.W*opt.Scale - 0.001))
+	h = int(math.Ceil(clip.H*opt.Scale - 0.001))
 	w = min(max(w, 1), 16384)
 	h = max(h, 1)
 	maxPx := opt.MaxPixels
@@ -84,14 +93,106 @@ func Paint(t *layout.Tree, opt Options) *image.RGBA {
 	if w*h > maxPx {
 		h = max(1, maxPx/w)
 	}
-	p := &painter{dst: image.NewRGBA(image.Rect(0, 0, w, h)), opt: opt, s: opt.Scale, ox: clip.X, oy: clip.Y, tree: t, alpha: 1}
+	return w, h
+}
+
+// PaintInto paints the area r of the image Paint renders into dst, which
+// holds that image: its pixel (0, 0) is the image's top left corner. The
+// area r is painted afresh; the rest of dst keeps its pixels. Painting an
+// image in parts gives the pixels Paint gives, but for antialiasing
+// rounding along the parts' edges.
+func PaintInto(dst *image.RGBA, r image.Rectangle, t *layout.Tree, opt Options) {
+	opt.normalize()
+	r = r.Intersect(dst.Bounds())
+	if r.Empty() || t == nil {
+		return
+	}
+	clip := opt.area(t)
+	items := t.DisplayList() // built once, before painters share it
+	sh := &shared{}
+	bands := splitBands(r, opt.Parallel)
+	if len(bands) > 1 {
+		opt = sh.serialize(opt)
+	}
+	run := func(band image.Rectangle) {
+		p := &painter{dst: dst.SubImage(band).(*image.RGBA), full: dst.Bounds(), opt: opt, s: opt.Scale,
+			ox: clip.X, oy: clip.Y, tree: t, alpha: 1, sh: sh}
+		p.canvasBox = p.canvasSource()
+		p.paint(items)
+	}
+	if len(bands) == 1 {
+		run(bands[0])
+		return
+	}
+	workers := min(opt.Parallel, len(bands))
+	var next atomic.Int32
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			for {
+				i := int(next.Add(1)) - 1
+				if i >= len(bands) {
+					return
+				}
+				run(bands[i])
+			}
+		})
+	}
+	wg.Wait()
+}
+
+// normalize applies the defaults.
+func (o *Options) normalize() {
+	if o.Scale <= 0 || math.IsNaN(o.Scale) {
+		o.Scale = 1
+	}
+}
+
+// area is the document area the image shows, in CSS px.
+func (o *Options) area(t *layout.Tree) layout.Rect {
+	clip := o.Clip
+	if clip.W <= 0 || clip.H <= 0 {
+		if o.FullPage {
+			clip = layout.Rect{X: 0, Y: 0, W: t.Width, H: t.Height}
+		} else {
+			clip = layout.Rect{X: o.ScrollX, Y: o.ScrollY, W: t.Viewport.W, H: t.Viewport.H}
+		}
+	}
+	return clip
+}
+
+// Bands: an area worth painting in parallel is cut into bands of rows,
+// more than there are painters, so that a painter that finishes early
+// takes another.
+const (
+	minParallelArea = 256 * 256
+	minBandHeight   = 32
+	bandsPerPainter = 3
+)
+
+// splitBands cuts r into the bands painters paint.
+func splitBands(r image.Rectangle, parallel int) []image.Rectangle {
+	n := min(parallel*bandsPerPainter, r.Dy()/minBandHeight)
+	if parallel <= 1 || n <= 1 || r.Dx()*r.Dy() < minParallelArea {
+		return []image.Rectangle{r}
+	}
+	out := make([]image.Rectangle, 0, n)
+	for i := range n {
+		y0 := r.Min.Y + r.Dy()*i/n
+		y1 := r.Min.Y + r.Dy()*(i+1)/n
+		out = append(out, image.Rect(r.Min.X, y0, r.Max.X, y1))
+	}
+	return out
+}
+
+// paint paints the display items into the painter's area.
+func (p *painter) paint(items []layout.DisplayItem) {
 	var bg color.Color = color.White
-	if opt.Background != nil {
-		bg = opt.Background
+	if p.opt.Background != nil {
+		bg = p.opt.Background
 	}
 	draw.Draw(p.dst, p.dst.Bounds(), image.NewUniform(bg), image.Point{}, draw.Src)
 	p.canvas()
-	items := t.DisplayList()
 	for i := 0; i < len(items); {
 		it := &items[i]
 		if isOpacity(it) || simpleXform(it.Xform) {
@@ -114,7 +215,94 @@ func Paint(t *layout.Tree, opt Options) *image.RGBA {
 		p.layer(items[i:j])
 		i = j
 	}
-	return p.dst
+}
+
+// shared is what the painters of one image share: the callbacks' results,
+// asked one at a time, and the background tiles they scaled.
+type shared struct {
+	mu      sync.Mutex
+	images  map[*html.Node]image.Image
+	urls    map[string]image.Image
+	checked map[*html.Node]bool
+	tiles   map[tileKey]*image.RGBA
+	svgs    map[svgKey]*image.RGBA
+}
+
+// svgKey identifies an SVG image rendered at a size in device pixels.
+type svgKey struct {
+	s    *SVG
+	w, h int
+}
+
+// tileKey identifies a background tile: an image (by URL) or a gradient
+// at a size in device pixels.
+type tileKey struct {
+	url  string
+	grad *layout.Gradient
+	w, h int
+}
+
+// serialize returns opt with callbacks that call opt's one at a time and
+// remember their results.
+func (sh *shared) serialize(opt Options) Options {
+	if f := opt.Image; f != nil {
+		sh.images = map[*html.Node]image.Image{}
+		opt.Image = func(n *html.Node) image.Image {
+			sh.mu.Lock()
+			defer sh.mu.Unlock()
+			im, ok := sh.images[n]
+			if !ok {
+				im = f(n)
+				sh.images[n] = im
+			}
+			return im
+		}
+	}
+	if f := opt.URLImage; f != nil {
+		sh.urls = map[string]image.Image{}
+		opt.URLImage = func(u string) image.Image {
+			sh.mu.Lock()
+			defer sh.mu.Unlock()
+			im, ok := sh.urls[u]
+			if !ok {
+				im = f(u)
+				sh.urls[u] = im
+			}
+			return im
+		}
+	}
+	if f := opt.Checked; f != nil {
+		sh.checked = map[*html.Node]bool{}
+		opt.Checked = func(n *html.Node) bool {
+			sh.mu.Lock()
+			defer sh.mu.Unlock()
+			v, ok := sh.checked[n]
+			if !ok {
+				v = f(n)
+				sh.checked[n] = v
+			}
+			return v
+		}
+	}
+	return opt
+}
+
+// tile returns the background tile k, made by mk the first time.
+func (sh *shared) tile(k tileKey, mk func() *image.RGBA) *image.RGBA {
+	sh.mu.Lock()
+	t, ok := sh.tiles[k]
+	sh.mu.Unlock()
+	if ok {
+		return t
+	}
+	t = mk()
+	sh.mu.Lock()
+	if sh.tiles == nil {
+		sh.tiles = map[tileKey]*image.RGBA{}
+	}
+	sh.tiles[k] = t
+	sh.mu.Unlock()
+	return t
 }
 
 func isOpacity(it *layout.DisplayItem) bool {
@@ -134,7 +322,7 @@ func simpleXform(x layout.Xform) bool {
 // canvas paints the root's background (or the body's, propagated to it)
 // over the whole canvas.
 func (p *painter) canvas() {
-	src := p.canvasSource()
+	src := p.canvasBox
 	if src == nil {
 		return
 	}
@@ -288,7 +476,7 @@ func (p *painter) paintItem(dst *image.RGBA, it *layout.DisplayItem) {
 		if !p.visible(b, p.extent(it), dst) {
 			return
 		}
-		canvas := b == p.tree.Root || b == p.canvasSource()
+		canvas := b == p.tree.Root || b == p.canvasBox
 		p.decorations(dst, b, bb, true, true, !canvas)
 	case layout.ItemInline:
 		f := b.Frags[it.Frag]
@@ -433,8 +621,20 @@ func (p *painter) layer(run []layout.DisplayItem) {
 			lb = lb.Union(r)
 		}
 	}
-	cd := layout.Rect{X: p.ox + float64(clip.Min.X)/p.s - sx, Y: p.oy + float64(clip.Min.Y)/p.s - sy, W: float64(clip.Dx()) / p.s, H: float64(clip.Dy()) / p.s}
-	lb = lb.Intersect(inv.Rect(cd))
+	local := func(r image.Rectangle) layout.Rect {
+		return layout.Rect{X: p.ox + float64(r.Min.X)/p.s - sx, Y: p.oy + float64(r.Min.Y)/p.s - sy, W: float64(r.Dx()) / p.s, H: float64(r.Dy()) / p.s}
+	}
+	// what the whole image shows of the layer (lf) decides its scale and
+	// pixel grid, so that painting the image in parts paints the same
+	full := p.full
+	if full.Empty() {
+		full = p.dst.Bounds()
+	}
+	if first.Clipped {
+		full = full.Intersect(p.boxRect(first.Box, first.Clip))
+	}
+	lf := lb.Intersect(inv.Rect(local(full)))
+	lb = lf.Intersect(inv.Rect(local(clip)))
 	if !have || lb.W <= 0 || lb.H <= 0 {
 		keepAlpha()
 		return
@@ -444,11 +644,14 @@ func (p *painter) layer(run []layout.DisplayItem) {
 	k := math.Sqrt(math.Abs(xf.Det()))
 	ls := p.s * math.Max(1, math.Min(k, 4))
 	const maxLayer = 4096 * 4096
-	if a := lb.W * ls * lb.H * ls; a > maxLayer {
+	if a := lf.W * ls * lf.H * ls; a > maxLayer {
 		ls *= math.Sqrt(maxLayer / a)
 	}
-	lx0, ly0 := lb.X-1/ls, lb.Y-1/ls
-	lw, lh := int(math.Ceil(lb.W*ls))+2, int(math.Ceil(lb.H*ls))+2
+	bx, by := lf.X-1/ls, lf.Y-1/ls
+	lx0 := bx + math.Floor((lb.X-1/ls-bx)*ls+1e-9)/ls
+	ly0 := by + math.Floor((lb.Y-1/ls-by)*ls+1e-9)/ls
+	lw := int(math.Ceil((lb.Right()+1/ls-lx0)*ls - 1e-9))
+	lh := int(math.Ceil((lb.Bottom()+1/ls-ly0)*ls - 1e-9))
 	if lw <= 0 || lh <= 0 {
 		keepAlpha()
 		return
@@ -544,4 +747,53 @@ func fillRect(dst *image.RGBA, r image.Rectangle, c color.NRGBA) {
 		return
 	}
 	draw.Draw(dst, r, image.NewUniform(c), image.Point{}, draw.Over)
+}
+
+// ItemArea is where a display item may paint in the image Paint renders.
+type ItemArea struct {
+	Index int             // the item's, in the tree's display list
+	Area  image.Rectangle // device pixels: its extent, with shadows and outlines, transformed and clipped (it may reach beyond the image)
+	Alpha float64         // the opacity of its group
+}
+
+// ItemAreas returns where the display items that paint (all but opacity
+// groups' starts and ends) may paint, in paint order.
+func ItemAreas(t *layout.Tree, opt Options) []ItemArea {
+	if t == nil {
+		return nil
+	}
+	opt.normalize()
+	clip := opt.area(t)
+	p := &painter{opt: opt, s: opt.Scale, ox: clip.X, oy: clip.Y, tree: t, alpha: 1}
+	items := t.DisplayList()
+	out := make([]ItemArea, 0, len(items))
+	for i := range items {
+		it := &items[i]
+		switch it.Kind {
+		case layout.ItemPushOpacity:
+			p.stack = append(p.stack, p.alpha)
+			p.alpha *= it.Opacity
+			continue
+		case layout.ItemPopOpacity:
+			if n := len(p.stack); n > 0 {
+				p.alpha = p.stack[n-1]
+				p.stack = p.stack[:n-1]
+			}
+			continue
+		}
+		a := ItemArea{Index: i, Alpha: p.alpha}
+		if it.Box != nil {
+			r := p.extent(it)
+			if !it.Xform.IsIdentity() {
+				r = it.Xform.Rect(r)
+			}
+			d := p.boxRect(it.Box, r).Inset(-2) // antialiasing (as visible)
+			if it.Clipped {
+				d = d.Intersect(p.boxRect(it.Box, it.Clip).Inset(-1))
+			}
+			a.Area = d
+		}
+		out = append(out, a)
+	}
+	return out
 }
