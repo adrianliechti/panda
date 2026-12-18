@@ -18,6 +18,7 @@ func Compile(bin []byte) (*Module, error) {
 	if err := m.compileFuncs(); err != nil {
 		return nil, err
 	}
+	m.compileNative()
 	return m, nil
 }
 

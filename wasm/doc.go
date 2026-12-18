@@ -20,6 +20,22 @@
 // local.set writes the local. A comparison followed by br_if or if becomes
 // one compare-and-branch instruction.
 //
+// # Machine code
+//
+// On x86-64 and ARM64, under Linux, macOS and Windows, Compile goes on to
+// compile the module's functions to machine code (native.go,
+// native_amd64.go, native_arm64.go), as roomette does its kernel: from the
+// instructions above, each to a few machine instructions on the same
+// frames, in code that runs on a stack of its own and leaves for the host
+// through the thread's state block. It calls compiled functions directly,
+// those of other instances too, checks every access of the memory, and
+// leaves for the host to call anything else, for the rare instructions
+// (vectors, atomics, tables, bulk memory but memory.copy and fill on
+// x86-64), to throw and to trap. The host finds the frames of compiled code
+// from their return addresses, to unwind exceptions through them. Where
+// code cannot be compiled, or Interpret is set (SCOUT_WASM_INTERPRET), the
+// interpreter runs it.
+//
 // # Running
 //
 // A Module is instantiated with its imports as objects (Func, Table,

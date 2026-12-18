@@ -130,4 +130,15 @@ type funcCode struct {
 	resultSlots int
 	hiddenBase  int
 	index       uint32
+	// Compiled code (native.go): where it begins, where each instruction's
+	// code begins, and the calls and exits of the code.
+	native uintptr
+	start  uint32
+	pcOff  []uint32
+	sites  []nsite
 }
+
+// An nsite is where compiled code calls a function or the host: the
+// offset of the code after the call, in its function's code, and the
+// instruction's index.
+type nsite struct{ off, pc uint32 }

@@ -27,6 +27,9 @@ type Thread struct {
 	Interrupt func() error
 	// Data is the embedder's.
 	Data any
+
+	ns       *nativeState // compiled code's stacks (native.go)
+	noNative bool
 }
 
 type frame struct {
@@ -42,6 +45,8 @@ type run struct {
 	sp          int
 	f           *Func
 	suspendable bool
+	native      bool   // it runs compiled code
+	nsp         uint64 // and its machine stack began here
 }
 
 // A suspension is a suspended thread: the host function's results go to
@@ -50,6 +55,9 @@ type suspension struct {
 	at    int
 	n     int
 	types []ValType
+	// In compiled code: where it left.
+	native      bool
+	sp, fp, ctx uint64
 }
 
 const (
@@ -87,7 +95,7 @@ func (t *Thread) Start(f *Func, args ...uint64) ([]uint64, error) {
 // CanSuspend reports whether a host function called now may return
 // ErrSuspend.
 func (t *Thread) CanSuspend() bool {
-	return len(t.runs) == 1 && t.runs[0].suspendable && len(t.frames) > 0
+	return len(t.runs) == 1 && t.runs[0].suspendable
 }
 
 // Suspended reports whether the thread is suspended.
@@ -110,6 +118,18 @@ func (t *Thread) Resume(results []uint64, err error) ([]uint64, error) {
 		return nil, errors.New("wasm: thread is not suspended")
 	}
 	t.susp = nil
+	if s.native {
+		if err == nil {
+			copy(t.stack[s.at:s.at+s.n], results)
+			maskResults(t.stack[s.at:], s.types)
+			err = t.nativeResume(s, nil)
+		} else if exc, ok := err.(*Exception); ok {
+			err = t.nativeResume(s, exc)
+		} else {
+			t.nativeAbort()
+		}
+		return t.finish(err)
+	}
 	if err == nil {
 		copy(t.stack[s.at:s.at+s.n], results)
 		maskResults(t.stack[s.at:], s.types)
@@ -170,8 +190,54 @@ func (t *Thread) call(f *Func, args []uint64, suspendable bool) ([]uint64, error
 	maskResults(t.stack[base:], ft.Params)
 	clear(t.stack[base+code.paramSlots : base+code.localSlots])
 	t.runs = append(t.runs, run{base: len(t.frames), sp: base, f: f, suspendable: suspendable})
+	if f.native != 0 && t.ns != nil {
+		return t.finish(t.nativeStart(f, base))
+	}
 	t.frames = append(t.frames, frame{fn: code, inst: f.inst, fp: base})
 	return t.finish(t.run())
+}
+
+// invoke calls f, a call of code by code: its arguments are at
+// t.stack[at:], and it leaves its results there.
+func (t *Thread) invoke(f *Func, at int) error {
+	ft := f.typ
+	if f.host != nil {
+		np, nr := slotCount(ft.Params), slotCount(ft.Results)
+		n := max(np, nr)
+		if !t.ensure(at + n) {
+			return trap(TrapStackExhausted)
+		}
+		saved := t.sp
+		t.sp = at + n
+		s := t.stack[at : at+n]
+		gen := t.gen
+		err := f.host(t, s)
+		t.sp = saved
+		if t.gen != gen {
+			copy(t.stack[at:at+n], s)
+		}
+		if err == nil {
+			maskResults(t.stack[at:at+nr], ft.Results)
+		}
+		return err
+	}
+	code := f.code
+	if !t.ensure(at+code.frameSize) || len(t.frames) >= maxFrames || len(t.runs) >= maxFrames {
+		return trap(TrapStackExhausted)
+	}
+	clear(t.stack[at+code.paramSlots : at+code.localSlots])
+	saved := t.sp
+	t.runs = append(t.runs, run{base: len(t.frames), sp: at, f: f})
+	var err error
+	if f.native != 0 && t.ns != nil {
+		err = t.nativeStart(f, at)
+	} else {
+		t.frames = append(t.frames, frame{fn: code, inst: f.inst, fp: at})
+		err = t.run()
+	}
+	t.runs = t.runs[:len(t.runs)-1]
+	t.sp = saved
+	return err
 }
 
 // finish ends a run that returned err.
@@ -210,8 +276,14 @@ func maskResults(vals []uint64, types []ValType) {
 
 // ensure makes the stack at least n slots long.
 func (t *Thread) ensure(n int) bool {
+	if t.ns == nil && !t.noNative {
+		t.allocNative()
+	}
 	if n <= len(t.stack) {
 		return true
+	}
+	if t.ns != nil {
+		return false
 	}
 	if n > maxStackSlots {
 		return false
@@ -546,101 +618,6 @@ outer:
 				g.val, g.hi = r[in.b], r[in.b+1]
 			case opRefIsNull:
 				r[in.a] = b2u(r[in.b] == 0)
-			case opRefFunc:
-				r[in.a] = inst.funcs[in.imm].Ref()
-			case opTableGet:
-				tb := inst.tables[in.imm]
-				i := uint64(uint32(r[in.b]))
-				if i >= uint64(len(tb.elems)) {
-					tc = TrapTableOutOfBounds
-					goto trap
-				}
-				r[in.a] = tb.elems[i]
-			case opTableSet:
-				tb := inst.tables[in.imm]
-				i := uint64(uint32(r[in.b]))
-				if i >= uint64(len(tb.elems)) {
-					tc = TrapTableOutOfBounds
-					goto trap
-				}
-				tb.elems[i] = r[in.c]
-			case opTableSize:
-				r[in.a] = uint64(len(inst.tables[in.imm].elems))
-			case opTableGrow:
-				prev, ok := inst.tables[in.imm].Grow(uint32(r[in.c]), r[in.b])
-				if !ok {
-					r[in.a] = uint64(math.MaxUint32)
-				} else {
-					r[in.a] = uint64(prev)
-				}
-			case opTableFill:
-				tb := inst.tables[in.imm]
-				i, n, v := uint64(uint32(r[in.a])), uint64(uint32(r[in.c])), r[in.b]
-				if i+n > uint64(len(tb.elems)) {
-					tc = TrapTableOutOfBounds
-					goto trap
-				}
-				for j := i; j < i+n; j++ {
-					tb.elems[j] = v
-				}
-			case opTableCopy:
-				dt, st := inst.tables[in.imm>>32], inst.tables[uint32(in.imm)]
-				d, s, n := uint64(uint32(r[in.a])), uint64(uint32(r[in.b])), uint64(uint32(r[in.c]))
-				if s+n > uint64(len(st.elems)) || d+n > uint64(len(dt.elems)) {
-					tc = TrapTableOutOfBounds
-					goto trap
-				}
-				copy(dt.elems[d:d+n], st.elems[s:s+n])
-			case opTableInit:
-				if err := inst.tableInit(uint32(in.imm>>32), uint32(in.imm), uint32(r[in.a]), uint32(r[in.b]), uint32(r[in.c])); err != nil {
-					tc = TrapTableOutOfBounds
-					goto trap
-				}
-			case opElemDrop:
-				inst.elems[in.imm] = nil
-			case opMemoryInit:
-				src := inst.datas[in.imm]
-				d, s, n := uint64(uint32(r[in.a])), uint64(uint32(r[in.b])), uint64(uint32(r[in.c]))
-				if s+n > uint64(len(src)) || d+n > uint64(len(mem)) {
-					if grown(inst, mem) {
-						mem = memOf(inst)
-						pc--
-						continue
-					}
-					tc = TrapMemoryOutOfBounds
-					goto trap
-				}
-				copy(mem[d:d+n], src[s:s+n])
-			case opDataDrop:
-				inst.datas[in.imm] = nil
-			case opMemoryCopy:
-				d, s, n := uint64(uint32(r[in.a])), uint64(uint32(r[in.b])), uint64(uint32(r[in.c]))
-				if s+n > uint64(len(mem)) || d+n > uint64(len(mem)) {
-					if grown(inst, mem) {
-						mem = memOf(inst)
-						pc--
-						continue
-					}
-					tc = TrapMemoryOutOfBounds
-					goto trap
-				}
-				copy(mem[d:d+n], mem[s:s+n])
-			case opMemoryFill:
-				d, n := uint64(uint32(r[in.a])), uint64(uint32(r[in.c]))
-				if d+n > uint64(len(mem)) {
-					if grown(inst, mem) {
-						mem = memOf(inst)
-						pc--
-						continue
-					}
-					tc = TrapMemoryOutOfBounds
-					goto trap
-				}
-				b := byte(r[in.b])
-				s := mem[d : d+n]
-				for j := range s {
-					s[j] = b
-				}
 			case opWrap:
 				r[in.a] = uint64(uint32(r[in.b]))
 
@@ -741,16 +718,6 @@ outer:
 					goto oob
 				}
 				binary.LittleEndian.PutUint16(mem[ea:], uint16(r[in.c]))
-			case opNum + 0x3f: // memory.size
-				r[in.a] = inst.mem.Pages()
-			case opNum + 0x40: // memory.grow
-				prev, ok := inst.mem.Grow(uint64(uint32(r[in.b])))
-				if ok {
-					r[in.a] = prev
-				} else {
-					r[in.a] = uint64(math.MaxUint32)
-				}
-				mem = memOf(inst)
 
 			// i32
 			case opNum + 0x45:
@@ -1140,18 +1107,14 @@ outer:
 				r[in.a] = truncSat(in.op-opFC, r[in.b])
 
 			default:
-				switch {
-				case in.op >= opAtomic:
-					var err error
-					tc, err = t.atomic(in, r, mem, inst)
-					if err != nil {
-						t.frames[len(t.frames)-1].pc = pc
-						return t.abort(base, err)
-					}
-				case in.op >= opSIMD:
-					tc = simd(in, r, mem, fn)
-				default:
-					tc = TrapUnreachable
+				var err error
+				tc, err = t.rare(in, r, inst, mem, fn)
+				if err != nil {
+					t.frames[len(t.frames)-1].pc = pc
+					return t.abort(base, err)
+				}
+				if in.op == opNum+0x40 {
+					mem = memOf(inst) // memory.grow
 				}
 				if tc != noTrap {
 					if tc == TrapMemoryOutOfBounds && grown(inst, mem) {
@@ -1175,7 +1138,8 @@ outer:
 
 		call:
 			t.frames[len(t.frames)-1].pc = pc
-			if callee.host != nil {
+			if callee.host != nil || callee.native != 0 && t.ns != nil {
+				// the host's, or compiled code: a call that returns here
 				ft := callee.typ
 				np, nr := slotCount(ft.Params), slotCount(ft.Results)
 				n := max(np, nr)
@@ -1184,18 +1148,23 @@ outer:
 					argAt = fp
 				}
 				t.sp = fp + fn.frameSize
-				s := t.stack[argAt : argAt+n]
-				gen := t.gen
-				err := callee.host(t, s)
-				if t.gen != gen {
-					copy(t.stack[argAt:argAt+n], s)
+				var err error
+				if callee.host != nil {
+					s := t.stack[argAt : argAt+n]
+					gen := t.gen
+					err = callee.host(t, s)
+					if t.gen != gen {
+						copy(t.stack[argAt:argAt+n], s)
+					}
+				} else {
+					err = t.invoke(callee, argAt)
 				}
 				if err != nil {
 					if e, ok := err.(*Exception); ok {
 						exc = e
 						goto throw
 					}
-					if err == ErrSuspend && t.CanSuspend() && !tail {
+					if err == ErrSuspend && t.CanSuspend() && !tail && callee.host != nil {
 						t.susp = &suspension{at: argAt, n: nr, types: ft.Results}
 						return ErrSuspended
 					}
@@ -1267,6 +1236,103 @@ func round64(f func(float64) float64, x float64) float64 {
 		return x + x
 	}
 	return f(x)
+}
+
+// rare runs the instructions that neither the interpreter's loop nor
+// compiled code has a case of its own for: tables, bulk memory, the size of
+// the memory, references of functions, vectors and atomics. An access
+// beyond mem may be within a shared memory that grew (grown).
+func (t *Thread) rare(in *instr, r []uint64, inst *Instance, mem []byte, fn *funcCode) (TrapCode, error) {
+	switch in.op {
+	case opRefFunc:
+		r[in.a] = inst.funcs[in.imm].Ref()
+	case opTableGet:
+		tb := inst.tables[in.imm]
+		i := uint64(uint32(r[in.b]))
+		if i >= uint64(len(tb.elems)) {
+			return TrapTableOutOfBounds, nil
+		}
+		r[in.a] = tb.elems[i]
+	case opTableSet:
+		tb := inst.tables[in.imm]
+		i := uint64(uint32(r[in.b]))
+		if i >= uint64(len(tb.elems)) {
+			return TrapTableOutOfBounds, nil
+		}
+		tb.fill(i, 1, r[in.c])
+	case opTableSize:
+		r[in.a] = uint64(len(inst.tables[in.imm].elems))
+	case opTableGrow:
+		prev, ok := inst.tables[in.imm].Grow(uint32(r[in.c]), r[in.b])
+		if !ok {
+			r[in.a] = uint64(math.MaxUint32)
+		} else {
+			r[in.a] = uint64(prev)
+		}
+	case opTableFill:
+		tb := inst.tables[in.imm]
+		i, n, v := uint64(uint32(r[in.a])), uint64(uint32(r[in.c])), r[in.b]
+		if i+n > uint64(len(tb.elems)) {
+			return TrapTableOutOfBounds, nil
+		}
+		tb.fill(i, n, v)
+	case opTableCopy:
+		dt, st := inst.tables[in.imm>>32], inst.tables[uint32(in.imm)]
+		d, s, n := uint64(uint32(r[in.a])), uint64(uint32(r[in.b])), uint64(uint32(r[in.c]))
+		if s+n > uint64(len(st.elems)) || d+n > uint64(len(dt.elems)) {
+			return TrapTableOutOfBounds, nil
+		}
+		dt.copyFrom(d, st, s, n)
+	case opTableInit:
+		if err := inst.tableInit(uint32(in.imm>>32), uint32(in.imm), uint32(r[in.a]), uint32(r[in.b]), uint32(r[in.c])); err != nil {
+			return TrapTableOutOfBounds, nil
+		}
+	case opElemDrop:
+		inst.elems[in.imm] = nil
+	case opMemoryInit:
+		src := inst.datas[in.imm]
+		d, s, n := uint64(uint32(r[in.a])), uint64(uint32(r[in.b])), uint64(uint32(r[in.c]))
+		if s+n > uint64(len(src)) || d+n > uint64(len(mem)) {
+			return TrapMemoryOutOfBounds, nil
+		}
+		copy(mem[d:d+n], src[s:s+n])
+	case opDataDrop:
+		inst.datas[in.imm] = nil
+	case opMemoryCopy:
+		d, s, n := uint64(uint32(r[in.a])), uint64(uint32(r[in.b])), uint64(uint32(r[in.c]))
+		if s+n > uint64(len(mem)) || d+n > uint64(len(mem)) {
+			return TrapMemoryOutOfBounds, nil
+		}
+		copy(mem[d:d+n], mem[s:s+n])
+	case opMemoryFill:
+		d, n := uint64(uint32(r[in.a])), uint64(uint32(r[in.c]))
+		if d+n > uint64(len(mem)) {
+			return TrapMemoryOutOfBounds, nil
+		}
+		b := byte(r[in.b])
+		s := mem[d : d+n]
+		for j := range s {
+			s[j] = b
+		}
+	case opNum + 0x3f: // memory.size
+		r[in.a] = inst.mem.Pages()
+	case opNum + 0x40: // memory.grow
+		prev, ok := inst.mem.Grow(uint64(uint32(r[in.b])))
+		if ok {
+			r[in.a] = prev
+		} else {
+			r[in.a] = uint64(math.MaxUint32)
+		}
+	default:
+		switch {
+		case in.op >= opAtomic:
+			return t.atomic(in, r, mem, inst)
+		case in.op >= opSIMD:
+			return simd(in, r, mem, fn), nil
+		}
+		return rareNum(in, r), nil
+	}
+	return noTrap, nil
 }
 
 // noTrap is what an instruction that did not trap returns.
@@ -1394,4 +1460,34 @@ func truncSat(sub uint16, v uint64) uint64 {
 		}
 		return uint64(x)
 	}
+}
+
+// rareNum runs the numeric instructions that compiled code may leave to
+// the host, where the processor lacks what they need.
+func rareNum(in *instr, r []uint64) TrapCode {
+	switch in.op {
+	case opNum + 0x69:
+		r[in.a] = uint64(bits.OnesCount32(uint32(r[in.b])))
+	case opNum + 0x7b:
+		r[in.a] = uint64(bits.OnesCount64(r[in.b]))
+	case opNum + 0x8d:
+		r[in.a] = u32f(float32(math.Ceil(float64(f32(r[in.b])))))
+	case opNum + 0x8e:
+		r[in.a] = u32f(float32(math.Floor(float64(f32(r[in.b])))))
+	case opNum + 0x8f:
+		r[in.a] = u32f(float32(math.Trunc(float64(f32(r[in.b])))))
+	case opNum + 0x90:
+		r[in.a] = u32f(float32(math.RoundToEven(float64(f32(r[in.b])))))
+	case opNum + 0x9b:
+		r[in.a] = u64f(round64(math.Ceil, f64(r[in.b])))
+	case opNum + 0x9c:
+		r[in.a] = u64f(round64(math.Floor, f64(r[in.b])))
+	case opNum + 0x9d:
+		r[in.a] = u64f(round64(math.Trunc, f64(r[in.b])))
+	case opNum + 0x9e:
+		r[in.a] = u64f(round64(math.RoundToEven, f64(r[in.b])))
+	default:
+		return TrapUnreachable
+	}
+	return noTrap
 }

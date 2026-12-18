@@ -6,6 +6,7 @@ import (
 	"math"
 	"sync"
 	"sync/atomic"
+	"unsafe"
 )
 
 // An Extern is a function, table, memory, global or tag: what an instance
@@ -40,6 +41,10 @@ type Func struct {
 	code *funcCode
 	host HostFunc
 	ref  atomic.Uint64
+	// Compiled code: where the function begins, and its instance's
+	// context (native.go); 0 for a function that is interpreted.
+	native uintptr
+	nctx   uintptr
 }
 
 func (*Func) Kind() ExternKind { return KindFunc }
@@ -150,6 +155,9 @@ type Memory struct {
 	all    []byte // shared: the bytes it may grow to
 	size   atomic.Uint64
 	limits Limits
+	// What compiled code reads of it: the address of its bytes and their
+	// length, which another goroutine may change for a shared memory.
+	nat [2]uint64
 }
 
 func (*Memory) Kind() ExternKind { return KindMemory }
@@ -176,7 +184,19 @@ func NewMemory(l Limits) (*Memory, error) {
 		m.buf = make([]byte, size)
 	}
 	m.size.Store(size)
+	m.setNat()
 	return m, nil
+}
+
+func (m *Memory) setNat() {
+	b := m.buf
+	if m.all != nil {
+		b = m.all
+	}
+	if cap(b) > 0 {
+		m.nat[0] = uint64(uintptr(unsafe.Pointer(&b[:1][0])))
+	}
+	atomic.StoreUint64(&m.nat[1], m.size.Load())
 }
 
 // Type is the memory's limits (Min as declared).
@@ -238,6 +258,7 @@ func (m *Memory) Grow(delta uint64) (uint64, bool) {
 		}
 	}
 	m.size.Store(n)
+	m.setNat()
 	return prev, true
 }
 
@@ -251,6 +272,9 @@ const maxTableSize = 10000000
 type Table struct {
 	typ   TableType
 	elems []uint64
+	// The functions of a table of funcref, element by element, which
+	// compiled code calls through (nil for null).
+	funcs []*Func
 }
 
 func (*Table) Kind() ExternKind { return KindTable }
@@ -261,12 +285,42 @@ func NewTable(t TableType, init uint64) (*Table, error) {
 		return nil, errors.New("wasm: invalid table limits")
 	}
 	tb := &Table{typ: t, elems: make([]uint64, t.Min)}
-	if init != 0 {
-		for i := range tb.elems {
-			tb.elems[i] = init
+	if t.Elem == FuncRef {
+		tb.funcs = make([]*Func, t.Min)
+	}
+	tb.fill(0, t.Min, init)
+	return tb, nil
+}
+
+// fill sets elements [i, i+n) to v.
+func (t *Table) fill(i, n, v uint64) {
+	for j := i; j < i+n; j++ {
+		t.elems[j] = v
+	}
+	if t.funcs != nil {
+		f := FuncOf(v)
+		for j := i; j < i+n; j++ {
+			t.funcs[j] = f
 		}
 	}
-	return tb, nil
+}
+
+// copyFrom copies n elements of src from s on to d on.
+func (t *Table) copyFrom(d uint64, src *Table, s, n uint64) {
+	copy(t.elems[d:d+n], src.elems[s:s+n])
+	if t.funcs != nil {
+		copy(t.funcs[d:d+n], src.funcs[s:s+n])
+	}
+}
+
+// put sets elements from d on to refs.
+func (t *Table) put(d uint64, refs []uint64) {
+	copy(t.elems[d:], refs)
+	if t.funcs != nil {
+		for i, r := range refs {
+			t.funcs[d+uint64(i)] = FuncOf(r)
+		}
+	}
 }
 
 // Type is the table's type (Min as declared).
@@ -288,7 +342,7 @@ func (t *Table) Set(i uint32, v uint64) bool {
 	if uint64(i) >= uint64(len(t.elems)) {
 		return false
 	}
-	t.elems[i] = v
+	t.fill(uint64(i), 1, v)
 	return true
 }
 
@@ -305,6 +359,12 @@ func (t *Table) Grow(n uint32, init uint64) (uint32, bool) {
 	}
 	for range n {
 		t.elems = append(t.elems, init)
+	}
+	if t.funcs != nil {
+		f := FuncOf(init)
+		for range n {
+			t.funcs = append(t.funcs, f)
+		}
 	}
 	return uint32(prev), true
 }
@@ -406,7 +466,8 @@ type Instance struct {
 	elems   [][]uint64 // passive element segments (nil when dropped)
 	datas   [][]byte   // passive data segments (nil when dropped)
 	exports []Extern
-	mem     *Memory // memory 0
+	mem     *Memory  // memory 0
+	ctx     []uint64 // what compiled code reaches of the instance (native.go)
 }
 
 // Exports are the instance's exports, in the order of the module's.
@@ -511,7 +572,7 @@ func (m *Module) Instantiate(imports []Extern, t *Thread) (*Instance, error) {
 	}
 	for i, code := range m.code {
 		fi := m.importedFuncs + i
-		in.funcs = append(in.funcs, &Func{typ: code.typ, tid: m.typeIDs[m.funcs[fi]], inst: in, code: code})
+		in.funcs = append(in.funcs, &Func{typ: code.typ, tid: m.typeIDs[m.funcs[fi]], inst: in, code: code, native: code.native})
 	}
 	for _, tt := range m.tables[m.importedTables:] {
 		tb, err := NewTable(tt, 0)
@@ -537,6 +598,7 @@ func (m *Module) Instantiate(imports []Extern, t *Thread) (*Instance, error) {
 	for _, ti := range m.tags[m.importedTags:] {
 		in.tags = append(in.tags, &Tag{typ: m.types[ti], tid: m.typeIDs[ti]})
 	}
+	in.setupNative()
 	in.exports = make([]Extern, len(m.Exports))
 	for i, e := range m.Exports {
 		switch e.Kind {
@@ -654,7 +716,7 @@ func (in *Instance) tableInit(table, elem, d, s, n uint32) error {
 	if uint64(s)+uint64(n) > uint64(len(src)) || uint64(d)+uint64(n) > uint64(len(tb.elems)) {
 		return trap(TrapTableOutOfBounds)
 	}
-	copy(tb.elems[d:d+n], src[s:s+n])
+	tb.put(uint64(d), src[s:s+n])
 	return nil
 }
 

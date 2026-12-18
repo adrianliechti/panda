@@ -124,6 +124,13 @@ func typeID(t FuncType) uint32 {
 	return id
 }
 
+// typeOf is the type of an id.
+func typeOf(id uint32) FuncType {
+	typeIDs.Lock()
+	defer typeIDs.Unlock()
+	return typeIDs.list[id]
+}
+
 // ExternKind is the kind of an import or export.
 type ExternKind byte
 

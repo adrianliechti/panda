@@ -14,9 +14,11 @@ or as a Go library.
   to bytecode and interprets it. It supports ES2023+ and modules, and passes
   99.2% of test262 (excluding `intl402` and Temporal).
 - **Its own WebAssembly runtime.** [`scout/wasm`](wasm) validates modules
-  and compiles them to bytecode for an interpreter. It has WebAssembly 2.0
-  with SIMD, threads, tail calls, extended constants and exception handling
-  (both proposals), and suspends for JS Promise Integration.
+  and compiles them to machine code on x86-64 and ARM64 (Linux, macOS and
+  Windows), and to bytecode for an interpreter elsewhere. It has
+  WebAssembly 2.0 with SIMD, threads, tail calls, extended constants and
+  exception handling (both proposals), and suspends for JS Promise
+  Integration.
 - **DOM and Web APIs.** HTML parsing, the CSS cascade and selectors, events,
   forms, shadow DOM and custom elements, mutation and intersection observers,
   `fetch`, XHR, WebSocket, workers and service workers, WebAssembly,
@@ -217,7 +219,7 @@ adds nothing to scout's dependencies.
 |---|---|
 | [`browser`](browser) | pages, DOM, CSS, JavaScript bindings, networking, event loop ([ENGINE.md](browser/ENGINE.md)) |
 | [`js`](js) | the JavaScript engine ([README](js/README.md)) |
-| [`wasm`](wasm) | the WebAssembly runtime: decoder, validator, compiler and interpreter |
+| [`wasm`](wasm) | the WebAssembly runtime: decoder, validator, compilers to bytecode and to machine code, interpreter |
 | [`layout`](layout) | approximate CSS layout: box tree, line boxes, hit testing |
 | [`paint`](paint) | renders a laid-out document to an image |
 | [`agent`](agent) | the agent API: page state with `[id]`s, actions with outcomes, tabs |
@@ -295,10 +297,12 @@ go run ./tools/pagecompare -snapshot -font Arial https://www.blick.ch/
   pixel.
 - A minimal `Intl`: dates format in English, German, French and Italian
   (other locales as en-US), numbers as en-US. No Temporal.
-- WebAssembly is interpreted: compute-heavy modules run several times
-  slower than in a browser's compiler. No GC, typed function references,
-  memory64, multiple memories or relaxed SIMD. Workers share the page's
-  event loop, so `memory.atomic.wait` cannot block.
+- WebAssembly's machine code is plain: each instruction keeps its values
+  in memory, not in registers, and vectors and atomics go through Go. On
+  other systems, or with `SCOUT_WASM_INTERPRET=1`, it is interpreted, about
+  ten times slower. No GC, typed function references, memory64, multiple
+  memories or relaxed SIMD. Workers share the page's event loop, so
+  `memory.atomic.wait` cannot block.
 - No audio or video decoding.
 
 ## License

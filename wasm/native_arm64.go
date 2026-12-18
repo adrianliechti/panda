@@ -1,0 +1,923 @@
+//go:build linux || darwin || windows
+
+package wasm
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"math"
+	"unsafe"
+
+	"scout/wasm/internal/host"
+)
+
+// The ARM64 code generator, as the x86-64 one (native_amd64.go): each
+// instruction loads its operands from the frame (X23 + 8*slot) to
+// registers, computes and stores its result. X19 is the thread's state
+// block, X20 the instance's context, X21 the memory's descriptor and X22
+// its base. X0 to X17 and V0 to V2, V16 are scratch; X18 and X28 (g) are
+// never touched. The encodings follow roomette's
+// (internal/kernel/machine_arm64.go).
+//
+// A call pushes the caller's X20 and X23 as a pair; the callee pushes its
+// return address (LR) in its prologue, in 16 bytes as the stack pointer
+// stays aligned; an exit's stub does the same.
+
+const (
+	unwindRet    = 16
+	unwindCtx    = 16
+	unwindFP     = 24
+	unwindResume = 16
+)
+
+const (
+	xTS    uint32 = 19
+	xCtx          = 20
+	xMemD         = 21
+	xMem          = 22
+	xFrame        = 23
+	x16           = 16
+	x17           = 17
+	xLR           = 30
+	xSP           = 31 // as a base or for add; xzr elsewhere
+	xZR           = 31
+)
+
+// ARM64 conditions.
+type acond uint32
+
+const (
+	aEQ acond = iota
+	aNE
+	aHS
+	aLO
+	aMI
+	aPL
+	aVS
+	aVC
+	aHI
+	aLS
+	aGE
+	aLT
+	aGT
+	aLE
+)
+
+var aIntConds = [...]acond{aEQ, aNE, aLT, aLO, aGT, aHI, aLE, aLS, aGE, aHS}
+
+// aFloatConds are those of eq, ne, lt, gt, le, ge after fcmp: none holds
+// for an unordered pair but ne.
+var aFloatConds = [...]acond{aEQ, aNE, aMI, aGT, aLS, aGE}
+
+type a64 struct{ w []uint32 }
+
+func (a *a64) emit(w uint32) { a.w = append(a.w, w) }
+func (a *a64) pos() int      { return len(a.w) }
+
+func sf(w64 bool) uint32 {
+	if w64 {
+		return 1 << 31
+	}
+	return 0
+}
+
+func (a *a64) movImm(d uint32, v uint64) {
+	if v>>16 == 1<<48-1 {
+		a.emit(0x92800000 | uint32(^v&0xffff)<<5 | d) // movn
+		return
+	}
+	first := true
+	for hw := uint32(0); hw < 4; hw++ {
+		if part := uint32(v>>(16*hw)) & 0xffff; part != 0 {
+			op := uint32(0xf2800000) // movk
+			if first {
+				op, first = 0xd2800000, false // movz
+			}
+			a.emit(op | hw<<21 | part<<5 | d)
+		}
+	}
+	if first {
+		a.emit(0xd2800000 | d)
+	}
+}
+
+// addImm sets d = n + v (n may be SP); it may use X17.
+func (a *a64) addImm(d, n uint32, v uint64) {
+	if v>>24 != 0 {
+		a.movImm(x17, v)
+		a.emit(0x8b206000 | x17<<16 | n<<5 | d) // add d, n, x17, uxtx
+		return
+	}
+	if hi := uint32(v >> 12); hi != 0 {
+		a.emit(0x91400000 | hi<<10 | n<<5 | d)
+		n = d
+	}
+	if lo := uint32(v & 0xfff); lo != 0 || v == 0 {
+		a.emit(0x91000000 | lo<<10 | n<<5 | d)
+	}
+}
+
+// ldr and str move 8 bytes at n + off; they may use X17.
+func (a *a64) ldr(t, n uint32, off uint64) {
+	if off%8 == 0 && off/8 < 4096 {
+		a.emit(0xf9400000 | uint32(off/8)<<10 | n<<5 | t)
+		return
+	}
+	a.addImm(x17, n, off)
+	a.emit(0xf9400000 | x17<<5 | t)
+}
+
+func (a *a64) str(t, n uint32, off uint64) {
+	if off%8 == 0 && off/8 < 4096 {
+		a.emit(0xf9000000 | uint32(off/8)<<10 | n<<5 | t)
+		return
+	}
+	a.addImm(x17, n, off)
+	a.emit(0xf9000000 | x17<<5 | t)
+}
+
+func (a *a64) movR(w64 bool, d, s uint32) { a.emit(0x2a0003e0 | sf(w64) | s<<16 | d) }
+func (a *a64) cmp(w64 bool, n, m uint32)  { a.emit(0x6b00001f | sf(w64) | m<<16 | n<<5) }
+func (a *a64) cset(cc acond, d uint32)    { a.emit(0x1a9f07e0 | uint32(cc^1)<<12 | d) }
+func (a *a64) ret()                       { a.emit(0xd65f03c0) }
+func (a *a64) blr(n uint32)               { a.emit(0xd63f0000 | n<<5) }
+func (a *a64) br(n uint32)                { a.emit(0xd61f0000 | n<<5) }
+func (a *a64) brk()                       { a.emit(0xd4200000) }
+func (a *a64) bcond(cc acond) int         { a.emit(0x54000000 | uint32(cc)); return a.pos() - 1 }
+func (a *a64) b() int                     { a.emit(0x14000000); return a.pos() - 1 }
+
+// cbz and cbnz branch on a register being zero.
+func (a *a64) cbz(w64, nz bool, t uint32) int {
+	op := uint32(0x34000000) | sf(w64)
+	if nz {
+		op |= 1 << 24
+	}
+	a.emit(op | t)
+	return a.pos() - 1
+}
+
+var errFar = errors.New("wasm: a branch does not reach")
+
+// link makes the branch at at reach target (in instructions).
+func (a *a64) link(at, target int) {
+	d := target - at
+	switch w := a.w[at]; {
+	case w&0x7c000000 == 0x14000000: // b, bl
+		if d >= 1<<25 || d < -1<<25 {
+			panic(errFar)
+		}
+		a.w[at] = w&^0x3ffffff | uint32(d)&0x3ffffff
+	default: // b.cond, cbz, cbnz
+		if d >= 1<<18 || d < -1<<18 {
+			panic(errFar)
+		}
+		a.w[at] = w&^(0x7ffff<<5) | uint32(d)&0x7ffff<<5
+	}
+}
+
+func (a *a64) here(at int) { a.link(at, a.pos()) }
+
+func (a *a64) bytes() []byte {
+	b := make([]byte, 4*len(a.w))
+	for i, w := range a.w {
+		binary.LittleEndian.PutUint32(b[4*i:], w)
+	}
+	return b
+}
+
+const (
+	stpPre  = 0xa9bf0000 // stp xt, xt2, [sp, #-16]!
+	ldpPost = 0xa8c10000 // ldp xt, xt2, [sp], #16
+	movFrSP = 0x910003f0 // mov x16, sp
+	movSPFr = 0x9100021f // mov sp, x16
+	pushLR  = 0xf81f0ffe // str x30, [sp, #-16]!
+	popLR   = 0xf84107fe // ldr x30, [sp], #16
+)
+
+func genStubs() (code []byte, entry, resume, exit, entryRet int) {
+	var a a64
+	entry = a.pos()
+	a.emit(movFrSP)
+	a.str(x16, xTS, 8*tsGoSP)
+	a.str(xLR, xTS, 8*tsGoLR)
+	a.ldr(x16, xTS, 8*tsSP)
+	a.emit(movSPFr)
+	a.ldr(xCtx, xTS, 8*tsCtx)
+	a.ldr(xMemD, xCtx, 8*ctxMem)
+	a.ldr(xMem, xMemD, 0)
+	a.ldr(xFrame, xTS, 8*tsFP)
+	a.ldr(x16, xTS, 8*tsTarget)
+	a.blr(x16)
+	entryRet = a.pos()
+	a.movImm(x16, exitDone)
+	a.str(x16, xTS, 8*tsExit)
+	a.emit(movFrSP)
+	a.str(x16, xTS, 8*tsSP)
+	a.ldr(x16, xTS, 8*tsGoSP)
+	a.emit(movSPFr)
+	a.ldr(xLR, xTS, 8*tsGoLR)
+	a.ret()
+
+	exit = a.pos()
+	a.emit(pushLR)
+	a.emit(movFrSP)
+	a.str(x16, xTS, 8*tsSP)
+	a.str(xFrame, xTS, 8*tsFP)
+	a.str(xCtx, xTS, 8*tsCtx)
+	a.ldr(x16, xTS, 8*tsGoSP)
+	a.emit(movSPFr)
+	a.ldr(xLR, xTS, 8*tsGoLR)
+	a.ret()
+
+	resume = a.pos()
+	a.emit(movFrSP)
+	a.str(x16, xTS, 8*tsGoSP)
+	a.str(xLR, xTS, 8*tsGoLR)
+	a.ldr(x16, xTS, 8*tsSP)
+	a.emit(movSPFr)
+	a.ldr(xFrame, xTS, 8*tsFP)
+	a.ldr(xCtx, xTS, 8*tsCtx)
+	a.ldr(xMemD, xCtx, 8*ctxMem)
+	a.ldr(xMem, xMemD, 0)
+	a.emit(popLR)
+	a.ret()
+	return a.bytes(), 4 * entry, 4 * resume, 4 * exit, 4 * entryRet
+}
+
+type agen struct {
+	a64
+	m        *Module
+	fn       *funcCode
+	start    int
+	pcOff    []uint32
+	branches []struct{ at, pc int }
+	tables   []struct{ at, base, pc int }
+	traps    map[TrapCode][]int
+	calls    []struct{ at, fn int }
+	sites    []nsite
+}
+
+func genModule(m *Module, _ uintptr) (nc *nativeCode, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			nc, err = nil, fmt.Errorf("wasm: compile: %v", r)
+		}
+	}()
+	g := &agen{m: m}
+	starts := make([]int, len(m.code))
+	for i, fc := range m.code {
+		for g.pos()%4 != 0 {
+			g.brk()
+		}
+		starts[i] = g.pos()
+		g.function(fc)
+	}
+	for _, c := range g.calls {
+		g.link(c.at, starts[c.fn-m.importedFuncs])
+	}
+	code := g.bytes()
+	mapped, err := host.MapCode(pageRound(len(code)))
+	if err != nil {
+		return nil, err
+	}
+	host.BeginWrite()
+	copy(mapped, code)
+	host.EndWrite(unsafe.Pointer(&mapped[0]), len(code))
+	nc = &nativeCode{code: mapped, base: uintptr(unsafe.Pointer(&mapped[0])), funcs: m.code}
+	for i, fc := range m.code {
+		fc.start = uint32(4 * starts[i])
+	}
+	return nc, nil
+}
+
+func (g *agen) site(pc int) {
+	g.sites = append(g.sites, nsite{off: uint32(4 * (g.pos() - g.start)), pc: uint32(pc)})
+}
+
+func (g *agen) exitTo(kind uint64, pc int) {
+	g.movImm(x16, kind)
+	g.str(x16, xTS, 8*tsExit)
+	g.ldr(x16, xTS, 8*tsExitFn)
+	g.blr(x16)
+	g.site(pc)
+}
+
+func (g *agen) trapIf(cc acond, code TrapCode) {
+	g.traps[code] = append(g.traps[code], g.bcond(cc))
+}
+
+func (g *agen) trapAlways(code TrapCode) {
+	g.traps[code] = append(g.traps[code], g.b())
+}
+
+func (g *agen) trapCbz(w64, nz bool, r uint32, code TrapCode) {
+	g.traps[code] = append(g.traps[code], g.cbz(w64, nz, r))
+}
+
+func (g *agen) branchTo(at, pc int) { g.branches = append(g.branches, struct{ at, pc int }{at, pc}) }
+
+func (g *agen) fuel(pc int) {
+	g.ldr(x16, xTS, 8*tsFuel)
+	g.emit(0xf1000610) // subs x16, x16, #1
+	g.str(x16, xTS, 8*tsFuel)
+	skip := g.bcond(aNE)
+	g.exitTo(exitCheck, pc)
+	g.here(skip)
+}
+
+func (g *agen) function(fc *funcCode) {
+	g.fn = fc
+	g.start = g.pos()
+	g.pcOff = make([]uint32, len(fc.ins)+1)
+	g.branches, g.tables, g.sites = nil, nil, nil
+	g.traps = map[TrapCode][]int{}
+	g.emit(pushLR)
+	g.fuel(0)
+	g.addImm(x16, xFrame, 8*uint64(fc.frameSize))
+	g.ldr(x17, xTS, 8*tsStackEnd)
+	g.cmp(true, x16, x17)
+	g.trapIf(aHI, TrapStackExhausted)
+	g.emit(movFrSP)
+	g.ldr(x17, xTS, 8*tsLimit)
+	g.cmp(true, x16, x17)
+	g.trapIf(aLO, TrapStackExhausted)
+	if n := fc.localSlots - fc.paramSlots; n > 0 {
+		if n <= 8 {
+			for s := fc.paramSlots; s < fc.localSlots; s++ {
+				g.str(xZR, xFrame, 8*uint64(s))
+			}
+		} else {
+			g.addImm(x16, xFrame, 8*uint64(fc.paramSlots))
+			g.movImm(x0, uint64(n))
+			loop := g.pos()
+			g.emit(0xf800861f) // str xzr, [x16], #8
+			g.emit(0xf1000400) // subs x0, x0, #1
+			g.link(g.bcond(aNE), loop)
+		}
+	}
+	for pc := range fc.ins {
+		g.pcOff[pc] = uint32(4 * (g.pos() - g.start))
+		g.instr(pc, &fc.ins[pc])
+	}
+	g.pcOff[len(fc.ins)] = uint32(4 * (g.pos() - g.start))
+	// the traps of the function, near it
+	for code, ats := range g.traps {
+		stub := g.pos()
+		g.movImm(x16, uint64(code))
+		g.str(x16, xTS, 8*tsArg)
+		g.movImm(x16, exitTrap)
+		g.str(x16, xTS, 8*tsExit)
+		g.ldr(x16, xTS, 8*tsExitFn)
+		g.blr(x16)
+		g.brk()
+		for _, at := range ats {
+			g.link(at, stub)
+		}
+	}
+	for _, b := range g.branches {
+		g.link(b.at, g.start+int(g.pcOff[b.pc])/4)
+	}
+	for _, t := range g.tables {
+		g.w[t.at] = uint32(4*g.start + int(g.pcOff[t.pc]) - 4*t.base)
+	}
+	fc.pcOff = g.pcOff
+	fc.sites = g.sites
+}
+
+const x0, x1, x2, x3 uint32 = 0, 1, 2, 3
+
+func (g *agen) ld(r uint32, s uint32) { g.ldr(r, xFrame, 8*uint64(s)) }
+func (g *agen) st(s uint32, r uint32) { g.str(r, xFrame, 8*uint64(s)) }
+
+func (g *agen) copySlots(dst, src uint32, n int) {
+	if dst == src {
+		return
+	}
+	for i := range uint32(n) {
+		g.ld(x0, src+i)
+		g.st(dst+i, x0)
+	}
+}
+
+// ldF puts slot s in V r as an f32 or an f64.
+func (g *agen) ldF(double bool, r, s uint32) {
+	g.ld(x16, s)
+	if double {
+		g.emit(0x9e670000 | x16<<5 | r) // fmov d, x16
+	} else {
+		g.emit(0x1e270000 | x16<<5 | r) // fmov s, w16
+	}
+}
+
+// stF stores V r, an f32 (its upper half zero) or an f64, to slot s.
+func (g *agen) stF(double bool, s, r uint32) {
+	if double {
+		g.emit(0x9e660000 | r<<5 | x16) // fmov x16, d
+	} else {
+		g.emit(0x1e260000 | r<<5 | x16) // fmov w16, s
+	}
+	g.st(s, x16)
+}
+
+func ftype(double bool) uint32 {
+	if double {
+		return 1 << 22
+	}
+	return 0
+}
+
+func (g *agen) instr(pc int, in *instr) {
+	switch op := in.op; {
+	case op == opUnreachable:
+		g.trapAlways(TrapUnreachable)
+	case op == opJmp:
+		g.branchTo(g.b(), int(in.imm))
+	case op == opBrIf, op == opBrIfNot, op == opBrIfZero64, op == opBrIfNonZero64:
+		g.ld(x0, in.b)
+		wide := op == opBrIfZero64 || op == opBrIfNonZero64
+		g.branchTo(g.cbz(wide, op == opBrIf || op == opBrIfNonZero64, x0), int(in.imm))
+	case op >= opBrCmp && op < opBrCmp+10:
+		g.ld(x0, in.b)
+		g.ld(x1, in.c)
+		g.cmp(false, x0, x1)
+		g.branchTo(g.bcond(aIntConds[op-opBrCmp]), int(in.imm))
+	case op >= opBrCmpI && op < opBrCmpI+10:
+		g.ld(x0, in.b)
+		g.movImm(x1, uint64(in.c))
+		g.cmp(false, x0, x1)
+		g.branchTo(g.bcond(aIntConds[op-opBrCmpI]), int(in.imm))
+	case op == opBrTable:
+		tab := g.fn.brTables[in.imm]
+		g.ld(x0, in.b)
+		g.movImm(x17, uint64(len(tab)-1))
+		g.cmp(false, x0, x17)
+		g.emit(0x1a800000 | x17<<16 | uint32(aLO)<<12 | x0<<5 | x17) // csel w17, w0, w17, lo
+		g.emit(0x10000090)                                           // adr x16, the table
+		g.emit(0xb8b15a11)                                           // ldrsw x17, [x16, w17, uxtw #2]
+		g.emit(0x8b110210)                                           // add x16, x16, x17
+		g.br(x16)
+		base := g.pos()
+		for _, t := range tab {
+			g.tables = append(g.tables, struct{ at, base, pc int }{g.pos(), base, int(t)})
+			g.emit(0)
+		}
+	case op == opCheck:
+		g.fuel(pc)
+	case op == opReturn:
+		g.copySlots(0, in.b, g.fn.resultSlots)
+		g.emit(popLR)
+		g.ret()
+	case op == opCall, op == opReturnCall:
+		tail := op == opReturnCall
+		f := int(in.imm)
+		if f >= g.m.importedFuncs {
+			fc := g.m.code[f-g.m.importedFuncs]
+			if tail {
+				g.copySlots(0, in.a, fc.paramSlots)
+				g.emit(popLR)
+				g.calls = append(g.calls, struct{ at, fn int }{g.b(), f})
+				return
+			}
+			g.emit(stpPre | xFrame<<10 | xSP<<5 | xCtx)
+			g.addImm(xFrame, xFrame, 8*uint64(in.a))
+			g.emit(0x94000000) // bl
+			g.calls = append(g.calls, struct{ at, fn int }{g.pos() - 1, f})
+			g.site(pc)
+			g.emit(ldpPost | xFrame<<10 | xSP<<5 | xCtx)
+			g.ldr(xMem, xMemD, 0)
+			return
+		}
+		g.ldr(x16, xCtx, 8*ctxFuncs)
+		g.ldr(x16, x16, 8*uint64(f))
+		g.callFunc(pc, in, tail)
+	case op == opCallIndirect, op == opReturnCallIndirect:
+		g.ld(x0, in.b)
+		g.movR(false, x0, x0)
+		g.ldr(x16, xCtx, 8*ctxTables)
+		g.ldr(x16, x16, 8*uint64(in.c))
+		g.ldr(x17, x16, uint64(unsafe.Offsetof(Table{}.funcs)+8))
+		g.cmp(true, x0, x17)
+		g.trapIf(aHS, TrapTableOutOfBounds)
+		g.ldr(x16, x16, uint64(unsafe.Offsetof(Table{}.funcs)))
+		g.emit(0xf8607800 | x0<<16 | x16<<5 | x16) // ldr x16, [x16, x0, lsl #3]
+		g.trapCbz(true, false, x16, TrapIndirectCallNull)
+		g.emit(0xb9400000 | uint32(unsafe.Offsetof(Func{}.tid)/4)<<10 | x16<<5 | x17) // ldr w17, [x16, #tid]
+		g.movImm(x1, in.imm)
+		g.cmp(false, x17, x1)
+		g.trapIf(aNE, TrapIndirectCallType)
+		g.callFunc(pc, in, op == opReturnCallIndirect)
+	case op == opThrow, op == opThrowRef, op == opRethrow:
+		g.exitTo(exitThrow, pc)
+		g.brk()
+	case op == opConst:
+		g.movImm(x0, in.imm)
+		g.st(in.a, x0)
+	case op == opConst128:
+		g.movImm(x0, g.fn.consts[in.imm])
+		g.st(in.a, x0)
+		g.movImm(x0, g.fn.consts[in.imm+1])
+		g.st(in.a+1, x0)
+	case op == opCopy:
+		g.copySlots(in.a, in.b, 1)
+	case op == opCopy2:
+		g.copySlots(in.a, in.b, 2)
+	case op == opSelect, op == opSelect2:
+		g.ld(x2, uint32(in.imm))
+		g.emit(0x7100001f | x2<<5) // cmp w2, #0
+		n := uint32(1)
+		if op == opSelect2 {
+			n = 2
+		}
+		for i := range n {
+			g.ld(x0, in.b+i)
+			g.ld(x1, in.c+i)
+			g.emit(0x9a800000 | x1<<16 | uint32(aNE)<<12 | x0<<5 | x0) // csel x0, x0, x1, ne
+			g.st(in.a+i, x0)
+		}
+	case op == opGlobalGet, op == opGlobalGet2:
+		g.ldr(x16, xCtx, 8*(ctxGlobals+in.imm))
+		g.ldr(x0, x16, 0)
+		g.st(in.a, x0)
+		if op == opGlobalGet2 {
+			g.ldr(x0, x16, 8)
+			g.st(in.a+1, x0)
+		}
+	case op == opGlobalSet, op == opGlobalSet2:
+		g.ldr(x16, xCtx, 8*(ctxGlobals+in.imm))
+		g.ld(x0, in.b)
+		g.str(x0, x16, 0)
+		if op == opGlobalSet2 {
+			g.ld(x0, in.b+1)
+			g.str(x0, x16, 8)
+		}
+	case op == opRefIsNull:
+		g.ld(x0, in.b)
+		g.emit(0xf100001f | x0<<5) // cmp x0, #0
+		g.cset(aEQ, x0)
+		g.st(in.a, x0)
+	case op == opWrap:
+		g.ld(x0, in.b)
+		g.movR(false, x0, x0)
+		g.st(in.a, x0)
+	case op >= opNum+0x28 && op <= opNum+0x3e:
+		g.access(in, byte(op-opNum))
+	case op == opNum+0x3f: // memory.size
+		g.ldr(x0, xMemD, 8)
+		g.emit(0xd340fc00 | 16<<16 | x0<<5 | x0) // lsr x0, x0, #16
+		g.st(in.a, x0)
+	case op >= opNum+0x45 && op <= opNum+0xc4, op >= opImm && op < opImm+0x100, op >= opFC && op <= opFC+7:
+		if !g.numeric(in) {
+			g.exitTo(exitRare, pc)
+		}
+	default:
+		g.exitTo(exitRare, pc)
+	}
+}
+
+// callFunc calls the function at X16, as callFunc of amd64.
+func (g *agen) callFunc(pc int, in *instr, tail bool) {
+	g.ldr(x17, x16, uint64(unsafe.Offsetof(Func{}.native)))
+	slow := g.cbz(true, false, x17)
+	ft := g.fnType(in)
+	np, nr := slotCount(ft.Params), slotCount(ft.Results)
+	if tail {
+		g.copySlots(0, in.a, np)
+		g.ldr(xCtx, x16, uint64(unsafe.Offsetof(Func{}.nctx)))
+		g.ldr(xMemD, xCtx, 8*ctxMem)
+		g.ldr(xMem, xMemD, 0)
+		g.emit(popLR)
+		g.br(x17)
+	} else {
+		g.emit(stpPre | xFrame<<10 | xSP<<5 | xCtx)
+		g.ldr(xCtx, x16, uint64(unsafe.Offsetof(Func{}.nctx)))
+		g.ldr(xMemD, xCtx, 8*ctxMem)
+		g.ldr(xMem, xMemD, 0)
+		g.emit(0x91000000 | (8*in.a)<<10 | xFrame<<5 | x16) // add x16, x23, #8a (when it fits)
+		if 8*in.a >= 4096 {
+			g.w = g.w[:len(g.w)-1]
+			g.movImm(x16, 8*uint64(in.a))
+			g.emit(0x8b000000 | x16<<16 | xFrame<<5 | x16) // add x16, x23, x16
+		}
+		g.movR(true, xFrame, x16)
+		g.blr(x17)
+		g.site(pc)
+		g.emit(ldpPost | xFrame<<10 | xSP<<5 | xCtx)
+		g.ldr(xMemD, xCtx, 8*ctxMem)
+		g.ldr(xMem, xMemD, 0)
+	}
+	done := g.b()
+	g.here(slow)
+	g.exitTo(exitCall, pc)
+	if tail {
+		g.copySlots(0, in.a, nr)
+		g.emit(popLR)
+		g.ret()
+	}
+	g.here(done)
+}
+
+func (g *agen) fnType(in *instr) *FuncType {
+	if in.op == opCall || in.op == opReturnCall {
+		return g.m.funcType(uint32(in.imm))
+	}
+	t := typeOf(uint32(in.imm))
+	return &t
+}
+
+// access compiles a load or a store: the address in X1, checked.
+func (g *agen) access(in *instr, op byte) {
+	sizes := [...]uint64{4, 8, 4, 8, 1, 1, 2, 2, 1, 1, 2, 2, 4, 4, 4, 8, 4, 8, 1, 2, 1, 2, 4}
+	size := sizes[op-0x28]
+	g.ld(x0, in.b)
+	g.movR(false, x0, x0)
+	if in.imm < 4096 {
+		g.emit(0x91000000 | uint32(in.imm)<<10 | x0<<5 | x1) // add x1, x0, #off
+	} else {
+		g.movImm(x1, in.imm)
+		g.emit(0x8b000000 | x0<<16 | x1<<5 | x1) // add x1, x1, x0
+	}
+	g.emit(0x91000000 | uint32(size)<<10 | x1<<5 | x2) // add x2, x1, #size
+	g.ldr(x3, xMemD, 8)
+	g.cmp(true, x2, x3)
+	g.trapIf(aHI, TrapMemoryOutOfBounds)
+	// size<<30, opc<<22 of the register-offset forms
+	kinds := map[byte]uint32{
+		0x28: 2<<30 | 1<<22, 0x29: 3<<30 | 1<<22, 0x2a: 2<<30 | 1<<22, 0x2b: 3<<30 | 1<<22,
+		0x2c: 0<<30 | 3<<22, 0x2d: 0<<30 | 1<<22, 0x2e: 1<<30 | 3<<22, 0x2f: 1<<30 | 1<<22,
+		0x30: 0<<30 | 2<<22, 0x31: 0<<30 | 1<<22, 0x32: 1<<30 | 2<<22, 0x33: 1<<30 | 1<<22,
+		0x34: 2<<30 | 2<<22, 0x35: 2<<30 | 1<<22,
+		0x36: 2 << 30, 0x37: 3 << 30, 0x38: 2 << 30, 0x39: 3 << 30, 0x3a: 0, 0x3b: 1 << 30,
+		0x3c: 0, 0x3d: 1 << 30, 0x3e: 2 << 30,
+	}
+	enc := 0x38200800 | kinds[op] | x1<<16 | 3<<13 | xMem<<5
+	if op >= 0x36 {
+		g.ld(x0, in.c)
+		g.emit(enc | x0)
+		return
+	}
+	g.emit(enc | x0)
+	g.st(in.a, x0)
+}
+
+func (g *agen) numeric(in *instr) bool {
+	op := in.op
+	if op >= opFC && op <= opFC+7 {
+		sub := uint32(op - opFC)
+		double := sub&2 != 0
+		g.ldF(double, 0, in.b)
+		enc := uint32(0x1e380000) // fcvtzs
+		if sub&1 != 0 {
+			enc = 0x1e390000 // fcvtzu
+		}
+		g.emit(enc | sf(sub >= 4) | ftype(double) | 0<<5 | x0)
+		g.st(in.a, x0)
+		return true
+	}
+	imm := op >= opImm && op < opImm+0x100
+	var w byte
+	if imm {
+		w = byte(op - opImm)
+	} else {
+		w = byte(op - opNum)
+	}
+	// the operands in X0 and X1
+	two := func() {
+		g.ld(x0, in.b)
+		if imm {
+			g.movImm(x1, in.imm)
+		} else {
+			g.ld(x1, in.c)
+		}
+	}
+	switch {
+	case w == 0x45 || w == 0x50:
+		g.ld(x0, in.b)
+		g.emit(0x7100001f | sf(w == 0x50) | x0<<5)
+		g.cset(aEQ, x0)
+		g.st(in.a, x0)
+	case w >= 0x46 && w <= 0x4f || w >= 0x51 && w <= 0x5a:
+		wide := w >= 0x51
+		k := w - 0x46
+		if wide {
+			k = w - 0x51
+		}
+		two()
+		g.cmp(wide, x0, x1)
+		g.cset(aIntConds[k], x0)
+		g.st(in.a, x0)
+	case w >= 0x5b && w <= 0x66:
+		double := w >= 0x61
+		k := w - 0x5b
+		if double {
+			k = w - 0x61
+		}
+		g.ldF(double, 0, in.b)
+		g.ldF(double, 1, in.c)
+		g.emit(0x1e202000 | ftype(double) | 1<<16 | 0<<5) // fcmp v0, v1
+		g.cset(aFloatConds[k], x0)
+		g.st(in.a, x0)
+	case w == 0x67 || w == 0x79:
+		g.ld(x0, in.b)
+		g.emit(0x5ac01000 | sf(w == 0x79) | x0<<5 | x0) // clz
+		g.st(in.a, x0)
+	case w == 0x68 || w == 0x7a:
+		g.ld(x0, in.b)
+		g.emit(0x5ac00000 | sf(w == 0x7a) | x0<<5 | x0) // rbit
+		g.emit(0x5ac01000 | sf(w == 0x7a) | x0<<5 | x0) // clz
+		g.st(in.a, x0)
+	case w == 0x69 || w == 0x7b:
+		g.ld(x0, in.b)
+		if w == 0x69 {
+			g.movR(false, x0, x0)
+		}
+		g.emit(0x9e670010) // fmov d16, x0
+		g.emit(0x0e205a10) // cnt v16.8b, v16.8b
+		g.emit(0x0e31ba10) // addv b16, v16.8b
+		g.emit(0x1e260200) // fmov w0, s16
+		g.st(in.a, x0)
+	case w >= 0x6a && w <= 0x78 || w >= 0x7c && w <= 0x8a:
+		wide := w >= 0x7c
+		k := w
+		if wide {
+			k = w - 0x7c + 0x6a
+		}
+		two()
+		s := sf(wide)
+		rrr := x1<<16 | x0<<5 | x0
+		switch k {
+		case 0x6a:
+			g.emit(0x0b000000 | s | rrr)
+		case 0x6b:
+			g.emit(0x4b000000 | s | rrr)
+		case 0x6c:
+			g.emit(0x1b007c00 | s | rrr)
+		case 0x6d, 0x6e, 0x6f, 0x70:
+			code := TrapDivByZero
+			if k >= 0x6f {
+				code = TrapRemByZero
+			}
+			g.trapCbz(wide, false, x1, code)
+			if k == 0x6d {
+				// the one quotient that does not fit: the least number by -1
+				g.emit(0x3100041f | s | x1<<5) // cmn x1, #1
+				over := g.bcond(aNE)
+				g.emit(0x7100041f | s | x0<<5) // cmp x0, #1
+				g.trapIf(aVS, TrapIntOverflow)
+				g.here(over)
+			}
+			div := uint32(0x1ac00800) // udiv
+			if k == 0x6d || k == 0x6f {
+				div = 0x1ac00c00 // sdiv
+			}
+			if k <= 0x6e {
+				g.emit(div | s | rrr)
+			} else {
+				g.emit(div | s | x1<<16 | x0<<5 | x2)
+				g.emit(0x1b008000 | s | x1<<16 | x0<<10 | x2<<5 | x0) // msub x0, x2, x1, x0
+			}
+		case 0x71:
+			g.emit(0x0a000000 | s | rrr)
+		case 0x72:
+			g.emit(0x2a000000 | s | rrr)
+		case 0x73:
+			g.emit(0x4a000000 | s | rrr)
+		case 0x74:
+			g.emit(0x1ac02000 | s | rrr)
+		case 0x75:
+			g.emit(0x1ac02800 | s | rrr)
+		case 0x76:
+			g.emit(0x1ac02400 | s | rrr)
+		case 0x77: // rotl: to the right by the opposite
+			g.emit(0x4b0003e0 | x1<<16 | x2)
+			g.emit(0x1ac02c00 | s | x2<<16 | x0<<5 | x0)
+		case 0x78:
+			g.emit(0x1ac02c00 | s | rrr)
+		}
+		g.st(in.a, x0)
+	case w >= 0x8b && w <= 0xa6:
+		return g.floatOp(in, w)
+	default:
+		return g.convert(in, w)
+	}
+	return true
+}
+
+func (g *agen) floatOp(in *instr, w byte) bool {
+	double := w >= 0x99
+	k := w - 0x8b
+	if double {
+		k = w - 0x99
+	}
+	t := ftype(double)
+	switch k {
+	case 0, 1, 13: // abs, neg, copysign: of the bits
+		g.ld(x0, in.b)
+		sign := uint64(1) << 31
+		if double {
+			sign = 1 << 63
+		}
+		g.movImm(x2, sign)
+		s := sf(double)
+		switch k {
+		case 0:
+			g.emit(0x0a200000 | s | x2<<16 | x0<<5 | x0) // bic
+		case 1:
+			g.emit(0x4a000000 | s | x2<<16 | x0<<5 | x0) // eor
+		default:
+			g.ld(x1, in.c)
+			g.emit(0x0a200000 | s | x2<<16 | x0<<5 | x0) // bic x0, x0, x2
+			g.emit(0x0a000000 | s | x2<<16 | x1<<5 | x1) // and x1, x1, x2
+			g.emit(0x2a000000 | s | x1<<16 | x0<<5 | x0) // orr
+		}
+		g.st(in.a, x0)
+	case 2, 3, 4, 5, 6: // ceil floor trunc nearest sqrt
+		g.ldF(double, 0, in.b)
+		enc := [...]uint32{0x1e24c000, 0x1e254000, 0x1e25c000, 0x1e244000, 0x1e21c000}[k-2]
+		g.emit(enc | t | 0<<5 | 0)
+		g.stF(double, in.a, 0)
+	default: // add sub mul div min max
+		g.ldF(double, 0, in.b)
+		g.ldF(double, 1, in.c)
+		enc := [...]uint32{0x1e202800, 0x1e203800, 0x1e200800, 0x1e201800, 0x1e205800, 0x1e204800}[k-7]
+		g.emit(enc | t | 1<<16 | 0<<5 | 0)
+		g.stF(double, in.a, 0)
+	}
+	return true
+}
+
+// fbound compares V0, an f64, with constant v.
+func (g *agen) fbound(v float64) {
+	g.movImm(x16, math.Float64bits(v))
+	g.emit(0x9e670000 | x16<<5 | 1)   // fmov d1, x16
+	g.emit(0x1e602000 | 1<<16 | 0<<5) // fcmp d0, d1
+}
+
+func (g *agen) convert(in *instr, w byte) bool {
+	switch w {
+	case 0xa8, 0xa9, 0xaa, 0xab, 0xae, 0xaf, 0xb0, 0xb1: // trapping truncations
+		single := w == 0xa8 || w == 0xa9 || w == 0xae || w == 0xaf
+		g.ldF(!single, 0, in.b)
+		if single {
+			g.emit(0x1e22c000) // fcvt d0, s0
+		}
+		g.emit(0x1e602000) // fcmp d0, d0
+		g.trapIf(aVS, TrapInvalidConversion)
+		var lo, hi float64
+		loCC := aLS
+		switch w {
+		case 0xa8, 0xaa:
+			lo, hi = -2147483649, 2147483648
+		case 0xa9, 0xab:
+			lo, hi = -1, 4294967296
+		case 0xae, 0xb0:
+			lo, hi, loCC = -9223372036854775808, 9223372036854775808, aMI
+		default:
+			lo, hi = -1, 18446744073709551616
+		}
+		g.fbound(lo)
+		g.trapIf(loCC, TrapInvalidConversion)
+		g.fbound(hi)
+		g.trapIf(aGE, TrapInvalidConversion)
+		unsigned := w == 0xa9 || w == 0xab || w == 0xaf || w == 0xb1
+		wide := w >= 0xae
+		enc := uint32(0x1e780000) // fcvtzs from d
+		if unsigned {
+			enc = 0x1e790000
+		}
+		g.emit(enc | sf(wide) | 0<<5 | x0)
+		g.st(in.a, x0)
+	case 0xac, 0xc4:
+		g.ld(x0, in.b)
+		g.emit(0x93407c00 | x0<<5 | x0) // sxtw
+		g.st(in.a, x0)
+	case 0xc0, 0xc1, 0xc2, 0xc3:
+		g.ld(x0, in.b)
+		g.emit([...]uint32{0x13001c00, 0x13003c00, 0x93401c00, 0x93403c00}[w-0xc0] | x0<<5 | x0)
+		g.st(in.a, x0)
+	case 0xb2, 0xb3, 0xb4, 0xb5, 0xb7, 0xb8, 0xb9, 0xba: // to float
+		double := w >= 0xb7
+		k := w - 0xb2
+		if double {
+			k = w - 0xb7
+		}
+		g.ld(x0, in.b)
+		enc := uint32(0x1e220000) // scvtf
+		if k&1 != 0 {
+			enc = 0x1e230000 // ucvtf
+		}
+		g.emit(enc | sf(k >= 2) | ftype(double) | x0<<5 | 0)
+		g.stF(double, in.a, 0)
+	case 0xb6: // demote
+		g.ldF(true, 0, in.b)
+		g.emit(0x1e624000)
+		g.stF(false, in.a, 0)
+	case 0xbb: // promote
+		g.ldF(false, 0, in.b)
+		g.emit(0x1e22c000)
+		g.stF(true, in.a, 0)
+	default:
+		return false
+	}
+	return true
+}
