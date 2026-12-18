@@ -201,6 +201,7 @@ func (c *Context) KeyDown(k KeyInit) {
 	if k.Key != "Escape" {
 		c.notifyActivation()
 	}
+	c.interactions++ // performance.interactionCount: a key press
 	ok := c.dispatch(c.wrap(t).Object(), c.keyboardEvent("keydown", k))
 	if !ok || c.disposed {
 		return

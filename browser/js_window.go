@@ -575,7 +575,7 @@ func (c *Context) installNavigator() *js.Object {
 
 func (c *Context) installScreen() *js.Object {
 	vm := c.realm
-	cl := c.defineClass("Screen", nil, nil)
+	cl := c.defineClass("Screen", c.classes["EventTarget"], nil)
 	s := cl.instance()
 	// A screen larger than the window, as on a real desktop (see Profile).
 	prof := c.page.profile()
@@ -588,6 +588,8 @@ func (c *Context) installScreen() *js.Object {
 	}
 	orient, _ := vm.RunBuiltin("", `({type: "landscape-primary", angle: 0, addEventListener(){}, removeEventListener(){}, lock(){ return Promise.resolve() }, unlock(){}})`)
 	cl.getter("orientation", func(js.Value) (js.Value, error) { return orient, nil })
+	cl.getter("isExtended", func(js.Value) (js.Value, error) { return js.Bool(false), nil }) // one screen
+	c.defineHandlerProps(cl.proto, []string{"change"})
 	return s
 }
 
@@ -981,6 +983,7 @@ func (c *Context) installPerformance() {
 	origin := float64(c.timeOrigin.UnixMicro()/100) / 10 // coarsened like now()
 	cl.method("now", func(*js.Call) (js.Value, error) { return js.Number(c.now()), nil })
 	cl.getter("timeOrigin", func(js.Value) (js.Value, error) { return js.Number(origin), nil })
+	cl.getter("interactionCount", func(js.Value) (js.Value, error) { return js.Int(int64(c.interactions)), nil }) // Event Timing
 	cl.method("toJSON", func(*js.Call) (js.Value, error) {
 		o := vm.NewObject()
 		_ = o.Set("timeOrigin", js.Number(origin))

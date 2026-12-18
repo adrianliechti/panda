@@ -643,6 +643,9 @@ func (s *Server) startSession(req map[string]any, host string, bidiOnly bool) (*
 		if v, ok := po["skipStylesheets"].(bool); ok {
 			bo.SkipStylesheets = v
 		}
+		if v, ok := po["webMCP"].(bool); ok {
+			bo.WebMCP = v
+		}
 		if v, ok := po["javascript"].(bool); ok {
 			ss.scripts = v
 		}

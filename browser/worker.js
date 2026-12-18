@@ -262,8 +262,7 @@
     terminate() { N.workerTerminate(idOf(this)); }
   }
   N.defineEventHandler(Worker.prototype, 'message');
-  N.defineEventHandler(Worker.prototype, 'messageerror');
-  N.defineEventHandler(Worker.prototype, 'error');
+  N.defineEventHandler(Worker.prototype, 'error'); // Chrome has no onmessageerror here
   tag(Worker, 'Worker');
   define(G, 'Worker', Worker);
 

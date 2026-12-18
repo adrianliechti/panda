@@ -212,7 +212,12 @@ type docState struct {
 	sel                     selectorState // selector.go
 
 	listeners map[*js.Object][]*listener
-	events    map[*js.Object]*eventState
+	// interactions counts the user's taps, clicks and key presses
+	// (performance.interactionCount)
+	interactions int
+	// docLocation is the getter and setter of documents' own location
+	docLocation [2]js.Value
+	events      map[*js.Object]*eventState
 	// eventParents links script-implemented event targets to their parent
 	// in the event path (idb.go).
 	eventParents map[*js.Object]*js.Object
@@ -233,7 +238,8 @@ type docState struct {
 	templateContent                map[*html.Node]*html.Node
 	handlerCache                   map[*html.Node]map[string]js.Value
 	shadowRoots                    map[*html.Node]*html.Node
-	attrElements                   map[attrElemKey]*html.Node // explicitly set attr-elements (popover.go)
+	attrElements                   map[attrElemKey]*html.Node   // explicitly set attr-elements (popover.go)
+	attrElementLists               map[attrElemKey][]*html.Node // explicitly set ARIA element lists (chrome_members.go)
 	shadowHosts                    map[*html.Node]*html.Node
 	mutationVersion                int
 	layoutCache                    *layoutState
@@ -479,6 +485,7 @@ func (c *Context) installRealm() {
 	c.installHTMLClasses()
 	c.installWindow()
 	c.installNetwork()
+	c.installChromeMembers() // chrome_members.go
 	c.installFrameHelpers()
 	c.installPutForwards()
 	c.tagClasses()
@@ -680,6 +687,38 @@ func (cl *class) method(name string, fn js.Func) *class {
 	self = cl.proto.DefineFunc(name, idlMethodLength[name], wrapped, js.FlagsDefault)
 	cl.member(name).method = wrapped
 	return cl
+}
+
+// absorb makes cl's members names serve child's instances too (is picks
+// them out) with child's implementations, and removes child's own: Chrome
+// has them only on cl (Attr's nodeName is Node's).
+func (cl *class) absorb(child *class, is func(js.Value) bool, names ...string) {
+	pick := func(own, inherited js.Func) js.Func {
+		switch {
+		case own == nil:
+			return inherited
+		case inherited == nil:
+			return own
+		}
+		return func(call *js.Call) (js.Value, error) {
+			if is(call.This()) {
+				return own(call)
+			}
+			return inherited(call)
+		}
+	}
+	for _, name := range names {
+		pm, cm := cl.member(name), child.member(name)
+		if cm.method != nil {
+			pm.method = pick(cm.method, pm.method)
+			cl.proto.DefineFunc(name, idlMethodLength[name], pm.method, js.FlagsDefault)
+		} else {
+			pm.get, pm.set = pick(cm.get, pm.get), pick(cm.set, pm.set)
+			cl.proto.DefineGetter(name, pm.get, pm.set, js.Enumerable|js.Configurable)
+		}
+		_ = child.proto.Delete(name)
+		delete(child.members, name)
+	}
 }
 
 // implements is WebIDL's receiver check for a member of cl: the receiver

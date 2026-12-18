@@ -870,9 +870,6 @@
         setUpRSDC(s, c, startAlgorithm, pullAlgorithm, cancelAlgorithm, hwm, sizeAlgorithm);
       }
     }
-    static from(asyncIterable) {
-      return readableStreamFromIterable(asyncIterable).pub;
-    }
     get locked() { return isLocked(brand(this, 'RS', 'ReadableStream', 'locked')); }
     cancel(reason) {
       const s = internal(this, 'RS');
@@ -1005,45 +1002,6 @@
     return it.ongoing;
   });
   Object.defineProperty(ReadableStreamAsyncIteratorPrototype, Symbol.toStringTag, { value: 'ReadableStream AsyncIterator', configurable: true });
-
-  function readableStreamFromIterable(asyncIterable) {
-    let iterator, nextMethod;
-    const am = asyncIterable == null ? undefined : asyncIterable[Symbol.asyncIterator];
-    if (am !== undefined && am !== null) {
-      iterator = am.call(asyncIterable);
-    } else {
-      const sm = asyncIterable == null ? undefined : asyncIterable[Symbol.iterator];
-      if (typeof sm !== 'function') throw typeError("Failed to execute 'from' on 'ReadableStream': The provided value is not iterable.");
-      const syncIt = sm.call(asyncIterable);
-      const syncNext = syncIt.next;
-      iterator = {
-        next() { const r = syncNext.call(syncIt); return Promise.resolve(r.value).then((value) => ({ value, done: !!r.done })); },
-        return(v) { const ret = syncIt.return; if (ret === undefined) return Promise.resolve({ value: v, done: true }); return Promise.resolve(ret.call(syncIt, v)); },
-      };
-    }
-    if (!isObject(iterator)) throw typeError('The iterator is not an object');
-    nextMethod = iterator.next;
-    let stream;
-    const pullAlgorithm = () => {
-      let nextResult;
-      try { nextResult = nextMethod.call(iterator); } catch (e) { return rejectedWith(e); }
-      return transformP(resolvedWith(nextResult), (r) => {
-        if (!isObject(r)) throw typeError('The iterator result is not an object');
-        if (r.done) rsdcClose(stream.controller);
-        else rsdcEnqueue(stream.controller, r.value);
-      });
-    };
-    const cancelAlgorithm = (reason) => {
-      let ret;
-      try { ret = iterator.return; } catch (e) { return rejectedWith(e); }
-      if (ret === undefined || ret === null) return resolvedWith(undefined);
-      let result;
-      try { result = ret.call(iterator, reason); } catch (e) { return rejectedWith(e); }
-      return transformP(resolvedWith(result), (r) => { if (!isObject(r)) throw typeError('The iterator result is not an object'); });
-    };
-    stream = createReadableStream(() => undefined, pullAlgorithm, cancelAlgorithm, 0);
-    return stream;
-  }
 
   // ------------------------------------------------------------ tee
   function readableStreamTee(s) {

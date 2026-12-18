@@ -694,8 +694,7 @@ func (c *Context) cssInstall() {
 	rule := c.defineClass("CSSRule", nil, nil)
 	for name, v := range map[string]int{"STYLE_RULE": 1, "CHARSET_RULE": 2, "IMPORT_RULE": 3, "MEDIA_RULE": 4,
 		"FONT_FACE_RULE": 5, "PAGE_RULE": 6, "KEYFRAMES_RULE": 7, "KEYFRAME_RULE": 8, "MARGIN_RULE": 9,
-		"NAMESPACE_RULE": 10, "COUNTER_STYLE_RULE": 11, "SUPPORTS_RULE": 12, "DOCUMENT_RULE": 13,
-		"FONT_FEATURE_VALUES_RULE": 14, "VIEWPORT_RULE": 15, "REGION_STYLE_RULE": 16} {
+		"NAMESPACE_RULE": 10, "COUNTER_STYLE_RULE": 11, "SUPPORTS_RULE": 12, "FONT_FEATURE_VALUES_RULE": 14} {
 		rule.constant(name, v)
 	}
 	rule.getter("type", func(this js.Value) (js.Value, error) {
@@ -758,9 +757,6 @@ func (c *Context) cssInstall() {
 		r.media.setText(s)
 		c.cssChanged()
 		return nil
-	})
-	media.getter("matches", func(this js.Value) (js.Value, error) {
-		return js.Bool(c.cssMediaMatches(c.cssThisRule(this).media)), nil
 	})
 	c.defineClass("CSSSupportsRule", cond, nil)
 	container := c.defineClass("CSSContainerRule", cond, nil)

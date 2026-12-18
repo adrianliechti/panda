@@ -25,6 +25,18 @@ func (c *Context) installEventParents() {
 		}
 		return js.Undefined, nil
 	}))
+	// N.hasEventListeners(target): whether target has a listener added
+	// with addEventListener (XHR's upload listener flag)
+	_ = c.native.Set("hasEventListeners", newFn(c.realm, "hasEventListeners", func(call *js.Call) (js.Value, error) {
+		if t, ok := asObj(call.Arg(0)); ok {
+			for _, l := range c.listeners[t] {
+				if !l.removed {
+					return js.Bool(true), nil
+				}
+			}
+		}
+		return js.Bool(false), nil
+	}))
 	// N.setMessageData(event, data): a message's data as sent, undefined
 	// included (MessageEventInit's data defaults to null)
 	_ = c.native.Set("setMessageData", newFn(c.realm, "setMessageData", func(call *js.Call) (js.Value, error) {

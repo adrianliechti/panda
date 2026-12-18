@@ -167,6 +167,9 @@ func (c *Context) fireMouse(e mouseEv, m MouseInit) bool {
 	if e.typ == "mousedown" || e.typ == "pointerdown" {
 		c.notifyActivation()
 	}
+	if e.typ == "pointerdown" {
+		c.interactions++ // performance.interactionCount: a tap or click
+	}
 	return c.dispatch(c.wrap(e.target).Object(), c.newMouseEvent(e, m))
 }
 

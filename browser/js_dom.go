@@ -38,7 +38,32 @@ func (c *Context) wrap(n *html.Node) js.Value {
 	} else if c.isDocument(n) {
 		c.docWrapped(o, n) // named properties (doc_named.go)
 	}
+	if n.Type == html.DocumentNode {
+		c.defineDocumentLocation(o)
+	}
 	return o.Value()
+}
+
+// defineDocumentLocation gives a document object its [LegacyUnforgeable]
+// location, an own property as in Chrome: the window's Location for the
+// realm's document, null for others.
+func (c *Context) defineDocumentLocation(o *js.Object) {
+	if c.docLocation[0].IsUndefined() {
+		vm := c.realm
+		c.docLocation[0] = newFn(vm, "get location", func(call *js.Call) (js.Value, error) {
+			if c.nodeArg(call.This()) == c.doc && c.location != nil {
+				return c.location.Value(), nil
+			}
+			return js.Null, nil
+		})
+		c.docLocation[1] = newFn(vm, "set location", func(call *js.Call) (js.Value, error) {
+			if c.nodeArg(call.This()) == c.doc && c.location != nil {
+				return js.Undefined, c.location.Set("href", call.Arg(0))
+			}
+			return js.Undefined, nil
+		})
+	}
+	_ = defineAccessorProp(o, "location", c.docLocation[0], c.docLocation[1], false, true)
 }
 
 // Wrap returns the JavaScript object for a node (event loop only).
@@ -970,6 +995,9 @@ func (c *Context) installDOMClasses() {
 		})
 		c.selSetLength(cl.proto, "querySelector", 1)
 		c.selSetLength(cl.proto, "querySelectorAll", 1)
+		if cl == frag {
+			continue // Chrome's DocumentFragment has no getElementsBy*
+		}
 		cl.method("getElementsByTagName", func(call *js.Call) (js.Value, error) {
 			return c.liveCollection(getElementsByTagName(c.thisNode(call.This()), call.String(0))), nil
 		})
@@ -1685,6 +1713,15 @@ func (c *Context) installAttr(node *class) {
 		}
 		return cl.Value(), nil
 	})
+	// Chrome's Attr has these from Node
+	node.absorb(attrCls, func(this js.Value) bool {
+		o, ok := asObj(this)
+		if !ok {
+			return false
+		}
+		_, ok = c.attrNamesOf[o]
+		return ok
+	}, "nodeType", "nodeName", "nodeValue", "textContent", "ownerDocument", "cloneNode")
 
 	nnm := c.defineClass("NamedNodeMap", nil, nil)
 	nnm.method("item", func(call *js.Call) (js.Value, error) {
@@ -1928,15 +1965,6 @@ func (c *Context) installDocument(document *class) {
 	})
 	document.getter("URL", func(this js.Value) (js.Value, error) { return js.Str(c.docURL(docOf(this))), nil })
 	document.getter("documentURI", func(this js.Value) (js.Value, error) { return js.Str(c.docURL(docOf(this))), nil })
-	document.accessor("location", func(this js.Value) (js.Value, error) {
-		if docOf(this) == c.doc {
-			return c.location.Value(), nil
-		}
-		return js.Null, nil
-	}, func(this js.Value, v js.Value) error {
-		_ = c.location.Set("href", v)
-		return nil
-	})
 	document.accessor("domain", func(this js.Value) (js.Value, error) {
 		if c.docDomain != "" {
 			return js.Str(c.docDomain), nil

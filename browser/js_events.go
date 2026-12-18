@@ -408,9 +408,11 @@ func (c *Context) installEventClasses() {
 					return related(this), nil
 				})
 			}
-			cl.method("getModifierState", func(call *js.Call) (js.Value, error) {
-				return js.Bool(c.modifierState(st(call.This()), call.String(0))), nil
-			})
+			if d.name != "TouchEvent" { // Chrome's TouchEvent has none
+				cl.method("getModifierState", func(call *js.Call) (js.Value, error) {
+					return js.Bool(c.modifierState(st(call.This()), call.String(0))), nil
+				})
+			}
 			if d.name == "KeyboardEvent" {
 				for i, n := range []string{"DOM_KEY_LOCATION_STANDARD", "DOM_KEY_LOCATION_LEFT", "DOM_KEY_LOCATION_RIGHT", "DOM_KEY_LOCATION_NUMPAD"} {
 					cl.constant(n, i)
@@ -1477,8 +1479,18 @@ seeking select slotchange stalled submit suspend timeupdate toggle volumechange 
 animationiteration animationend animationcancel transitionrun transitionstart transitionend transitioncancel
 pointerover pointerenter pointerdown pointermove pointerup pointercancel pointerout pointerleave gotpointercapture
 lostpointercapture selectstart selectionchange beforexrselect contentvisibilityautostatechange mousewheel
-pointerrawupdate scrollsnapchange scrollsnapchanging search webkitanimationend webkitanimationiteration
-webkitanimationstart webkittransitionend`)
+pointerrawupdate scrollsnapchange scrollsnapchanging webkitanimationend webkitanimationiteration
+webkitanimationstart webkittransitionend command installresult`)
+
+// elementEventHandlers are the onX attributes Chrome has on Element (all
+// elements) rather than on HTMLElement, SVGElement and MathMLElement;
+// documentEventHandlers are the Document's own besides the global ones.
+var (
+	elementEventHandlers = strings.Fields(`search beforecopy beforecut beforepaste fullscreenchange fullscreenerror
+webkitfullscreenchange webkitfullscreenerror`)
+	documentEventHandlers = strings.Fields(`readystatechange visibilitychange pointerlockchange pointerlockerror
+freeze resume prerenderingchange`)
+)
 
 // windowEventHandlers are the WindowEventHandlers of Window, <body> and
 // <frameset>.
@@ -1500,7 +1512,7 @@ func windowHandlerNames() []string {
 
 // chromeWindowHandlers are the window-only onX attributes Chrome adds.
 var chromeWindowHandlers = strings.Fields(`pagereveal pageswap appinstalled beforeinstallprompt devicemotion
-deviceorientation deviceorientationabsolute gamepadconnected gamepaddisconnected`)
+deviceorientation deviceorientationabsolute gamepadconnected gamepaddisconnected search`)
 
 // body/frameset event handler attributes that map to the window.
 var bodyForwarded = map[string]bool{"blur": true, "error": true, "focus": true, "load": true, "resize": true, "scroll": true}

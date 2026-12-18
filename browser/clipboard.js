@@ -309,7 +309,6 @@
       }
       CI.set(this, { map, style, types: Object.freeze([...map.keys()]) });
     }
-    get presentationStyle() { return ci(this).style; }
     get types() { return ci(this).types; }
     getType(type) {
       let st;

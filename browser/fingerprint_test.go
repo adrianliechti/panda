@@ -210,3 +210,64 @@ func TestUserActivation(t *testing.T) {
 	}
 	expectEval(t, p, [][2]string{{`navigator.userActivation.hasBeenActive + ' ' + navigator.userActivation.isActive`, "true true"}})
 }
+
+// TestChromeMembers checks members as Chrome 158 has them: present with
+// Chrome's values, absent where Chrome has none, and on the same
+// interface.
+func TestChromeMembers(t *testing.T) {
+	p := fingerprintPage(t, Options{UserAgent: chromeMacUA})
+	expectEval(t, p, [][2]string{
+		// what Chrome lacks
+		{`['VTTRegion', 'ModelContext', 'ToolActivatedEvent'].filter(k => k in window).join()`, ""},
+		{`'modelContext' in navigator || 'modelContext' in document`, "false"},
+		{`['fastSeek', 'getStartDate'].filter(k => k in HTMLMediaElement.prototype).join()`, ""},
+		{`['headingOffset', 'onsearch'].filter(k => Object.hasOwn(HTMLElement.prototype, k)).join()`, ""},
+		{`'region' in VTTCue.prototype || 'from' in ReadableStream || 'scrollPathIntoView' in CanvasRenderingContext2D.prototype`, "false"},
+		{`'getModifierState' in TouchEvent.prototype || 'onmessageerror' in Worker.prototype || 'getElementsByTagName' in DocumentFragment.prototype`, "false"},
+		// where Chrome has them
+		{`Object.hasOwn(Element.prototype, 'onsearch') && Object.hasOwn(HTMLElement.prototype, 'oncommand') && 'onsearch' in window`, "true"},
+		{`['nodeName', 'cloneNode'].filter(k => Object.hasOwn(Attr.prototype, k)).join()`, ""},
+		{`(() => { const a = document.createAttribute('x'); a.value = 'v'; return a.nodeName + a.nodeType + a.textContent + a.cloneNode().value; })()`, "x2vv"},
+		{`Object.getPrototypeOf(Range.prototype) === NodeRange.prototype && Object.hasOwn(NodeRange.prototype, 'startContainer') && !Object.hasOwn(AbstractRange.prototype, 'startContainer')`, "true"},
+		{`new StaticRange({ startContainer: document, startOffset: 0, endContainer: document, endOffset: 0 }).startContainer === document`, "true"},
+		{`Object.hasOwn(document, 'location') && !Object.getOwnPropertyDescriptor(document, 'location').configurable && !('location' in Document.prototype)`, "true"},
+		{`document.location === location && document.implementation.createHTMLDocument('').location`, "null"},
+		{`(() => { const t = new TaskController(); t.abort(); return [Object.hasOwn(TaskController.prototype, 'signal'), t.signal instanceof TaskSignal, t.signal.aborted].join(); })()`, "false,true,true"},
+		{`typeof document.timeline.currentTime + Object.hasOwn(DocumentTimeline.prototype, 'currentTime')`, "numberfalse"},
+		{`Object.hasOwn(XMLHttpRequestUpload.prototype, 'addEventListener')`, "false"},
+		// media
+		{`(() => { const v = document.createElement('video'); return [v.controlsList.supports('nodownload'), v.loading, v.remote.state, v.sinkId === '', v.webkitDecodedFrameCount, v.getVideoPlaybackQuality().totalVideoFrames].join(); })()`, "true,eager,disconnected,true,0,0"},
+		// navigator
+		{`[navigator.gpu.getPreferredCanvasFormat(), navigator.cpuPerformance, navigator.devicePosture.type, typeof navigator.scheduling.isInputPending()].join()`, "bgra8unorm,2,continuous,boolean"},
+		{`new MediaMetadata({ title: 't' }).title + navigator.mediaSession.playbackState`, "tnone"},
+		// document and element extras
+		{`[document.xmlVersion, document.webkitVisibilityState, document.pictureInPictureEnabled, document.fragmentDirective instanceof FragmentDirective].join()`, ",visible,true,true"},
+		{`(() => { document.body.innerHTML = '<p id=a></p><p id=b></p><div aria-labelledby="a b"></div>'; return document.querySelector('div').ariaLabelledByElements.map(e => e.id).join(); })()`, "a,b"},
+		{`getSelection().baseNode === getSelection().anchorNode && screen instanceof EventTarget && screen.isExtended`, "false"},
+	})
+	for _, c := range [][2]string{
+		{`navigator.gpu.requestAdapter()`, "null"},
+		{`navigator.xr.isSessionSupported('inline')`, "true"},
+		{`navigator.keyboard.getLayoutMap().then((m) => m.get('KeyQ') + m.size)`, "q49"},
+		{`navigator.mediaCapabilities.decodingInfo({ type: 'file', audio: { contentType: 'audio/mpeg' } }).then((r) => [r.supported, r.smooth, r.powerEfficient].join())`, "true,true,true"},
+		{`navigator.requestMediaKeySystemAccess('org.w3.clearkey', [{}]).catch((e) => e.name)`, "NotSupportedError"},
+		{`navigator.wakeLock.request('screen').then(async (s) => { await s.release(); return s.released; })`, "true"},
+		{`document.createElement('video').setSinkId('x').catch((e) => e.name)`, "SecurityError"},
+	} {
+		if g := await(t, p, c[0]); g != c[1] {
+			t.Errorf("%s = %q, want %q", c[0], g, c[1])
+		}
+	}
+	// interactions count, as Chrome's Event Timing does
+	if err := p.Do(func(c *Context) {
+		c.MouseEvent("mousePressed", MouseInit{X: 5, Y: 5, Button: 0, Buttons: 1, ClickCount: 1})
+		c.MouseEvent("mouseReleased", MouseInit{X: 5, Y: 5, Button: 0, ClickCount: 1})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	expectEval(t, p, [][2]string{{`performance.interactionCount`, "1"}})
+
+	// WebMCP is behind an option
+	q := fingerprintPage(t, Options{UserAgent: chromeMacUA, WebMCP: true})
+	expectEval(t, q, [][2]string{{`typeof ModelContext + (document.modelContext instanceof ModelContext)`, "functiontrue"}})
+}

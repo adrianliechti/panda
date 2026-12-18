@@ -53,6 +53,10 @@ type Options struct {
 	// images are not fetched: they fire load with no natural size
 	// (html_image.go).
 	LoadImages bool
+	// WebMCP exposes document.modelContext and its interfaces, with which a
+	// page offers tools to an agent. Chrome keeps WebMCP behind a flag, so
+	// by default pages do not see it.
+	WebMCP bool
 }
 
 // Browser holds state shared by its pages: the HTTP client, cookies and
