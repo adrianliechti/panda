@@ -232,6 +232,7 @@ func TestChromeMembers(t *testing.T) {
 		{`new StaticRange({ startContainer: document, startOffset: 0, endContainer: document, endOffset: 0 }).startContainer === document`, "true"},
 		{`Object.hasOwn(document, 'location') && !Object.getOwnPropertyDescriptor(document, 'location').configurable && !('location' in Document.prototype)`, "true"},
 		{`document.location === location && document.implementation.createHTMLDocument('').location`, "null"},
+		{`new Document().location + ' ' + Object.hasOwn(new Document(), 'location')`, "null true"},
 		{`(() => { const t = new TaskController(); t.abort(); return [Object.hasOwn(TaskController.prototype, 'signal'), t.signal instanceof TaskSignal, t.signal.aborted].join(); })()`, "false,true,true"},
 		{`typeof document.timeline.currentTime + Object.hasOwn(DocumentTimeline.prototype, 'currentTime')`, "numberfalse"},
 		{`Object.hasOwn(XMLHttpRequestUpload.prototype, 'addEventListener')`, "false"},

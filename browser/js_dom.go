@@ -735,6 +735,7 @@ func (c *Context) installDOMClasses() {
 		c.xmlDocs[d] = true // an XML document, but not an XMLDocument
 		c.setWrapper(d, this)
 		this.SetHost(d)
+		c.defineDocumentLocation(this)
 		return nil, nil
 	})
 	htmlDocument := c.defineClass("HTMLDocument", document, nil)
