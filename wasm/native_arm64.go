@@ -264,14 +264,50 @@ func genModule(m *Module, _ uintptr) (nc *nativeCode, err error) {
 			nc, err = nil, fmt.Errorf("wasm: compile: %v", r)
 		}
 	}()
-	g := &agen{m: m}
+	// the functions, a piece at a time
+	ps := pieces(m)
+	gens := make([]*agen, len(ps))
+	errs := make([]error, len(ps))
 	starts := make([]int, len(m.code))
-	for i, fc := range m.code {
+	eachPiece(len(ps), func(k int) {
+		defer func() {
+			if r := recover(); r != nil {
+				errs[k] = fmt.Errorf("wasm: compile: %v", r)
+			}
+		}()
+		pg := &agen{m: m}
+		pg.w = make([]uint32, 0, codeEstimate(m, ps[k])/4)
+		for i := ps[k][0]; i < ps[k][1]; i++ {
+			for pg.pos()%4 != 0 {
+				pg.brk()
+			}
+			starts[i] = pg.pos()
+			pg.function(m.code[i])
+		}
+		gens[k] = pg
+	})
+	g := &agen{m: m}
+	total := 0
+	for k, pg := range gens {
+		if errs[k] != nil {
+			return nil, errs[k]
+		}
+		total += len(pg.w) + 4
+	}
+	g.w = make([]uint32, 0, total)
+	for k, pg := range gens {
 		for g.pos()%4 != 0 {
 			g.brk()
 		}
-		starts[i] = g.pos()
-		g.function(fc)
+		base := g.pos()
+		g.w = append(g.w, pg.w...)
+		for i := ps[k][0]; i < ps[k][1]; i++ {
+			starts[i] += base
+		}
+		for _, c := range pg.calls {
+			c.at += base
+			g.calls = append(g.calls, c)
+		}
 	}
 	for _, c := range g.calls {
 		g.link(c.at, starts[c.fn-m.importedFuncs])
@@ -296,7 +332,7 @@ func (g *agen) site(pc int) {
 }
 
 func (g *agen) exitTo(kind uint64, pc int) {
-	g.movImm(x16, kind)
+	g.movImm(x16, exitWord(kind, g.fn, pc))
 	g.str(x16, xTS, 8*tsExit)
 	g.ldr(x16, xTS, 8*tsExitFn)
 	g.blr(x16)
@@ -642,15 +678,15 @@ func (g *agen) access(in *instr, op byte) {
 	g.cmp(true, x2, x3)
 	g.trapIf(aHI, TrapMemoryOutOfBounds)
 	// size<<30, opc<<22 of the register-offset forms
-	kinds := map[byte]uint32{
-		0x28: 2<<30 | 1<<22, 0x29: 3<<30 | 1<<22, 0x2a: 2<<30 | 1<<22, 0x2b: 3<<30 | 1<<22,
-		0x2c: 0<<30 | 3<<22, 0x2d: 0<<30 | 1<<22, 0x2e: 1<<30 | 3<<22, 0x2f: 1<<30 | 1<<22,
-		0x30: 0<<30 | 2<<22, 0x31: 0<<30 | 1<<22, 0x32: 1<<30 | 2<<22, 0x33: 1<<30 | 1<<22,
-		0x34: 2<<30 | 2<<22, 0x35: 2<<30 | 1<<22,
-		0x36: 2 << 30, 0x37: 3 << 30, 0x38: 2 << 30, 0x39: 3 << 30, 0x3a: 0, 0x3b: 1 << 30,
-		0x3c: 0, 0x3d: 1 << 30, 0x3e: 2 << 30,
+	kinds := [...]uint32{
+		2<<30 | 1<<22, 3<<30 | 1<<22, 2<<30 | 1<<22, 3<<30 | 1<<22,
+		0<<30 | 3<<22, 0<<30 | 1<<22, 1<<30 | 3<<22, 1<<30 | 1<<22,
+		0<<30 | 2<<22, 0<<30 | 1<<22, 1<<30 | 2<<22, 1<<30 | 1<<22,
+		2<<30 | 2<<22, 2<<30 | 1<<22,
+		2 << 30, 3 << 30, 2 << 30, 3 << 30, 0, 1 << 30,
+		0, 1 << 30, 2 << 30,
 	}
-	enc := 0x38200800 | kinds[op] | x1<<16 | 3<<13 | xMem<<5
+	enc := 0x38200800 | kinds[op-0x28] | x1<<16 | 3<<13 | xMem<<5
 	if op >= 0x36 {
 		g.ld(x0, in.c)
 		g.emit(enc | x0)

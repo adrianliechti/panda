@@ -54,6 +54,9 @@ const (
 	tsWords    = 16
 )
 
+// The exit word (tsExit) says why the code left, and for an exit from an
+// instruction which one: the function's index among the module's code
+// and the instruction's (exitWord), so that the host needs no search.
 const (
 	exitDone  = iota // the run's function returned
 	exitTrap         // the code trapped (tsArg)
@@ -62,6 +65,10 @@ const (
 	exitCheck        // the fuel ran out
 	exitThrow        // throw, throw_ref, rethrow
 )
+
+func exitWord(kind uint64, fn *funcCode, pc int) uint64 {
+	return kind | uint64(pc)<<8 | uint64(fn.code)<<40
+}
 
 // The instance's context, by word.
 const (
@@ -83,6 +90,8 @@ var Interpret = os.Getenv("SCOUT_WASM_INTERPRET") != ""
 
 // nativeState is a thread's: its state block and its stacks.
 type nativeState struct {
+	lastCtx    uint64
+	lastInst   *Instance // what lastCtx is the context of
 	ts         []uint64
 	values     []byte
 	stack      []byte
@@ -139,6 +148,60 @@ func initStubs() bool {
 }
 
 func pageRound(n int) int { return (n + 1<<16 - 1) &^ (1<<16 - 1) }
+
+// pieceBytes is how many bytes of function bodies a piece of a module's
+// code has, about: as in roomette, the functions of a piece are compiled
+// together, apart from the other pieces', several pieces at a time, and the
+// pieces' code is joined in the functions' order.
+const pieceBytes = 64 << 10
+
+// pieces splits the module's functions into pieces: [from, to) of m.code.
+func pieces(m *Module) [][2]int {
+	var ps [][2]int
+	for i := 0; i < len(m.code); {
+		from, size := i, 0
+		for i < len(m.code) && (size == 0 || size < pieceBytes) {
+			size += len(m.codes[i].body)
+			i++
+		}
+		ps = append(ps, [2]int{from, i})
+	}
+	return ps
+}
+
+// codeEstimate is about how many bytes of code a piece's functions take:
+// a slot instruction becomes about twenty.
+func codeEstimate(m *Module, p [2]int) int {
+	n := 0
+	for _, fc := range m.code[p[0]:p[1]] {
+		n += 24*len(fc.ins) + 128
+	}
+	return n
+}
+
+// eachPiece runs gen for each piece, on several goroutines.
+func eachPiece(n int, gen func(k int)) {
+	var next sync.Mutex
+	k := 0
+	var wg sync.WaitGroup
+	for range min(runtime.GOMAXPROCS(0), n) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				next.Lock()
+				i := k
+				k++
+				next.Unlock()
+				if i >= n {
+					return
+				}
+				gen(i)
+			}
+		}()
+	}
+	wg.Wait()
+}
 
 // compileNative compiles the module's functions to machine code, unless
 // Interpret is set or the system gives no memory for code: the module is
@@ -250,6 +313,16 @@ func instanceOf(ctx uint64) *Instance {
 	return instances.m[uintptr(ctx)].Value()
 }
 
+// instanceOf is the instance of a context, the last one remembered: an
+// exit is most often of the instance the one before was.
+func (t *Thread) instanceOf(ctx uint64) *Instance {
+	ns := t.ns
+	if ns.lastCtx != ctx || ns.lastInst == nil {
+		ns.lastCtx, ns.lastInst = ctx, instanceOf(ctx)
+	}
+	return ns.lastInst
+}
+
 // allocNative gives the thread the stacks that compiled code runs on: its
 // stack of values is the interpreter's too. Without them, the thread
 // interprets compiled modules too.
@@ -319,7 +392,8 @@ func (t *Thread) nativeRun(stub uintptr) error {
 	for {
 		swap(stub, &ts[0])
 		stub = stubs.resume
-		kind := ts[tsExit]
+		word := ts[tsExit]
+		kind := word & 0xff
 		switch kind {
 		case exitDone:
 			return nil
@@ -337,12 +411,12 @@ func (t *Thread) nativeRun(stub uintptr) error {
 			continue
 		}
 		sp, fp, ctx := ts[tsSP], ts[tsFP], ts[tsCtx]
-		fn, pc, ok := siteOf(ns.word(sp))
-		inst := instanceOf(ctx)
-		if !ok || inst == nil {
+		inst := t.instanceOf(ctx)
+		if inst == nil {
 			t.nativeAbort()
-			return errors.New("wasm: compiled code left from where it may not")
+			return errors.New("wasm: compiled code left from an instance it does not know")
 		}
+		fn, pc := inst.Module.code[word>>40], int(uint32(word>>8))
 		fi := int((fp - ns.valuesBase) / 8)
 		r := t.stack[fi : fi+fn.frameSize]
 		in := &fn.ins[pc]
@@ -357,7 +431,7 @@ func (t *Thread) nativeRun(stub uintptr) error {
 			} else {
 				callee = inst.tables[in.c].funcs[uint32(r[in.b])]
 			}
-			err = t.invoke(callee, fi+int(in.a))
+			err = t.invoke(callee, fi+int(in.a), false)
 			if err == ErrSuspend && t.CanSuspend() {
 				t.sp = saved
 				t.susp = &suspension{at: fi + int(in.a), n: slotCount(callee.typ.Results), types: callee.typ.Results,
@@ -422,7 +496,7 @@ func (t *Thread) nativeCatch(exc *Exception, sp, fp, ctx uint64) bool {
 			return false
 		}
 		fn, pc, ok := siteOf(ret)
-		inst := instanceOf(ctx)
+		inst := t.instanceOf(ctx)
 		if !ok || inst == nil {
 			return false
 		}

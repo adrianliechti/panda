@@ -119,11 +119,6 @@ type gen struct {
 
 // genModule compiles the module's functions into code mapped to run.
 func genModule(m *Module, exitAddr uintptr) (nc *nativeCode, err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			nc, err = nil, fmt.Errorf("wasm: compile: %v", r)
-		}
-	}()
 	g := &gen{m: m}
 	// the exit's address, for every call of it
 	g.b = binary.LittleEndian.AppendUint64(g.b, uint64(exitAddr))
@@ -136,13 +131,60 @@ func genModule(m *Module, exitAddr uintptr) (nc *nativeCode, err error) {
 		g.callExitRaw()
 		g.ud2()
 	}
+	// the functions, a piece at a time
+	ps := pieces(m)
+	gens := make([]*gen, len(ps))
+	errs := make([]error, len(ps))
 	starts := make([]int, len(m.code))
-	for i, fc := range m.code {
+	eachPiece(len(ps), func(k int) {
+		defer func() {
+			if r := recover(); r != nil {
+				errs[k] = fmt.Errorf("wasm: compile: %v", r)
+			}
+		}()
+		pg := &gen{m: m}
+		pg.b = make([]byte, 0, codeEstimate(m, ps[k]))
+		for i := ps[k][0]; i < ps[k][1]; i++ {
+			for pg.pos()%16 != 0 {
+				pg.raw(0xcc)
+			}
+			starts[i] = pg.pos()
+			pg.function(m.code[i])
+		}
+		gens[k] = pg
+	})
+	total := len(g.b) + 8*len(poolValues) + 8
+	for k, pg := range gens {
+		if errs[k] != nil {
+			return nil, errs[k]
+		}
+		total += len(pg.b) + 16
+	}
+	g.b = append(make([]byte, 0, total), g.b...)
+	for k, pg := range gens {
 		for g.pos()%16 != 0 {
 			g.raw(0xcc)
 		}
-		starts[i] = g.pos()
-		g.function(fc)
+		base := g.pos()
+		g.b = append(g.b, pg.b...)
+		for i := ps[k][0]; i < ps[k][1]; i++ {
+			starts[i] += base
+		}
+		for _, t := range pg.traps {
+			t.at += base
+			g.traps = append(g.traps, t)
+		}
+		for _, c := range pg.calls {
+			c.at += base
+			g.calls = append(g.calls, c)
+		}
+		for _, p := range pg.pool {
+			p.at += base
+			g.pool = append(g.pool, p)
+		}
+		for _, at := range pg.exits {
+			g.exits = append(g.exits, at+base)
+		}
 	}
 	for g.pos()%8 != 0 {
 		g.raw(0xcc)
@@ -190,7 +232,7 @@ func (g *gen) site(pc int) {
 
 // exitTo leaves for the host for instruction pc.
 func (g *gen) exitTo(kind uint64, pc int) {
-	g.storeImm(tsWord(tsExit), kind)
+	g.storeImm(tsWord(tsExit), exitWord(kind, g.fn, pc))
 	g.callExitRaw()
 	g.site(pc)
 }
@@ -719,7 +761,17 @@ func (g *gen) intBinary(in *instr, w byte, imm bool) {
 	}
 	switch k {
 	case 0x6a, 0x6b, 0x71, 0x72, 0x73: // add sub and or xor
-		x := map[byte]uint8{0x6a: xAdd, 0x6b: xSub, 0x71: xAnd, 0x72: xOr, 0x73: xXor}[k]
+		x := uint8(xAdd)
+		switch k {
+		case 0x6b:
+			x = xSub
+		case 0x71:
+			x = xAnd
+		case 0x72:
+			x = xOr
+		case 0x73:
+			x = xXor
+		}
 		g.mov(wide, rax, slot(in.b))
 		if o, ok := second(); ok {
 			g.alu(x, wide, rax, o)
@@ -737,7 +789,7 @@ func (g *gen) intBinary(in *instr, w byte, imm bool) {
 		}
 		g.st64(in.a, rax)
 	case 0x74, 0x75, 0x76, 0x77, 0x78: // shl shr_s shr_u rotl rotr
-		sub := map[byte]uint8{0x74: 4, 0x75: 7, 0x76: 5, 0x77: 0, 0x78: 1}[k]
+		sub := [...]uint8{4, 7, 5, 0, 1}[k-0x74]
 		g.mov(wide, rax, slot(in.b))
 		if imm {
 			g.ins(0, wide, sub, xr(rax), false, 0xc1)
@@ -895,7 +947,7 @@ func (g *gen) floatOp(in *instr, w byte) bool {
 		if !hasSSE41 {
 			return false
 		}
-		mode := map[byte]byte{2: 2, 3: 1, 4: 3, 5: 0}[k] | 8
+		mode := [...]byte{2, 1, 3, 0}[k-2] | 8
 		op := byte(0x0a)
 		if double {
 			op = 0x0b

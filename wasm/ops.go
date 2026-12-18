@@ -133,6 +133,7 @@ type funcCode struct {
 	// Compiled code (native.go): where it begins, where each instruction's
 	// code begins, and the calls and exits of the code.
 	native uintptr
+	code   int // the function's index among the module's code
 	start  uint32
 	pcOff  []uint32
 	sites  []nsite

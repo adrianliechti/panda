@@ -102,7 +102,7 @@ func (m *Module) compileFunc(i int, refs []bool) (*funcCode, error) {
 	fidx := uint32(m.importedFuncs + i)
 	ft := m.funcType(fidx)
 	c := &compiler{m: m, refs: refs, d: decoder{b: body.body}, off: body.offset, prod: -1}
-	c.fn = &funcCode{typ: ft, typeID: m.typeIDs[m.funcs[fidx]], index: fidx}
+	c.fn = &funcCode{typ: ft, typeID: m.typeIDs[m.funcs[fidx]], index: fidx, code: i}
 	c.locals = append(append([]ValType{}, ft.Params...), body.locals...)
 	c.localAt = make([]uint32, len(c.locals))
 	slot := uint32(0)

@@ -155,51 +155,28 @@ func (t *Thread) call(f *Func, args []uint64, suspendable bool) ([]uint64, error
 	if len(args) != np {
 		return nil, errors.New("wasm: wrong number of arguments")
 	}
-	base := t.sp
-	if f.host != nil {
-		n := max(np, nr)
-		if !t.ensure(base + n) {
-			return nil, trap(TrapStackExhausted)
-		}
-		s := t.stack[base : base+n]
-		copy(s, args)
-		maskResults(s, ft.Params)
-		t.sp = base + n
-		gen := t.gen
-		err := f.host(t, s)
-		t.sp = base
-		if err != nil {
-			if err == ErrSuspend {
-				err = errors.New("wasm: cannot suspend")
-			}
-			return nil, err
-		}
-		if t.gen != gen {
-			copy(t.stack[base:base+n], s)
-		}
-		res := make([]uint64, nr)
-		copy(res, t.stack[base:base+nr])
-		maskResults(res, ft.Results)
-		return res, nil
-	}
-	code := f.code
-	if !t.ensure(base+code.frameSize) || len(t.frames) >= maxFrames {
+	at := t.sp
+	if !t.ensure(at + max(np, nr)) {
 		return nil, trap(TrapStackExhausted)
 	}
-	copy(t.stack[base:], args)
-	maskResults(t.stack[base:], ft.Params)
-	clear(t.stack[base+code.paramSlots : base+code.localSlots])
-	t.runs = append(t.runs, run{base: len(t.frames), sp: base, f: f, suspendable: suspendable})
-	if f.native != 0 && t.ns != nil {
-		return t.finish(t.nativeStart(f, base))
+	copy(t.stack[at:], args)
+	maskResults(t.stack[at:], ft.Params)
+	if err := t.invoke(f, at, suspendable); err != nil {
+		if err == ErrSuspend {
+			err = errors.New("wasm: cannot suspend")
+		}
+		return nil, err // ErrSuspended too: the run waits for Resume
 	}
-	t.frames = append(t.frames, frame{fn: code, inst: f.inst, fp: base})
-	return t.finish(t.run())
+	res := make([]uint64, nr)
+	copy(res, t.stack[at:at+nr])
+	return res, nil
 }
 
-// invoke calls f, a call of code by code: its arguments are at
-// t.stack[at:], and it leaves its results there.
-func (t *Thread) invoke(f *Func, at int) error {
+// invoke calls f with its arguments at t.stack[at:], where it leaves its
+// results: a call of the embedder's (call), or of code by code. A run of
+// code that may suspend (suspendable) and does returns ErrSuspended and
+// stays, for Resume.
+func (t *Thread) invoke(f *Func, at int, suspendable bool) error {
 	ft := f.typ
 	if f.host != nil {
 		np, nr := slotCount(ft.Params), slotCount(ft.Results)
@@ -227,7 +204,7 @@ func (t *Thread) invoke(f *Func, at int) error {
 	}
 	clear(t.stack[at+code.paramSlots : at+code.localSlots])
 	saved := t.sp
-	t.runs = append(t.runs, run{base: len(t.frames), sp: at, f: f})
+	t.runs = append(t.runs, run{base: len(t.frames), sp: at, f: f, suspendable: suspendable})
 	var err error
 	if f.native != 0 && t.ns != nil {
 		err = t.nativeStart(f, at)
@@ -235,8 +212,14 @@ func (t *Thread) invoke(f *Func, at int) error {
 		t.frames = append(t.frames, frame{fn: code, inst: f.inst, fp: at})
 		err = t.run()
 	}
+	if err == ErrSuspended {
+		return err
+	}
 	t.runs = t.runs[:len(t.runs)-1]
 	t.sp = saved
+	if err == nil {
+		maskResults(t.stack[at:at+slotCount(ft.Results)], ft.Results)
+	}
 	return err
 }
 
@@ -1142,23 +1125,12 @@ outer:
 				// the host's, or compiled code: a call that returns here
 				ft := callee.typ
 				np, nr := slotCount(ft.Params), slotCount(ft.Results)
-				n := max(np, nr)
 				if tail {
 					copy(r[:np], t.stack[argAt:argAt+np])
 					argAt = fp
 				}
 				t.sp = fp + fn.frameSize
-				var err error
-				if callee.host != nil {
-					s := t.stack[argAt : argAt+n]
-					gen := t.gen
-					err = callee.host(t, s)
-					if t.gen != gen {
-						copy(t.stack[argAt:argAt+n], s)
-					}
-				} else {
-					err = t.invoke(callee, argAt)
-				}
+				err := t.invoke(callee, argAt, false)
 				if err != nil {
 					if e, ok := err.(*Exception); ok {
 						exc = e
@@ -1173,7 +1145,6 @@ outer:
 					}
 					return t.abort(base, err)
 				}
-				maskResults(t.stack[argAt:argAt+nr], ft.Results)
 				if tail {
 					t.frames = t.frames[:len(t.frames)-1]
 					if len(t.frames) == base {

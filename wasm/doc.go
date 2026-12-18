@@ -27,7 +27,9 @@
 // native_amd64.go, native_arm64.go), as roomette does its kernel: from the
 // instructions above, each to a few machine instructions on the same
 // frames, in code that runs on a stack of its own and leaves for the host
-// through the thread's state block. It calls compiled functions directly,
+// through the thread's state block, with a word that says why and from
+// where (exitWord). It compiles a large module in pieces on all CPUs and
+// joins them. It calls compiled functions directly,
 // those of other instances too, checks every access of the memory, and
 // leaves for the host to call anything else, for the rare instructions
 // (vectors, atomics, tables, bulk memory but memory.copy and fill on
