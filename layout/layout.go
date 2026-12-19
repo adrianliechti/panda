@@ -779,7 +779,7 @@ func (lc *lctx) absPass(b *Box, ox, oy float64, fixed bool) {
 		return // fragments are positioned by their container
 	}
 	cx, cy := b.ax, b.ay
-	if b.Style.isScrollContainer() && lc.scroller != nil && b.Node != nil && b.Pseudo == "" {
+	if b.IsScrollContainer() && lc.scroller != nil && b.Node != nil && b.Pseudo == "" {
 		b.scrollX, b.scrollY = lc.scroller.ScrollOffset(b.Node)
 		cx -= b.scrollX
 		cy -= b.scrollY

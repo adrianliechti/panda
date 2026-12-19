@@ -616,6 +616,7 @@ type Style struct {
 	LetterSpacing  float64
 	WordSpacing    float64
 	TextTransform  TextTransform
+	VerticalRL     bool // vertical-rl with sideways text
 	WhiteSpace     WhiteSpace
 	WordBreak      WordBreak
 	OverflowWrap   OverflowWrap
@@ -716,8 +717,10 @@ type Style struct {
 	ObjectFit             ObjectFit
 	ObjectPosition        [2]Length   // object-position x, y
 	ControlText           string      // the text shown in a form control (its value or placeholder)
+	FieldSizingContent    bool        // size a textarea to its lines
 	ControlPlaceholder    bool        // ControlText is a placeholder
 	PlaceholderColor      color.NRGBA // of ::placeholder, when ControlPlaceholder
+	CaretColor            color.NRGBA
 	Transform             *Transform
 	transformOriginIgnore bool
 	// ClipKind and ClipBox are the clip property (rect(top, right,
@@ -835,6 +838,7 @@ func Inherit(parent *Style) *Style {
 	s.LineHeightZero = parent.LineHeightZero
 	s.LetterSpacing = parent.LetterSpacing
 	s.WordSpacing = parent.WordSpacing
+	s.VerticalRL = parent.VerticalRL
 	s.TextTransform = parent.TextTransform
 	s.WhiteSpace = parent.WhiteSpace
 	s.WordBreak = parent.WordBreak

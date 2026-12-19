@@ -33,6 +33,10 @@ func (lc *lctx) ellipsis(b *Box, ox float64) {
 		return
 	}
 	edge := b.ax + b.W - b.Border[Right] - b.Padding[Right]
+	if b.verticalText() {
+		r := b.ContentBox()
+		edge = r.X + r.H
+	}
 	type piece struct {
 		fr  *Frag
 		box *Box

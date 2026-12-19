@@ -45,7 +45,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         let c = BrowserWindowController(input: input, frame: frame)
         c.onClose = { [weak self] c in self?.windows.removeAll { $0 === c } }
         windows.append(c)
-        c.show()
+        c.show(focusLocation: input.isEmpty)
         return c
     }
 
@@ -65,7 +65,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         if let w = c.window {
             window.addTabbedWindow(w, ordered: .above)
         }
-        c.show()
+        c.show(focusLocation: url.isEmpty)
     }
 
     @objc func newWindow(_ sender: Any?) {

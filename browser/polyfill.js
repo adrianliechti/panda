@@ -1504,9 +1504,35 @@
     }
     class Segmenter {
       constructor(l, o = {}) { this.o = o; }
-      segment(s) { s = String(s); const g = this.o.granularity || 'grapheme'; const parts = g === 'word' ? s.split(/(\s+)/).filter(Boolean) : Array.from(s); let i = 0; const segs = parts.map((p) => { const r = { segment: p, index: i, input: s, isWordLike: g === 'word' ? /\w/.test(p) : undefined }; i += p.length; return r; }); return { [Symbol.iterator]: () => segs[Symbol.iterator](), containing: (k) => segs.find((x) => k >= x.index && k < x.index + x.segment.length) }; }
+      segment(s) {
+        s = String(s);
+        const g = this.o.granularity || 'grapheme';
+        const parts = g === 'grapheme' ? N.graphemes(s) : g === 'word' ? s.split(/(\s+)/).filter(Boolean) : Array.from(s);
+        let index = 0;
+        const segs = parts.map(segment => {
+          const item = { segment, index, input: s };
+          if (g === 'word') item.isWordLike = /\w/.test(segment);
+          index += segment.length;
+          return item;
+        });
+        return {
+          [Symbol.iterator]: () => segs[Symbol.iterator](),
+          containing: k => segs.find(x => k >= x.index && k < x.index + x.segment.length),
+        };
+      }
     }
-    class DisplayNames { constructor(l, o = {}) { this.o = o; } of(c) { return c; } }
+    class DisplayNames {
+      constructor(locales, opts = {}) {
+        this.locale = String([].concat(locales ?? [])[0] || navigator.language || 'en-US');
+        this.type = opts.type;
+        this.fallback = opts.fallback || 'code';
+      }
+      of(code) {
+        code = String(code);
+        if (this.type !== 'language') return code;
+        return N.languageName(this.locale, code) ?? (this.fallback === 'none' ? undefined : code);
+      }
+    }
     class Locale { constructor(tag) { this.baseName = String(tag); const [l, r] = String(tag).split('-'); this.language = l; this.region = r; } toString() { return this.baseName; } maximize() { return this; } minimize() { return this; } }
     const intlClasses = { NumberFormat, DateTimeFormat, Collator, PluralRules, RelativeTimeFormat, ListFormat, Segmenter, DisplayNames, Locale };
     // ECMA-402 also exposes these three constructors as ordinary functions:

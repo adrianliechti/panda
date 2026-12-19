@@ -53,13 +53,15 @@ func (p *painter) replaced(dst *image.RGBA, b *layout.Box) {
 		p.drawFitted(dst, img, cr, b.Style)
 		return
 	}
+	if b.Field != nil {
+		p.textField(dst, b, cr)
+		return
+	}
 	switch n.Data {
 	case "input":
 		p.input(dst, b, cr)
 	case "select":
 		p.selectBox(dst, b, cr)
-	case "textarea":
-		p.textBlock(dst, b, cr, b.Style.ControlText)
 	case "progress", "meter":
 		p.bar(dst, b, cr)
 	case "img":
@@ -244,9 +246,6 @@ func (p *painter) input(dst *image.RGBA, b *layout.Box, r frect) {
 	text := st.ControlText
 	if text == "" {
 		return
-	}
-	if typ == "password" && !st.ControlPlaceholder {
-		text = strings.Repeat("•", len([]rune(text)))
 	}
 	f, obl, size := p.controlFont(st)
 	c := st.Color
@@ -474,7 +473,57 @@ func options(n *html.Node) []string {
 	return out
 }
 
-// textBlock draws wrapped text in a rectangle (textarea, alt text).
+// textField paints the same lines used by hit testing, including the
+// empty line after a final newline. Selection offsets refer to the value,
+// so a placeholder always has its caret at offset zero.
+func (p *painter) textField(dst *image.RGBA, b *layout.Box, r frect) {
+	st, field := b.Style, b.Field
+	if r.empty() || field.LineHeight <= 0 {
+		return
+	}
+	clip := dst.SubImage(r.snap()).(*image.RGBA)
+	f, obl, size := p.controlFont(st)
+	m := f.Metrics(size)
+	lh := field.LineHeight * p.s
+	sx, sy := b.ScrollOffset()
+	x, y := r.x0-sx*p.s, r.y0-sy*p.s
+	if b.Node.Data == "input" {
+		y += (r.h() - lh) / 2
+	}
+	col := st.Color
+	if st.ControlPlaceholder {
+		col = st.PlaceholderColor
+	}
+	sel := p.opt.Selection
+	focused := sel.Node == b.Node
+	caret := field.LineAt(sel.End)
+	for i, line := range field.Lines {
+		top := y + float64(i)*lh
+		if top >= r.y1 {
+			break
+		}
+		if top+lh <= r.y0 {
+			continue
+		}
+		at := func(offset int) float64 { return x + line.XAt(offset)*p.s }
+		if focused && sel.Start < sel.End && sel.End > line.Start && sel.Start <= line.End {
+			end := at(sel.End)
+			if sel.End > line.End && i+1 < len(field.Lines) && field.Lines[i+1].Start > line.End {
+				end += size / 3 // the selected line break
+			}
+			fillRect(clip, frect{at(sel.Start), top, end, top + lh}.snap(), p.col(color.NRGBA{64, 145, 255, 112}))
+		}
+		ascent := math.Floor((lh - m.Ascent - m.Descent) / 2)
+		p.drawString(clip, line.Text, f, obl, size, st, at(line.Start), top+ascent+m.Ascent, 0, p.col(col))
+		if focused && sel.Start == sel.End && i == caret {
+			w := math.Max(1, math.Round(p.s))
+			left := math.Min(at(sel.End), r.x1-w)
+			fillRect(clip, frect{left, top + ascent, left + w, top + ascent + m.Ascent + m.Descent}.snap(), p.col(st.CaretColor))
+		}
+	}
+}
+
+// textBlock draws wrapped alt text in a rectangle.
 func (p *painter) textBlock(dst *image.RGBA, b *layout.Box, r frect, text string) {
 	st := b.Style
 	if text == "" || r.empty() {
@@ -482,9 +531,6 @@ func (p *painter) textBlock(dst *image.RGBA, b *layout.Box, r frect, text string
 	}
 	f, obl, size := p.controlFont(st)
 	c := st.Color
-	if st.ControlPlaceholder && b.Node != nil && b.Node.Data == "textarea" {
-		c = st.PlaceholderColor
-	}
 	m := f.Metrics(size)
 	lh := m.LineHeight
 	clip := dst.SubImage(r.snap()).(*image.RGBA)

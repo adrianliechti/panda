@@ -187,7 +187,7 @@ b, strong { font-weight: bolder; }
 i, cite, em, var, dfn, address { font-style: italic; }
 pre, xmp, listing, plaintext, code, kbd, samp, tt { font-family: monospace; }
 pre, xmp, listing, plaintext { white-space: pre; }
-textarea { white-space: pre-wrap; }
+textarea { white-space: pre-wrap; overflow: auto; }
 small { font-size: smaller; }
 big { font-size: larger; }
 sub { vertical-align: sub; font-size: smaller; }

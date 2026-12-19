@@ -102,6 +102,8 @@ type Box struct {
 	Lines []Line
 	// Frags are the fragments of inline boxes and text runs, one per line.
 	Frags []Frag
+	// Field is the editable text of an input or textarea.
+	Field *TextField
 
 	// Overflow: the scrollable overflow rectangle, relative to the padding
 	// box origin (ScrollW/ScrollH are its size, at least the padding box).
@@ -375,7 +377,7 @@ func (b *Box) Baseline() (float64, bool) { return b.ay + b.baseline, b.hasBaseli
 
 // IsScrollContainer reports whether b clips and scrolls its overflow.
 func (b *Box) IsScrollContainer() bool {
-	return b.Style != nil && b.Style.isScrollContainer() && !b.IsInline()
+	return b.Field != nil || b.Style != nil && b.Style.isScrollContainer() && !b.IsInline()
 }
 
 // ClientSize returns the padding box size without scrollbars.

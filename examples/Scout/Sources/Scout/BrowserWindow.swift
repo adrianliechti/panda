@@ -60,9 +60,9 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSToo
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError() }
 
-    func show() {
+    func show(focusLocation: Bool) {
         window?.makeKeyAndOrderFront(nil)
-        if page.location.url.isEmpty {
+        if focusLocation {
             focusAddress(nil)
         } else {
             window?.makeFirstResponder(page.documentView)

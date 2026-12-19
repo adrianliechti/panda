@@ -49,6 +49,31 @@ func TestCallableIntlConstructors(t *testing.T) {
 	}
 }
 
+func TestLanguageDisplayNames(t *testing.T) {
+	_, p := newTestPage(t)
+	if err := p.SetContent(t.Context(), "<!doctype html>"); err != nil {
+		t.Fatal(err)
+	}
+	expectEval(t, p, [][2]string{
+		{`new Intl.DisplayNames(["en"], {type:"language"}).of("de")`, "German"},
+		{`new Intl.DisplayNames(["de-CH"], {type:"language"}).of("de")`, "Deutsch"},
+		{`new Intl.DisplayNames("fr", {type:"language"}).of("fr")`, "français"},
+		{`new Intl.DisplayNames("en", {type:"language"}).of("zz")`, "zz"},
+		{`new Intl.DisplayNames("en", {type:"language", fallback:"none"}).of("zz")`, "undefined"},
+	})
+}
+
+func TestGraphemeSegmenter(t *testing.T) {
+	_, p := newTestPage(t)
+	if err := p.SetContent(t.Context(), "<!doctype html>"); err != nil {
+		t.Fatal(err)
+	}
+	expectEval(t, p, [][2]string{
+		{`Array.from(new Intl.Segmenter().segment("👩🏽‍💻e\u0301x"), s => s.index).join()`, "0,7,9"},
+		{`new Intl.Segmenter().segment("a🇨🇭b").containing(3).segment`, "🇨🇭"},
+	})
+}
+
 func TestScriptsDisabledAndFreeze(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")

@@ -66,9 +66,10 @@ type Options struct {
 // Browser holds state shared by its pages: the HTTP client, cookies and
 // localStorage.
 type Browser struct {
-	opts   Options
-	client *http.Client
-	log    *slog.Logger
+	opts      Options
+	client    *http.Client
+	transport *http.Transport // only the pool owned by this browser
+	log       *slog.Logger
 
 	mu       sync.Mutex
 	origins  map[string]*originStorage // by origin: localStorage, IndexedDB, OPFS (storage.go)
@@ -102,18 +103,28 @@ func New(opts Options) *Browser {
 	if opts.Logger == nil {
 		opts.Logger = slog.New(slog.DiscardHandler)
 	}
+	var transport *http.Transport
 	client := opts.HTTPClient
 	if client == nil {
 		jar, _ := cookiejar.New(&cookiejar.Options{PublicSuffixList: publicsuffix.List})
 		client = &http.Client{Jar: newCookieJar(jar), Timeout: opts.NavigationTimeout, Transport: opts.Transport}
+		if tr, ok := http.DefaultTransport.(*http.Transport); ok && opts.Transport == nil {
+			// A large module graph can otherwise open hundreds of sockets
+			// at once and overwhelm an HTTP/1.1 server's accept queue.
+			transport = tr.Clone()
+			transport.MaxConnsPerHost = 6
+			transport.MaxIdleConnsPerHost = transport.MaxConnsPerHost
+			client.Transport = transport
+		}
 	}
 	return &Browser{
-		opts:     opts,
-		client:   client,
-		log:      opts.Logger,
-		origins:  map[string]*originStorage{},
-		pages:    map[string]*Page{},
-		contexts: map[string]bool{},
+		opts:      opts,
+		client:    client,
+		transport: transport,
+		log:       opts.Logger,
+		origins:   map[string]*originStorage{},
+		pages:     map[string]*Page{},
+		contexts:  map[string]bool{},
 	}
 }
 
@@ -152,6 +163,9 @@ func (b *Browser) Close() {
 	b.sw.mu.Unlock()
 	for _, p := range hosts {
 		p.Close()
+	}
+	if b.transport != nil {
+		b.transport.CloseIdleConnections()
 	}
 }
 
