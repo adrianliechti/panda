@@ -687,6 +687,15 @@ func (cl *class) method(name string, fn js.Func) *class {
 		if !c.implements(call, cl) {
 			return c.illegalInvocation(name)
 		}
+		// WebIDL: too few arguments for every overload throws, after the
+		// receiver is checked
+		if n := idlMethodLength[name]; call.Len() < n {
+			plural := "s"
+			if n == 1 {
+				plural = ""
+			}
+			return js.Undefined, js.TypeError("Failed to execute '%s' on '%s': %d argument%s required, but only %d present.", name, cl.name, n, plural, call.Len())
+		}
 		c.calls = append(c.calls, domCall{cl.name, name, false})
 		defer c.popCall()
 		c.ce.stack = append(c.ce.stack, nil)

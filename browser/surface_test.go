@@ -79,6 +79,11 @@ func TestChromeSurface(t *testing.T) {
 		   return [p instanceof DOMPoint, m instanceof DOMMatrix, Object.prototype.toString.call(q), q.x, q.y, 'z' in p, typeof m.flipX].join(); })()`, "false,false,[object SVGPoint],4,2,false,function"},
 		{`(() => { try { document.createElementNS('http://www.w3.org/2000/svg', 'svg').createSVGPoint().matrixTransform(new DOMMatrix()); } catch (e) { return e.message; } })()`,
 			"Failed to execute 'matrixTransform' on 'SVGPoint': parameter 1 is not of type 'SVGMatrix'."},
+		// Too few arguments throw, with Chrome's message.
+		{`[() => document.querySelector(), () => document.body.setAttribute('a'), () => document.querySelectorAll('p').item()].map(f => { try { f(); return 'ok' } catch (e) { return e.message } }).join(' | ')`,
+			"Failed to execute 'querySelector' on 'Document': 1 argument required, but only 0 present. | " +
+				"Failed to execute 'setAttribute' on 'Element': 2 arguments required, but only 1 present. | " +
+				"Failed to execute 'item' on 'NodeList': 1 argument required, but only 0 present."},
 		// Each document has its own DOMImplementation, whose doctypes it owns.
 		{`(() => { const d = document.implementation.createHTMLDocument('x');
 		   return [d.implementation !== document.implementation, d.implementation.createDocumentType('a', '', '').ownerDocument === d,
