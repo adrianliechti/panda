@@ -1135,6 +1135,21 @@ func (r *Runtime) ClearInterrupt() {
 	r.interrupted.Store(false)
 }
 
+// CheckInterrupt takes a pending interrupt: an *InterruptedError, which a
+// host function returns to abort the script, or nil. Host code that runs
+// long without JavaScript (WebAssembly) polls it.
+func (r *Runtime) CheckInterrupt() error {
+	if !r.interrupted.Load() {
+		return nil
+	}
+	r.interrupted.Store(false)
+	var iv any
+	if b, ok := r.interruptV.Load().(interruptBox); ok {
+		iv = b.v
+	}
+	return &InterruptedError{v: iv, stack: r.formatStack(r.collectStack(nil, 10))}
+}
+
 // call implements Call(F, V, args) (§7.3.14).
 func (r *Runtime) call(f Value, this Value, args ...Value) Value {
 	if f.k != KindObject || f.obj().flags&objCallable == 0 {

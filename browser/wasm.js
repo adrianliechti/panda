@@ -1,8 +1,9 @@
 (function (N) {
   'use strict';
-  // The WebAssembly namespace (wasm.go runs the modules). Values cross to
-  // the runtime as plain values: i32, f32 and f64 as numbers, i64 as
-  // decimal strings, externrefs and funcrefs as handles (0: null).
+  // The WebAssembly namespace (wasm.go runs the modules on scout/wasm). The
+  // natives take and give JavaScript values, which they convert to and from
+  // WebAssembly's; modules, memories, tables, globals and tags they know by
+  // handles, and exported functions are theirs.
   if (typeof N.wasmCompile !== 'function') return;
   const G = globalThis;
   const native = (fn) => fn; // builtin code: its functions read as native
@@ -48,91 +49,28 @@
   const RuntimeError = makeError('RuntimeError');
   const SuspendError = makeError('SuspendError');
   const errors = { CompileError, LinkError, RuntimeError, SuspendError, TypeError, RangeError };
-  N.wasmError = (kind, message) => new (errors[kind] || TypeError)(message);
+  // the RuntimeErrors of traps, which WebAssembly code cannot catch when
+  // they come back to it through JavaScript
+  const UNCATCHABLE = new WeakSet();
+  N.wasmError = (kind, message) => {
+    const e = new (errors[kind] || TypeError)(message);
+    if (kind === 'RuntimeError') UNCATCHABLE.add(e);
+    return e;
+  };
 
   // ---------------------------------------------------------------- values
   const I32 = 0x7f, I64 = 0x7e, F32 = 0x7d, F64 = 0x7c, V128 = 0x7b, FUNCREF = 0x70, EXTERNREF = 0x6f;
   const typeCode = { i32: I32, i64: I64, f32: F32, f64: F64, v128: V128, anyfunc: FUNCREF, funcref: FUNCREF, externref: EXTERNREF };
   const typeName = { [I32]: 'i32', [I64]: 'i64', [F32]: 'f32', [F64]: 'f64', [V128]: 'v128', [FUNCREF]: 'funcref', [EXTERNREF]: 'externref' };
-  const incompatible = () => new TypeError('type incompatibility when transforming from/to JS');
-  // externrefs: a handle per value (per realm)
-  const externObjects = new WeakMap(), externPrimitives = new Map();
-  const externOf = (v) => {
-    if (v === null) return 0;
-    const map = isObject(v) ? externObjects : externPrimitives;
-    let id = map.get(v);
-    if (id === undefined) { id = N.wasmExternNew(v); map.set(v, id); }
-    return id;
-  };
-  // ToWebAssemblyValue
-  const toRaw = (v, t) => {
-    switch (t) {
-      case I32: return (+v) | 0;
-      case I64: return String(BigInt.asIntN(64, v));
-      case F32: return Math.fround(+v);
-      case F64: return +v;
-      case EXTERNREF: return externOf(v);
-      case FUNCREF: {
-        if (v === null) return 0;
-        const h = isObject(v) ? FN.get(v) : undefined;
-        if (h === undefined) throw incompatible();
-        return h;
-      }
-    }
-    throw incompatible();
-  };
-  // ToJSValue
-  const fromRaw = (r, t) => {
-    switch (t) {
-      case I32: case F32: case F64: return r;
-      case I64: return BigInt(r);
-      case EXTERNREF: return r === 0 ? null : N.wasmExternGet(r);
-      case FUNCREF: return r === 0 ? null : funcFor(r);
-    }
-    throw incompatible();
-  };
-
-  // ---------------------------------------------------------------- exported functions
-  const FN = new WeakMap(); // exported function -> handle
-  const functions = new Map(); // handle -> exported function
-  const funcFor = (h) => {
-    let f = functions.get(h);
-    if (f) return f;
-    const [index, params, results] = N.wasmFuncInfo(h);
-    const name = String(index);
-    const ps = Array.from(params, (c) => c.charCodeAt(0)), rs = Array.from(results, (c) => c.charCodeAt(0));
-    f = { [name](...args) {
-      const raw = ps.map((t, i) => toRaw(args[i], t));
-      const out = N.wasmCall(h, raw);
-      if (rs.length === 0) return undefined;
-      if (rs.length === 1) return fromRaw(out[0], rs[0]);
-      return rs.map((t, i) => fromRaw(out[i], t));
-    } }[name];
-    Object.defineProperty(f, 'length', { value: ps.length });
-    native(f);
-    FN.set(f, h);
-    functions.set(h, f);
-    return f;
-  };
-  // an import's result as raw results
-  const resultsRaw = (ret, results) => {
-    if (results.length === 0) return [];
-    if (results.length === 1) return [toRaw(ret, results.charCodeAt(0))];
+  // the values of a multi-value import's result
+  N.wasmIterate = (ret, n) => {
     if (!isObject(ret) || typeof ret[Symbol.iterator] !== 'function') throw new TypeError('multi-return value must be iterable');
     const vals = Array.from(ret);
-    if (vals.length !== results.length) throw new TypeError('multi-return length mismatch');
-    return vals.map((v, i) => toRaw(v, results.charCodeAt(i)));
+    if (vals.length !== n) throw new TypeError('multi-return length mismatch');
+    return vals;
   };
-  const argsOf = (params, raw) => Array.from(params, (c, i) => fromRaw(raw[i], c.charCodeAt(0)));
-  // a JavaScript import called by the runtime: wasm.go's wasmHostCall
-  N.wasmImportCall = (fn, params, results, raw) => resultsRaw(Reflect.apply(fn, undefined, argsOf(params, raw)), results);
-  // a Suspending import: { raw } results, or { promise } of them, which
-  // suspends a promising call (wasm.go's wasmSuspendingCall)
-  N.wasmSuspendingCall = (fn, params, results, raw) => {
-    const ret = Reflect.apply(fn, undefined, argsOf(params, raw));
-    if (isObject(ret) && typeof ret.then === 'function') return { promise: Promise.resolve(ret).then((v) => resultsRaw(v, results)) };
-    return { raw: resultsRaw(ret, results) };
-  };
+  // the promise a Suspending import's result suspends a promising call on
+  N.wasmPromise = (v) => Promise.resolve(v);
 
   // ---------------------------------------------------------------- Module
   const MOD = new WeakMap(); // Module -> handle
@@ -191,7 +129,6 @@
       const link = (msg) => new LinkError(`${api}: Import #${i} "${module}" "${name}": ${msg}`);
       switch (kind) {
         case 'function':
-          if (FN.has(v)) return FN.get(v);
           if (isObject(v) && SUS.has(v)) return { suspending: SUS.get(v) };
           if (typeof v !== 'function') throw link('function import requires a callable');
           return v;
@@ -209,11 +146,12 @@
           if (t === I64 && typeof v !== 'bigint') throw link('global import must be a BigInt value');
           if (t !== I64 && typeof v === 'bigint') throw link('global import must be a number');
           if (mutable) throw link('imported mutable global must be a WebAssembly.Global object');
-          if (t === FUNCREF && v !== null && !FN.has(v)) throw link('imported funcref global must be null or a WebAssembly function');
-          return N.wasmGlobalNew(t, false, toRaw(v, t));
+          if (t === FUNCREF && v !== null && !N.wasmIsFunction(v)) throw link('imported funcref global must be null or a WebAssembly function');
+          return N.wasmGlobalNew(t, false, v);
         }
         default:
-          throw link('tag import requires a WebAssembly.Tag');
+          if (!isObject(v) || !TAG.has(v)) throw link('tag import requires a WebAssembly.Tag');
+          return TAG.get(v).h;
       }
     });
     const handles = N.wasmInstantiate(h, args, api);
@@ -222,11 +160,11 @@
       const eh = handles[i];
       let v;
       switch (kind) {
-        case 'function': v = funcFor(eh); break;
+        case 'function': v = eh; break;
         case 'memory': v = memoryFor(eh); break;
         case 'table': v = tableFor(eh); break;
         case 'global': v = globalFor(eh); break;
-        default: v = Object.create(Tag.prototype); TAG.set(v, { params: [] });
+        default: v = tagFor(eh);
       }
       Object.defineProperty(exports, name, { value: v, writable: false, enumerable: true, configurable: false });
     });
@@ -323,7 +261,7 @@
     const initial = descriptor.initial !== undefined ? descriptorInt(api, descriptor, 'initial', 10000000, true) : descriptorInt(api, descriptor, 'minimum', 10000000, true);
     const maximum = descriptorInt(api, descriptor, 'maximum', 0xffffffff, false);
     if (maximum !== undefined && maximum < initial) throw new RangeError(`${api}: Property 'maximum': value ${maximum} is below the lower bound ${initial}`);
-    const init = toRaw(arguments.length < 2 ? defaultValue(elem) : value, elem);
+    const init = arguments.length < 2 ? defaultValue(elem) : value;
     const h = N.wasmTableNew(elem, initial, maximum === undefined ? -1 : maximum, init);
     TABLE.set(this, { h, elem });
     tables.set(h, this);
@@ -340,7 +278,7 @@
       const api = 'WebAssembly.Table.grow()';
       const t = tableOf(api)(this);
       const n = index(api, delta);
-      const prev = N.wasmTableGrow(t.h, n, toRaw(arguments.length < 2 ? defaultValue(t.elem) : value, t.elem));
+      const prev = N.wasmTableGrow(t.h, n, arguments.length < 2 ? defaultValue(t.elem) : value);
       if (prev < 0) throw new RangeError(`${api}: failed to grow table by ${n}`);
       return prev;
     },
@@ -350,7 +288,7 @@
       const i = index(api, idx);
       const size = N.wasmTableSize(t.h);
       if (i >= size) throw new RangeError(`${api}: invalid address ${i} in ${typeName[t.elem]} table of size ${size}`);
-      N.wasmTableSet(t.h, i, toRaw(arguments.length < 2 ? defaultValue(t.elem) : value, t.elem));
+      N.wasmTableSet(t.h, i, arguments.length < 2 ? defaultValue(t.elem) : value);
     },
     get(idx) {
       const api = 'WebAssembly.Table.get()';
@@ -358,7 +296,7 @@
       const i = index(api, idx);
       const size = N.wasmTableSize(t.h);
       if (i >= size) throw new RangeError(`${api}: invalid address ${i} in ${typeName[t.elem]} table of size ${size}`);
-      return fromRaw(N.wasmTableGet(t.h, i), t.elem);
+      return N.wasmTableGet(t.h, i);
     },
   });
   tag(Table, 'WebAssembly.Table');
@@ -383,27 +321,36 @@
     const mutable = !!descriptor.mutable;
     const type = typeCode[String(descriptor.value)];
     if (type === undefined || type === V128) throw new TypeError(`${api}: Descriptor property 'value' must be a WebAssembly type`);
-    const raw = toRaw(v === undefined ? defaultValue(type) : v, type);
-    const h = N.wasmGlobalNew(type, mutable, raw);
+    const h = N.wasmGlobalNew(type, mutable, v === undefined ? defaultValue(type) : v);
     GLOBAL.set(this, { h, type, mutable });
     globals.set(h, this);
   }, 1);
   const globalOf = (api) => brand(GLOBAL, api, 'WebAssembly.Global');
   members(Global.prototype, {
-    valueOf() { const g = globalOf('WebAssembly.Global.valueOf()')(this); return fromRaw(N.wasmGlobalGet(g.h), g.type); },
-    get value() { const g = globalOf('get WebAssembly.Global.value')(this); return fromRaw(N.wasmGlobalGet(g.h), g.type); },
+    valueOf() { return N.wasmGlobalGet(globalOf('WebAssembly.Global.valueOf()')(this).h); },
+    get value() { return N.wasmGlobalGet(globalOf('get WebAssembly.Global.value')(this).h); },
     set value(v) {
       const g = globalOf('set WebAssembly.Global.value')(this);
       if (!g.mutable) throw new TypeError("set WebAssembly.Global.value: Can't set the value of an immutable global.");
-      N.wasmGlobalSet(g.h, toRaw(v, g.type));
+      N.wasmGlobalSet(g.h, v);
     },
   });
   tag(Global, 'WebAssembly.Global');
 
   // ---------------------------------------------------------------- Tag, Exception
-  // Exceptions are made and inspected from JavaScript; wasm code does not
-  // throw them to JavaScript here.
-  const TAG = new WeakMap(); // Tag -> { params }
+  // A WebAssembly.Exception thrown into code is its tag's exception there;
+  // one that code throws comes out as a WebAssembly.Exception (wasm.go).
+  const TAG = new WeakMap(); // Tag -> { params, h }
+  const tags = new Map(); // handle -> Tag
+  const tagFor = (h) => {
+    let t = tags.get(h);
+    if (!t) {
+      t = Object.create(Tag.prototype);
+      TAG.set(t, { params: Array.from(N.wasmTagParams(h), (c) => c.charCodeAt(0)), h });
+      tags.set(h, t);
+    }
+    return t;
+  };
   const Tag = ctor(function Tag(type) {
     needNew(new.target, 'Tag');
     if (!isObject(type)) throw new TypeError('WebAssembly.Tag(): Argument 0 must be a tag type');
@@ -414,7 +361,9 @@
       if (t === undefined) throw new TypeError('WebAssembly.Tag(): Argument 0 parameter type at index #0 must be a value type');
       return t;
     });
-    TAG.set(this, { params });
+    const h = N.wasmTagNew(String.fromCharCode(...params));
+    TAG.set(this, { params, h });
+    tags.set(h, this);
   }, 1);
   tag(Tag, 'WebAssembly.Tag');
   const EXC = new WeakMap(); // Exception -> { tag, values, stack }
@@ -429,7 +378,7 @@
     if (!isObject(payload)) throw new TypeError(`${api}: Argument 1 must be an iterable object`);
     const vals = Array.from(payload);
     if (vals.length !== t.params.length) throw new TypeError(`${api}: Number of exception values does not match signature length`);
-    const values = vals.map((v, i) => fromRaw(toRaw(v, t.params[i]), t.params[i]));
+    const values = vals.map((v, i) => N.wasmValue(t.params[i], v));
     const traceStack = isObject(options) && !!options.traceStack;
     EXC.set(this, { tag: exceptionTag, values, stack: traceStack ? new Error().stack : undefined });
   }, 2);
@@ -452,8 +401,25 @@
   });
   Object.defineProperty(Exception.prototype.getArg, 'length', { value: 2 });
   tag(Exception, 'WebAssembly.Exception');
-  const JSTag = Object.create(Tag.prototype);
-  TAG.set(JSTag, { params: [EXTERNREF] });
+  const JSTag = tagFor(N.wasmJSTag());
+  // what wasm.go needs of a thrown value: 'trap' for a trap's error, the
+  // tag's handle and the raw values of a WebAssembly.Exception, or null
+  N.wasmExceptionInfo = (v) => {
+    if (!isObject(v)) return null;
+    if (UNCATCHABLE.has(v)) return 'trap';
+    const e = EXC.get(v);
+    if (e === undefined) return null;
+    const t = TAG.get(e.tag);
+    return [t.h, e.values];
+  };
+  // the WebAssembly.Exception of an exception that code threw
+  N.wasmExceptionNew = (h, raw) => {
+    const tag = tagFor(h);
+    const t = TAG.get(tag);
+    const e = Object.create(Exception.prototype);
+    EXC.set(e, { tag, values: Array.from(raw), stack: undefined });
+    return e;
+  };
 
   // ---------------------------------------------------------------- JS Promise Integration
   // A Suspending import that returns a promise suspends the promising call
@@ -467,23 +433,9 @@
   }, 1);
   tag(Suspending, 'WebAssembly.Suspending');
   const promising = native({ promising(wasmFunc) {
-    if (!isObject(wasmFunc) || !FN.has(wasmFunc)) throw new TypeError('WebAssembly.promising(): Argument 0 must be a WebAssembly exported function');
-    const h = FN.get(wasmFunc);
-    const [, params, results] = N.wasmFuncInfo(h);
-    const ps = Array.from(params, (c) => c.charCodeAt(0)), rs = Array.from(results, (c) => c.charCodeAt(0));
-    const f = function () {
-      try {
-        const raw = ps.map((t, i) => toRaw(arguments[i], t));
-        return N.wasmCallPromising(h, raw).then((out) => {
-          if (rs.length === 0) return undefined;
-          if (rs.length === 1) return fromRaw(out[0], rs[0]);
-          return rs.map((t, i) => fromRaw(out[i], t));
-        });
-      } catch (e) {
-        return Promise.reject(e);
-      }
-    };
-    Object.defineProperty(f, 'length', { value: ps.length });
+    if (!N.wasmIsFunction(wasmFunc)) throw new TypeError('WebAssembly.promising(): Argument 0 must be a WebAssembly exported function');
+    const f = function () { return N.wasmCallPromising(wasmFunc, arguments); };
+    Object.defineProperty(f, 'length', { value: wasmFunc.length });
     return f;
   } }.promising);
 

@@ -13,6 +13,7 @@ import (
 
 	"golang.org/x/net/html"
 	"scout/js"
+	"scout/wasm"
 )
 
 // Page is a browser tab. All document and JavaScript state is owned by the
@@ -26,8 +27,10 @@ type Page struct {
 	nextIsolated   bool                // the next frame document is cross-origin isolated (window_surface.go)
 	nextController *swVersion          // the service worker of the next frame document (frames.go)
 	wasmBuffers    []*wasmBuffer       // the realms' Memory buffers (wasm.go)
-	wasmExterns    map[uint64]js.Value // externrefs by handle (wasm_natives.go)
+	wasmExterns    map[uint64]js.Value // externrefs' values (wasm.go)
+	wasmExternIDs  map[any]uint64      // and the externrefs of values
 	wasmExternSeq  uint64
+	wasmFuncs      map[*js.Object]*wasm.Func // the realms' exported functions
 
 	b   *Browser
 	log interface {

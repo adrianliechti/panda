@@ -3,6 +3,7 @@ package js
 import (
 	"errors"
 	"math"
+	"math/big"
 	"time"
 
 	"scout/js/parser"
@@ -493,6 +494,27 @@ func (r *Runtime) ToNumber(v Value) (f float64, err error) {
 	err = r.enter(nil, func() { f = r.toNumber(v) })
 	return
 }
+
+// ToBigInt64 converts v with ToBigInt64 (ECMA-262 §7.1.15).
+func (r *Runtime) ToBigInt64(v Value) (n int64, err error) {
+	if v.k == KindBigInt {
+		return bigToInt64(v.big()), nil
+	}
+	err = r.enter(nil, func() { n = bigToInt64(r.toBigInt(v)) })
+	return
+}
+
+// bigToInt64 is b modulo 2^64, as a signed number.
+func bigToInt64(b *big.Int) int64 {
+	if b.IsInt64() {
+		return b.Int64()
+	}
+	m := new(big.Int).And(b, new(big.Int).SetUint64(math.MaxUint64))
+	return int64(m.Uint64())
+}
+
+// BigInt64 is the BigInt of n.
+func BigInt64(n int64) Value { return bigVal(big.NewInt(n)) }
 
 // ToObject converts v with ToObject.
 func (r *Runtime) ToObject(v Value) (o *Object, err error) {
