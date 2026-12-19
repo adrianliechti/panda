@@ -57,7 +57,8 @@ type Context struct {
 	datasets        map[*html.Node]*js.Object
 	nnms            map[*html.Node]*js.Object
 	docCollections  map[*html.Node]map[string]js.Value
-	domImpl         *js.Object
+	domImpls        map[*html.Node]*js.Object // each document's DOMImplementation
+	implDocs        map[*js.Object]*html.Node // and its document
 	fonts           js.Value
 	otherTokenLists map[attrKey]*js.Object
 	customRegistry  *js.Object
