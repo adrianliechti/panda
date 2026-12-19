@@ -972,3 +972,48 @@ div { display: grid; width: 600px; --w: 100px }
 		{cs("f", "gridTemplateAreas") + " + ' | ' + " + cs("f", "gridTemplateColumns"), "none | none"},
 	})
 }
+
+// TestMaskShorthand checks that the mask shorthand (and -webkit-mask) sets
+// the mask longhands as in Chrome: icons drawn as mask: url(...)
+// no-repeat center / contain (cnn.com, lemonde.fr) need mask-image.
+func TestMaskShorthand(t *testing.T) {
+	_, p := newTestPage(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	err := p.SetContent(ctx, `<div id=a style="mask: url(https://a.test/x.svg) no-repeat center / contain; width:10px;height:10px"></div>`+
+		`<div id=b style="-webkit-mask: linear-gradient(red, transparent) 0 0 / 10px 20px repeat-x content-box padding-box subtract alpha"></div>`+
+		`<div id=c style="mask: url(x.svg) red"></div>`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := func(id string) string {
+		return `(() => { const e = document.getElementById('` + id + `'), s = getComputedStyle(e);
+  return ['mask-image', 'mask-position', 'mask-size', 'mask-repeat', 'mask-origin', 'mask-clip', 'mask-composite', 'mask-mode']
+    .map(k => s.getPropertyValue(k)).join('; ') + ' | ' + e.style.maskImage })()`
+	}
+	expectEval(t, p, [][2]string{
+		{q("a"), `url("https://a.test/x.svg"); 50% 50%; contain; no-repeat; border-box; border-box; add; match-source | url("https://a.test/x.svg")`},
+		{q("b"), `linear-gradient(rgb(255, 0, 0), rgba(0, 0, 0, 0)); 0px 0px; 10px 20px; repeat-x; content-box; padding-box; subtract; alpha | linear-gradient(red, transparent)`},
+		{q("c"), `none; 0% 0%; auto; repeat; border-box; border-box; add; match-source | `},
+	})
+}
+
+// TestLegacyBreaksAndSVGNumbers checks -webkit-column-break-* (Chrome's
+// shorthands of break-*) and SVG's unitless stroke-width and
+// stroke-dashoffset, with Chrome's values.
+func TestLegacyBreaksAndSVGNumbers(t *testing.T) {
+	_, p := newTestPage(t)
+	expectEval(t, p, [][2]string{{`(() => { const out = [];
+  for (const v of ['-webkit-column-break-inside: avoid', '-webkit-column-break-before: always', '-webkit-column-break-after: avoid', '-webkit-column-break-after: left',
+                   'stroke-width: 2', 'stroke-dashoffset: 5', 'stroke-width: 1.5em']) {
+    const d = document.createElement('div'); d.style.cssText = v; document.body.append(d);
+    out.push(d.style.cssText + ' ' + ['break-inside', 'break-before', 'break-after', 'stroke-width', 'stroke-dashoffset'].map(k => getComputedStyle(d).getPropertyValue(k)).join(','));
+  }
+  return out.join('\n'); })()`, `break-inside: avoid; avoid,auto,auto,1px,0px
+break-before: column; auto,column,auto,1px,0px
+break-after: avoid; auto,auto,avoid,1px,0px
+ auto,auto,auto,1px,0px
+stroke-width: 2; auto,auto,auto,2px,0px
+stroke-dashoffset: 5; auto,auto,auto,1px,5px
+stroke-width: 1.5em; auto,auto,auto,24px,0px`}})
+}

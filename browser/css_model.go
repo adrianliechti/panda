@@ -1051,6 +1051,21 @@ func cssBlockSet(b *cssDeclBlock, name string, vals []cssValue, important bool, 
 	if !ok {
 		return false
 	}
+	// A shorthand kept whole is valid only if it expands: one scout cannot
+	// read is dropped like an invalid declaration, keeping what came before
+	// it (a fallback). One that stands for a single longhand is stored as
+	// that longhand, as Chrome does (-webkit-column-break-inside: avoid
+	// is break-inside: avoid).
+	if subs := cssWholeShorthands[name]; subs != nil && name != "all" {
+		exp, ok := cssExpandWholeText(name, v)
+		if !ok {
+			return false
+		}
+		if len(subs) == 1 && len(exp) == 1 {
+			cssBlockPut(b, cssDecl{name: exp[0][0], value: exp[0][1], important: important}, parsing)
+			return true
+		}
+	}
 	// a shorthand kept whole overrides the longhands set before it
 	if subs := cssShorthandLonghands(name); subs != nil {
 		for _, l := range subs {
