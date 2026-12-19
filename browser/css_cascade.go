@@ -203,7 +203,7 @@ fieldset { margin-inline: 2px; border: 2px groove rgb(192, 192, 192); padding-bl
 legend { padding-inline: 2px; }
 iframe { border: 2px inset; }
 img, video, canvas, iframe, embed, object, select { overflow: clip; overflow-clip-margin: content-box; }
-input { overflow: clip; }
+input:not([type="image" i], [type="range" i], [type="checkbox" i], [type="radio" i]) { overflow: clip !important; overflow-clip-margin: 0px !important; }
 select[multiple] option, select[multiple] optgroup, select[size]:not([size="0"], [size="1"]) option,
 select[size]:not([size="0"], [size="1"]) optgroup { line-height: initial !important; }
 img:is([sizes="auto" i], [sizes^="auto," i]) { contain: size; }
@@ -596,6 +596,7 @@ func (c *Context) cssUAScope() *cssScope {
 // flex or grid item its automatic minimum size is 0.
 const cssSVGUA = `svg:not(:root), symbol, image, marker, pattern, foreignObject { overflow: hidden; }
 svg:not(:root) { overflow-clip-margin: content-box; }
+text { white-space: nowrap; }
 `
 
 var cssNoscriptBlock = sync.OnceValue(func() *cssDeclBlock { return cssParseInlineStyle("display: none !important", false) })
