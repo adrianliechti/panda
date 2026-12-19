@@ -172,8 +172,13 @@ func run(ctx context.Context, cmd string, pos []string, o options) (string, erro
 	if err := browser.CheckTimeZone(o.timeZone); err != nil {
 		return "", fmt.Errorf("bad -timezone: %v", err)
 	}
+	page, allowFiles, err := pageURL(pos[0])
+	if err != nil {
+		return "", err
+	}
 	b := browser.New(browser.Options{
 		UserAgent:         o.userAgent,
+		AllowFileURLs:     allowFiles,
 		TimeZone:          o.timeZone,
 		NavigationTimeout: o.timeout,
 		ViewportWidth:     w,
@@ -189,7 +194,7 @@ func run(ctx context.Context, cmd string, pos []string, o options) (string, erro
 		StateMax:       o.max,
 		NavigationWait: o.timeout,
 		WaitUntil:      until,
-		AllowFileURLs:  true,
+		AllowFileURLs:  allowFiles,
 		// Reading commands take one snapshot of the page: stop the page's
 		// scripts once it has loaded (unless -wait/-wait-for give them
 		// more time), so ads and trackers don't delay the result.
@@ -203,7 +208,7 @@ func run(ctx context.Context, cmd string, pos []string, o options) (string, erro
 	}
 	defer s.Close()
 
-	if err := open(ctx, s, pos[0], o); err != nil {
+	if err := open(ctx, s, page, o); err != nil {
 		return "", err
 	}
 	t := s.Active()
@@ -275,11 +280,7 @@ func open(ctx context.Context, s *agent.Session, page string, o options) error {
 		}
 		res.Summary = fmt.Sprintf("loaded %d bytes of HTML from stdin", len(src))
 	} else {
-		u, uerr := pageURL(page)
-		if uerr != nil {
-			return uerr
-		}
-		res, err = s.Navigate(ctx, u, false)
+		res, err = s.Navigate(ctx, page, false)
 		if err != nil {
 			return err
 		}
@@ -302,23 +303,26 @@ func open(ctx context.Context, s *agent.Session, page string, o options) error {
 	return nil
 }
 
-// pageURL turns the command-line page argument into a URL: an existing local
-// file becomes a file: URL, a bare host gets https://.
-func pageURL(arg string) (string, error) {
+// pageURL resolves the page argument and reports whether the user explicitly
+// chose a local file. URLs from the web and HTML on stdin get no file access.
+func pageURL(arg string) (string, bool, error) {
+	if arg == "-" {
+		return arg, false, nil
+	}
 	if u, err := url.Parse(arg); err == nil && u.Scheme != "" && (u.Host != "" || u.Opaque != "" || u.Scheme == "file") {
-		return arg, nil
+		return arg, u.Scheme == "file", nil
 	}
 	if st, err := os.Stat(arg); err == nil && !st.IsDir() {
 		abs, err := filepath.Abs(arg)
 		if err != nil {
-			return "", err
+			return "", false, err
 		}
-		return (&url.URL{Scheme: "file", Path: filepath.ToSlash(abs)}).String(), nil
+		return (&url.URL{Scheme: "file", Path: filepath.ToSlash(abs)}).String(), true, nil
 	}
 	if strings.ContainsAny(arg, " \t") || !strings.Contains(arg, ".") && !strings.HasPrefix(arg, "localhost") {
-		return "", fmt.Errorf("%q is neither a URL nor a file", arg)
+		return "", false, fmt.Errorf("%q is neither a URL nor a file", arg)
 	}
-	return "https://" + arg, nil
+	return "https://" + arg, false, nil
 }
 
 var start = time.Now()

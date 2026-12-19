@@ -11,6 +11,18 @@ import (
 	"scout/browser"
 )
 
+func TestNavigateFileURLWithoutAuthority(t *testing.T) {
+	b := browser.New(browser.Options{})
+	defer b.Close()
+	s := New(b, Options{})
+	defer s.Close()
+	for _, raw := range []string{"file:/page.html", "FILE:/page.html", "file:///page.html"} {
+		if _, err := s.Navigate(t.Context(), raw, false); err == nil || err.Error() != `scheme "file" is not allowed` {
+			t.Errorf("Navigate(%q) = %v, want file scheme blocked", raw, err)
+		}
+	}
+}
+
 // TestNavigateFollowsReplacedDocument checks every WaitUntil mode against
 // a document that navigates away while it loads (location.replace while
 // parsing, then a redirect), as Google's search challenge does on its way

@@ -27,6 +27,10 @@ const DefaultUserAgent = scout.UserAgent
 // Options configure a Browser.
 type Options struct {
 	UserAgent string
+	// AllowFileURLs enables file: navigations and local subresources.
+	// Use only for trusted local content. These reads access the host
+	// filesystem directly, bypassing HTTPClient.
+	AllowFileURLs bool
 	// NavigationTimeout bounds fetching a document and running its scripts.
 	NavigationTimeout time.Duration
 	// ScriptTimeout bounds a single synchronous run of JavaScript.

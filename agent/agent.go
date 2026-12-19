@@ -47,9 +47,8 @@ type Options struct {
 	// scripts that keep the event loop busy (ads, trackers). For read-only
 	// use such as cmd/scout: actions that need JavaScript stop working.
 	StopScriptsAfterLoad bool
-	// AllowFileURLs permits navigating to file: URLs. Only for local tools
-	// (cmd/scout): an agent driving a remote session must not read the
-	// server's files.
+	// AllowFileURLs permits navigating to file: URLs when the browser also
+	// enables AllowFileURLs. Only enable this for trusted local tools.
 	AllowFileURLs bool
 }
 
@@ -613,7 +612,10 @@ func (s *Session) act(ctx context.Context, t *Tab, what string, fn func(c *brows
 
 // Navigate loads url in the active tab (or a new one) and waits for it.
 func (s *Session) Navigate(ctx context.Context, rawURL string, newTab bool) (Result, error) {
-	if !strings.Contains(rawURL, "://") && !strings.HasPrefix(rawURL, "about:") && !strings.HasPrefix(rawURL, "data:") {
+	// A file URL can start with file:/ as well as file:///.
+	scheme, rest, hasColon := strings.Cut(rawURL, ":")
+	hasScheme := hasColon && (strings.HasPrefix(rest, "//") || scheme == "about" || scheme == "data" || strings.EqualFold(scheme, "file"))
+	if !hasScheme {
 		rawURL = "https://" + rawURL
 	}
 	if err := s.checkURL(rawURL); err != nil {

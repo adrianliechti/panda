@@ -59,7 +59,8 @@ scout <server> [flags]
 | `screenshot` | a PNG or JPEG of the page |
 
 The page is a URL (`https://` is added when the scheme is missing), a local
-HTML file, or `-` for HTML on stdin.
+HTML file, or `-` for HTML on stdin. Only a local path or an explicit
+`file:` URL enables file access for that run. Use trusted files only.
 
 ```sh
 scout md example.com
@@ -203,6 +204,11 @@ if err != nil {
 }
 fmt.Println(res) // e.g. clicked [1] link "Learn more" -> navigated to …
 ```
+
+By default, the browser blocks `file:` navigations and subresources. For
+trusted local content, set `browser.Options{AllowFileURLs: true}`. If you
+use an agent session, also set `agent.Options{AllowFileURLs: true}` to
+allow the agent to navigate to files. File reads bypass `HTTPClient`.
 
 The module path is `scout`. To use it from another module, add a `replace`
 directive that points to a checkout.
