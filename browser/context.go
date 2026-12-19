@@ -42,32 +42,33 @@ type Context struct {
 	// onDispose hooks run once when the document is discarded (perf.go).
 	onDispose []func()
 	// worker is set in a dedicated worker's realm (worker.go).
-	worker          *workerState
-	swController    *swVersion  // the service worker controlling the document (serviceworker.go)
-	swID            string      // its client id
-	rt              *js.Runtime // shared by every realm of the page (Page.jsRuntime)
-	realm           *js.Realm
-	isolated        bool // cross-origin isolated: SharedArrayBuffer (window_surface.go)
-	thrower         callable
-	docBuiltins     map[string]bool     // names on HTMLDocument.prototype's chain (doc_named.go)
-	importsInFlight map[string]js.Value // module URL -> pending import() promise
-	validityObjs    map[*html.Node]*js.Object
-	attrNodes       map[attrKey]*js.Object
-	tokenLists      map[*html.Node]*js.Object
-	styleObjs       map[*html.Node]*js.Object
-	datasets        map[*html.Node]*js.Object
-	nnms            map[*html.Node]*js.Object
-	docCollections  map[*html.Node]map[string]js.Value
-	domImpls        map[*html.Node]*js.Object // each document's DOMImplementation
-	implDocs        map[*js.Object]*html.Node // and its document
-	fonts           js.Value
-	otherTokenLists map[attrKey]*js.Object
-	customRegistry  *js.Object
-	navigator       *js.Object
-	performance     *js.Object
-	depth           int
-	idleStarts      map[*js.Object]time.Time // IdleDeadline -> idle period start
-	interrupt       *time.Timer
+	worker           *workerState
+	swController     *swVersion  // the service worker controlling the document (serviceworker.go)
+	swControllerSeen *swVersion  // navigator.serviceWorker.controller: swController as the loop has heard of it
+	swID             string      // its client id
+	rt               *js.Runtime // shared by every realm of the page (Page.jsRuntime)
+	realm            *js.Realm
+	isolated         bool // cross-origin isolated: SharedArrayBuffer (window_surface.go)
+	thrower          callable
+	docBuiltins      map[string]bool     // names on HTMLDocument.prototype's chain (doc_named.go)
+	importsInFlight  map[string]js.Value // module URL -> pending import() promise
+	validityObjs     map[*html.Node]*js.Object
+	attrNodes        map[attrKey]*js.Object
+	tokenLists       map[*html.Node]*js.Object
+	styleObjs        map[*html.Node]*js.Object
+	datasets         map[*html.Node]*js.Object
+	nnms             map[*html.Node]*js.Object
+	docCollections   map[*html.Node]map[string]js.Value
+	domImpls         map[*html.Node]*js.Object // each document's DOMImplementation
+	implDocs         map[*js.Object]*html.Node // and its document
+	fonts            js.Value
+	otherTokenLists  map[attrKey]*js.Object
+	customRegistry   *js.Object
+	navigator        *js.Object
+	performance      *js.Object
+	depth            int
+	idleStarts       map[*js.Object]time.Time // IdleDeadline -> idle period start
+	interrupt        *time.Timer
 
 	// wrappers maps nodes to their wrapper objects; a wrapper carries its
 	// node in the host slot (nodeOfObj). The map is shared by the realms of
