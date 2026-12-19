@@ -1027,7 +1027,7 @@ func (c *Context) installDOMClasses() {
 			if id == "" {
 				return js.Null, nil
 			}
-			return c.wrap(findFirst(c.thisNode(call.This()), func(n *html.Node) bool { return attr(n, "id") == id })), nil
+			return c.wrap(c.elementByID(c.thisNode(call.This()), id)), nil
 		})
 	}
 

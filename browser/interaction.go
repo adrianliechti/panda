@@ -301,7 +301,7 @@ func (c *Context) insertTextAs(text, inputType, data string) {
 		pos := start + utf16Len(ins)
 		c.selection[t] = [2]int{pos, pos}
 		c.userValidity[t] = true
-		c.mutationVersion++
+		c.lyStateChanged(t)
 		c.fireInputEvent(t, "input", inputType, data)
 		c.dirty[t] = true
 		c.scheduleSelectionChange(t) // the caret moved
@@ -349,7 +349,7 @@ func (c *Context) deleteText(t *html.Node, backward bool) {
 	c.values[t] = fromUTF16(val[:start]) + fromUTF16(val[end:])
 	c.selection[t] = [2]int{start, start}
 	c.dirty[t] = true
-	c.mutationVersion++
+	c.lyStateChanged(t)
 	c.fireInputEvent(t, "input", it, "")
 	c.scheduleSelectionChange(t)
 }

@@ -56,6 +56,7 @@ func (lc *lctx) layoutFlow(b *Box, c cons, f *floats, fx, fy float64) {
 			contentH = fb - oy
 		}
 	}
+	b.clampTarget = nil
 	if n := b.Style.LineClamp; n > 0 {
 		if bottom, ok := clampLines(b, n); ok {
 			contentH = math.Max(0, bottom-oy)
@@ -84,13 +85,24 @@ func (lc *lctx) layoutFlow(b *Box, c cons, f *floats, fx, fy float64) {
 // block containers in it in order, and, when more lines follow, marks that
 // line for an ellipsis and returns its bottom relative to b's border box.
 func clampLines(b *Box, n int) (bottom float64, ok bool) {
+	// (no line of the formatting context keeps the mark of an earlier
+	// clamp: its blocks may keep their layouts, lctx.layout)
+	var reset func(p *Box)
+	reset = func(p *Box) {
+		p.ellipsisLine = 0
+		for _, ch := range p.Children {
+			if ch.kind == kBlock && !ch.bfcRoot && !ch.isOutOfFlow() && ch.Style.Float == FloatNone {
+				reset(ch)
+			}
+		}
+	}
+	reset(b)
 	count := 0
 	var target *Box
 	line := -1
 	more := false
 	var walk func(p *Box, off float64)
 	walk = func(p *Box, off float64) {
-		p.ellipsisLine = 0
 		if p.inlineFC {
 			for i := range p.Lines {
 				if target != nil {
@@ -118,8 +130,23 @@ func clampLines(b *Box, n int) (bottom float64, ok bool) {
 	if target == nil || !more {
 		return 0, false
 	}
-	target.ellipsisLine = line + 1
+	target.ellipsisLine, target.clampedBy, b.clampTarget = line+1, b, target
 	return bottom, true
+}
+
+// clampLine returns the index of b's line a line clamp ends with, -1 if
+// none does.
+func (b *Box) clampLine() int {
+	c := b.clampedBy
+	if b.ellipsisLine == 0 || c == nil || c.clampTarget != b {
+		return -1
+	}
+	for p := b.Parent; p != nil; p = p.Parent {
+		if p == c {
+			return b.ellipsisLine - 1
+		}
+	}
+	return -1
 }
 
 // trimTextBox applies text-box-trim to a block container with inline

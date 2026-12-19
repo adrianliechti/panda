@@ -2026,8 +2026,8 @@ func (m *selMatcher) nthIndex(n *html.Node, kind uint8, of *selectorList) int64 
 	if n.Parent == nil {
 		return 1
 	}
-	if m.nthCache != nil {
-		if v, ok := m.nthCache[nthKey{n, kind, of}]; ok {
+	if cache := m.nthCacheFor(of, false); cache != nil {
+		if v, ok := cache[nthKey{n, kind, of}]; ok {
 			return v
 		}
 	}
@@ -2058,10 +2058,29 @@ func (m *selMatcher) nthIndex(n *html.Node, kind uint8, of *selectorList) int64 
 	return idx
 }
 
-func (m *selMatcher) fillNthCache(n *html.Node, kind uint8, of *selectorList) int64 {
-	if m.nthCache == nil {
+// nthCacheFor is the cache of sibling indexes: without "of S" the indexes
+// only depend on the tree's child lists, so one cache serves every matcher
+// until the next one changes (a matcher is made per element when styles are computed);
+// with "of S" they may depend on element states, so the matcher's own.
+func (m *selMatcher) nthCacheFor(of *selectorList, create bool) map[nthKey]int64 {
+	if of == nil && m.c != nil {
+		c := m.c
+		if c.nthSharedVer != c.childListVersion {
+			c.nthShared, c.nthSharedVer = nil, c.childListVersion
+		}
+		if c.nthShared == nil && create {
+			c.nthShared = map[nthKey]int64{}
+		}
+		return c.nthShared
+	}
+	if m.nthCache == nil && create {
 		m.nthCache = map[nthKey]int64{}
 	}
+	return m.nthCache
+}
+
+func (m *selMatcher) fillNthCache(n *html.Node, kind uint8, of *selectorList) int64 {
+	cache := m.nthCacheFor(of, true)
 	fromEnd := kind == nthKindLastChild || kind == nthKindLastType
 	ofType := kind == nthKindType || kind == nthKindLastType
 	p := n.Parent
@@ -2087,15 +2106,15 @@ func (m *selMatcher) fillNthCache(n *html.Node, kind uint8, of *selectorList) in
 		if ofType {
 			k := ch.Namespace + "\x00" + ch.Data
 			perType[k]++
-			m.nthCache[nthKey{ch, kind, of}] = perType[k]
+			cache[nthKey{ch, kind, of}] = perType[k]
 			continue
 		}
 		if of == nil || m.matchNested(of, ch) {
 			count++
 		}
-		m.nthCache[nthKey{ch, kind, of}] = count
+		cache[nthKey{ch, kind, of}] = count
 	}
-	return m.nthCache[nthKey{n, kind, of}]
+	return cache[nthKey{n, kind, of}]
 }
 
 // matchHas evaluates :has(): whether any relative selector matches with e

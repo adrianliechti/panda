@@ -157,7 +157,7 @@ func (c *Context) setElementScroll(n *html.Node, x, y float64) {
 		return
 	}
 	ly.scroll[n] = [2]float64{x, y}
-	c.layoutChanged()
+	c.lyScrolled()
 	c.addTimer(newFn(c.realm, "", func(*js.Call) (js.Value, error) {
 		if c.isConnected(n) {
 			c.dispatchSimple(c.wrap(n), "scroll", false, false)

@@ -28,7 +28,7 @@ func (lc *lctx) ellipsis(b *Box, ox float64) {
 	st := b.Style
 	// text-overflow, and the line a line clamp ends with (clampLines)
 	textOverflow := st.TextOverflow != 0 && st.OverflowX != OverflowVisible
-	forced := b.ellipsisLine - 1
+	forced := b.clampLine()
 	if !textOverflow && forced < 0 || st.RTL || len(b.Lines) == 0 || st.FontSize <= 0 {
 		return
 	}

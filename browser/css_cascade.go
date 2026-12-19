@@ -74,7 +74,7 @@ type cssState struct {
 	layoutSize int  // elements in the last layout (layout.go)
 	pinned     bool // validated for a layout pass (layout.go)
 	// the elements whose styles were dropped since the last layout began
-	// (all: every one may have), which a restyle styles again (lyRestyle)
+	// (all: every one may have), which a layout update styles again (lyUpdate)
 	dropped    []*html.Node
 	droppedAll bool
 	candBuf    []int
@@ -543,14 +543,30 @@ func (c *Context) cssFormFingerprint() uint64 {
 	flags(c.selectedState, 5)
 	flags(c.indeterminate, 7)
 	flags(c.userValidity, 11)
+	if c.valueHashes == nil || len(c.valueHashes) > 2*len(c.values)+64 {
+		c.valueHashes = map[*html.Node]cssValueHash{} // (forget removed controls')
+	}
 	for n, v := range c.values {
-		x := cssNodeHash(n)
-		for i := 0; i < len(v); i++ {
-			x = (x ^ uint64(v[i])) * 0x100000001b3
+		// a string with the data and length of the one hashed is that
+		// string (the entry keeps it alive): long values are hashed once
+		e, ok := c.valueHashes[n]
+		if !ok || len(e.v) != len(v) || unsafe.StringData(e.v) != unsafe.StringData(v) {
+			x := cssNodeHash(n)
+			for i := 0; i < len(v); i++ {
+				x = (x ^ uint64(v[i])) * 0x100000001b3
+			}
+			e = cssValueHash{v, x}
+			c.valueHashes[n] = e
 		}
-		h += x
+		h += e.h
 	}
 	return h
+}
+
+// cssValueHash is a control value and its hash in cssFormFingerprint.
+type cssValueHash struct {
+	v string
+	h uint64
 }
 
 // cssNodeHash mixes a node's address (state fingerprints).

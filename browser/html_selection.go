@@ -250,7 +250,7 @@ func (c *Context) setRawValue(n *html.Node, v string) {
 		c.values[n] = c.sanitize(n, inputType(n), v)
 		delete(c.hstate().cleanValue, n)
 	}
-	c.mutationVersion++
+	c.lyStateChanged(n)
 }
 
 // normalizeNewlines replaces CRLF pairs and lone CRs with LF.

@@ -154,7 +154,6 @@ func (lc *lctx) placeAbs(b *Box) {
 		Left:   x - b.Margin[Left] - cr.X,
 	}
 	b.hasInsets = true
-	b.static.set = true
 	lc.absPass(b, cx, cy, cont.fixed || b.Style.Position == PositionFixed)
 }
 

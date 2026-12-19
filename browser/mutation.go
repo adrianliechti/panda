@@ -55,6 +55,10 @@ type MutationInfo struct {
 func (c *Context) queueMutation(rec mutationRecord) {
 	c.mutationVersion++
 	c.treeVersion++ // DOM changes only (mutationVersion also counts form state)
+	if rec.typ == "childList" {
+		c.childListVersion++
+	}
+	c.lyNoteMutation(&rec)
 	lc := c.layoutCache
 	c.layoutCache = nil
 	inert := c.cssMutation(&rec) // style invalidation (css_invalidate.go)

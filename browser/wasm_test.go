@@ -1,6 +1,10 @@
 package browser
 
-import "testing"
+import (
+	"strings"
+	"testing"
+	"time"
+)
 
 // add.wasm: (func (export "add") (param i32 i32) (result i32) local.get 0 local.get 1 i32.add)
 const wasmAddBytes = `new Uint8Array([0,97,115,109,1,0,0,0,1,7,1,96,2,127,127,1,127,3,2,1,0,7,7,1,3,97,100,100,0,0,10,9,1,7,0,32,0,32,1,106,11])`
@@ -84,7 +88,7 @@ func TestWebAssembly(t *testing.T) {
 			try { e2.callLog(1); } catch (x) { out.push(x === boom); }
 			try { e.rec(0); } catch (x) { out.push(x.constructor.name); }
 			return out.join();
-		})()`, "99,3 bigint -5 1.5,4,1,0,131072,2,196608,42,7,,7,true,RuntimeError:unreachable,divide by zero,table index is out of bounds,true,,,1/2,-9223372036854775808,0.10000000149011612,TypeError,true,RangeError"},
+		})()`, "99,3 bigint -5 1.5,4,1,0,131072,2,196608,42,7,,7,true,RuntimeError:unreachable,divide by zero,null function or function signature mismatch,true,,,1/2,-9223372036854775808,0.10000000149011612,TypeError,true,RangeError"},
 		// exports: identity, start function, custom sections
 		{`(() => {
 			const m = new WebAssembly.Module(` + wasmExportsBytes + `);
@@ -110,5 +114,66 @@ func TestWebAssembly(t *testing.T) {
 		if g := await(t, p, c[0]); g != c[1] {
 			t.Errorf("%s = %q, want %q", c[0], g, c[1])
 		}
+	}
+}
+
+// wasmExceptionsBytes imports a tag (i32), WebAssembly.JSTag and a
+// function js(i32); it exports a tag t (i32 f64), throw(x) of t, catchImp,
+// catchAll, catchJS and rethrow around a call of js (try_table), legacy
+// (try, catch, catch_all) and spin, a loop without end.
+const wasmExceptionsBytes = `new Uint8Array([0,97,115,109,1,0,0,0,1,27,6,96,1,127,0,96,1,111,0,96,2,127,124,0,96,1,127,1,127,96,1,127,1,111,96,0,0,2,34,3,3,101,110,118,3,116,97,103,4,0,0,3,101,110,118,5,106,115,116,97,103,4,0,1,3,101,110,118,2,106,115,0,0,3,8,7,0,3,3,4,0,3,5,13,3,1,0,2,7,71,8,1,116,4,2,5,116,104,114,111,119,0,1,8,99,97,116,99,104,73,109,112,0,2,8,99,97,116,99,104,65,108,108,0,3,7,99,97,116,99,104,74,83,0,4,7,114,101,116,104,114,111,119,0,5,6,108,101,103,97,99,121,0,6,4,115,112,105,110,0,7,10,128,1,7,15,0,32,0,68,0,0,0,0,0,0,4,64,8,2,11,22,0,2,127,31,64,1,0,0,0,32,0,16,0,11,65,127,15,11,65,1,106,11,20,0,2,64,31,64,1,2,0,32,0,16,0,11,65,0,15,11,65,7,11,19,0,2,111,31,64,1,0,1,0,32,0,16,0,11,208,111,15,11,11,17,0,2,105,31,64,1,3,0,32,0,16,0,11,15,11,10,11,20,0,6,127,32,0,16,0,65,0,7,0,65,228,0,106,25,65,126,11,11,7,0,3,64,12,0,11,11])`
+
+// TestWebAssemblyExceptions throws exceptions both ways between JavaScript
+// and code: WebAssembly.Exception of a tag, other values through JSTag,
+// rethrown with their identity; and stops a loop that never ends.
+func TestWebAssemblyExceptions(t *testing.T) {
+	p := fingerprintPage(t, Options{UserAgent: chromeMacUA, ScriptTimeout: 300 * time.Millisecond})
+	if g := await(t, p, `(async () => {
+		const imp = new WebAssembly.Tag({ parameters: ['i32'] });
+		let mode = '';
+		const boom = new Error('boom');
+		const env = { tag: imp, jstag: WebAssembly.JSTag, js: (x) => {
+			if (mode === 'exc') throw new WebAssembly.Exception(imp, [x]);
+			if (mode === 'err') throw boom;
+		} };
+		const { instance } = await WebAssembly.instantiate(`+wasmExceptionsBytes+`, { env });
+		const e = instance.exports;
+		const out = [e.t instanceof WebAssembly.Tag, e.t === instance.exports.t];
+		try { e.throw(5); } catch (x) { out.push(x instanceof WebAssembly.Exception, x.is(e.t), x.is(imp), x.getArg(e.t, 0), x.getArg(e.t, 1)); }
+		mode = 'exc';
+		out.push(e.catchImp(41), e.legacy(3));
+		mode = 'err';
+		out.push(e.catchAll(1), e.catchJS(1) === boom, e.legacy(3));
+		try { e.rethrow(1); } catch (x) { out.push(x === boom); }
+		mode = 'exc';
+		try { e.rethrow(1); } catch (x) { out.push(x instanceof WebAssembly.Exception && x.getArg(imp, 0)); }
+		mode = '';
+		out.push(e.catchImp(1), e.legacy(3));
+		return out.join();
+	})()`); g != "true,true,true,true,false,5,2.5,42,103,7,true,-2,true,1,-1,0" {
+		t.Errorf("exceptions: %s", g)
+	}
+	// a trap of code that JavaScript called is not the code's to catch
+	if g := await(t, p, `(async () => {
+		const add = new WebAssembly.Instance(new WebAssembly.Module(`+wasmAddBytes+`)).exports.add;
+		const bad = new WebAssembly.Instance(new WebAssembly.Module(`+wasmImportsBytes+`), { env: {
+			log: () => 0, mem: new WebAssembly.Memory({ initial: 1, maximum: 10 }), g: new WebAssembly.Global({ value: 'i64', mutable: true }, 0n),
+			t: new WebAssembly.Table({ element: 'anyfunc', initial: 2 }) } }).exports;
+		let trapErr;
+		const env = { tag: new WebAssembly.Tag({ parameters: ['i32'] }), jstag: WebAssembly.JSTag, js: () => { try { bad.trap(); } catch (x) { trapErr = x; throw x; } } };
+		const e = (await WebAssembly.instantiate(`+wasmExceptionsBytes+`, { env })).instance.exports;
+		try { e.catchAll(1); return 'caught'; } catch (x) { return [x === trapErr, x instanceof WebAssembly.RuntimeError, add(1, 2)].join(); }
+	})()`); g != "true,true,3" {
+		t.Errorf("trap through JavaScript: %s", g)
+	}
+	// a loop that never ends stops at the script's deadline
+	start := time.Now()
+	g := eval(t, p, `new WebAssembly.Instance(new WebAssembly.Module(`+wasmExceptionsBytes+`), { env: {
+		tag: new WebAssembly.Tag({ parameters: ['i32'] }), jstag: WebAssembly.JSTag, js() {} } }).exports.spin()`)
+	if !strings.Contains(g, "deadline exceeded") || time.Since(start) > 5*time.Second {
+		t.Errorf("spin: %s after %v", g, time.Since(start))
+	}
+	if g := eval(t, p, `1 + 1`); g != "2" {
+		t.Errorf("after the interrupt: %s", g)
 	}
 }

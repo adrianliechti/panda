@@ -1,6 +1,9 @@
 package js
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 // The messages and positions of syntax errors, and the messages of
 // JSON.parse and RegExp errors, are V8's: the expectations are Chrome's
@@ -454,4 +457,11 @@ func TestV8RegExpErrors(t *testing.T) {
 			t.Errorf("/%s/%s:\n got  %s\n want %s", c.pattern, c.flags, got, c.literal)
 		}
 	}
+}
+
+func firstLine(s string) string {
+	if i := strings.IndexByte(s, '\n'); i >= 0 {
+		return s[:i]
+	}
+	return s
 }
