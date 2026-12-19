@@ -2,6 +2,7 @@ package browser
 
 import (
 	"context"
+	"image/color"
 	"strconv"
 	"testing"
 	"time"
@@ -81,6 +82,50 @@ func TestSiteCompat(t *testing.T) {
 		{`new Date(Date.UTC(2026, 11, 5, 8, 7)).toLocaleTimeString('de', {timeZone: 'Europe/Zurich', hour: '2-digit', minute: '2-digit'})`, "09:07"},
 		{`new Date(Date.UTC(2026, 11, 5, 8, 7)).toLocaleString('en-US', {timeZone: 'Europe/Zurich', month: 'long', year: 'numeric'})`, "December 2026"},
 		{`new Intl.DateTimeFormat('de', {timeZone: 'Europe/Zurich', dateStyle: 'medium'}).resolvedOptions().locale`, "de"},
+		// Zone names as Chrome writes them: theverge.com renders "1:11 AM
+		// UTC" on the server, and React re-renders the page when the client
+		// writes anything else (hydration errors #418 and #425).
+		{`(() => { const d = new Date(Date.UTC(2026, 0, 15, 13, 5)), s = new Date(Date.UTC(2026, 6, 15, 13, 5));
+		   const f = (l, o, t = d) => new Intl.DateTimeFormat(l, o).format(t), hm = {hour: 'numeric', minute: '2-digit'};
+		   return [
+		     f('en-US', {...hm, timeZone: 'UTC', timeZoneName: 'short'}),
+		     f('en-US', {...hm, timeZone: 'America/New_York', timeZoneName: 'short'}),
+		     f('en-US', {...hm, timeZone: 'America/Los_Angeles', timeZoneName: 'short'}, s),
+		     f('en-US', {...hm, timeZone: 'Europe/Zurich', timeZoneName: 'short'}),
+		     f('en-US', {timeZone: 'Europe/Zurich', timeZoneName: 'short'}),
+		     f('en-US', {timeZone: 'UTC', timeZoneName: 'long'}),
+		     f('en-US', {...hm, timeZone: 'Europe/Zurich', timeZoneName: 'long'}, s),
+		     f('en-US', {...hm, timeZone: 'Asia/Kolkata', timeZoneName: 'longOffset'}),
+		     f('en-US', {...hm, timeZone: 'UTC', timeZoneName: 'shortOffset'}),
+		     f('en-GB', {...hm, timeZone: 'Europe/London', timeZoneName: 'short'}, s),
+		     f('de-CH', {...hm, timeZone: 'Europe/Zurich', timeZoneName: 'short'}),
+		     f('de-CH', {...hm, timeZone: 'America/New_York'}),
+		     f('fr-CH', {...hm, timeZone: 'America/New_York', timeZoneName: 'short'}),
+		     f('fr-CH', {timeZone: 'Europe/Zurich', timeZoneName: 'short'}),
+		     f('fr-CH', {timeZone: 'UTC', year: 'numeric', month: 'short', day: 'numeric', timeZoneName: 'short'}),
+		     f('en-US', {timeZone: 'UTC', timeStyle: 'full'}),
+		   ].join('|') })()`,
+			"1:05 PM UTC|8:05 AM EST|6:05 AM PDT|2:05 PM GMT+1|1/15/2026, GMT+1|1/15/2026, Coordinated Universal Time|" +
+				"3:05 PM Central European Summer Time|6:35 PM GMT+05:30|1:05 PM GMT+0|14:05 BST|14:05 MEZ|8:05|" +
+				"08:05 UTC\u22125|15.01.2026 UTC+1|15 janv. 2026, UTC|1:05:00 PM Coordinated Universal Time"},
+		// ISO dates from en-CA and sv-SE, which pages use to get
+		// YYYY-MM-DD (theverge.com splits it on "-"; a day-first date
+		// broke its hydration).
+		{`(() => { const d = new Date(Date.UTC(2026, 11, 5, 13, 5, 9)), o = {timeZone: 'UTC'};
+		   return [new Intl.DateTimeFormat('en-CA', {...o, year: 'numeric', month: '2-digit', day: '2-digit'}).format(d), d.toLocaleDateString('sv-SE', o),
+		     d.toLocaleString('sv-SE', o), d.toLocaleString('en-CA', o), d.toLocaleDateString('en-CA', {...o, dateStyle: 'medium'}),
+		     d.toLocaleDateString('fr-CA', o), d.toLocaleTimeString('fr-CA', o), d.toLocaleDateString('sv', {...o, month: 'short', day: 'numeric', year: 'numeric'})].join('|') })()`,
+			"2026-12-05|2026-12-05|2026-12-05 13:05:09|2026-12-05, 1:05:09 p.m.|Dec 5, 2026|2026-12-05|13 h 05 min 09 s|5 dec. 2026"},
+		// Relative times (numeric: 'auto' says yesterday) and compact numbers
+		// (comment counts), as Chrome writes them.
+		{`(() => { const r = (o, v, u) => new Intl.RelativeTimeFormat('en-US', o).format(v, u), auto = {numeric: 'auto'};
+		   return [r(auto, -1, 'day'), r(auto, 0, 'second'), r(auto, 1, 'week'), r({}, -1, 'day'), r({}, 0, 'day'), r({}, -1.5, 'hours'),
+		     r({style: 'short'}, -2, 'quarter'), r({style: 'narrow'}, 3, 'month'), r(auto, -1, 'hour'), r({}, -1000, 'day')].join('|') })()`,
+			"yesterday|now|next week|1 day ago|in 0 days|1.5 hours ago|2 qtrs. ago|in 3mo|1 hour ago|1,000 days ago"},
+		{`[999, 1234, 9950, 15300, 999999, 1250000, 3e15, -1234].map(n => new Intl.NumberFormat('en-US', {notation: 'compact'}).format(n)).join('|') + '|' +
+		   new Intl.NumberFormat('en-US', {notation: 'compact', compactDisplay: 'long'}).format(1250000) + '|' +
+		   new Intl.NumberFormat('en-US', {notation: 'compact', maximumFractionDigits: 1}).format(15300)`,
+			"999|1.2K|10K|15K|1M|1.3M|3000T|-1.2K|1.3 million|15.3K"},
 		{`JSON.stringify(new Intl.NumberFormat('en-US', {style: 'currency', currency: 'USD'}).formatToParts(-1234.5).map(p => p.type))`,
 			`["minusSign","currency","integer","group","integer","decimal","fraction"]`},
 	}
@@ -646,5 +691,53 @@ func TestButtonContentMargins(t *testing.T) {
 	got := eval(t, p, `["a", "b", "c", "d"].map(i => { const r = document.getElementById(i).getBoundingClientRect(); return i + " " + r.y + " " + r.height }).join("; ")`)
 	if want := "a 0 89; b 89 36; c 125 28; d 153 28"; got != want {
 		t.Errorf("got %s, want %s", got, want)
+	}
+}
+
+// Icons that <use> a symbol of a separate, hidden sprite <svg> paint it
+// (www.hermes.com's logo and header icons), sized by the <svg> when the
+// <use> has no size.
+func TestSVGSpriteUse(t *testing.T) {
+	_, p := newTestPage(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := p.SetContent(ctx, `<!DOCTYPE html><body style="margin:0">
+		<svg style="display:none"><symbol id="sq" viewBox="0 0 10 10"><rect width="10" height="10" fill="#ff0000"/></symbol></svg>
+		<div style="width:100px;height:50px"><svg width="100%" height="100%" preserveAspectRatio="none"><use href="#sq"/></svg></div>`); err != nil {
+		t.Fatal(err)
+	}
+	img, err := p.ScreenshotImage(ctx, ScreenshotOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// a square symbol, centred in the 100×50 box (meet)
+	for _, pt := range [][2]int{{50, 25}, {30, 5}, {70, 45}} {
+		if c := img.RGBAAt(pt[0], pt[1]); c != (color.RGBA{0xff, 0, 0, 0xff}) {
+			t.Errorf("%v: %v, want red", pt, c)
+		}
+	}
+	if c := img.RGBAAt(10, 25); c != (color.RGBA{0xff, 0xff, 0xff, 0xff}) {
+		t.Errorf("left of the square: %v, want white", c)
+	}
+
+	// Paint inherits from the HTML around the <svg> (fill set on the icon's
+	// wrapper), and a used symbol inherits from the <use>, not from where
+	// the sprite is: currentColor is the <use>'s color, not the sprite's.
+	if err := p.SetContent(ctx, `<!DOCTYPE html><body style="margin:0">
+		<span id=w style="display:block;width:20px;height:20px;fill:#0000ff"><svg width=20 height=20><use href="#a"/></svg></span>
+		<span id=c style="display:block;width:20px;height:20px;color:#00ff00"><svg width=20 height=20><use href="#b"/></svg></span>
+		<div style="color:#ff0000;fill:#ff0000"><svg style="display:none">
+		<symbol id="a" viewBox="0 0 10 10"><rect width="10" height="10"/></symbol>
+		<symbol id="b" viewBox="0 0 10 10"><rect width="10" height="10" fill="currentColor"/></symbol></svg></div>`); err != nil {
+		t.Fatal(err)
+	}
+	if img, err = p.ScreenshotImage(ctx, ScreenshotOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if c := img.RGBAAt(10, 10); c != (color.RGBA{0, 0, 0xff, 0xff}) {
+		t.Errorf("fill from the wrapper: %v, want blue", c)
+	}
+	if c := img.RGBAAt(10, 30); c != (color.RGBA{0, 0xff, 0, 0xff}) {
+		t.Errorf("currentColor from the <use>: %v, want green", c)
 	}
 }

@@ -51,7 +51,7 @@ func (c *Context) installSVGClasses(svg, gfx *class) {
 	def("SVGLinearGradientElement", grad)
 	def("SVGRadialGradientElement", grad)
 	for _, name := range []string{"SVGTitleElement", "SVGDescElement", "SVGMetadataElement", "SVGViewElement",
-		"SVGClipPathElement", "SVGMaskElement", "SVGMarkerElement", "SVGPatternElement", "SVGStopElement"} {
+		"SVGClipPathElement", "SVGMaskElement", "SVGMarkerElement", "SVGPatternElement", "SVGStopElement", "SVGScriptElement"} {
 		def(name, svg)
 	}
 }
