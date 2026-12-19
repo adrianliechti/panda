@@ -107,6 +107,10 @@ func (p *painter) decorations(dst *image.RGBA, b *layout.Box, r layout.Rect, fir
 	// snap the border box to device pixels
 	sr := o.snap()
 	o = frect{float64(sr.Min.X), float64(sr.Min.Y), float64(sr.Max.X), float64(sr.Max.Y)}
+	if len(st.MaskLayers) > 0 && !p.masking {
+		p.maskedDecorations(dst, b, r, sr, first, last, bg)
+		return
+	}
 	rad := p.boxRadii(st, r.W, r.H, first, last)
 	bw := p.borderWidths(b, first, last)
 	if native {
@@ -214,9 +218,45 @@ func (p *painter) area(b *layout.Box, o frect, rad radii, bw [4]float64, which u
 	return o, rad
 }
 
+// maskedDecorations paints a box's decorations through its mask-image
+// layers: into a layer of its border box (the mask clips what is outside),
+// whose alpha the masks' alpha scales. The mask applies to the box's own
+// background, borders and shadows; scout does not mask its content.
+func (p *painter) maskedDecorations(dst *image.RGBA, b *layout.Box, r layout.Rect, sr image.Rectangle, first, last, bg bool) {
+	ar := sr.Intersect(dst.Bounds())
+	if ar.Empty() {
+		return
+	}
+	layer := image.NewRGBA(ar)
+	p.masking = true
+	p.decorations(layer, b, r, first, last, bg)
+	p.masking = false
+	m := image.NewRGBA(ar)
+	a := p.alpha
+	p.alpha = 1
+	p.imageLayers(m, b, b.Style.MaskLayers, image.Rectangle{}, true)
+	p.alpha = a
+	for i := 0; i+3 < len(layer.Pix); i += 4 {
+		k := uint32(m.Pix[i+3])
+		if k == 255 {
+			continue
+		}
+		for j := i; j < i+4; j++ {
+			layer.Pix[j] = uint8((uint32(layer.Pix[j])*k + 127) / 255)
+		}
+	}
+	draw.Draw(dst, ar, layer, ar.Min, draw.Over)
+}
+
 // backgroundLayers paints the background images of a box, bottom layer
 // first. For the canvas (own false) they cover the canvas area.
 func (p *painter) backgroundLayers(dst *image.RGBA, b *layout.Box, _ layout.Rect, canvasArea image.Rectangle, own bool) {
+	p.imageLayers(dst, b, b.Style.BgLayers, canvasArea, own)
+}
+
+// imageLayers paints image layers (background or mask) of a box, bottom
+// layer first.
+func (p *painter) imageLayers(dst *image.RGBA, b *layout.Box, layers []layout.BackgroundLayer, canvasArea image.Rectangle, own bool) {
 	st := b.Style
 	bb := b.BorderBox()
 	o := p.frect(b, bb)
@@ -224,8 +264,8 @@ func (p *painter) backgroundLayers(dst *image.RGBA, b *layout.Box, _ layout.Rect
 	o = frect{float64(sr.Min.X), float64(sr.Min.Y), float64(sr.Max.X), float64(sr.Max.Y)}
 	rad := p.boxRadii(st, bb.W, bb.H, true, true)
 	bw := p.borderWidths(b, true, true)
-	for i := len(st.BgLayers) - 1; i >= 0; i-- {
-		l := &st.BgLayers[i]
+	for i := len(layers) - 1; i >= 0; i-- {
+		l := &layers[i]
 		var img image.Image
 		if l.Gradient == nil {
 			if l.URL == "" || p.opt.URLImage == nil {
@@ -311,6 +351,9 @@ func (p *painter) backgroundLayers(dst *image.RGBA, b *layout.Box, _ layout.Rect
 		mk := func() *image.RGBA {
 			if img == nil {
 				return gradientImage(l.Gradient, itw, ith, p.s)
+			}
+			if svg, ok := img.(*SVG); ok {
+				return svg.Render(itw, ith) // vector: sharp at any size
 			}
 			tile := image.NewRGBA(image.Rect(0, 0, itw, ith))
 			xdraw.ApproxBiLinear.Scale(tile, tile.Bounds(), img, img.Bounds(), xdraw.Src, nil)

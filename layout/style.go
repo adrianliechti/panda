@@ -660,6 +660,9 @@ type Style struct {
 	// Background
 	BgColor  color.NRGBA
 	BgLayers []BackgroundLayer
+	// MaskLayers are the mask-image layers (alpha masks, the first on
+	// top), positioned and sized like background layers.
+	MaskLayers []BackgroundLayer
 	// BoxShadow are the box-shadow layers, the first on top.
 	BoxShadow []Shadow
 	Outline   Outline

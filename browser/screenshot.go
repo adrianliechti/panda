@@ -301,6 +301,9 @@ func (c *Context) missingImageURLs() []string {
 		for _, l := range st.BgLayers {
 			add(l.URL)
 		}
+		for _, l := range st.MaskLayers {
+			add(l.URL)
+		}
 		if st.ListStyleImage != "" && b.Marker != nil {
 			add(st.ListStyleImage)
 		}

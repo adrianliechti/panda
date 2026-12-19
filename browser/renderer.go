@@ -404,6 +404,9 @@ func signItems(c *Context, t *layout.Tree, opt paint.Options, nonce *uint64, off
 				for _, l := range b.Style.BgLayers {
 					loaded(&h, l.URL)
 				}
+				for _, l := range b.Style.MaskLayers {
+					loaded(&h, l.URL)
+				}
 			}
 			switch it.Kind {
 			case layout.ItemInline, layout.ItemText:

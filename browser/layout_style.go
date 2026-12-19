@@ -605,6 +605,9 @@ func (s *lyStyler) compute(es *cssElemStyle, n *html.Node, pseudo string) *layou
 	if img := get("background-image"); img != "" && img != "none" {
 		st.BgLayers = s.backgrounds(es, img, fs)
 	}
+	if img := get("mask-image"); img != "" && img != "none" {
+		st.MaskLayers = s.imageLayers(es, img, fs, true)
+	}
 
 	// lists
 	st.ListStyleType = get("list-style-type")
@@ -1390,10 +1393,26 @@ func lyContentImage(v string) string {
 
 // backgrounds maps the background-* lists to layers (top layer first).
 func (s *lyStyler) backgrounds(es *cssElemStyle, images string, fs float64) []layout.BackgroundLayer {
+	return s.imageLayers(es, images, fs, false)
+}
+
+// imageLayers parses the layers of background-image, or with mask of
+// mask-image, with their sizes, positions, repeats and boxes.
+func (s *lyStyler) imageLayers(es *cssElemStyle, images string, fs float64, mask bool) []layout.BackgroundLayer {
 	get := func(p string) []string { return lySplitComma(s.c.cssGet(es, p)) }
 	imgs := lySplitComma(images)
-	sizes, posX, posY := get("background-size"), get("background-position-x"), get("background-position-y")
-	repeats, clips, origins := get("background-repeat"), get("background-clip"), get("background-origin")
+	pre := "background-"
+	if mask {
+		pre = "mask-"
+	}
+	sizes := get(pre + "size")
+	var posX, posY, pos []string
+	if mask {
+		pos = get("mask-position")
+	} else {
+		posX, posY = get("background-position-x"), get("background-position-y")
+	}
+	repeats, clips, origins := get(pre+"repeat"), get(pre+"clip"), get(pre+"origin")
 	at := func(l []string, i int) string {
 		if len(l) == 0 {
 			return ""
@@ -1443,8 +1462,12 @@ func (s *lyStyler) backgrounds(es *cssElemStyle, images string, fs float64) []la
 				l.H = s.length(es, f[1], fs)
 			}
 		}
-		l.X = s.position(es, at(posX, i), fs)
-		l.Y = s.position(es, at(posY, i), fs)
+		if mask {
+			l.X, l.Y = s.bgPosition(es, lyFields(at(pos, i)), fs)
+		} else {
+			l.X = s.position(es, at(posX, i), fs)
+			l.Y = s.position(es, at(posY, i), fs)
+		}
 		rx, ry := true, true
 		switch rep := strings.Fields(at(repeats, i)); {
 		case len(rep) == 1 && rep[0] == "repeat-x":
@@ -1459,8 +1482,8 @@ func (s *lyStyler) backgrounds(es *cssElemStyle, images string, fs float64) []la
 		}
 		l.RepeatX, l.RepeatY = rx, ry
 		l.Clip = area(at(clips, i))
-		l.Origin = layout.AreaPadding
-		if o := at(origins, i); o != "" {
+		l.Origin = layout.AreaPadding // mask-origin is border-box
+		if o := at(origins, i); o != "" || mask {
 			l.Origin = area(o)
 		}
 		out = append(out, l)

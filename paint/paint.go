@@ -86,9 +86,11 @@ type painter struct {
 	ox, oy float64 // document position of the image origin (CSS px)
 	tree   *layout.Tree
 	alpha  float64 // the opacity of the current group
-	stack  []float64
-	rz     vector.Rasterizer
-	buf    sfnt.Buffer
+	// masking is set while decorations paint into the layer of a mask
+	masking bool
+	stack   []float64
+	rz      vector.Rasterizer
+	buf     sfnt.Buffer
 
 	canvasBox *layout.Box // the box whose background paints the canvas
 }

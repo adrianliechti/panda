@@ -820,3 +820,36 @@ func TestObjectPosition(t *testing.T) {
 		}
 	}
 }
+
+// mask-image masks a box's background (chloe.com's icons are spans with a
+// background color and mask-image: url(icon.svg); scout drew them as
+// squares). Chrome's pixels for a circle, contained and centred, and a
+// gradient.
+func TestMaskImage(t *testing.T) {
+	_, p := newTestPage(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	circle := `data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'%3E%3Ccircle cx='5' cy='5' r='5'/%3E%3C/svg%3E`
+	if err := p.SetContent(ctx, `<!DOCTYPE html><style>#c { mask-image: url("`+circle+`") }</style><body style="margin:0;background:#fff">
+		<span id=c style="display:block;width:96px;height:48px;background-color:#c00;mask-size:contain;mask-repeat:no-repeat;mask-position:50%"></span>
+		<span style="display:block;width:96px;height:48px;background-color:#000;mask-image:linear-gradient(to right, #000, transparent)"></span>`); err != nil {
+		t.Fatal(err)
+	}
+	img, err := p.ScreenshotImage(ctx, ScreenshotOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	white, red := color.RGBA{0xff, 0xff, 0xff, 0xff}, color.RGBA{0xcc, 0, 0, 0xff}
+	for _, c := range []struct {
+		x, y int
+		want color.RGBA
+	}{{48, 24, red}, {30, 24, red}, {10, 24, white}, {88, 24, white}, {48, 2, red}, {28, 3, white}} {
+		if got := img.RGBAAt(c.x, c.y); got != c.want {
+			t.Errorf("circle mask at %d,%d: %v, want %v", c.x, c.y, got, c.want)
+		}
+	}
+	// the gradient mask fades the black from left to right
+	if l, r := img.RGBAAt(4, 72).R, img.RGBAAt(92, 72).R; l > 20 || r < 230 {
+		t.Errorf("gradient mask: left %d, right %d", l, r)
+	}
+}
