@@ -75,6 +75,12 @@ func (s *lyStyler) Style(n *html.Node) *layout.Style {
 			ls = s.compute(es, n, "")
 		}
 	}
+	if e, ok := s.old[n]; ok && ls != nil && e.ls != nil && ls != e.ls && ls.Equal(e.ls) {
+		// an equal style is the old one: a box's style pointer changes
+		// exactly when its style does (painting and incremental layout
+		// tell changes by them)
+		ls = e.ls
+	}
 	s.styles[n] = lyEntry{es, ls}
 	return ls
 }
@@ -139,6 +145,9 @@ func (s *lyStyler) PseudoStyle(n *html.Node, pseudo string) *layout.Style {
 			}
 		}
 	}
+	if e, ok := s.oldPseudo[k]; ok && ls != nil && e.ls != nil && ls != e.ls && ls.Equal(e.ls) {
+		ls = e.ls
+	}
 	s.pseudo[k] = lyEntry{es, ls}
 	return ls
 }
@@ -161,6 +170,9 @@ func (s *lyStyler) content(n *html.Node, v string) (string, bool) {
 				sb.WriteString(attr(n, strings.ToLower(args[0].tok.value)))
 			}
 		case x.fn && (strings.EqualFold(x.tok.value, "counter") || strings.EqualFold(x.tok.value, "counters")):
+			if ly := s.c.lyState(); ly.posDep != nil {
+				ly.posDep[n] = true // (incremental layout styles it again when its siblings change)
+			}
 			args := cssTrimWS(x.children)
 			if len(args) > 0 && args[0].isIdent("list-item") {
 				sb.WriteString(strconv.Itoa(listIndex(n)))

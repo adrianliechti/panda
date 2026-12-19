@@ -78,6 +78,24 @@ func clearPaint(s *Style) {
 	s.ClipBox = [4]Length{}
 }
 
+// SameLayouts memoizes SameLayout for pairs of styles (many boxes share
+// their styles).
+type SameLayouts map[[2]*Style]bool
+
+// Same reports s.SameLayout(o).
+func (m SameLayouts) Same(s, o *Style) bool {
+	if s == o {
+		return true
+	}
+	k := [2]*Style{s, o}
+	same, ok := m[k]
+	if !ok {
+		same = s.SameLayout(o)
+		m[k] = same
+	}
+	return same
+}
+
 // SameLayout reports whether boxes with the styles s and o lay out the
 // same: the styles differ at most in what only painting and hit testing
 // read.
@@ -468,4 +486,150 @@ func (r *restyler) resolvePending() {
 	for _, p := range r.pending {
 		p[1].cont, p[1].container = copies[p[0].cont], copies[p[0].container]
 	}
+}
+
+// RestyleNodes is Restyle for the boxes of some elements alone, whose
+// styles, or their pseudo-elements', changed only in what painting and
+// hit testing read: it gives the new styles to their boxes, generated
+// content and markers, and to the anonymous boxes and text runs that
+// take their styles, in t, and returns a tree with t's boxes and
+// geometry (another *Tree: frames tell changed layouts by their trees).
+// t is not to be used after. It returns nil, and leaves t as it was,
+// when a new style changes the layout, or when an element's boxes were
+// made in a way Restyle handles: from a style of its own (display:
+// contents, -webkit-box items), or with a text-overflow marker or line
+// clamp, which take a block container's style into its descendants'.
+// Elements without a box are skipped (as long as they lay out nothing).
+func (t *Tree) RestyleNodes(s Styler, nodes []*html.Node, same SameLayouts) *Tree {
+	if t == nil || t.Root == nil || t.lc == nil {
+		return nil
+	}
+	if same == nil {
+		same = SameLayouts{}
+	}
+	ps, _ := s.(PseudoStyler)
+	type update struct {
+		b  *Box
+		st *Style
+	}
+	var ups []update
+	var marks []*Marker
+	var markSt []*Style
+	ok := true
+	set := func(b *Box, st *Style) {
+		if !ok || st == b.Style {
+			return
+		}
+		if st == nil || b.Style == nil || !same.Same(b.Style, st) || b.styleMod != 0 ||
+			b.Style.TextOverflow != 0 || b.Style.LineClamp > 0 || st.TextOverflow != 0 || st.LineClamp > 0 {
+			ok = false
+			return
+		}
+		ups = append(ups, update{b, st})
+	}
+	// region gives the new styles to the boxes below b that take theirs
+	// from n's: its anonymous boxes, text runs and generated content.
+	// pnew is b's new style (b has its old one), base what generated
+	// text below takes, est n's new style.
+	var n *html.Node
+	var est *Style
+	var region func(b *Box, pnew, base *Style)
+	region = func(b *Box, pnew, base *Style) {
+		for _, ch := range b.Children {
+			if !ok {
+				return
+			}
+			switch {
+			case ch.kind == kText && ch.Node == nil:
+				set(ch, base) // generated text
+			case ch.kind == kText:
+				if ch.styleOf == n {
+					set(ch, est)
+				}
+			case ch.anonymous || ch.Pseudo == "marker" && ch.kind == kInline:
+				// Inherit(parent's style), as built
+				st := ch.Style
+				if pnew != b.Style {
+					in := Inherit(pnew)
+					in.Display = ch.Style.Display
+					st = derived(ch.Style, in)
+				}
+				set(ch, st)
+				chBase := base
+				if ch.Pseudo == "marker" {
+					chBase = st
+				}
+				region(ch, st, chBase)
+			case ch.Pseudo != "" && ch.Node == n:
+				if ps == nil {
+					ok = false
+					return
+				}
+				st := ps.PseudoStyle(n, ch.Pseudo)
+				set(ch, st)
+				region(ch, st, st)
+			}
+			// other elements' boxes keep their styles
+		}
+	}
+	seen := map[*html.Node]bool{}
+	for _, x := range nodes {
+		if seen[x] || x == nil || x.Type != html.ElementNode {
+			continue
+		}
+		seen[x] = true
+		n, est = x, s.Style(x)
+		boxes := t.Boxes(n)
+		if len(boxes) == 0 {
+			if est != nil && est.Display == DisplayContents {
+				return nil // its text runs and pseudo-elements are in an ancestor's box
+			}
+			continue
+		}
+		if est == nil {
+			return nil
+		}
+		for _, b := range boxes {
+			set(b, est)
+			if b.Marker != nil && b.Marker.Style != est {
+				if !same.Same(b.Marker.Style, est) {
+					return nil
+				}
+				marks, markSt = append(marks, b.Marker), append(markSt, est)
+			}
+			region(b, est, est)
+		}
+		if !ok {
+			return nil
+		}
+	}
+	for _, u := range ups {
+		u.b.Style = u.st
+	}
+	for i, m := range marks {
+		m.Style = markSt[i]
+	}
+	return t.shallow()
+}
+
+// Reposition returns t with the document positions of its boxes computed
+// anew, for other scroll offsets of scroll containers (Scroller): the
+// layout stays. t is not to be used after.
+func (t *Tree) Reposition() *Tree {
+	if t == nil || t.Root == nil || t.lc == nil {
+		return t
+	}
+	nt := t.shallow()
+	nt.lc.position()
+	return nt
+}
+
+// shallow returns another Tree with t's boxes, without t's display list.
+func (t *Tree) shallow() *Tree {
+	nt := *t
+	nt.paint = nil
+	lc := *t.lc
+	lc.t = &nt
+	nt.lc = &lc
+	return &nt
 }

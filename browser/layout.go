@@ -14,21 +14,22 @@ import (
 // Geometry comes from scout/layout (layout_style.go maps computed styles):
 // the layout is computed on demand, when a script or client asks for
 // geometry, and cached until the DOM, the styles, the viewport or other
-// inputs (image sizes, element scrolling) change. When only styles
-// change (hover and other element states, running transitions and
-// animations, class and style attribute changes), and only in what
-// painting reads, the layout is restyled instead (lyRestyle).
+// inputs (image sizes, element scrolling) change. After most changes the
+// last layout is brought up to date incrementally (layout_incr.go): styles
+// that change only what painting reads are set on its boxes, other
+// changes lay out again only the changed elements and their ancestors.
 
 type rect struct{ x, y, w, h float64 }
 
 // layoutState is a computed layout and what it was computed from.
 type layoutState struct {
-	mut    int
-	key    cssCacheKey
-	epoch  int
-	styled int
-	vw, vh float64
-	tree   *layout.Tree
+	mut      int
+	key      cssCacheKey
+	epoch    int
+	styled   int
+	scrolled int
+	vw, vh   float64
+	tree     *layout.Tree
 }
 
 // lyState is a document's layout inputs and caches beyond the DOM and CSS.
@@ -36,10 +37,10 @@ type lyState struct {
 	epoch int // bumped when an input changes (scroll offsets, image sizes)
 	// styled is bumped when styles may have changed while the cascade's
 	// inputs did not: effects at another frame, a style-only mutation
-	// (lyAttrOnly). The layout is restyled then (lyRestyle).
+	// (lyAttrOnly). The layout is updated then (lyUpdate).
 	styled int
-	// layouts and restyles count the layouts computed (layout.Layout)
-	// and the ones restyled instead (tests)
+	// layouts and restyles count the layouts computed, anew or
+	// incrementally, and the updates that kept the layout (tests)
 	layouts, restyles int
 	scroll            map[*html.Node][2]float64 // element scroll offsets
 	images            map[string]image.Image    // decoded images (screenshots)
@@ -47,6 +48,18 @@ type lyState struct {
 	cvDecoded         map[*byte]*cvImage        // images decoded for drawImage, by their data
 	styles            map[*html.Node]lyEntry
 	pseudo            map[cssStyleKey]lyEntry
+
+	// incremental layout (layout_incr.go): the last layout computed, and
+	// the changes since, which the next layout updates it with
+	last        *layoutState
+	changes     []lyChange
+	lastMut     int  // the mutation version of last
+	seen        int  // the mutation versions since lastMut the changes account for
+	full        bool // a change they don't describe: the next layout is computed anew
+	scrolled    int  // bumped when an element scrolls
+	incremental int  // incremental layouts since the last computed anew
+	// elements whose generated content counts them among their siblings
+	posDep map[*html.Node]bool
 }
 
 func (c *Context) lyState() *lyState {
@@ -80,7 +93,7 @@ func (c *Context) lyInert(rec *mutationRecord) bool {
 // lyAttrOnly reports whether a mutation of a connected element changes
 // only an attribute the layout reads through styles alone, if at all:
 // class, id, data-* and the like, and with style the style attribute.
-// The layout is restyled after it (lyRestyle).
+// The layout is updated after it (lyUpdate): the cascade drops the styles it changes.
 func (c *Context) lyAttrOnly(rec *mutationRecord, style bool) bool {
 	t := rec.target
 	if rec.typ != "attributes" || t.Type != html.ElementNode || t.Namespace != "" || !c.isConnected(t) {
@@ -102,7 +115,8 @@ func (c *Context) lyAttrOnly(rec *mutationRecord, style bool) bool {
 	return true
 }
 
-// layoutTree returns the document's layout, computing it when stale.
+// layoutTree returns the document's layout, computing it when stale:
+// incrementally when it can (layout_incr.go), else anew.
 func (c *Context) layoutTree() *layout.Tree {
 	if c.doc == nil {
 		return nil
@@ -111,27 +125,28 @@ func (c *Context) layoutTree() *layout.Tree {
 	vw, vh := c.viewport()
 	ly := c.lyState()
 	sx, sy := c.windowScroll()
-	if lc := c.layoutCache; lc != nil && lc.mut == c.mutationVersion && lc.epoch == ly.epoch && lc.vw == vw && lc.vh == vh {
-		if lc.key == st.cacheKey && lc.styled == ly.styled {
-			lc.tree.Scroll(sx, sy) // sticky boxes follow the viewport
-			return lc.tree
+	if lc := c.layoutCache; lc != nil && lc.mut == c.mutationVersion && lc.epoch == ly.epoch && lc.vw == vw && lc.vh == vh &&
+		lc.key == st.cacheKey && lc.styled == ly.styled && lc.scrolled == ly.scrolled {
+		lc.tree.Scroll(sx, sy) // sticky boxes follow the viewport
+		return lc.tree
+	}
+	if tree := c.lyUpdate(st, vw, vh, sx, sy); tree != nil {
+		// a layout that gives query containers other sizes than the
+		// styles read lays out again with them (css_container.go)
+		for pass := 1; tree != nil && pass <= 2 && c.cssUpdateContainerSizes(tree); pass++ {
+			st = c.cssValidateCache()
+			tree = c.lyUpdate(st, vw, vh, sx, sy)
 		}
-		// element states (hover, focus...), effects or style-only
-		// mutations changed styles: when they change only what
-		// painting reads, the layout stays
-		if lc.key.css == st.cacheKey.css {
-			if tree := c.lyRestyle(st, lc.tree); tree != nil {
-				c.layoutCache = &layoutState{mut: c.mutationVersion, key: st.cacheKey, epoch: ly.epoch, styled: ly.styled, vw: vw, vh: vh, tree: tree}
-				tree.Scroll(sx, sy)
-				return tree
-			}
+		if tree != nil {
+			tree.Scroll(sx, sy)
+			return tree
 		}
+		st = c.cssValidateCache()
 	}
 	root := documentElement(c.doc)
 	var tree *layout.Tree
 	st.takeDropped() // (the layout styles every element)
-	// a layout that gives query containers other sizes than the styles
-	// read lays out again with them (css_container.go)
+	ly.posDep = map[*html.Node]bool{}
 	for pass := 0; root != nil; pass++ {
 		s := &lyStyler{c: c, st: st, old: ly.styles, oldPseudo: ly.pseudo,
 			styles: make(map[*html.Node]lyEntry, len(ly.styles)+16), pseudo: map[cssStyleKey]lyEntry{}}
@@ -146,89 +161,17 @@ func (c *Context) layoutTree() *layout.Tree {
 		// the dropped styles this pass did not take back are of removed
 		// or unrendered elements
 		st.clearStale()
+		c.lyLaidOut(tree, st, vw, vh, true)
 		if pass >= 2 || !c.cssUpdateContainerSizes(tree) {
 			break
 		}
 		st = c.cssValidateCache()
+		st.takeDropped()
 	}
-	c.layoutCache = &layoutState{mut: c.mutationVersion, key: st.cacheKey, epoch: ly.epoch, styled: ly.styled, vw: vw, vh: vh, tree: tree}
+	if tree == nil {
+		c.lyLaidOut(tree, st, vw, vh, true)
+	}
 	return tree
-}
-
-// lyRestyle returns the layout tree restyled with the styles of now,
-// nil when they change the layout (an element's box, display or
-// geometry): the elements the last layout styled whose styles were
-// dropped since are styled again, and when each new layout style differs
-// from its old one only in what painting reads
-// (layout.Style.SameLayout), the tree is copied with the new styles
-// (layout.Tree.Restyle). A layout style equal to the old one is the old
-// one: a box's style pointer changes exactly when its style does.
-func (c *Context) lyRestyle(st *cssState, tree *layout.Tree) *layout.Tree {
-	ly := c.lyState()
-	dropped, all := st.takeDropped()
-	if all {
-		dropped = make([]*html.Node, 0, len(ly.styles))
-		for n := range ly.styles {
-			dropped = append(dropped, n)
-		}
-	}
-	// the entries of the elements to style again move to old: the styler
-	// styles them anew, and answers for the others from their entries
-	old := map[*html.Node]lyEntry{}
-	oldPseudo := map[cssStyleKey]lyEntry{}
-	for _, n := range dropped {
-		if e, ok := ly.styles[n]; ok {
-			old[n] = e
-			delete(ly.styles, n)
-		}
-		for _, p := range [...]string{"before", "after", "marker"} {
-			k := cssStyleKey{n, p}
-			if e, ok := ly.pseudo[k]; ok {
-				oldPseudo[k] = e
-				delete(ly.pseudo, k)
-			}
-		}
-	}
-	s := &lyStyler{c: c, st: st, old: old, oldPseudo: oldPseudo, styles: ly.styles, pseudo: ly.pseudo}
-	st.pinned = true
-	defer func() { st.pinned = false }()
-	same := func(old, ls *layout.Style) (*layout.Style, bool) {
-		switch {
-		case old == ls:
-			return old, true
-		case old == nil || ls == nil || !old.SameLayout(ls):
-			return nil, false
-		case old.Equal(ls):
-			return old, true
-		}
-		return ls, true
-	}
-	// (on failure, the entries made stay: the layout reuses them)
-	for n, e := range old {
-		ls, ok := same(e.ls, s.Style(n))
-		if !ok {
-			return nil
-		}
-		ly.styles[n] = lyEntry{ly.styles[n].es, ls}
-	}
-	for k, e := range oldPseudo {
-		ls, ok := same(e.ls, s.PseudoStyle(k.n, k.pseudo))
-		if !ok {
-			return nil
-		}
-		ly.pseudo[k] = lyEntry{ly.pseudo[k].es, ls}
-	}
-	if st.droppedAll {
-		return nil // other sheets of a tree (cssScopeFor) dropped every style
-	}
-	nt := tree.Restyle(s)
-	if nt == nil {
-		return nil
-	}
-	st.sheetsParsed()
-	st.clearStale()
-	ly.restyles++
-	return nt
 }
 
 // lyBox returns the principal box of n, nil if it has none.

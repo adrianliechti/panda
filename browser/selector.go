@@ -2059,14 +2059,14 @@ func (m *selMatcher) nthIndex(n *html.Node, kind uint8, of *selectorList) int64 
 }
 
 // nthCacheFor is the cache of sibling indexes: without "of S" the indexes
-// only depend on the tree, so one cache serves every matcher until the next
-// DOM mutation (a matcher is made per element when styles are computed);
+// only depend on the tree's child lists, so one cache serves every matcher
+// until the next one changes (a matcher is made per element when styles are computed);
 // with "of S" they may depend on element states, so the matcher's own.
 func (m *selMatcher) nthCacheFor(of *selectorList, create bool) map[nthKey]int64 {
 	if of == nil && m.c != nil {
 		c := m.c
-		if c.nthSharedVer != c.treeVersion {
-			c.nthShared, c.nthSharedVer = nil, c.treeVersion
+		if c.nthSharedVer != c.childListVersion {
+			c.nthShared, c.nthSharedVer = nil, c.childListVersion
 		}
 		if c.nthShared == nil && create {
 			c.nthShared = map[nthKey]int64{}

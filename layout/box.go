@@ -116,8 +116,12 @@ type Box struct {
 	// what a subgrid takes from its parent grid (gridSetup)
 	sub *subgrid
 	// ellipsisLine is 1 + the index of the line that ends with an
-	// ellipsis because a line clamp ends there (0: none)
+	// ellipsis because a line clamp ends there (0: none), the clamp of
+	// clampedBy, whose clampTarget the box is (a mark that is no longer
+	// its clamp's, of a layout before, doesn't count)
 	ellipsisLine int
+	clampedBy    *Box
+	clampTarget  *Box
 
 	baseline    float64 // distance from the border-box top to the box's baseline
 	hasBaseline bool
@@ -143,6 +147,16 @@ type Box struct {
 	hasFirstBL bool
 	noStart    bool // a continuation: no start edge
 	noEnd      bool // split before its end: no end edge
+
+	// what building the box read besides its element's style, which a
+	// later layout compares to reuse it (Relayout): the parent box it was
+	// made in (madeIn), its pseudo-elements' styles and its list marker
+	made     uint8
+	pseudoSt [2]*Style // ::before, ::after
+	mkStyle  *Style    // ::marker
+	mkText   string
+	// text runs of white space the box's fixup left out (cleanup)
+	discarded []*Box
 }
 
 // Marker is a list item's outside marker.
