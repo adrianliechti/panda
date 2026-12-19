@@ -42,8 +42,8 @@ func (g *gen) vop(op uint16, d, s uint8) {
 	}
 }
 
-func (g *gen) vld(x uint8, s uint32) { g.sse(0xf3, false, x, slot(s), 0x6f) } // movdqu
-func (g *gen) vst(s uint32, x uint8) { g.sse(0xf3, false, x, slot(s), 0x7f) }
+func (g *gen) vld(x uint8, s uint32) { g.sse(0xf3, false, x, g.vlane(s, 0), 0x6f) } // movdqu
+func (g *gen) vst(s uint32, x uint8) { g.sse(0xf3, false, x, g.vlane(s, 0), 0x7f) }
 func (g *gen) vmov(d, s uint8)       { g.sse(0x66, false, d, xr(s), 0x6f) } // movdqa
 func (g *gen) vzero(x uint8)         { g.sse(0x66, false, x, xr(x), 0xef) } // pxor
 func (g *gen) vones(x uint8)         { g.sse(0x66, false, x, xr(x), 0x76) } // pcmpeqd
@@ -285,7 +285,7 @@ func (g *gen) simd(in *instr) bool {
 	case 0x53: // v128.any_true
 		g.zeroEDX()
 		g.ld64(rax, in.b)
-		g.alu(xOr, true, rax, slot(in.b+1))
+		g.alu(xOr, true, rax, g.fslot(in.b+1))
 		g.setTo(in.a, ccNE)
 	case 0x63, 0x83, 0xa3, 0xc3: // all_true: no lane is zero
 		eq := [...]uint16{0x74, 0x75, 0x76, m6638 | 0x29}[(sub-0x63)/0x20]
@@ -508,12 +508,12 @@ func (g *gen) simdMemory(in *instr, sub byte) bool {
 		g.ea(in.b, in.imm&0xffffffff, size)
 		g.loadN(rax, memAt(rcx), size)
 		g.copySlots(in.a, in.c, 2)
-		g.storeN(xm(rbp, int32(8*in.a)+lane*size), rax, size)
+		g.storeN(g.vlane(in.a, lane*size), rax, size)
 	case sub <= 0x5b: // store a lane
 		size := int32(1) << (sub - 0x58)
 		lane := int32(in.imm >> 32)
 		g.ea(in.b, in.imm&0xffffffff, size)
-		g.loadN(rax, xm(rbp, int32(8*in.c)+lane*size), size)
+		g.loadN(rax, g.vlane(in.c, lane*size), size)
 		g.storeN(memAt(rcx), rax, size)
 	default: // load32_zero, load64_zero
 		size := int32(4)
@@ -523,7 +523,7 @@ func (g *gen) simdMemory(in *instr, sub byte) bool {
 		g.ea(in.b, in.imm, size)
 		g.loadN(rax, memAt(rcx), size)
 		g.st64(in.a, rax)
-		g.storeImm(slot(in.a+1), 0)
+		g.stImm(in.a+1, 0)
 	}
 	return true
 }
@@ -578,7 +578,15 @@ func (g *gen) splat(a uint32, size int32) {
 func (g *gen) simdLane(in *instr, sub byte) {
 	if sub <= 0x14 { // splat
 		size := [...]int32{1, 2, 4, 8, 4, 8}[sub-0x0f]
-		g.loadN(rax, slot(in.b), size)
+		g.ld64(rax, in.b)
+		switch size {
+		case 1:
+			g.ins(0, false, rax, xr(rax), true, 0x0f, 0xb6) // movzx eax, al
+		case 2:
+			g.ins(0, false, rax, xr(rax), false, 0x0f, 0xb7) // movzx eax, ax
+		case 4:
+			g.mov(false, rax, xr(rax))
+		}
 		g.splat(in.a, size)
 		return
 	}
@@ -594,7 +602,7 @@ func (g *gen) simdLane(in *instr, sub byte) {
 		case 0x1d, 0x21:
 			size = 8
 		}
-		m := xm(rbp, int32(8*in.b)+lane*size)
+		m := g.vlane(in.b, lane*size)
 		switch sub {
 		case 0x15:
 			g.ins(0, false, rax, m, false, 0x0f, 0xbe) // movsx
@@ -608,7 +616,7 @@ func (g *gen) simdLane(in *instr, sub byte) {
 		size := [...]int32{1, 0, 0, 2, 0, 4, 0, 8, 0, 4, 0, 8}[sub-0x17]
 		g.ld64(rax, in.c)
 		g.copySlots(in.a, in.b, 2)
-		g.storeN(xm(rbp, int32(8*in.a)+lane*size), rax, size)
+		g.storeN(g.vlane(in.a, lane*size), rax, size)
 	}
 }
 

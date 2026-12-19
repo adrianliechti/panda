@@ -13,11 +13,12 @@ import (
 )
 
 // The ARM64 code generator, as the x86-64 one (native_amd64.go): each
-// instruction loads its operands from the frame (X23 + 8*slot) to
-// registers, computes and stores its result. X19 is the thread's state
-// block, X20 the instance's context, X21 the memory's descriptor and X22
-// its base. X0 to X17 and V0 to V3, V16 are scratch; X18 and X28 (g) are
-// never touched. The encodings follow roomette's
+// instruction takes its operands from the registers that hold slots, or
+// loads them from the frame (X23 + 8*slot), computes and writes its
+// result. X19 is the thread's state block, X20 the instance's context, X21
+// the memory's descriptor and X22 its base; X24 counts the fuel down. X4
+// to X15 and X25 to X27 hold slots (regs.go); X0 to X3, X16, X17 and V0 to
+// V3, V16 are scratch; X18 and X28 (g) are never touched. The encodings follow roomette's
 // (internal/kernel/machine_arm64.go).
 //
 // A call pushes the caller's X20 and X23 as a pair; the callee pushes its
@@ -37,6 +38,7 @@ const (
 	xMemD         = 21
 	xMem          = 22
 	xFrame        = 23
+	xFuel         = 24
 	x16           = 16
 	x17           = 17
 	xLR           = 30
@@ -207,9 +209,11 @@ func genStubs() (code []byte, entry, resume, exit, entryRet int) {
 	a.ldr(xMemD, xCtx, 8*ctxMem)
 	a.ldr(xMem, xMemD, 0)
 	a.ldr(xFrame, xTS, 8*tsFP)
+	a.ldr(xFuel, xTS, 8*tsFuel)
 	a.ldr(x16, xTS, 8*tsTarget)
 	a.blr(x16)
 	entryRet = a.pos()
+	a.str(xFuel, xTS, 8*tsFuel)
 	a.movImm(x16, exitDone)
 	a.str(x16, xTS, 8*tsExit)
 	a.emit(movFrSP)
@@ -225,6 +229,7 @@ func genStubs() (code []byte, entry, resume, exit, entryRet int) {
 	a.str(x16, xTS, 8*tsSP)
 	a.str(xFrame, xTS, 8*tsFP)
 	a.str(xCtx, xTS, 8*tsCtx)
+	a.str(xFuel, xTS, 8*tsFuel)
 	a.ldr(x16, xTS, 8*tsGoSP)
 	a.emit(movSPFr)
 	a.ldr(xLR, xTS, 8*tsGoLR)
@@ -238,6 +243,7 @@ func genStubs() (code []byte, entry, resume, exit, entryRet int) {
 	a.emit(movSPFr)
 	a.ldr(xFrame, xTS, 8*tsFP)
 	a.ldr(xCtx, xTS, 8*tsCtx)
+	a.ldr(xFuel, xTS, 8*tsFuel)
 	a.ldr(xMemD, xCtx, 8*ctxMem)
 	a.ldr(xMem, xMemD, 0)
 	a.emit(popLR)
@@ -256,7 +262,12 @@ type agen struct {
 	traps    map[TrapCode][]int
 	calls    []struct{ at, fn int }
 	sites    []nsite
+	regs
+	cold []func() // code out of the way, after the function's
 }
+
+// slotRegs are the registers that hold slots.
+var slotRegs = [...]uint32{4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 25, 26, 27}
 
 func genModule(m *Module, _ uintptr) (nc *nativeCode, err error) {
 	defer func() {
@@ -331,12 +342,18 @@ func (g *agen) site(pc int) {
 	g.sites = append(g.sites, nsite{off: uint32(4 * (g.pos() - g.start)), pc: uint32(pc)})
 }
 
+// exitTo leaves for the host for instruction pc, which reads and writes
+// the frame.
 func (g *agen) exitTo(kind uint64, pc int) {
+	g.flush()
 	g.movImm(x16, exitWord(kind, g.fn, pc))
 	g.str(x16, xTS, 8*tsExit)
 	g.ldr(x16, xTS, 8*tsExitFn)
 	g.blr(x16)
 	g.site(pc)
+	if kind != exitThrow {
+		g.reload(math.MaxUint32)
+	}
 }
 
 func (g *agen) trapIf(cc acond, code TrapCode) {
@@ -353,13 +370,19 @@ func (g *agen) trapCbz(w64, nz bool, r uint32, code TrapCode) {
 
 func (g *agen) branchTo(at, pc int) { g.branches = append(g.branches, struct{ at, pc int }{at, pc}) }
 
+// fuel counts down the fuel, and leaves for the host when it is out, out
+// of the way at the function's end.
 func (g *agen) fuel(pc int) {
-	g.ldr(x16, xTS, 8*tsFuel)
-	g.emit(0xf1000610) // subs x16, x16, #1
-	g.str(x16, xTS, 8*tsFuel)
-	skip := g.bcond(aNE)
-	g.exitTo(exitCheck, pc)
-	g.here(skip)
+	g.emit(0xf1000400 | xFuel<<5 | xFuel) // subs x24, x24, #1
+	out := g.bcond(aEQ)
+	back := g.pos()
+	dirty := g.dirty
+	g.cold = append(g.cold, func() {
+		g.here(out)
+		g.dirty = dirty
+		g.exitTo(exitCheck, pc)
+		g.link(g.b(), back)
+	})
 }
 
 func (g *agen) function(fc *funcCode) {
@@ -368,6 +391,7 @@ func (g *agen) function(fc *funcCode) {
 	g.pcOff = make([]uint32, len(fc.ins)+1)
 	g.branches, g.tables, g.sites = nil, nil, nil
 	g.traps = map[TrapCode][]int{}
+	g.assign(fc, slotRegs[:])
 	g.emit(pushLR)
 	g.fuel(0)
 	g.addImm(x16, xFrame, 8*uint64(fc.frameSize))
@@ -392,11 +416,28 @@ func (g *agen) function(fc *funcCode) {
 			g.link(g.bcond(aNE), loop)
 		}
 	}
+	for _, h := range g.held {
+		switch {
+		case int(h.s) < fc.paramSlots:
+			g.ldr(h.r, xFrame, 8*uint64(h.s))
+		case int(h.s) < fc.localSlots:
+			g.movR(true, h.r, xZR)
+		}
+	}
 	for pc := range fc.ins {
+		if g.catches[pc] {
+			g.flush()
+		}
 		g.pcOff[pc] = uint32(4 * (g.pos() - g.start))
+		g.label(pc)
 		g.instr(pc, &fc.ins[pc])
 	}
 	g.pcOff[len(fc.ins)] = uint32(4 * (g.pos() - g.start))
+	for _, f := range g.cold {
+		f()
+	}
+	g.cold = g.cold[:0]
+	g.check()
 	// the traps of the function, near it
 	for code, ats := range g.traps {
 		stub := g.pos()
@@ -419,20 +460,136 @@ func (g *agen) function(fc *funcCode) {
 	}
 	fc.pcOff = g.pcOff
 	fc.sites = g.sites
+	fc.classes = nil
+}
+
+// rg is the register that holds slot s.
+func (g *agen) rg(s uint32) (uint32, bool) { return g.reg(s) }
+
+// use is the register that has slot s: its own, or r, which it loads.
+func (g *agen) use(r, s uint32) uint32 {
+	if h, ok := g.reg(s); ok {
+		return h
+	}
+	g.ldr(r, xFrame, 8*uint64(s))
+	return r
+}
+
+// dst is the register to compute the result for slot a in: its own, or r.
+func (g *agen) dst(a, r uint32) uint32 {
+	if h, ok := g.reg(a); ok {
+		return h
+	}
+	return r
+}
+
+// flush stores the registers that may differ from the frame.
+func (g *agen) flush() {
+	g.each(g.dirty, func(h heldReg) { g.str(h.r, xFrame, 8*uint64(h.s)) })
+	g.dirty = 0
+}
+
+// callFlush stores the registers of a call's arguments and of what is
+// below them, which may live on after it; what is above them is dead.
+func (g *agen) callFlush(in *instr) {
+	n := uint32(slotCount(g.fnType(in).Params))
+	g.each(g.dirty, func(h heldReg) {
+		if h.s < in.a+n {
+			g.str(h.r, xFrame, 8*uint64(h.s))
+		}
+	})
+	g.dirty = 0
+}
+
+// flushRange stores the registers of the n slots from s on that may
+// differ from the frame.
+func (g *agen) flushRange(s uint32, n int) {
+	g.each(g.dirty, func(h heldReg) {
+		if h.s >= s && h.s < s+uint32(n) {
+			g.str(h.r, xFrame, 8*uint64(h.s))
+			i, _ := g.idx(h.s)
+			g.dirty &^= 1 << i
+		}
+	})
+}
+
+// reload loads the registers of the slots below limit from the frame.
+func (g *agen) reload(limit uint32) {
+	for i, h := range g.held {
+		if h.s < limit {
+			if g.dirty&(1<<i) != 0 {
+				panic(errHeld)
+			}
+			g.ldr(h.r, xFrame, 8*uint64(h.s))
+		}
+	}
+}
+
+// label begins instruction pc, which branches may reach.
+func (g *agen) label(pc int) {
+	if g.catches[pc] {
+		g.reload(math.MaxUint32)
+		return
+	}
+	g.atLabel(pc)
+}
+
+// toCatch stores the registers before a branch to where caught exceptions
+// go on.
+func (g *agen) toCatch(in *instr) {
+	switch op := in.op; {
+	case op == opJmp, op == opBrIf, op == opBrIfNot, op == opBrIfZero64, op == opBrIfNonZero64,
+		op >= opBrCmp && op < opBrCmp+10, op >= opBrCmpI && op < opBrCmpI+10:
+		if g.catches[in.imm] {
+			g.flush()
+		}
+	case op == opBrTable:
+		for _, t := range g.fn.brTables[in.imm] {
+			if g.catches[t] {
+				g.flush()
+				return
+			}
+		}
+	}
 }
 
 const x0, x1, x2, x3 uint32 = 0, 1, 2, 3
 
-func (g *agen) ld(r uint32, s uint32) { g.ldr(r, xFrame, 8*uint64(s)) }
-func (g *agen) st(s uint32, r uint32) { g.str(r, xFrame, 8*uint64(s)) }
+// ld puts slot s in register r.
+func (g *agen) ld(r uint32, s uint32) {
+	if h, ok := g.reg(s); ok {
+		if h != r {
+			g.movR(true, r, h)
+		}
+		return
+	}
+	g.ldr(r, xFrame, 8*uint64(s))
+}
+
+// st writes register r to slot s, to its register if it has one.
+func (g *agen) st(s uint32, r uint32) {
+	h, ok := g.reg(s)
+	if !ok {
+		g.str(r, xFrame, 8*uint64(s))
+		return
+	}
+	if h != r {
+		g.movR(true, h, r)
+	}
+	if g.wrote(s) {
+		g.str(r, xFrame, 8*uint64(s))
+	}
+}
 
 func (g *agen) copySlots(dst, src uint32, n int) {
 	if dst == src {
+		if g.through {
+			g.flushRange(dst, n)
+		}
 		return
 	}
 	for i := range uint32(n) {
-		g.ld(x0, src+i)
-		g.st(dst+i, x0)
+		g.st(dst+i, g.use(x0, src+i))
 	}
 }
 
@@ -464,24 +621,27 @@ func ftype(double bool) uint32 {
 }
 
 func (g *agen) instr(pc int, in *instr) {
+	g.toCatch(in)
 	switch op := in.op; {
 	case op == opUnreachable:
 		g.trapAlways(TrapUnreachable)
 	case op == opJmp:
 		g.branchTo(g.b(), int(in.imm))
 	case op == opBrIf, op == opBrIfNot, op == opBrIfZero64, op == opBrIfNonZero64:
-		g.ld(x0, in.b)
+		x := g.use(x0, in.b)
 		wide := op == opBrIfZero64 || op == opBrIfNonZero64
-		g.branchTo(g.cbz(wide, op == opBrIf || op == opBrIfNonZero64, x0), int(in.imm))
+		g.branchTo(g.cbz(wide, op == opBrIf || op == opBrIfNonZero64, x), int(in.imm))
 	case op >= opBrCmp && op < opBrCmp+10:
-		g.ld(x0, in.b)
-		g.ld(x1, in.c)
-		g.cmp(false, x0, x1)
+		g.cmp(false, g.use(x0, in.b), g.use(x1, in.c))
 		g.branchTo(g.bcond(aIntConds[op-opBrCmp]), int(in.imm))
 	case op >= opBrCmpI && op < opBrCmpI+10:
-		g.ld(x0, in.b)
-		g.movImm(x1, uint64(in.c))
-		g.cmp(false, x0, x1)
+		x := g.use(x0, in.b)
+		if in.c < 4096 {
+			g.emit(0x7100001f | in.c<<10 | x<<5) // cmp w, #c
+		} else {
+			g.movImm(x1, uint64(in.c))
+			g.cmp(false, x, x1)
+		}
 		g.branchTo(g.bcond(aIntConds[op-opBrCmpI]), int(in.imm))
 	case op == opBrTable:
 		tab := g.fn.brTables[in.imm]
@@ -501,16 +661,21 @@ func (g *agen) instr(pc int, in *instr) {
 	case op == opCheck:
 		g.fuel(pc)
 	case op == opReturn:
+		g.through = true
 		g.copySlots(0, in.b, g.fn.resultSlots)
+		g.through = false
 		g.emit(popLR)
 		g.ret()
 	case op == opCall, op == opReturnCall:
 		tail := op == opReturnCall
 		f := int(in.imm)
+		g.callFlush(in)
 		if f >= g.m.importedFuncs {
 			fc := g.m.code[f-g.m.importedFuncs]
 			if tail {
+				g.through = true
 				g.copySlots(0, in.a, fc.paramSlots)
+				g.through = false
 				g.emit(popLR)
 				g.calls = append(g.calls, struct{ at, fn int }{g.b(), f})
 				return
@@ -522,12 +687,14 @@ func (g *agen) instr(pc int, in *instr) {
 			g.site(pc)
 			g.emit(ldpPost | xFrame<<10 | xSP<<5 | xCtx)
 			g.ldr(xMem, xMemD, 0)
+			g.reload(in.a + uint32(fc.resultSlots))
 			return
 		}
 		g.ldr(x16, xCtx, 8*ctxFuncs)
 		g.ldr(x16, x16, 8*uint64(f))
 		g.callFunc(pc, in, tail)
 	case op == opCallIndirect, op == opReturnCallIndirect:
+		g.callFlush(in)
 		g.ld(x0, in.b)
 		g.movR(false, x0, x0)
 		g.ldr(x16, xCtx, 8*ctxTables)
@@ -622,7 +789,9 @@ func (g *agen) callFunc(pc int, in *instr, tail bool) {
 	ft := g.fnType(in)
 	np, nr := slotCount(ft.Params), slotCount(ft.Results)
 	if tail {
+		g.through = true
 		g.copySlots(0, in.a, np)
+		g.through = false
 		g.ldr(xCtx, x16, uint64(unsafe.Offsetof(Func{}.nctx)))
 		g.ldr(xMemD, xCtx, 8*ctxMem)
 		g.ldr(xMem, xMemD, 0)
@@ -645,12 +814,15 @@ func (g *agen) callFunc(pc int, in *instr, tail bool) {
 		g.emit(ldpPost | xFrame<<10 | xSP<<5 | xCtx)
 		g.ldr(xMemD, xCtx, 8*ctxMem)
 		g.ldr(xMem, xMemD, 0)
+		g.reload(in.a + uint32(nr))
 	}
 	done := g.b()
 	g.here(slow)
 	g.exitTo(exitCall, pc)
 	if tail {
+		g.through = true
 		g.copySlots(0, in.a, nr)
+		g.through = false
 		g.emit(popLR)
 		g.ret()
 	}
@@ -668,7 +840,21 @@ func (g *agen) fnType(in *instr) *FuncType {
 // access compiles a load or a store: the address in X1, checked.
 func (g *agen) access(in *instr, op byte) {
 	sizes := [...]uint64{4, 8, 4, 8, 1, 1, 2, 2, 1, 1, 2, 2, 4, 4, 4, 8, 4, 8, 1, 2, 1, 2, 4}
-	g.ea(in.b, in.imm, sizes[op-0x28])
+	// the address in a register, checked
+	x := g.use(x0, in.b)
+	if in.imm != 0 {
+		if in.imm < 4096 {
+			g.emit(0x91000000 | uint32(in.imm)<<10 | x<<5 | x1) // add x1, x, #off
+		} else {
+			g.movImm(x1, in.imm)
+			g.emit(0x8b000000 | x<<16 | x1<<5 | x1) // add x1, x1, x
+		}
+		x = x1
+	}
+	g.emit(0x91000000 | uint32(sizes[op-0x28])<<10 | x<<5 | x2) // add x2, x, #size
+	g.ldr(x3, xMemD, 8)
+	g.cmp(true, x2, x3)
+	g.trapIf(aHI, TrapMemoryOutOfBounds)
 	// size<<30, opc<<22 of the register-offset forms
 	kinds := [...]uint32{
 		2<<30 | 1<<22, 3<<30 | 1<<22, 2<<30 | 1<<22, 3<<30 | 1<<22,
@@ -678,14 +864,14 @@ func (g *agen) access(in *instr, op byte) {
 		2 << 30, 3 << 30, 2 << 30, 3 << 30, 0, 1 << 30,
 		0, 1 << 30, 2 << 30,
 	}
-	enc := 0x38200800 | kinds[op-0x28] | x1<<16 | 3<<13 | xMem<<5
+	enc := 0x38200800 | kinds[op-0x28] | x<<16 | 3<<13 | xMem<<5
 	if op >= 0x36 {
-		g.ld(x0, in.c)
-		g.emit(enc | x0)
+		g.emit(enc | g.use(x2, in.c))
 		return
 	}
-	g.emit(enc | x0)
-	g.st(in.a, x0)
+	d := g.dst(in.a, x0)
+	g.emit(enc | d)
+	g.st(in.a, d)
 }
 
 func (g *agen) numeric(in *instr) bool {
@@ -709,31 +895,34 @@ func (g *agen) numeric(in *instr) bool {
 	} else {
 		w = byte(op - opNum)
 	}
-	// the operands in X0 and X1
-	two := func() {
-		g.ld(x0, in.b)
+	// the second operand, in X1 if it is a constant
+	second := func() uint32 {
 		if imm {
 			g.movImm(x1, in.imm)
-		} else {
-			g.ld(x1, in.c)
+			return x1
 		}
+		return g.use(x1, in.c)
 	}
+	d := g.dst(in.a, x0)
 	switch {
 	case w == 0x45 || w == 0x50:
-		g.ld(x0, in.b)
-		g.emit(0x7100001f | sf(w == 0x50) | x0<<5)
-		g.cset(aEQ, x0)
-		g.st(in.a, x0)
+		g.emit(0x7100001f | sf(w == 0x50) | g.use(x0, in.b)<<5)
+		g.cset(aEQ, d)
+		g.st(in.a, d)
 	case w >= 0x46 && w <= 0x4f || w >= 0x51 && w <= 0x5a:
 		wide := w >= 0x51
 		k := w - 0x46
 		if wide {
 			k = w - 0x51
 		}
-		two()
-		g.cmp(wide, x0, x1)
-		g.cset(aIntConds[k], x0)
-		g.st(in.a, x0)
+		b := g.use(x0, in.b)
+		if imm && in.imm < 4096 {
+			g.emit(0x7100001f | sf(wide) | uint32(in.imm)<<10 | b<<5) // cmp b, #imm
+		} else {
+			g.cmp(wide, b, second())
+		}
+		g.cset(aIntConds[k], d)
+		g.st(in.a, d)
 	case w >= 0x5b && w <= 0x66:
 		double := w >= 0x61
 		k := w - 0x5b
@@ -746,14 +935,12 @@ func (g *agen) numeric(in *instr) bool {
 		g.cset(aFloatConds[k], x0)
 		g.st(in.a, x0)
 	case w == 0x67 || w == 0x79:
-		g.ld(x0, in.b)
-		g.emit(0x5ac01000 | sf(w == 0x79) | x0<<5 | x0) // clz
-		g.st(in.a, x0)
+		g.emit(0x5ac01000 | sf(w == 0x79) | g.use(x0, in.b)<<5 | d) // clz
+		g.st(in.a, d)
 	case w == 0x68 || w == 0x7a:
-		g.ld(x0, in.b)
-		g.emit(0x5ac00000 | sf(w == 0x7a) | x0<<5 | x0) // rbit
-		g.emit(0x5ac01000 | sf(w == 0x7a) | x0<<5 | x0) // clz
-		g.st(in.a, x0)
+		g.emit(0x5ac00000 | sf(w == 0x7a) | g.use(x0, in.b)<<5 | x0) // rbit
+		g.emit(0x5ac01000 | sf(w == 0x7a) | x0<<5 | d)               // clz
+		g.st(in.a, d)
 	case w == 0x69 || w == 0x7b:
 		g.ld(x0, in.b)
 		if w == 0x69 {
@@ -770,9 +957,28 @@ func (g *agen) numeric(in *instr) bool {
 		if wide {
 			k = w - 0x7c + 0x6a
 		}
-		two()
 		s := sf(wide)
-		rrr := x1<<16 | x0<<5 | x0
+		b := g.use(x0, in.b)
+		if k == 0x6a || k == 0x6b { // add, sub of a small constant
+			v := int64(in.imm)
+			if !wide {
+				v = int64(int32(in.imm))
+			}
+			if k == 0x6b {
+				v = -v
+			}
+			if imm && v > -4096 && v < 4096 {
+				if v >= 0 {
+					g.emit(0x11000000 | s | uint32(v)<<10 | b<<5 | d) // add d, b, #v
+				} else {
+					g.emit(0x51000000 | s | uint32(-v)<<10 | b<<5 | d) // sub d, b, #-v
+				}
+				g.st(in.a, d)
+				break
+			}
+		}
+		c := second()
+		rrr := c<<16 | b<<5 | d
 		switch k {
 		case 0x6a:
 			g.emit(0x0b000000 | s | rrr)
@@ -785,12 +991,12 @@ func (g *agen) numeric(in *instr) bool {
 			if k >= 0x6f {
 				code = TrapRemByZero
 			}
-			g.trapCbz(wide, false, x1, code)
+			g.trapCbz(wide, false, c, code)
 			if k == 0x6d {
 				// the one quotient that does not fit: the least number by -1
-				g.emit(0x3100041f | s | x1<<5) // cmn x1, #1
+				g.emit(0x3100041f | s | c<<5) // cmn c, #1
 				over := g.bcond(aNE)
-				g.emit(0x7100041f | s | x0<<5) // cmp x0, #1
+				g.emit(0x7100041f | s | b<<5) // cmp b, #1
 				g.trapIf(aVS, TrapIntOverflow)
 				g.here(over)
 			}
@@ -801,8 +1007,8 @@ func (g *agen) numeric(in *instr) bool {
 			if k <= 0x6e {
 				g.emit(div | s | rrr)
 			} else {
-				g.emit(div | s | x1<<16 | x0<<5 | x2)
-				g.emit(0x1b008000 | s | x1<<16 | x0<<10 | x2<<5 | x0) // msub x0, x2, x1, x0
+				g.emit(div | s | c<<16 | b<<5 | x2)
+				g.emit(0x1b008000 | s | c<<16 | b<<10 | x2<<5 | d) // msub d, x2, c, b
 			}
 		case 0x71:
 			g.emit(0x0a000000 | s | rrr)
@@ -817,12 +1023,12 @@ func (g *agen) numeric(in *instr) bool {
 		case 0x76:
 			g.emit(0x1ac02400 | s | rrr)
 		case 0x77: // rotl: to the right by the opposite
-			g.emit(0x4b0003e0 | x1<<16 | x2)
-			g.emit(0x1ac02c00 | s | x2<<16 | x0<<5 | x0)
+			g.emit(0x4b0003e0 | c<<16 | x2)
+			g.emit(0x1ac02c00 | s | x2<<16 | b<<5 | d)
 		case 0x78:
 			g.emit(0x1ac02c00 | s | rrr)
 		}
-		g.st(in.a, x0)
+		g.st(in.a, d)
 	case w >= 0x8b && w <= 0xa6:
 		return g.floatOp(in, w)
 	default:

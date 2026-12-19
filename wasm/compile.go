@@ -108,6 +108,7 @@ func (m *Module) compileFunc(i int, refs []bool) (*funcCode, error) {
 	slot := uint32(0)
 	for j, t := range c.locals {
 		c.localAt[j] = slot
+		c.mark(slot, t)
 		slot += uint32(t.slots())
 		if j == len(ft.Params)-1 {
 			c.fn.paramSlots = int(slot)
@@ -192,8 +193,28 @@ func (c *compiler) setUnreachable() {
 // ---------------------------------------------------------------------------
 // The operand stack
 
+// mark records that slot s holds values of type t (funcCode.classes).
+func (c *compiler) mark(s uint32, t ValType) {
+	cl := uint8(clInt)
+	switch t {
+	case 0:
+		return
+	case F32, F64:
+		cl = clFloat
+	case V128:
+		cl = clVec
+	}
+	for i := range uint32(t.slots()) {
+		for int(s+i) >= len(c.fn.classes) {
+			c.fn.classes = append(c.fn.classes, 0)
+		}
+		c.fn.classes[s+i] |= cl
+	}
+}
+
 func (c *compiler) pushOp(e opnd) opnd {
 	e.home = c.base + c.sh
+	c.mark(e.home, e.t)
 	c.stack = append(c.stack, e)
 	n := uint32(1)
 	if e.t == V128 {
@@ -332,6 +353,7 @@ func (c *compiler) place(vals []opnd) uint32 {
 func (c *compiler) transfer(f *ctrl, vals []opnd) {
 	dst := f.slot
 	for _, v := range vals {
+		c.mark(dst, v.t)
 		c.moveTo(dst, v)
 		dst += uint32(v.t.slots())
 	}
@@ -689,6 +711,9 @@ func (c *compiler) setLocal(x uint32, tee bool) {
 	e := c.pop(t)
 	if e.k == kSlot && c.prod >= 0 && c.prod == len(c.code)-1 && c.code[c.prod].a == e.home && !c.hasLocal(slot) {
 		c.code[c.prod].a = slot
+		if int(e.home) < len(c.fn.classes) {
+			c.fn.classes[slot] |= c.fn.classes[e.home] // what the instruction wrote there
+		}
 		c.prod = -1
 	} else {
 		c.settleLocal(slot)
@@ -846,6 +871,9 @@ func (c *compiler) instr(op byte) {
 			// of the bits: an i32 is kept zero-extended
 			e := c.pop(sig.in1)
 			e.t = sig.out
+			if e.k == kLocal {
+				c.mark(e.src, e.t) // read as the other type
+			}
 			c.pushOp(e)
 		case op == 0xa7:
 			c.unary(opWrap, I64, I32)

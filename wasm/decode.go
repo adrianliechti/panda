@@ -34,6 +34,8 @@ type Module struct {
 	dataCount    uint32
 
 	code []*funcCode // the compiled functions the module defines
+	// nativeErr is why the functions are not compiled to machine code
+	nativeErr error
 }
 
 type globalDef struct {

@@ -129,6 +129,7 @@ type funcCode struct {
 	frameSize   int // slots
 	resultSlots int
 	hiddenBase  int
+	classes     []uint8 // of each slot below hiddenBase: what it holds (clInt, clFloat, clVec)
 	index       uint32
 	// Compiled code (native.go): where it begins, where each instruction's
 	// code begins, and the calls and exits of the code.
@@ -138,6 +139,13 @@ type funcCode struct {
 	pcOff  []uint32
 	sites  []nsite
 }
+
+// The classes of values a slot holds.
+const (
+	clInt   = 1 << iota // i32, i64, references
+	clFloat             // f32, f64
+	clVec               // v128
+)
 
 // An nsite is where compiled code calls a function or the host: the
 // offset of the code after the call, in its function's code, and the

@@ -157,6 +157,8 @@ func init() {
 
 // vframe moves V v from or to (load) slot s.
 func (g *agen) vframe(load bool, v, s uint32) {
+	g.noReg(s)
+	g.noReg(s + 1)
 	scaled, unscaled := uint32(0x3d800000), uint32(0x3c800000) // str q, stur q
 	if load {
 		scaled, unscaled = 0x3dc00000, 0x3cc00000
@@ -194,6 +196,7 @@ func (g *agen) vconst(v uint32, lo, hi uint64) {
 // frameN moves size bytes between register r and the frame at off: a
 // load zero-extends, or sign-extends to 32 bits (signed).
 func (g *agen) frameN(load, signed bool, r uint32, off, size uint64) {
+	g.noReg(uint32(off / 8))
 	enc := uint32(0x39000000) // strb
 	if load {
 		enc = 0x39400000

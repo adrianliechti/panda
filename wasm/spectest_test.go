@@ -146,7 +146,12 @@ func (r *specRunner) load(file string) (*Module, error) {
 	if err != nil {
 		return nil, err
 	}
-	return Compile(bin)
+	m, err := Compile(bin)
+	if err == nil && m.nativeErr != nil {
+		// a module the compiler should have compiled to machine code
+		return nil, m.nativeErr
+	}
+	return m, err
 }
 
 func (r *specRunner) instantiate(m *Module) (*Instance, error) {

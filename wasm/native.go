@@ -212,6 +212,7 @@ func (m *Module) compileNative() {
 	}
 	nc, err := genModule(m, stubs.exit)
 	if err != nil {
+		m.nativeErr = err
 		return
 	}
 	blobs.Lock()
