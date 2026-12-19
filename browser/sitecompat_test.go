@@ -1017,3 +1017,17 @@ stroke-width: 2; auto,auto,auto,2px,0px
 stroke-dashoffset: 5; auto,auto,auto,1px,5px
 stroke-width: 1.5em; auto,auto,auto,24px,0px`}})
 }
+
+// TestChromeUAStyles checks user-agent styles and number serialization
+// against Chrome: inputs (not checkboxes, radios, ranges or images) clip
+// their overflow whatever the page says (an !important UA rule), SVG text
+// does not wrap, and numbers keep six significant digits.
+func TestChromeUAStyles(t *testing.T) {
+	_, p := newTestPage(t)
+	expectEval(t, p, [][2]string{{`(() => {
+  document.body.innerHTML = '<style>input { overflow: visible }</style><input id=i><input type=checkbox id=c><input type=range id=r>' +
+    '<svg><text id=x>hi</text></svg><div id=d style="flex-basis: 66.666667%; width: 33.3333333%"></div>';
+  const s = (id) => getComputedStyle(document.getElementById(id));
+  return [s('i').overflowX, s('c').overflowX, s('r').overflowX, s('x').whiteSpace, d.style.flexBasis, d.style.width].join(' ');
+})()`, "clip visible visible nowrap 66.6667% 33.3333%"}})
+}
