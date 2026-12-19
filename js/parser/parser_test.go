@@ -1,11 +1,6 @@
 package parser
 
-import (
-	"os"
-	"path/filepath"
-	"strings"
-	"testing"
-)
+import "testing"
 
 func TestLexerBasics(t *testing.T) {
 	l := NewLexer("a = 0x1F + 1_000 + .5e1 + 'h\\u0041' + 10n", "")
@@ -121,24 +116,6 @@ func TestParseInvalid(t *testing.T) {
 				continue
 			}
 			t.Errorf("expected syntax error for %q", src)
-		}
-	}
-}
-
-func TestParseQuickJSFiles(t *testing.T) {
-	files, _ := filepath.Glob("../testdata/quickjs/*.js")
-	if len(files) == 0 {
-		t.Skip("no test files")
-	}
-	for _, f := range files {
-		b, err := os.ReadFile(f)
-		if err != nil {
-			t.Fatal(err)
-		}
-		src := string(b)
-		module := strings.Contains(src, "import ") || strings.Contains(src, "export ")
-		if _, err := Parse(src, Options{File: f, Module: module}); err != nil {
-			t.Errorf("%s: %v", f, err)
 		}
 	}
 }

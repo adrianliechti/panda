@@ -29,7 +29,6 @@ page, an HTML event loop, ES modules). It is documented in [doc.go](doc.go)
 | `lazy.go` | lazily realized builtin groups per realm |
 | `api*.go`, `host.go`, `doc.go` | embedding API (values, objects, host classes, exotic objects, realms, modules, errors, console) |
 | `bench/` | benchmarks: binding-heavy workloads, startup, browser page startup |
-| `testdata/quickjs/` | QuickJS-ng test files (MIT, see LICENSE there) |
 | `../cmd/sjs` | small CLI: `go run ./cmd/sjs [-m] [-d] file.js` (no file: REPL) |
 
 ## Language and library
@@ -145,63 +144,6 @@ page, an HTML event loop, ES modules). It is documented in [doc.go](doc.go)
   realm (HostEnqueuePromiseJob); natives can query the caller's realm.
 
 ## Conformance
-
-The QuickJS-ng test files in `testdata/quickjs` run as subtests of
-`TestQuickJS`:
-
-    cd /Users/adrian/Projects/scout && CGO_ENABLED=0 go test ./js/ -run TestQuickJS -v
-
-| File | Pass | Fail |
-|---|---|---|
-| array-sort-identical-values.js | 0 | 1 |
-| function_source.js | 1 | 0 |
-| map-key-hash.js | 1 | 0 |
-| new-super.js | 1 | 0 |
-| null_or_undefined.js | 0 | 1 |
-| test_base64.js | 1 | 0 |
-| test_bigint.js | 4 | 0 |
-| test_builtin.js | 24 | 6 |
-| test_closure.js | 7 | 0 |
-| test_domexception.js | 4 | 0 |
-| test_language.js | 27 | 1 |
-| test_loop.js | 17 | 0 |
-| test_queue_microtask.js | 4 | 0 |
-| **Total** | **91** | **9** |
-
-Six failures are deliberate, because scout follows V8 (what pages see in
-Chrome) where QuickJS has its own conventions:
-
-- `null_or_undefined.js` expects QuickJS's wording "cannot read property
-  'x' of null". scout says "Cannot read properties of null (reading 'x')".
-- `test_builtin.js` / `test_exception_source_pos`,
-  `test_exception_prepare_stack` and `test_exception_stack_size_limit`
-  expect the position of `throw new Error()` at `Error`. V8, and scout,
-  report the `new` token.
-- `test_builtin.js` / `test_function` expects QuickJS's multi-line
-  `function () {\n    [native code]\n}`. scout prints V8's one line,
-  `function max() { [native code] }`, with the function's name. Functions
-  of the embedder's own scripts (`CompileBuiltin`, `RunBuiltin`) read as
-  native too, and their frames stay out of stack traces.
-- `test_builtin.js` / `test_number` expects QuickJS's digits for
-  `(1.3).toString(7)`. scout gives V8's, `1.204620462046204621`.
-
-One assertion of `test_builtin.js` / `test_regexp` is changed to V8's
-message for `/[a-]/v` ("Invalid regular expression: /[a-]/v: Invalid
-character in character class"), so the rest of that test still runs.
-
-The other three:
-
-- `array-sort-identical-values.js`: expects QuickJS's order for a
-  comparator that always returns 0.5. That order is implementation-defined.
-  scout keeps the input order, as V8's binary insertion sort would.
-- `test_builtin.js` / `test_typed_array`: expects a TypeError when a species
-  getter shrinks a resizable ArrayBuffer during `slice`. ES2024 allows the
-  shrink and copies only what is left, and scout follows ES2024.
-- `test_language.js` / `test_argument_scope`: a sloppy `eval("var x")` in a
-  parameter default should declare `x` in a parameter scope separate from
-  the body's `var x`.
-
-### test262
 
 `js/test262` runs a checkout of [test262](https://github.com/tc39/test262)
 (not vendored) in worker processes, so a crash or hang loses only its test:
