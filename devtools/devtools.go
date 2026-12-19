@@ -360,10 +360,20 @@ func (f *Frontend) event(method string, params any) {
 	f.queue(map[string]any{"method": method, "params": params})
 }
 
-func (f *Frontend) queue(m any) {
-	b, err := json.Marshal(m, json.Deterministic(true))
+// jsonOptions encode messages: map keys in order, and strings that are
+// not UTF-8 (a server's header in Latin-1) with replacement characters, as
+// encoding/json v1 did, rather than failing.
+var jsonOptions = json.JoinOptions(json.Deterministic(true), jsontext.AllowInvalidUTF8(true))
+
+func (f *Frontend) queue(m map[string]any) {
+	b, err := json.Marshal(m, jsonOptions)
 	if err != nil {
-		b, _ = json.Marshal(map[string]any{"method": "Inspector.error", "params": map[string]string{"message": err.Error()}}, json.Deterministic(true))
+		// a reply still answers its request
+		failed := map[string]any{"method": "Inspector.error", "params": map[string]string{"message": err.Error()}}
+		if id, ok := m["id"]; ok {
+			failed = map[string]any{"id": id, "error": "the reply could not be encoded: " + err.Error()}
+		}
+		b, _ = json.Marshal(failed, jsonOptions)
 	}
 	f.outMu.Lock()
 	if !f.closed {

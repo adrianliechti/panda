@@ -55,6 +55,7 @@ func testServer(t *testing.T) *httptest.Server {
 			fmt.Fprint(w, `<!doctype html><p class="in-frame">Framed</p>`)
 		case "/data.json":
 			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Content-Disposition", "attachment; filename=\"caf\xe9.json\"") // (Latin-1: not UTF-8)
 			fmt.Fprint(w, `{"ok": true}`)
 		default:
 			http.NotFound(w, r)
@@ -372,6 +373,9 @@ func TestNetwork(t *testing.T) {
 	}
 	if missing.Status != 404 {
 		t.Errorf("missing %+v", missing)
+	}
+	if !strings.Contains(fmt.Sprint(data.ResponseHeaders), "caf\ufffd.json") {
+		t.Errorf("a header not in UTF-8: %v", data.ResponseHeaders)
 	}
 	var body struct{ Text, MimeType string }
 	tf.mustCall("Network.getBody", map[string]any{"id": data.ID}, &body)
