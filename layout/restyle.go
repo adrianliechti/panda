@@ -8,6 +8,8 @@ import (
 	"slices"
 
 	"golang.org/x/net/html"
+
+	"github.com/adrianliechti/scout/layout/font"
 )
 
 // Restyling a laid-out tree: when styles change only in what painting
@@ -126,12 +128,15 @@ func (s *Style) Equal(o *Style) bool {
 	return deepEqual(reflect.ValueOf(s).Elem(), reflect.ValueOf(o).Elem())
 }
 
-var calcPtr = reflect.TypeFor[*Calc]()
+var (
+	calcPtr = reflect.TypeFor[*Calc]()
+	fontPtr = reflect.TypeFor[*font.Font]()
+)
 
 // deepEqual compares two values of a style field. Unlike
-// reflect.DeepEqual it compares calc() lengths by their text (a computed
-// value makes one function), floats by their bits (NaN is itself) and
-// nil slices as empty ones.
+// reflect.DeepEqual it compares font faces by identity, calc() lengths
+// by their text (a computed value makes one function), floats by their
+// bits (NaN is itself) and nil slices as empty ones.
 func deepEqual(a, b reflect.Value) bool {
 	switch a.Kind() {
 	case reflect.Struct:
@@ -167,6 +172,9 @@ func deepEqual(a, b reflect.Value) bool {
 		}
 		if a.Pointer() == b.Pointer() {
 			return true
+		}
+		if a.Type() == fontPtr {
+			return false // (faces are equal by identity)
 		}
 		if a.Type() == calcPtr {
 			return a.Elem().FieldByName("Text").String() == b.Elem().FieldByName("Text").String()

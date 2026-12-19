@@ -7,8 +7,11 @@
 // name maps to one of the three; glyphs the fonts lack get approximate
 // advances (an em for East Asian wide characters).
 //
-// Measurement is shaping-free: glyph advances plus GPOS pair kerning, which
-// browsers apply by default. Line metrics are rounded like Chrome's (ascent,
+// Fonts other than the embedded ones (web fonts) come from Parse.
+//
+// Measurement shapes only what browsers do by default to Latin-like text:
+// glyph advances, the GSUB ligatures of 'liga', 'clig' and 'rlig' (gsub.go)
+// and GPOS pair kerning. Line metrics are rounded like Chrome's (ascent,
 // descent and line gap each to a whole pixel).
 package font
 
@@ -48,10 +51,11 @@ func (c Class) String() string {
 
 // Font is one face: a family class in one weight and slant.
 type Font struct {
-	file  string
-	class Class
-	bold  bool
-	ital  bool
+	file     string
+	class    Class
+	bold     bool
+	ital     bool
+	embedded bool // one of the package's Liberation faces
 
 	once sync.Once
 	err  error
@@ -70,6 +74,7 @@ type Font struct {
 	other map[rune]glyphInfo
 
 	kern kernTable
+	lig  *ligTable // nil: no ligatures
 }
 
 type glyphInfo struct {
@@ -93,6 +98,16 @@ var emulatedHeights = map[string][2]float64{
 	"LiberationSerif-BoldItalic": {905, 1356},
 	"LiberationMono-Regular":     {866, 1170},
 	"LiberationMono-Bold":        {866, 1170},
+}
+
+func init() {
+	for _, fs := range faces {
+		for _, f := range fs {
+			if f != nil {
+				f.embedded = true
+			}
+		}
+	}
 }
 
 var faces = [3][4]*Font{ // class, [regular, bold, italic, bold italic]
@@ -242,7 +257,33 @@ func (f *Font) parse() error {
 	if _, err := io.Copy(&b, zr); err != nil {
 		return err
 	}
-	f.data = b.Bytes()
+	return f.init(b.Bytes())
+}
+
+// Parse returns the face of a TrueType or OpenType font file (a web
+// font). Its class is sans-serif; its name the PostScript name.
+func Parse(data []byte) (*Font, error) {
+	f := &Font{class: Sans}
+	f.once.Do(func() { f.err = f.init(data) })
+	if f.err != nil {
+		return nil, f.err
+	}
+	var buf sfnt.Buffer
+	if name, err := f.sf.Name(&buf, sfnt.NameIDPostScript); err == nil {
+		f.file = name
+	}
+	if t := tableDir(data)["OS/2"]; len(t) >= 64 {
+		sel := u16(t, 62)
+		f.bold = sel&(1<<5) != 0 || u16(t, 4) >= 600
+		f.ital = sel&1 != 0
+	}
+	return f, nil
+}
+
+// init reads the font's tables.
+func (f *Font) init(data []byte) error {
+	var err error
+	f.data = data
 	if f.sf, err = sfnt.Parse(f.data); err != nil {
 		return err
 	}
@@ -277,7 +318,7 @@ func (f *Font) parse() error {
 	// Liberation matches its fonts' widths and line metrics, not their x and
 	// cap heights: take those of the font it stands in for (OS/2, in 2048
 	// units), as Chrome reads them for ex, cap and text-box-edge
-	if m, ok := emulatedHeights[f.file]; ok && f.upem > 0 {
+	if m, ok := emulatedHeights[f.file]; ok && f.embedded && f.upem > 0 {
 		f.xHeight, f.capHeight = m[0]*f.upem/2048, m[1]*f.upem/2048
 	}
 	var buf sfnt.Buffer
@@ -288,6 +329,13 @@ func (f *Font) parse() error {
 	}
 	f.other = map[rune]glyphInfo{}
 	f.kern = parseGPOSKern(tables["GPOS"], f.sf.NumGlyphs())
+	f.lig = parseGSUBLigatures(tables["GSUB"], f.sf.NumGlyphs(), func(g uint16) uint16 {
+		adv, err := f.sf.GlyphAdvance(&buf, sfnt.GlyphIndex(g), ppem, 0)
+		if err != nil {
+			return 0
+		}
+		return uint16((adv + 32) >> 6)
+	})
 	return nil
 }
 
@@ -304,9 +352,13 @@ func (f *Font) lookupGlyph(buf *sfnt.Buffer, r rune, ppem fixed.Int26_6) glyphIn
 }
 
 func (f *Font) glyph(r rune) glyphInfo {
-	if r >= 0 && r < denseRunes {
+	if uint32(r) < denseRunes { // (inlined)
 		return f.dense[r]
 	}
+	return f.otherGlyph(r)
+}
+
+func (f *Font) otherGlyph(r rune) glyphInfo {
 	f.mu.Lock()
 	gi, ok := f.other[r]
 	if !ok {
