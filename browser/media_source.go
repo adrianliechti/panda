@@ -8,8 +8,8 @@ package browser
 // state follows what is buffered at its position: it plays while the data
 // lasts, and waits for more. Its host plays the frames (media_host.go).
 //
-// The interfaces exist where the page loads media (Options.LoadMedia, or a
-// MediaHost): elsewhere players fall back to the media they play without.
+// The interfaces exist where the browser plays media (Options.Video or
+// Options.Audio).
 
 import (
 	"math"
@@ -19,8 +19,26 @@ import (
 	"time"
 
 	"github.com/adrianliechti/scout/internal/mp4"
+	"github.com/adrianliechti/scout/internal/webm"
 	"github.com/adrianliechti/scout/js"
 )
+
+// segmentParser parses a byte stream of segments: fragmented MP4
+// (mp4.SegmentParser) or WebM (webm.Parser).
+type segmentParser interface {
+	Append(data []byte) ([]*mp4.Init, []mp4.Frame, error)
+	Reset()
+}
+
+// newSegmentParser returns the parser of a type's byte stream, and its
+// container.
+func newSegmentParser(typ string) (segmentParser, string) {
+	mime, _, _ := parseMediaType(typ)
+	if strings.HasSuffix(mime, "/webm") {
+		return &webm.Parser{}, "webm"
+	}
+	return &mp4.SegmentParser{}, "mp4"
+}
 
 // msObj is a MediaSource.
 type msObj struct {
@@ -33,6 +51,7 @@ type msObj struct {
 	list       *js.Object
 	activeList *js.Object
 	el         *mediaState // the element it is attached to
+	file       bool        // a segmented file's (media_file.go)
 	live       [2]float64  // the live seekable range (live[1] < live[0]: none)
 
 	// mu guards the track buffers' frames, and ended, which the feed
@@ -43,22 +62,25 @@ type msObj struct {
 
 // sbObj is a SourceBuffer.
 type sbObj struct {
-	ms       *msObj
-	obj      *js.Object
-	typ      string
-	parser   mp4.SegmentParser
-	updating bool
-	removed  bool
-	op       int // operations queued: abort() cancels the one pending
-	mode     string
-	offset   float64 // timestampOffset
-	winStart float64
-	winEnd   float64
-	video    *trackBuffer
-	audio    *trackBuffer
-	formats  map[*mp4.Track]*msFormat
-	inited   bool // the first initialization segment received flag
-	appends  int  // appendBuffer() calls: the frames of the current one are not dependents to drop
+	ms        *msObj
+	obj       *js.Object
+	typ       string
+	parser    segmentParser
+	container string // the byte stream's: mp4, webm
+	updating  bool
+	removed   bool
+	op        int // operations queued: abort() cancels the one pending
+	mode      string
+	offset    float64 // timestampOffset
+	winStart  float64
+	winEnd    float64
+	video     *trackBuffer
+	audio     *trackBuffer
+	formats   map[*mp4.Track]*msFormat
+	inited    bool   // the first initialization segment received flag
+	videoID   uint32 // the tracks of the initialization segments played
+	audioID   uint32
+	appends   int // appendBuffer() calls: the frames of the current one are not dependents to drop
 
 	groupStart    float64
 	groupStartSet bool
@@ -109,11 +131,8 @@ const (
 )
 
 // mediaSourceEnabled reports whether the page has Media Source
-// Extensions: where it loads media.
-func (c *Context) mediaSourceEnabled() bool {
-	p := c.page
-	return p != nil && (p.b.opts.LoadMedia || p.mediaHostOf() != nil)
-}
+// Extensions: where the browser plays media.
+func (c *Context) mediaSourceEnabled() bool { return c.page != nil && c.playsMedia() }
 
 func (c *Context) msState() (map[*js.Object]*msObj, map[*js.Object]*sbObj) {
 	hs := c.hstate()
@@ -154,7 +173,21 @@ func (c *Context) msTask(fn func()) {
 	}), 0, false, nil)
 }
 
+func newSourceBuffer(m *msObj, obj *js.Object, typ string) *sbObj {
+	s := &sbObj{ms: m, obj: obj, typ: typ, mode: "segments", winEnd: math.Inf(1), formats: map[*mp4.Track]*msFormat{},
+		limit: msAudioLimit}
+	s.parser, s.container = newSegmentParser(typ)
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(typ)), "video/") {
+		s.limit = msVideoLimit
+	}
+	return s
+}
+
+// msFire fires an event at a media source's object (none for a file's).
 func (c *Context) msFire(o *js.Object, typ string) {
+	if o == nil {
+		return
+	}
 	c.msTask(func() { c.dispatchSimple(o.Value(), typ, false, false) })
 }
 
@@ -256,7 +289,7 @@ func (c *Context) installMediaSource() {
 			return js.Undefined, js.DOMException("NotSupportedError", "Failed to execute 'changeType' on 'SourceBuffer': Changing to the type provided ('"+t+"') is not supported.")
 		}
 		c.msReopen(s.ms)
-		s.parser.Reset()
+		s.parser, s.container = newSegmentParser(t)
 		s.typ = t
 		if s.mode == "sequence" {
 			s.groupStart, s.groupStartSet = s.groupEnd, true
@@ -293,8 +326,7 @@ func (c *Context) installMediaSource() {
 		case m.readyState != "open":
 			return js.Undefined, js.DOMException("InvalidStateError", what+"The MediaSource's readyState is not 'open'.")
 		}
-		s := &sbObj{ms: m, obj: sb.instance(), typ: t, mode: "segments", winEnd: math.Inf(1), formats: map[*mp4.Track]*msFormat{},
-			limit: msAudioLimit}
+		s := newSourceBuffer(m, sb.instance(), t)
 		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(t)), "video/") {
 			s.limit = msVideoLimit
 		}
@@ -382,6 +414,9 @@ func indexOf(l []*sbObj, s *sbObj) int {
 
 // msSyncList makes a SourceBufferList's indexed properties its buffers.
 func (c *Context) msSyncList(list *js.Object, buffers []*sbObj) {
+	if list == nil {
+		return
+	}
 	for i := len(buffers); ; i++ {
 		k := itoa(i)
 		if v, _ := list.Get(k); v.IsUndefined() {
@@ -394,32 +429,15 @@ func (c *Context) msSyncList(list *js.Object, buffers []*sbObj) {
 	}
 }
 
-// msSupports answers isTypeSupported: a fragmented MP4 type whose codecs
-// the page's host decodes (any scout reads, without a host).
+// msSupports answers isTypeSupported: a type of a byte stream scout
+// parses (fragmented MP4, WebM) that the browser plays.
 func (c *Context) msSupports(typ string) bool {
-	parts := strings.Split(typ, ";")
-	mime := strings.ToLower(strings.TrimSpace(parts[0]))
-	if mime != "video/mp4" && mime != "audio/mp4" {
-		return false
+	mime, _, _ := parseMediaType(typ)
+	switch mime {
+	case "video/mp4", "audio/mp4", "video/webm", "audio/webm":
+		return c.canPlayType(typ) != ""
 	}
-	var codecs []string
-	for _, p := range parts[1:] {
-		k, v, ok := strings.Cut(strings.TrimSpace(p), "=")
-		if ok && strings.EqualFold(strings.TrimSpace(k), "codecs") {
-			for _, cd := range strings.Split(strings.Trim(strings.TrimSpace(v), `"`), ",") {
-				if cd = strings.TrimSpace(cd); cd != "" {
-					codecs = append(codecs, cd)
-				}
-			}
-		}
-	}
-	host := c.page.mediaHostOf()
-	for _, cd := range codecs {
-		if canPlayType(mime+`; codecs="`+cd+`"`) == "" || host != nil && !host.Decodes(cd) {
-			return false
-		}
-	}
-	return true
+	return false
 }
 
 // sbCheck runs the checks of the members that change a SourceBuffer.
@@ -689,6 +707,7 @@ func (c *Context) sbInit(s *sbObj, in *mp4.Init) error {
 	var video, audio *mp4.Track
 	for _, t := range in.Tracks {
 		switch {
+		case !c.playsCodec(s.container, t.Codec):
 		case t.Kind == mp4.Video && video == nil:
 			video = t
 		case t.Kind == mp4.Audio && audio == nil:
@@ -713,11 +732,13 @@ func (c *Context) sbInit(s *sbObj, in *mp4.Init) error {
 			*x.tb = &trackBuffer{kind: x.t.Kind, timescale: x.t.Timescale, dirty: true}
 		}
 		tb := *x.tb
-		f := &msFormat{track: mediaTrackOf(x.t)}
-		f.track.Timescale = tb.timescale // (the frames' times are the track buffer's)
-		tb.format = f
+		tb.format = s.format(x.t, tb)
 		tb.needRAP = true
-		s.formats[x.t] = f
+		if x.t.Kind == mp4.Video {
+			s.videoID = x.t.ID
+		} else {
+			s.audioID = x.t.ID
+		}
 	}
 	m.mu.Unlock()
 	if !s.inited {
@@ -741,6 +762,15 @@ func (c *Context) sbInit(s *sbObj, in *mp4.Init) error {
 	return nil
 }
 
+// format returns the format of a track's frames (the track buffer's
+// timescale).
+func (s *sbObj) format(t *mp4.Track, tb *trackBuffer) *msFormat {
+	f := &msFormat{track: mediaTrackOf(t)}
+	f.track.Timescale = tb.timescale // (the frames' times are the track buffer's)
+	s.formats[t] = f
+	return f
+}
+
 // sbProcess runs the coded frame processing algorithm on the frames of an
 // append.
 func (c *Context) sbProcess(s *sbObj, frames []mp4.Frame) {
@@ -754,9 +784,13 @@ func (c *Context) sbProcess(s *sbObj, frames []mp4.Frame) {
 		case mp4.Audio:
 			tb = s.audio
 		}
-		format := s.formats[fr.Track]
-		if tb == nil || format == nil {
+		if tb == nil || fr.Track.ID != map[mp4.Kind]uint32{mp4.Video: s.videoID, mp4.Audio: s.audioID}[fr.Track.Kind] {
 			continue
+		}
+		format := s.formats[fr.Track]
+		if format == nil {
+			// (a track a key frame described anew: a VP9 stream's)
+			format = s.format(fr.Track, tb)
 		}
 		ts := float64(fr.Track.Timescale)
 		var pts, dts, dur float64
@@ -970,6 +1004,11 @@ func (c *Context) msBuffered(m *msObj) []float64 {
 			out = intersect(out, r)
 		}
 	}
+	if m.file && len(out) > 0 && out[0] > 0 && out[0] < 1 {
+		// a file plays from 0, where its first frames are a little later
+		out = append([]float64(nil), out...)
+		out[0] = 0
+	}
 	return out
 }
 
@@ -1019,6 +1058,12 @@ func (c *Context) msSetDuration(m *msObj, d float64) error {
 
 // msEndOfStream runs the end of stream algorithm.
 func (c *Context) msEndOfStream(m *msObj, reason string) {
+	for _, s := range m.buffers {
+		// the frames a parser holds for their durations
+		if f, ok := s.parser.(interface{ Flush() []mp4.Frame }); ok && reason == "" {
+			c.sbProcess(s, f.Flush())
+		}
+	}
 	m.readyState = "ended"
 	m.mu.Lock()
 	m.ended = true
@@ -1142,6 +1187,7 @@ func (c *Context) msSetReadyState(el *mediaState, rs int) {
 	}
 	if old < haveCurrentData && rs >= haveCurrentData && !el.hadData {
 		el.hadData = true
+		c.mediaUndelay(el) // (a file's: the document's load event waited)
 		c.mediaFire(el, "loadeddata")
 		c.mediaShown(el)
 	}

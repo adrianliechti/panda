@@ -21,7 +21,8 @@ var (
 	// ErrNotMP4 is returned for data that is not an ISO BMFF file.
 	ErrNotMP4 = errors.New("mp4: not an MP4 file")
 	// ErrFragmented is returned for a fragmented file, whose samples are
-	// in movie fragments.
+	// in movie fragments: Open returns its movie (the tracks, without
+	// samples) with it, for a SegmentParser to read the file.
 	ErrFragmented = errors.New("mp4: fragmented file")
 	// ErrNoTracks is returned for a movie with no audio or video track a
 	// player could decode.
@@ -234,17 +235,26 @@ func parseMovie(body []byte, size int64) (m *Movie, err error) {
 	}
 	m = &Movie{}
 	for _, tc := range traks {
-		t := parseTrack(tc, timescale, size, false)
+		t := parseTrack(tc, timescale, size, fragmented)
 		if t == nil {
 			continue
 		}
 		m.Tracks = append(m.Tracks, t)
 		m.Duration = max(m.Duration, t.Duration)
 	}
-	if len(m.Tracks) == 0 {
-		if fragmented {
-			return nil, ErrFragmented
+	if fragmented {
+		// the samples are in movie fragments: the movie, its tracks
+		// without samples, and ErrFragmented (see FragmentIndex)
+		m.Duration = 0
+		for _, t := range m.Tracks {
+			t.Samples = nil
 		}
+		if len(m.Tracks) == 0 {
+			return nil, ErrNoTracks
+		}
+		return m, ErrFragmented
+	}
+	if len(m.Tracks) == 0 {
 		return nil, ErrNoTracks
 	}
 	return m, nil
@@ -655,8 +665,10 @@ func parseSampleEntry(c cursor, t *Track) {
 			parseESDS(t)
 		}
 	case "Opus":
-		if config("dOps") {
+		if config("dOps") && len(t.Config) >= 11 {
 			t.Codec = "opus"
+			t.ConfigBox, t.Config = "OpusHead", OpusHead(t.Config)
+			t.SampleRate = 48000 // (Opus decodes at 48 kHz)
 		}
 	case "fLaC":
 		if config("dfLa") {
@@ -781,6 +793,15 @@ func hevcCodec(format string, cfg []byte) string {
 	return s
 }
 
+// AV1Codec returns the codecs parameter of an AV1 track from its
+// AV1CodecConfigurationRecord (av1C).
+func AV1Codec(cfg []byte) string {
+	if len(cfg) < 4 {
+		return "av01"
+	}
+	return av1Codec(cfg)
+}
+
 // av1Codec returns the codecs parameter of an AV1 track (the AV1 codec
 // ISO media file format binding, 5).
 func av1Codec(cfg []byte) string {
@@ -798,4 +819,17 @@ func av1Codec(cfg []byte) string {
 		}
 	}
 	return fmt.Sprintf("av01.%d.%02d%s.%02d", profile, level, tier, depth)
+}
+
+// OpusHead converts an Opus Specific Box (dOps, big-endian) to the Opus
+// identification header (OpusHead, little-endian), as WebM and Ogg have
+// it.
+func OpusHead(dops []byte) []byte {
+	h := []byte("OpusHead")
+	h = append(h, 1, dops[1])                         // version, channels
+	h = append(h, dops[3], dops[2])                   // pre-skip
+	h = append(h, dops[7], dops[6], dops[5], dops[4]) // input sample rate
+	h = append(h, dops[9], dops[8])                   // output gain
+	h = append(h, dops[10:]...)                       // channel mapping family, table
+	return h
 }

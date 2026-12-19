@@ -50,9 +50,7 @@ static void callMediaClose(scout_callbacks *cb, int32_t player) {
 static void callMediaReformat(scout_callbacks *cb, int32_t player, int32_t track, const scout_media_track *t) {
 	if (cb->media_reformat) cb->media_reformat(cb->context, player, track, t);
 }
-static int32_t callMediaDecodes(scout_callbacks *cb, const char *codec) {
-	return cb->media_decodes ? cb->media_decodes(cb->context, codec) : 0;
-}
+
 */
 import "C"
 
@@ -127,12 +125,28 @@ func init() {
 var (
 	browserOnce sync.Once
 	shared      *browser.Browser
+	players     struct {
+		video *browser.VideoPlayer
+		audio *browser.AudioPlayer
+	}
 )
 
 // theBrowser returns the browser the tabs share (cookies, cache).
 func theBrowser() *browser.Browser {
-	browserOnce.Do(func() { shared = browser.New(browser.Options{}) })
+	browserOnce.Do(func() { shared = browser.New(browser.Options{Video: players.video, Audio: players.audio}) })
 	return shared
+}
+
+//export scout_set_players
+func scout_set_players(video, audio *C.char) {
+	v, a := parseTypes(goString(video)), parseTypes(goString(audio))
+	players.video, players.audio = nil, nil
+	if len(v) > 0 {
+		players.video = &browser.VideoPlayer{Types: v}
+	}
+	if len(a) > 0 {
+		players.audio = &browser.AudioPlayer{Types: a}
+	}
 }
 
 func tabOf(h C.scout_tab) *Tab {
@@ -574,12 +588,6 @@ func (v *cView) Reformat(id, track int, t browser.MediaTrack) {
 	ct, free := cTracks([]browser.MediaTrack{t})
 	defer free()
 	C.callMediaReformat(v.cb, C.int32_t(id), C.int32_t(track), &ct[0])
-}
-
-func (v *cView) Decodes(codec string) bool {
-	c := C.CString(codec)
-	defer C.free(unsafe.Pointer(c))
-	return C.callMediaDecodes(v.cb, c) != 0
 }
 
 func (v *cView) Enqueue(id, track int, samples []browser.MediaSample) {

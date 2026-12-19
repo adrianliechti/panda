@@ -307,10 +307,6 @@ final class EngineTab {
             guard let ctx, let t else { return }
             Unmanaged<CallbackBox>.fromOpaque(ctx).takeUnretainedValue().tab?.player(id)?.reformat(track: Int(track), t.pointee)
         }
-        cb.media_decodes = { _, codec in
-            guard let codec else { return 0 }
-            return MediaPlayer.decodes(String(cString: codec)) ? 1 : 0
-        }
         cb.media_playback = { ctx, id, time, rate, volume, muted in
             guard let ctx else { return }
             Unmanaged<CallbackBox>.fromOpaque(ctx).takeUnretainedValue().tab?.player(id)?
@@ -320,8 +316,15 @@ final class EngineTab {
             guard let ctx else { return }
             Unmanaged<CallbackBox>.fromOpaque(ctx).takeUnretainedValue().tab?.removePlayer(id)?.close()
         }
+        _ = EngineTab.players
         handle = input.withCString { scout_tab_new(cb, width, height, scale, $0) }
     }
+
+    /// What the window plays, told the engine before its first tab.
+    private static let players: Void = {
+        let p = MediaPlayer.players()
+        p.video.withCString { v in p.audio.withCString { a in scout_set_players(v, a) } }
+    }()
 
     func close() {
         if handle != 0 {

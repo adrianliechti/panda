@@ -56,10 +56,10 @@ func TestMSEPlay(t *testing.T) {
 	waitFor(t, p, `log.includes('v:canplaythrough')`, "true")
 	for expr, want := range map[string]string{
 		`log.filter(e => e.startsWith('v:')).join()`: "v:loadstart,v:durationchange,v:resize,v:loadedmetadata,v:loadeddata,v:canplay,v:durationchange,v:canplaythrough",
-		`[ms.readyState, ms.duration, v.duration, ms.sourceBuffers.length, ms.activeSourceBuffers.length, ms.sourceBuffers[1] === ab].join()`:                                                         "ended,1,1,2,2,true",
-		`[ranges(v.buffered), ranges(vb.buffered), ranges(ab.buffered), ranges(v.seekable)].join()`:                                                                                                   "0.00-1.00,0.00-1.00,0.00-1.00,0.00-1.00",
-		`[v.videoWidth, v.videoHeight, v.readyState, v.currentSrc.startsWith('blob:')].join()`:                                                                                                        "64,48,4,true",
-		`[MediaSource.isTypeSupported(avc), MediaSource.isTypeSupported('video/webm; codecs="vp9"'), MediaSource.isTypeSupported('video/mp4; codecs="avc1.4d401f"; width=1920; height=1080')].join()`: "true,false,true",
+		`[ms.readyState, ms.duration, v.duration, ms.sourceBuffers.length, ms.activeSourceBuffers.length, ms.sourceBuffers[1] === ab].join()`:                                                           "ended,1,1,2,2,true",
+		`[ranges(v.buffered), ranges(vb.buffered), ranges(ab.buffered), ranges(v.seekable)].join()`:                                                                                                     "0.00-1.00,0.00-1.00,0.00-1.00,0.00-1.00",
+		`[v.videoWidth, v.videoHeight, v.readyState, v.currentSrc.startsWith('blob:')].join()`:                                                                                                          "64,48,4,true",
+		`[MediaSource.isTypeSupported(avc), MediaSource.isTypeSupported('video/ogg; codecs="theora"'), MediaSource.isTypeSupported('video/mp4; codecs="avc1.4d401f"; width=1920; height=1080')].join()`: "true,false,true",
 	} {
 		if got := eval(t, p, expr); got != want {
 			t.Errorf("%s = %q, want %q", expr, got, want)
@@ -186,7 +186,7 @@ func TestMSEErrors(t *testing.T) {
   const m = new MediaSource();
   window.whenClosed = caught(() => m.addSourceBuffer(avc)) + ' ' + caught(() => m.duration = 5);
   await open();
-  window.unsupported = caught(() => ms.addSourceBuffer('video/webm; codecs="vp9"')) + ' ' + caught(() => ms.addSourceBuffer(''));
+  window.unsupported = caught(() => ms.addSourceBuffer('video/ogg; codecs="theora"')) + ' ' + caught(() => ms.addSourceBuffer(''));
   window.vb = ms.addSourceBuffer(avc);
   window.args = caught(() => ms.duration = -1) + ' ' + caught(() => vb.remove(0, 1)) + ' ' + caught(() => vb.appendBuffer('x'));
   vb.appendBuffer(await get('dash/v-init.m4s'));
@@ -210,11 +210,11 @@ func TestMSEErrors(t *testing.T) {
 			t.Errorf("%s = %q, want %q", expr, got, want)
 		}
 	}
-	// without LoadMedia (and a host), there are no media sources
+	// without players, there are no media sources
 	_, q := newTestPage(t)
 	loadHTML(t, q, `<p>`)
 	if got := eval(t, q, `typeof MediaSource + typeof SourceBuffer`); got != "undefinedundefined" {
-		t.Errorf("MediaSource without LoadMedia: %s", got)
+		t.Errorf("MediaSource without players: %s", got)
 	}
 }
 
@@ -222,13 +222,15 @@ func TestMSEErrors(t *testing.T) {
 // format of those after a new initialization segment.
 func TestMSEHost(t *testing.T) {
 	ms := newMediaServer(t)
-	_, p := newTestPage(t)
+	b := New(Options{Video: &VideoPlayer{Types: []MediaType{{"video/mp4", []string{"avc1"}}}},
+		Audio: &AudioPlayer{Types: []MediaType{{"audio/mp4", []string{"mp4a.40.2"}}}}})
+	t.Cleanup(b.Close)
+	p := b.NewPage()
 	host := newFakeHost()
-	host.deny = map[string]bool{"mp4a.40.5": true}
 	p.SetMediaHost(host)
 	msePage(t, p, ms.URL)
 	eval(t, p, `run(async () => {
-  window.heaac = MediaSource.isTypeSupported('audio/mp4; codecs="mp4a.40.5"');
+  window.heaac = MediaSource.isTypeSupported('audio/mp4; codecs="mp4a.40.5"'); // (not the players')
   await open();
   window.vb = ms.addSourceBuffer(avc);
   window.ab = ms.addSourceBuffer(aac);
@@ -242,7 +244,7 @@ func TestMSEHost(t *testing.T) {
 }); 0`)
 	waitFor(t, p, `done`, "ok")
 	if got := eval(t, p, `heaac`); got != "false" {
-		t.Errorf("isTypeSupported of a codec the host doesn't decode: %s", got)
+		t.Errorf("isTypeSupported of a codec the browser doesn't play: %s", got)
 	}
 	data, _ := os.ReadFile("../internal/mp4/testdata/av.mp4")
 	movie, err := mp4.Open(bytes.NewReader(data), int64(len(data)))
@@ -278,5 +280,80 @@ func TestMSEHost(t *testing.T) {
 	host.mu.Unlock()
 	if len(re) != 1 || re[0] != 0 {
 		t.Errorf("reformats: %v", re)
+	}
+}
+
+// Segmented files play as media sources the browser fills itself: a
+// fragmented MP4 file, a WebM file with cues, a live WebM stream without.
+func TestSegmentedFiles(t *testing.T) {
+	ms := newMediaServer(t)
+	for _, c := range []struct {
+		file, duration string
+		width          string
+	}{
+		// (the durations: where the longest track ends)
+		{"frag.mp4", "1.08", "64"},
+		{"av.webm", "1.02", "64"},
+		{"live.webm", "1.03", "64"},
+	} {
+		t.Run(c.file, func(t *testing.T) {
+			p, host := newHostPage(t)
+			loadHTML(t, p, mediaLog+`<video id=v src="`+ms.URL+`/`+c.file+`"></video>`)
+			waitFor(t, p, `log.includes('v:canplaythrough')`, "true")
+			waitFor(t, p, `v.duration < 2`, "true") // (read to the end)
+			if got := eval(t, p, `[v.duration.toFixed(2).replace(/\.?0+$/, ''), v.videoWidth, v.error, ranges(v.buffered).startsWith('0.0')].join()`); got != c.duration+","+c.width+",,true" {
+				t.Errorf("metadata: %s", got)
+			}
+			eval(t, p, `log = []; v.play(); 0`)
+			waitFor(t, p, `log.includes('v:ended')`, "true")
+			_, tracks, samples, _, _, _ := host.player()
+			if len(tracks) != 2 || len(samples[0]) < 20 || len(samples[1]) < 20 {
+				t.Errorf("host: %+v, %d and %d samples", tracks, len(samples[0]), len(samples[1]))
+			}
+		})
+	}
+}
+
+// A seek in a segmented file reads the segment its index has for it.
+func TestSegmentedSeek(t *testing.T) {
+	defer func(a float64, r int64) { fileAhead, fileRead = a, r }(fileAhead, fileRead)
+	fileAhead, fileRead = 0.1, 1000
+	ms := newMediaServer(t)
+	p := newMediaPage(t)
+	loadHTML(t, p, mediaLog+`<video id=v src="`+ms.URL+`/av.webm"></video>`)
+	waitFor(t, p, `log.includes('v:canplay')`, "true")
+	if got := eval(t, p, `v.buffered.end(0) < 0.9`); got != "true" {
+		t.Fatalf("read ahead too far: %s", eval(t, p, `ranges(v.buffered)`))
+	}
+	eval(t, p, `log = []; v.currentTime = 0.9; 0`)
+	waitFor(t, p, `log.includes('v:seeked')`, "true")
+	if got := eval(t, p, `[v.currentTime, ranges(v.buffered).split(' ').length > 1 || v.buffered.start(0) > 0.5].join()`); got != "0.9,true" {
+		t.Errorf("after the seek: %s (%s)", got, eval(t, p, `ranges(v.buffered)`))
+	}
+}
+
+// WebM byte streams in a SourceBuffer.
+func TestMSEWebM(t *testing.T) {
+	ms := newMediaServer(t)
+	p, host := newHostPage(t)
+	msePage(t, p, ms.URL)
+	eval(t, p, `run(async () => {
+  window.ok = MediaSource.isTypeSupported('video/webm; codecs="vp09.00.10.08, opus"');
+  await open();
+  window.sb = ms.addSourceBuffer('video/webm; codecs="vp9, opus"');
+  const b = new Uint8Array(await get('av.webm'));
+  for (let i = 0; i < b.length; i += 2000) await append(sb, b.subarray(i, i + 2000));
+  ms.endOfStream();
+}); 0`)
+	waitFor(t, p, `done`, "ok")
+	if got := eval(t, p, `[ok, ranges(sb.buffered), ms.duration, v.videoWidth].join()`); got != "true,0.00-1.02,1.021,64" {
+		t.Errorf("webm: %s", got)
+	}
+	eval(t, p, `log = []; v.play(); 0`)
+	waitFor(t, p, `log.includes('v:ended')`, "true")
+	_, tracks, samples, _, _, _ := host.player()
+	if len(tracks) != 2 || !strings.HasPrefix(tracks[0].Codec, "vp09.") || tracks[0].ConfigBox != "vpcC" || tracks[1].Codec != "opus" ||
+		len(samples[0]) != 25 || len(samples[1]) < 50 {
+		t.Errorf("host: %+v, %d and %d samples", tracks, len(samples[0]), len(samples[1]))
 	}
 }

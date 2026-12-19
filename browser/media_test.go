@@ -42,6 +42,9 @@ func newMediaServer(t *testing.T) *mediaServer {
 		}
 		data, err := os.ReadFile("../internal/mp4/testdata/" + name)
 		if err != nil {
+			data, err = os.ReadFile("../internal/webm/testdata/" + name)
+		}
+		if err != nil {
 			http.NotFound(w, r)
 			return
 		}
@@ -59,9 +62,19 @@ func newMediaServer(t *testing.T) *mediaServer {
 	return ms
 }
 
+// newHostPage returns a page that plays Chrome's types, whose host is a
+// fakeHost.
+func newHostPage(t *testing.T) (*Page, *fakeHost) {
+	t.Helper()
+	p := newMediaPage(t)
+	h := newFakeHost()
+	p.SetMediaHost(h)
+	return p, h
+}
+
 func newMediaPage(t *testing.T) *Page {
 	t.Helper()
-	b := New(Options{LoadMedia: true})
+	b := New(Options{Video: ChromeVideo, Audio: ChromeAudio})
 	t.Cleanup(b.Close)
 	return b.NewPage()
 }
@@ -83,6 +96,7 @@ func waitFor(t *testing.T, p *Page, expr, want string) {
 // mediaLog is a script that records the events of the media elements.
 const mediaLog = `<script>
 window.log = [];
+window.ranges = r => Array.from({length: r.length}, (_, i) => r.start(i).toFixed(2) + '-' + r.end(i).toFixed(2)).join(' ');
 for (const t of ['loadstart','durationchange','resize','loadedmetadata','loadeddata','canplay','canplaythrough','play','playing','pause','ended','seeking','seeked','emptied','abort','error','suspend','waiting'])
   document.addEventListener(t, e => log.push((e.target.id || e.target.localName) + ':' + t), true);
 </script>`
@@ -218,29 +232,57 @@ func TestMediaSourceFallback(t *testing.T) {
 	}
 }
 
-// A resource in a format scout doesn't read plays on the clock alone, for
-// an unknown duration; so do media without LoadMedia.
-func TestMediaUnreadFormat(t *testing.T) {
+// A resource of a type the browser doesn't read fails to load; without
+// players, no media do (and nothing is fetched).
+func TestMediaUnplayable(t *testing.T) {
 	ms := newMediaServer(t)
 	p := newMediaPage(t)
-	loadHTML(t, p, mediaLog+`<video id=v src="`+ms.URL+`/clip.webm"></video><script>
-window.played = 'pending'; v.play().then(() => played = 'resolved', e => played = e.name);
-</script>`)
-	waitFor(t, p, `played`, "resolved")
-	if got := eval(t, p, `[v.duration, v.readyState, v.paused, v.error, log.includes('v:loadedmetadata')].join()`); got != "NaN,4,false,,true" {
-		t.Errorf("unread format: %s", got)
+	loadHTML(t, p, mediaLog+`<video id=v src="`+ms.URL+`/clip.ogv"></video>`)
+	waitFor(t, p, `log.includes('v:error')`, "true")
+	if got := eval(t, p, `[v.error.code, v.networkState, v.readyState].join()`); got != "4,3,0" {
+		t.Errorf("unread type: %s", got)
 	}
 
-	_, q := newTestPage(t) // (no LoadMedia)
+	_, q := newTestPage(t) // (no players)
 	before := ms.hits.Load()
-	loadHTML(t, q, mediaLog+`<video id=v src="`+ms.URL+`/av.mp4"></video>`)
-	waitFor(t, q, `log.includes('v:canplaythrough')`, "true")
-	if got := eval(t, q, `[v.duration, v.videoWidth, v.readyState].join()`); got != "NaN,0,4" {
-		t.Errorf("without LoadMedia: %s", got)
+	loadHTML(t, q, mediaLog+`<video id=v src="`+ms.URL+`/av.mp4"></video><script>
+window.played = 'pending'; v.play().then(() => played = 'resolved', e => played = e.name);
+</script>`)
+	waitFor(t, q, `log.includes('v:error')`, "true")
+	waitFor(t, q, `played`, "NotSupportedError")
+	if got := eval(t, q, `[v.error.code, v.canPlayType('video/mp4'), typeof MediaSource].join()`); got != "4,,undefined" {
+		t.Errorf("without players: %s", got)
 	}
 	if n := ms.hits.Load() - before; n != 0 {
-		t.Errorf("without LoadMedia: %d requests", n)
+		t.Errorf("without players: %d requests", n)
 	}
+}
+
+// The players' types: what canPlayType answers, and the tracks that play.
+func TestMediaPlayers(t *testing.T) {
+	b := New(Options{Video: &VideoPlayer{Types: []MediaType{{"video/mp4", []string{"avc1"}}}},
+		Audio: &AudioPlayer{Types: []MediaType{{"audio/mpeg", nil}}}})
+	t.Cleanup(b.Close)
+	p := b.NewPage()
+	ms := newMediaServer(t)
+	loadHTML(t, p, mediaLog+`<video id=v src="`+ms.URL+`/av.mp4"></video><audio id=a src="`+ms.URL+`/audio.m4a"></audio>`)
+	for expr, want := range map[string]string{
+		`v.canPlayType('video/mp4; codecs="avc1.42E01E"')`:               "probably",
+		`v.canPlayType('video/mp4; codecs="avc1"')`:                      "maybe",
+		`v.canPlayType('video/mp4')`:                                     "maybe",
+		`v.canPlayType('video/mp4; codecs="avc1.42E01E, mp4a.40.2"')`:    "",
+		`v.canPlayType('video/webm')`:                                    "",
+		`v.canPlayType('audio/mpeg')`:                                    "probably",
+		`v.canPlayType('audio/mp4')`:                                     "",
+		`MediaSource.isTypeSupported('video/mp4; codecs="avc1.4d400a"')`: "true",
+	} {
+		if got := eval(t, p, expr); got != want {
+			t.Errorf("%s = %q, want %q", expr, got, want)
+		}
+	}
+	// the video plays without its audio track (no AAC); the AAC file
+	// doesn't
+	waitFor(t, p, `log.includes('v:canplaythrough') && log.includes('a:error')`, "true")
 }
 
 func TestMediaNotFound(t *testing.T) {
@@ -307,8 +349,7 @@ func TestMediaControlsClick(t *testing.T) {
 
 // fakeHost records what a page asks of its MediaHost.
 type fakeHost struct {
-	gate     chan struct{}   // Enqueue waits until it is closed (nil: never)
-	deny     map[string]bool // codecs it doesn't decode
+	gate     chan struct{} // Enqueue waits until it is closed (nil: never)
 	mu       sync.Mutex
 	reformat map[int][]int // by player, the tracks reformatted
 	opened   map[int][]MediaTrack
@@ -369,8 +410,6 @@ func (h *fakeHost) Reformat(id, track int, t MediaTrack) {
 	h.reformat[id] = append(h.reformat[id], track)
 }
 
-func (h *fakeHost) Decodes(codec string) bool { return !h.deny[codec] }
-
 func (h *fakeHost) ClosePlayer(id int) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -388,9 +427,7 @@ func (h *fakeHost) player() (int, []MediaTrack, [][]MediaSample, []MediaPlayback
 
 func TestMediaHost(t *testing.T) {
 	ms := newMediaServer(t)
-	_, p := newTestPage(t) // (a host loads media without LoadMedia)
-	host := newFakeHost()
-	p.SetMediaHost(host)
+	p, host := newHostPage(t)
 	loadHTML(t, p, mediaLog+`<video id=v src="`+ms.URL+`/av.mp4"></video>`)
 	waitFor(t, p, `v.readyState`, "4")
 	// (the rest of the lookahead follows the start)
@@ -473,8 +510,7 @@ func TestMediaHost(t *testing.T) {
 // paint order: what is painted after it is in a document layer above.
 func TestMediaVideoLayer(t *testing.T) {
 	ms := newMediaServer(t)
-	_, p := newTestPage(t)
-	p.SetMediaHost(newFakeHost())
+	p, _ := newHostPage(t)
 	loadHTML(t, p, `<body style="margin:0"><div style="height:100px"></div>
 <video id=v src="`+ms.URL+`/av.mp4" poster="data:image/gif;base64,R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw==" style="display:block;width:320px;height:240px;object-fit:cover"></video>
 <p style="position:relative;margin-top:-20px">over the video</p></body>`)
@@ -527,10 +563,8 @@ func TestMediaVideoLayer(t *testing.T) {
 // gets ready, and the seek completes.
 func TestMediaSeekWhilePriming(t *testing.T) {
 	ms := newMediaServer(t)
-	_, p := newTestPage(t)
-	host := newFakeHost()
+	p, host := newHostPage(t)
 	host.gate = make(chan struct{})
-	p.SetMediaHost(host)
 	loadHTML(t, p, mediaLog) // (a video without data delays the load event)
 	eval(t, p, `window.v = document.createElement('video'); v.id = 'v';
 v.addEventListener('loadedmetadata', () => v.currentTime = 0.5);
@@ -550,8 +584,7 @@ v.src = '`+ms.URL+`/av.mp4'; document.body.append(v); 0`)
 // video's layer is where the frame shows it.
 func TestMediaFrameVideo(t *testing.T) {
 	ms := newMediaServer(t)
-	_, p := newTestPage(t)
-	p.SetMediaHost(newFakeHost())
+	p, _ := newHostPage(t)
 	frame := `<body style='margin:0;background:white;height:400px'>` +
 		`<video id=fv src='` + ms.URL + `/av.mp4' poster='data:image/gif;base64,R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw==' style='display:block;width:200px;height:100px;margin:10px 0 0 20px'></video>` +
 		`<div style='position:absolute;left:30px;top:20px;width:40px;height:30px;background:rgb(255,0,0)'></div></body>`

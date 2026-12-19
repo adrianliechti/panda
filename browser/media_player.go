@@ -4,12 +4,12 @@ package browser
 // resource selection (the src attribute, or the <source> children in turn),
 // the playback clock and the events of each step.
 //
-// scout reads MP4 resources (internal/mp4): an element gets the resource's
+// What plays is the browser's (Options.Video and Options.Audio): scout
+// reads MP4 resources (internal/mp4), and an element gets the resource's
 // real duration and video size, and plays for that duration. A page with a
 // MediaHost has the host decode and present the samples (media_host.go);
-// without one, media play silently, on their clock. A resource in a format
-// scout doesn't read (WebM, Ogg, MP3...) plays on the clock alone, for an
-// unknown duration, so that pages waiting for it go on.
+// without one, media play silently, on their clock. A resource of another
+// type, or of codecs the browser doesn't play, fails to load.
 
 import (
 	"context"
@@ -21,6 +21,7 @@ import (
 	"golang.org/x/net/html"
 
 	"github.com/adrianliechti/scout/internal/mp4"
+	"github.com/adrianliechti/scout/internal/webm"
 	"github.com/adrianliechti/scout/js"
 )
 
@@ -75,7 +76,6 @@ type mediaState struct {
 	cancel      context.CancelFunc  // the fetch
 	res         *mediaResource
 	movie       *mp4.Movie
-	simulated   bool    // a resource in a format scout doesn't read: it plays on the clock alone
 	duration    float64 // NaN: no media resource
 	videoW      int
 	videoH      int
@@ -91,9 +91,10 @@ type mediaState struct {
 	tick     *time.Timer
 	feed     *mediaFeed // the page's host plays the resource
 	lastTick time.Time
-	ms       *msObj  // the media source attached (media_source.go)
-	hadData  bool    // loadeddata fired
-	limit    float64 // the clock stops here: where a media source's data ends
+	ms       *msObj      // the media source attached (media_source.go)
+	fs       *fileSource // a segmented file read into ms (media_file.go)
+	hadData  bool        // loadeddata fired
+	limit    float64     // the clock stops here: where a media source's data ends
 }
 
 func (c *Context) media(n *html.Node) *mediaState {
@@ -208,6 +209,10 @@ func (c *Context) mediaAbort(m *mediaState) {
 		m.feed = nil
 		c.mediaShown(m)
 	}
+	if m.fs != nil {
+		c.fsClose(m.fs)
+		m.fs = nil
+	}
 	if m.ms != nil {
 		c.msDetach(m.ms)
 	}
@@ -247,7 +252,7 @@ func (c *Context) mediaLoad(n *html.Node) {
 	m.rate = m.defRate
 	m.errCode, m.errMsg, m.errMade = 0, "", false
 	m.autoplaying = true
-	m.movie, m.simulated, m.currentSrc, m.hadData = nil, false, "", false
+	m.movie, m.currentSrc, m.hadData = nil, "", false
 	m.tried = nil
 	c.mediaSelect(m)
 }
@@ -312,7 +317,7 @@ func (c *Context) mediaCandidates(m *mediaState) []mediaCandidate {
 			c.mediaSourceError(m, s)
 			continue
 		}
-		if t, ok := getAttr(s, "type"); ok && canPlayType(t) == "" {
+		if t, ok := getAttr(s, "type"); ok && c.canPlayType(t) == "" {
 			c.mediaSourceError(m, s)
 			continue
 		}
@@ -364,39 +369,34 @@ func (c *Context) mediaFetch(m *mediaState, cands []mediaCandidate, children boo
 				case <-ctx.Done():
 				}
 			}()
-			unsupported := -1
 			for i, req := range reqs {
 				timer := time.AfterFunc(timeout, cancel)
-				res, movie, out := fetchMedia(ctx, p, req)
+				found, out := fetchMedia(ctx, p, req, c.playsCodec)
 				timer.Stop()
 				if ctx.Err() != nil {
-					if res != nil {
-						res.close()
+					if found.res != nil {
+						found.res.close()
 					}
 					return
 				}
-				switch out {
-				case mediaOK:
+				if out == mediaOK {
 					loaded = true
-					c.mediaPost(m, gen, func() { c.mediaLoaded(m, res, movie, cands[i].url.String()) })
+					src := cands[i].url.String()
+					c.mediaPost(m, gen, func() {
+						if found.typ != "" {
+							c.fsStart(m, found.res, found.typ, found.cues, src)
+							return
+						}
+						c.mediaLoaded(m, found.res, found.movie, src)
+					})
 					return
-				case mediaUnsupported:
-					if unsupported < 0 {
-						unsupported = i
-					}
 				}
 				if children {
 					s := cands[i].src
 					c.mediaPost(m, gen, func() { c.dispatchSimple(c.wrap(s), "error", false, false) })
 				}
 			}
-			c.mediaPost(m, gen, func() {
-				if unsupported >= 0 {
-					c.mediaSimulate(m, cands[unsupported].url.String())
-					return
-				}
-				c.mediaFailed(m, children)
-			})
+			c.mediaPost(m, gen, func() { c.mediaFailed(m, children) })
 		}()
 	}
 	if len(cands) == 0 {
@@ -407,8 +407,8 @@ func (c *Context) mediaFetch(m *mediaState, cands []mediaCandidate, children boo
 		c.msAttach(m, ms, cands[0].url.String())
 		return
 	}
-	if !c.mediaFetches(cands[0].url) {
-		c.mediaSimulate(m, cands[0].url.String())
+	if !c.playsMedia() {
+		c.mediaFailed(m, children) // (the browser plays no media)
 		return
 	}
 	if attr(m.n, "preload") == "none" && !hasAttr(m.n, "autoplay") {
@@ -421,32 +421,84 @@ func (c *Context) mediaFetch(m *mediaState, cands []mediaCandidate, children boo
 	start()
 }
 
-// mediaFetches reports whether the page fetches media resources: with
-// Options.LoadMedia or a MediaHost, and those of data: and blob: URLs.
-func (c *Context) mediaFetches(u *url.URL) bool {
-	p := c.page
-	return p.b.opts.LoadMedia || p.mediaHostOf() != nil || u.Scheme == "data" || u.Scheme == "blob"
+// mediaFound is a media resource fetched: a progressive MP4 file and its
+// movie, or a segmented file (typ: its byte stream's type) and its index.
+type mediaFound struct {
+	res   *mediaResource
+	movie *mp4.Movie
+	typ   string
+	cues  []mp4.Cue
 }
 
-// fetchMedia opens a media resource and reads its movie.
-func fetchMedia(ctx context.Context, p *Page, req resourceRequest) (*mediaResource, *mp4.Movie, mediaOutcome) {
+// fetchMedia opens a media resource and reads its header: the tracks of
+// the codecs the browser plays (plays).
+func fetchMedia(ctx context.Context, p *Page, req resourceRequest, plays func(container, codec string) bool) (mediaFound, mediaOutcome) {
 	res, err := openMediaResource(ctx, p, req)
 	if err != nil {
-		return nil, nil, mediaFailedFetch
+		return mediaFound{}, mediaFailedFetch
 	}
-	if !mp4.Sniff(res.head(16)) {
+	fail := func(out mediaOutcome) (mediaFound, mediaOutcome) {
 		res.close()
-		return nil, nil, mediaUnsupported
+		return mediaFound{}, out
 	}
-	movie, err := mp4.Open(res, res.size)
-	if err != nil {
-		res.close()
-		if errors.Is(err, mp4.ErrNotMP4) || errors.Is(err, mp4.ErrFragmented) || errors.Is(err, mp4.ErrNoTracks) {
-			return nil, nil, mediaUnsupported
+	playable := func(container string, tracks []*mp4.Track) (kept []*mp4.Track, video bool) {
+		for _, t := range tracks {
+			if plays(container, t.Codec) {
+				kept = append(kept, t)
+				video = video || t.Kind == mp4.Video
+			}
 		}
-		return nil, nil, mediaFailedFetch
+		return kept, video
 	}
-	return res, movie, mediaOK
+	kind := func(video bool, container string) string {
+		if video {
+			return "video/" + container
+		}
+		return "audio/" + container
+	}
+	head := res.head(64 << 10)
+	switch {
+	case mp4.Sniff(head):
+		movie, err := mp4.Open(res, res.size)
+		if errors.Is(err, mp4.ErrFragmented) && movie != nil {
+			tracks, video := playable("mp4", movie.Tracks)
+			if len(tracks) == 0 {
+				return fail(mediaUnsupported)
+			}
+			return mediaFound{res: res, typ: kind(video, "mp4"), cues: mp4.FragmentIndex(res, res.size, movie)}, mediaOK
+		}
+		if err != nil {
+			if errors.Is(err, mp4.ErrNotMP4) || errors.Is(err, mp4.ErrNoTracks) {
+				return fail(mediaUnsupported)
+			}
+			return fail(mediaFailedFetch)
+		}
+		tracks, _ := playable("mp4", movie.Tracks)
+		if len(tracks) == 0 {
+			return fail(mediaUnsupported)
+		}
+		movie.Tracks = tracks
+		return mediaFound{res: res, movie: movie}, mediaOK
+	case len(head) >= 4 && string(head[:4]) == "\x1a\x45\xdf\xa3": // EBML: WebM
+		// its tracks, in its first bytes (else, unless they are all of a
+		// small file, they come later)
+		var wp webm.Parser
+		_, _, err := wp.Append(head)
+		in := wp.Init()
+		if err != nil && in == nil || in == nil && int64(len(head)) >= res.size {
+			return fail(mediaUnsupported)
+		}
+		video := true
+		if in != nil {
+			var tracks []*mp4.Track
+			if tracks, video = playable("webm", in.Tracks); len(tracks) == 0 {
+				return fail(mediaUnsupported)
+			}
+		}
+		cues, _ := webm.Index(res, res.size)
+		return mediaFound{res: res, typ: kind(video, "webm"), cues: cues}, mediaOK
+	}
+	return fail(mediaUnsupported)
 }
 
 // mediaFailed runs when no candidate could be fetched: for the src
@@ -506,16 +558,6 @@ func (c *Context) mediaLoaded(m *mediaState, res *mediaResource, movie *mp4.Movi
 			return
 		}
 	}
-	c.mediaReady(m)
-}
-
-// mediaSimulate plays a resource scout doesn't read on the clock alone.
-func (c *Context) mediaSimulate(m *mediaState, src string) {
-	m.cancel = nil
-	m.simulated, m.currentSrc = true, src
-	m.readyState = haveMetadata
-	m.since = time.Now()
-	c.mediaFire(m, "loadedmetadata")
 	c.mediaReady(m)
 }
 
@@ -715,6 +757,7 @@ func (c *Context) mediaSeek(m *mediaState, t float64) {
 			m.feed.seek(t, nil)
 		}
 		c.msUpdateReadyState(m)
+		c.fileTick(m)
 		return
 	}
 	if m.feed != nil {
@@ -790,6 +833,7 @@ func (c *Context) mediaTick(m *mediaState) {
 	}
 	if m.ms != nil {
 		c.msUpdateReadyState(m) // (it waits where the data runs out)
+		c.fileTick(m)
 		if !m.running {
 			return
 		}

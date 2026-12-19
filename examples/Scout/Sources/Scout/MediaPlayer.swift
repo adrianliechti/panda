@@ -75,23 +75,32 @@ final class MediaPlayer {
 
     // MARK: Formats
 
-    /// decodes reports whether a codec (an RFC 6381 codecs parameter)
-    /// plays here: H.264, HEVC, AV1 where the Mac decodes it in hardware,
-    /// AAC and MP3.
-    static func decodes(_ codec: String) -> Bool {
-        let c = codec.lowercased()
-        if c.hasPrefix("avc1") || c.hasPrefix("avc3") || c.hasPrefix("hvc1") || c.hasPrefix("hev1") {
-            return true
+    /// The codec types VideoToolbox decodes VP9 and AV1 as.
+    private static let vp9: CMVideoCodecType = 0x7670_3039 // 'vp09'
+    private static let av1: CMVideoCodecType = 0x6176_3031 // 'av01'
+
+    /// players are what the window plays, for scout_set_players: H.264,
+    /// HEVC, AAC and MP3 in MP4; VP9 (Apple's supplemental decoder) and
+    /// AV1 where the Mac decodes them in hardware, in MP4 and WebM; Opus.
+    static func players() -> (video: String, audio: String) {
+        VTRegisterSupplementalVideoDecoderIfAvailable(vp9)
+        let audio = ["mp4a.40.2", "mp4a.40.5", "mp4a.40.29", "mp4a.40.34", "mp3", "opus"]
+        var mp4 = ["avc1", "avc3", "hvc1", "hev1"]
+        var webm: [String] = []
+        if VTIsHardwareDecodeSupported(vp9) {
+            mp4.append("vp09")
+            webm += ["vp9", "vp09"]
         }
-        if c.hasPrefix("av01") {
-            return VTIsHardwareDecodeSupported(0x6176_3031) // 'av01'
+        if VTIsHardwareDecodeSupported(av1) {
+            mp4.append("av01")
+            webm += ["av1", "av01"]
         }
-        switch c {
-        case "mp4a.40.2", "mp4a.40.02", "mp4a.40.5", "mp4a.40.05", "mp4a.40.29", "mp4a.40.34", "mp4a.69", "mp4a.6b", "mp3":
-            return true
-        default:
-            return false
+        func list(_ codecs: [String]) -> String { codecs.joined(separator: ",") }
+        var video = "video/mp4:\(list(mp4 + audio));video/quicktime:\(list(mp4 + audio))"
+        if !webm.isEmpty {
+            video += ";video/webm:\(list(webm + ["opus"]))"
         }
+        return (video, "audio/mp4:\(list(audio));audio/x-m4a;audio/webm:opus")
     }
 
     /// reformat changes the format of a track's samples, from the next
@@ -115,7 +124,8 @@ final class MediaPlayer {
         switch format {
         case "avc1", "avc3": codec = kCMVideoCodecType_H264
         case "hvc1", "hev1": codec = kCMVideoCodecType_HEVC
-        case "av01": codec = 0x6176_3031 // 'av01', where VideoToolbox decodes AV1
+        case "av01": codec = av1 // (where VideoToolbox decodes AV1)
+        case "vp09": codec = vp9 // (its configuration, vpcC, from the stream's key frames)
         default: return nil
         }
         let atoms: [String: Any] = [box: Data(bytes: config, count: Int(t.config_size))]
@@ -128,36 +138,46 @@ final class MediaPlayer {
     }
 
     /// The format description of an audio track: AAC, whose magic cookie
-    /// is the track's ES_Descriptor, or MP3.
+    /// is the track's ES_Descriptor, MP3, or Opus.
     private static func audioFormat(_ t: scout_media_track) -> CMFormatDescription? {
         let codec = t.codec.map { String(cString: $0) } ?? ""
         var asbd = AudioStreamBasicDescription()
         asbd.mSampleRate = t.sample_rate > 0 ? t.sample_rate : 44100
         asbd.mChannelsPerFrame = UInt32(max(t.channels, 1))
         var cookie: Data?
-        switch t.object_type {
-        case 0x40, 0x66, 0x67, 0x68: // AAC
-            switch codec {
-            case "mp4a.40.5":
-                asbd.mFormatID = kAudioFormatMPEG4AAC_HE
-                asbd.mFramesPerPacket = 2048
-            case "mp4a.40.29":
-                asbd.mFormatID = kAudioFormatMPEG4AAC_HE_V2
-                asbd.mFramesPerPacket = 2048
-            default:
-                asbd.mFormatID = kAudioFormatMPEG4AAC
-                asbd.mFramesPerPacket = 1024
-            }
+        if codec == "opus" {
+            // the Opus identification header (OpusHead) is the cookie
+            asbd.mFormatID = kAudioFormatOpus
+            asbd.mSampleRate = 48000
+            asbd.mFramesPerPacket = 960 // (20 ms, what streams use)
             if let c = t.config, t.config_size > 0 {
                 cookie = Data(bytes: c, count: Int(t.config_size))
             }
-        case 0x69, 0x6B: // MPEG audio
-            asbd.mFormatID = kAudioFormatMPEGLayer3
-            asbd.mFramesPerPacket = 1152
-        default:
-            guard codec == "mp3" else { return nil }
-            asbd.mFormatID = kAudioFormatMPEGLayer3
-            asbd.mFramesPerPacket = 1152
+        } else {
+            switch t.object_type {
+            case 0x40, 0x66, 0x67, 0x68: // AAC
+                switch codec {
+                case "mp4a.40.5":
+                    asbd.mFormatID = kAudioFormatMPEG4AAC_HE
+                    asbd.mFramesPerPacket = 2048
+                case "mp4a.40.29":
+                    asbd.mFormatID = kAudioFormatMPEG4AAC_HE_V2
+                    asbd.mFramesPerPacket = 2048
+                default:
+                    asbd.mFormatID = kAudioFormatMPEG4AAC
+                    asbd.mFramesPerPacket = 1024
+                }
+                if let c = t.config, t.config_size > 0 {
+                    cookie = Data(bytes: c, count: Int(t.config_size))
+                }
+            case 0x69, 0x6B: // MPEG audio
+                asbd.mFormatID = kAudioFormatMPEGLayer3
+                asbd.mFramesPerPacket = 1152
+            default:
+                guard codec == "mp3" else { return nil }
+                asbd.mFormatID = kAudioFormatMPEGLayer3
+                asbd.mFramesPerPacket = 1152
+            }
         }
         var desc: CMFormatDescription?
         var status: OSStatus = noErr

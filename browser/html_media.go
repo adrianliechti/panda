@@ -4,95 +4,10 @@ package browser
 // playback (media_player.go).
 
 import (
-	"strings"
-
 	"golang.org/x/net/html"
 
 	"github.com/adrianliechti/scout/js"
 )
-
-// canPlayType answers HTMLMediaElement.canPlayType for the containers and
-// codecs a typical desktop browser plays.
-func canPlayType(t string) string {
-	parts := strings.Split(t, ";")
-	mime := strings.ToLower(strings.TrimSpace(parts[0]))
-	var codecs []string
-	hasCodecs := false
-	for _, p := range parts[1:] {
-		k, v, ok := strings.Cut(strings.TrimSpace(p), "=")
-		if !ok || !strings.EqualFold(strings.TrimSpace(k), "codecs") {
-			continue
-		}
-		hasCodecs = true
-		v = strings.Trim(strings.TrimSpace(v), `"`)
-		for _, cd := range strings.Split(v, ",") {
-			if cd = strings.TrimSpace(cd); cd != "" {
-				codecs = append(codecs, cd)
-			}
-		}
-	}
-	// Single-codec types: "probably" alone, and they take no codecs list
-	// (an empty one is tolerated).
-	switch mime {
-	case "audio/mp3", "audio/mpeg", "audio/aac", "audio/flac", "audio/x-flac", "audio/x-m4a":
-		if len(codecs) > 0 {
-			if mime == "audio/mpeg" && len(codecs) == 1 && codecs[0] == "mp3" {
-				return "probably"
-			}
-			return ""
-		}
-		return "probably"
-	}
-	allowed := map[string][]string{
-		"audio/webm": {"opus", "vorbis"},
-		"video/webm": {"vp8", "vp8.0", "vp9", "vp9.0", "av1", "opus", "vorbis"},
-		"audio/ogg":  {"opus", "vorbis", "flac"},
-		"video/ogg":  {"theora", "opus", "vorbis", "flac"},
-		"audio/wav":  {"1"},
-		"audio/mp4":  {"mp4a.40.2", "mp4a.40.5", "mp4a.67", "mp4a.40.29", "flac", "opus", "mp3"},
-		"video/mp4":  {"avc1.*", "mp4a.40.2", "mp4a.40.5", "mp4a.67", "mp4a.40.29", "flac", "opus", "vp9", "av01.*", "hev1.*", "hvc1.*"},
-	}
-	list, ok := allowed[mime]
-	if !ok {
-		return ""
-	}
-	if len(codecs) == 0 {
-		if hasCodecs {
-			return "maybe"
-		}
-		return "maybe"
-	}
-	result := "probably"
-	for _, cd := range codecs {
-		switch codecSupport(list, cd) {
-		case "":
-			return ""
-		case "maybe":
-			result = "maybe"
-		}
-	}
-	return result
-}
-
-// codecSupport matches one codec against a container's codec list:
-// "probably" for a full match, "maybe" for one without its profile.
-func codecSupport(list []string, cd string) string {
-	for _, a := range list {
-		if strings.HasSuffix(a, ".*") {
-			if prefix := strings.TrimSuffix(a, "*"); strings.HasPrefix(cd, prefix) && len(cd) > len(prefix) {
-				return "probably"
-			}
-		} else if cd == a {
-			return "probably"
-		}
-	}
-	for _, a := range list {
-		if cd == strings.TrimSuffix(a, ".*") || strings.HasPrefix(a, cd+".") {
-			return "maybe"
-		}
-	}
-	return ""
-}
 
 func (c *Context) installHTMLMedia(media, audio, video *class) {
 	for i, k := range []string{"NETWORK_EMPTY", "NETWORK_IDLE", "NETWORK_LOADING", "NETWORK_NO_SOURCE"} {
@@ -210,7 +125,7 @@ func (c *Context) installHTMLMedia(media, audio, video *class) {
 		c.mediaLoad(c.thisElement(call.This()))
 		return js.Undefined, nil
 	})
-	media.method("canPlayType", func(call *js.Call) (js.Value, error) { return js.Str(canPlayType(call.String(0))), nil })
+	media.method("canPlayType", func(call *js.Call) (js.Value, error) { return js.Str(c.canPlayType(call.String(0))), nil })
 	// Chrome's: controlsList, Remote Playback's attribute, lazy loading,
 	// Encrypted Media (no key systems) and Audio Output Devices (only the
 	// default output); remote is media.js's.

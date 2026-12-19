@@ -57,12 +57,15 @@ type Options struct {
 	// images are not fetched: they fire load with no natural size
 	// (html_image.go).
 	LoadImages bool
-	// LoadMedia fetches the resources of <audio> and <video> elements, so
-	// that they get their real duration and video size and play for that
-	// long (MP4; other formats play on the clock alone). By default media
-	// are not fetched: they get no metadata and play on the clock for an
-	// unknown duration. A page with a MediaHost always fetches them.
-	LoadMedia bool
+	// Video and Audio say what the media elements play: the types and
+	// codecs that canPlayType, MediaSource.isTypeSupported and
+	// navigator.mediaCapabilities take. Media of those types load and
+	// play: a page's MediaHost decodes and presents them, and without one
+	// they play silently, on their clock. With neither, no media play: a
+	// media element's resource fails to load, as in a browser that
+	// decodes nothing. ChromeVideo and ChromeAudio answer as Chrome does.
+	Video *VideoPlayer
+	Audio *AudioPlayer
 	// WebMCP exposes document.modelContext and its interfaces, with which a
 	// page offers tools to an agent. Chrome keeps WebMCP behind a flag, so
 	// by default pages do not see it.

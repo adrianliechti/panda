@@ -342,13 +342,15 @@ go run ./tools/pagecompare -snapshot -font Arial https://www.blick.ch/
   five to twenty times slower. No GC, typed function references,
   memory64, multiple memories or relaxed SIMD. Workers share the page's
   event loop, so `memory.atomic.wait` cannot block.
-- No audio or video decoding. With `browser.Options.LoadMedia`, `<audio>`
-  and `<video>` read MP4 files, and Media Source Extensions take
-  fragmented MP4 (hls.js, dash.js and the like), for their duration and
-  video size, and play on a clock, with their events; a
+- No audio or video decoding. A browser plays the media types its
+  `Options.Video` and `Options.Audio` list, none by default (`-media`, or
+  `browser.ChromeVideo` and `ChromeAudio`, take Chrome's); they are what
+  `canPlayType` and `MediaSource.isTypeSupported` say. `<audio>` and
+  `<video>` read MP4 and WebM files, and Media Source Extensions take
+  fragmented MP4 and WebM (hls.js, dash.js and the like), for their
+  duration and video size, and play on a clock, with their events; a
   `browser.MediaHost` (the [Scout app](examples/Scout)'s) decodes and
-  presents them. Other formats play on the clock alone, for an unknown
-  duration.
+  presents them.
 
 ## License
 

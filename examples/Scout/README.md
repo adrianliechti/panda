@@ -69,18 +69,23 @@ it and fitted by its `object-fit`. Until a video plays, its poster shows.
 
 Streaming players (hls.js, dash.js, Shaka...) build the resource
 themselves with Media Source Extensions: the engine parses the
-fragmented MP4 segments they append into track buffers, and its player
-gets their frames as they come, with a new format when the stream
+fragmented MP4 or WebM segments they append into track buffers, and its
+player gets their frames as they come, with a new format when the stream
 switches quality (`media_reformat`). The element plays while the data
-lasts and waits for more, as Chrome's does; `MediaSource.isTypeSupported`
-asks the window what it decodes (`media_decodes`). A video in a frame
-(an embed) shows the same way: the engine paints the frame's document in
-parts, below and above the video's layer.
+lasts and waits for more, as Chrome's does. A fragmented MP4 file or a
+WebM file plays the same way, the engine reading it ahead of the
+position and seeking through its index. A video in a frame (an embed)
+shows as well: the engine paints the frame's document in parts, below
+and above the video's layer.
 
-It plays H.264, HEVC (and AV1 where the Mac decodes it) with AAC or MP3,
-in MP4: no WebM (players that offer it fall back to MP4), and no
-encrypted media. scout draws no media controls: a click on a video with
-`controls` plays or pauses it.
+What plays is what the Mac decodes, which the app tells the engine as it
+starts (`scout_set_players`, from `MediaPlayer.players`): H.264 and HEVC
+with AAC, MP3 or Opus, in MP4; VP9 (with Apple's supplemental decoder)
+and AV1 where the Mac decodes them in hardware, in MP4 and WebM, with
+Opus. `canPlayType` and `MediaSource.isTypeSupported` say so, and
+players that offer other types fall back to these. No VP8 or Vorbis, and
+no encrypted media. scout draws no media controls: a click on a video
+with `controls` plays or pauses it.
 
 ## Web Inspector
 

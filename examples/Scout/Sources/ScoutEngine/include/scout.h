@@ -214,14 +214,18 @@ typedef struct {
     void (*media_playback)(void *context, int32_t player, double time, double rate, double volume, int32_t muted);
     // media_close closes it.
     void (*media_close)(void *context, int32_t player);
-    // media_decodes reports whether the window decodes a codec (an RFC
-    // 6381 codecs parameter, "avc1.64001f"), for MediaSource.isTypeSupported.
-    int32_t (*media_decodes)(void *context, const char *codec);
 } scout_callbacks;
 
 // (The Go side includes this file for its types, and exports the
 // functions itself.)
 #ifndef SCOUT_TYPES_ONLY
+
+// scout_set_players says what the window plays (browser.Options.Video and
+// Audio), before the first tab opens: media types and the codecs of each,
+// "video/mp4:avc1,hvc1,mp4a.40.2;video/webm:vp09,opus" for video and
+// "audio/mp4:mp4a.40.2;audio/x-m4a" for audio (NULL or "": none). Pages
+// play those, and canPlayType and MediaSource.isTypeSupported say so.
+void scout_set_players(const char *video, const char *audio);
 
 // scout_tab_new opens a tab of width × height CSS px at scale device px
 // per CSS px, showing input (a URL, a host name or words to search for;

@@ -17,7 +17,8 @@ import (
 // window: it decodes the samples the page gives it and presents them, on
 // a clock the page sets, the video in the compositor's video layers
 // (VideoLayer). The Scout app's host decodes with VideoToolbox and
-// AudioToolbox. A page without a host plays its media silently: their
+// AudioToolbox. What it gets is what the browser plays (Options.Video and
+// Options.Audio). A page without a host plays its media silently: their
 // clocks run and their events fire as they would.
 //
 // The page calls a host from its goroutines, for each player in order:
@@ -39,10 +40,6 @@ type MediaHost interface {
 	SetPlayback(id int, p MediaPlayback)
 	// ClosePlayer closes a player.
 	ClosePlayer(id int)
-	// Decodes reports whether the host decodes a codec (an RFC 6381
-	// codecs parameter, "avc1.64001f"): a Media Source takes the types
-	// whose codecs it decodes. It is called on the page's event loop.
-	Decodes(codec string) bool
 }
 
 // MediaTrack is a track of a player's resource.
