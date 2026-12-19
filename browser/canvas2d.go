@@ -17,8 +17,8 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/adrianliechti/scout/js"
 	"golang.org/x/net/html"
-	"scout/js"
 )
 
 // Canvas objects canvas.js holds as opaque handles.

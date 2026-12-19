@@ -1,9 +1,9 @@
 package browser
 
 import (
+	"github.com/adrianliechti/scout/internal/htmlparse"
+	"github.com/adrianliechti/scout/js"
 	"golang.org/x/net/html"
-	"scout/internal/htmlparse"
-	"scout/js"
 )
 
 // The script-created parser: document.open() empties the document and

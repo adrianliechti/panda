@@ -4,7 +4,7 @@ import (
 	"strconv"
 	"sync"
 
-	"scout/js"
+	"github.com/adrianliechti/scout/js"
 )
 
 // Dynamic objects: objects whose properties are computed by Go (NodeList,

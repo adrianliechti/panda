@@ -4,10 +4,10 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/adrianliechti/scout/internal/htmlparse"
+	"github.com/adrianliechti/scout/js"
 	"golang.org/x/net/html"
 	"golang.org/x/net/html/atom"
-	"scout/internal/htmlparse"
-	"scout/js"
 )
 
 // installWebAPIHelpers adds the native helpers used by webapis.js to the

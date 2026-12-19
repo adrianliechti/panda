@@ -9,7 +9,7 @@ after them and cite the section. Only the standard library is used.
 The embedding API is our own, designed for a browser host (DOM classes with
 thousands of natives, wrappers mapping back to Go objects, several realms per
 page, an HTML event loop, ES modules). It is documented in [doc.go](doc.go)
-(`go doc scout/js`).
+(`go doc github.com/adrianliechti/scout/js`).
 
 ## Layout
 

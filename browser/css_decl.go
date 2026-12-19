@@ -7,8 +7,8 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/adrianliechti/scout/js"
 	"golang.org/x/net/html"
-	"scout/js"
 )
 
 type cssDeclKind uint8

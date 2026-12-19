@@ -7,7 +7,7 @@ import (
 
 	"golang.org/x/net/html"
 
-	"scout/js"
+	"github.com/adrianliechti/scout/js"
 )
 
 // Cross-realm access.

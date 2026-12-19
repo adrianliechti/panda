@@ -24,8 +24,8 @@ import (
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"scout/agent"
-	"scout/browser"
+	"github.com/adrianliechti/scout/agent"
+	"github.com/adrianliechti/scout/browser"
 )
 
 // Options configure the MCP server.

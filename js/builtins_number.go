@@ -7,7 +7,7 @@ import (
 	"strconv"
 	"strings"
 
-	"scout/js/parser"
+	"github.com/adrianliechti/scout/js/parser"
 )
 
 // Number (§21.1), Math (§21.3) and BigInt (§21.2).

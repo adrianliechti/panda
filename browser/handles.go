@@ -4,7 +4,7 @@ import (
 	"strconv"
 	"sync"
 
-	"scout/js"
+	"github.com/adrianliechti/scout/js"
 )
 
 // HandleTable maps remote object ids (as used by CDP) to JavaScript values

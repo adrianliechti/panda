@@ -18,7 +18,7 @@ import (
 
 	"golang.org/x/net/publicsuffix"
 
-	"scout"
+	"github.com/adrianliechti/scout"
 )
 
 // DefaultUserAgent is used when Options.UserAgent is empty.

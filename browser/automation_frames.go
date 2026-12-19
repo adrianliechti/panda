@@ -4,8 +4,8 @@ import (
 	"net/http"
 	"net/url"
 
+	"github.com/adrianliechti/scout/js"
 	"golang.org/x/net/html"
-	"scout/js"
 )
 
 // Browsing contexts for automation front-ends (WebDriver window handles and

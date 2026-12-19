@@ -1,8 +1,8 @@
 package browser
 
 import (
+	"github.com/adrianliechti/scout/js"
 	"golang.org/x/net/html"
-	"scout/js"
 )
 
 // mediaTrackMutation runs the <track> insertion steps: when a track element

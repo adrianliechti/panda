@@ -10,9 +10,9 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/adrianliechti/scout/internal/htmlparse"
+	"github.com/adrianliechti/scout/js"
 	"golang.org/x/net/html"
-	"scout/internal/htmlparse"
-	"scout/js"
 )
 
 // ---------------------------------------------------------------------------

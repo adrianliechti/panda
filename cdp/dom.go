@@ -4,10 +4,10 @@ import (
 	"math"
 	"strings"
 
+	"github.com/adrianliechti/scout/js"
 	"golang.org/x/net/html"
-	"scout/js"
 
-	"scout/browser"
+	"github.com/adrianliechti/scout/browser"
 )
 
 func init() {

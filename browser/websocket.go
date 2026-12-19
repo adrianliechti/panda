@@ -16,7 +16,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"scout/js"
+	"github.com/adrianliechti/scout/js"
 )
 
 // WebSocket client (RFC 6455) behind net.js. The opening handshake goes

@@ -30,8 +30,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/adrianliechti/scout/js"
 	"golang.org/x/net/html"
-	"scout/js"
 )
 
 const cssFrameMs = 1000.0 / 60

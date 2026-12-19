@@ -4,7 +4,7 @@ import (
 	"errors"
 	"sync/atomic"
 
-	"scout/js"
+	"github.com/adrianliechti/scout/js"
 )
 
 // errFrozen is returned by JavaScript entry points of a frozen page.

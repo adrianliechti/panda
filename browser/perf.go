@@ -8,7 +8,7 @@ import (
 	"sync"
 	"time"
 
-	"scout/js"
+	"github.com/adrianliechti/scout/js"
 )
 
 // Resource Timing: the requests a document makes (scripts, fetch, XHR,

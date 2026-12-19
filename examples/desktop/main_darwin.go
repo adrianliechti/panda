@@ -20,7 +20,7 @@ import (
 	"runtime"
 	"unsafe"
 
-	"scout/browser"
+	"github.com/adrianliechti/scout/browser"
 )
 
 func init() {

@@ -5,8 +5,8 @@ import (
 
 	"golang.org/x/net/html"
 
-	"scout/js"
-	"scout/layout"
+	"github.com/adrianliechti/scout/js"
+	"github.com/adrianliechti/scout/layout"
 )
 
 // CSSOM View geometry of elements: offset*, client*, scroll* and element

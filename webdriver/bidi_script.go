@@ -9,10 +9,10 @@ import (
 
 	"golang.org/x/net/html"
 
-	"scout/browser"
-	"scout/internal/jsport"
-	"scout/js"
-	"scout/js/parser"
+	"github.com/adrianliechti/scout/browser"
+	"github.com/adrianliechti/scout/internal/jsport"
+	"github.com/adrianliechti/scout/js"
+	"github.com/adrianliechti/scout/js/parser"
 )
 
 type serOpts struct {

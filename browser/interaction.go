@@ -5,8 +5,8 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/adrianliechti/scout/js"
 	"golang.org/x/net/html"
-	"scout/js"
 )
 
 // clickFromScript implements HTMLElement.click().

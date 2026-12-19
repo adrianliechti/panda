@@ -7,8 +7,8 @@ import (
 
 	"golang.org/x/net/html"
 
-	"scout/js"
-	"scout/layout"
+	"github.com/adrianliechti/scout/js"
+	"github.com/adrianliechti/scout/layout"
 )
 
 // Geometry comes from scout/layout (layout_style.go maps computed styles):

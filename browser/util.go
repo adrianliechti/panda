@@ -6,7 +6,7 @@ import (
 	"regexp"
 	"unicode/utf16"
 
-	"scout/js"
+	"github.com/adrianliechti/scout/js"
 )
 
 func toUTF16(s string) []uint16 { return utf16.Encode([]rune(s)) }

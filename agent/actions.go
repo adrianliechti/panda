@@ -10,12 +10,12 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/adrianliechti/scout/js"
 	"golang.org/x/net/html"
-	"scout/js"
 
-	"scout/ax"
-	"scout/browser"
-	"scout/markdown"
+	"github.com/adrianliechti/scout/ax"
+	"github.com/adrianliechti/scout/browser"
+	"github.com/adrianliechti/scout/markdown"
 )
 
 // Click clicks the element with the given id.

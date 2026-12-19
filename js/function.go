@@ -3,7 +3,7 @@ package js
 import (
 	"strings"
 
-	"scout/js/parser"
+	"github.com/adrianliechti/scout/js/parser"
 )
 
 // closure is the internal data of a bytecode function object.

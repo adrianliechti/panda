@@ -10,10 +10,10 @@ import (
 
 	"golang.org/x/net/html"
 
-	"scout/ax"
-	"scout/browser"
-	"scout/internal/jsport"
-	"scout/js"
+	"github.com/adrianliechti/scout/ax"
+	"github.com/adrianliechti/scout/browser"
+	"github.com/adrianliechti/scout/internal/jsport"
+	"github.com/adrianliechti/scout/js"
 )
 
 // Web element, shadow root, window and frame reference keys.

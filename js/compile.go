@@ -5,7 +5,7 @@ import (
 	"slices"
 	"sync"
 
-	"scout/js/parser"
+	"github.com/adrianliechti/scout/js/parser"
 )
 
 // sourceInfo is shared by all functions compiled from one source text.

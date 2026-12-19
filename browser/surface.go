@@ -6,7 +6,7 @@ import (
 	"strings"
 	"sync"
 
-	"scout/js"
+	"github.com/adrianliechti/scout/js"
 )
 
 // Chrome's surface. Scripts that fingerprint the browser read the shape of

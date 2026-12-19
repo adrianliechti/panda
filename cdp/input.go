@@ -1,7 +1,7 @@
 package cdp
 
 import (
-	"scout/browser"
+	"github.com/adrianliechti/scout/browser"
 )
 
 func init() {

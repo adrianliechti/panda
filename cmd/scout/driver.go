@@ -12,8 +12,8 @@ import (
 	"syscall"
 	"time"
 
-	"scout/browser"
-	"scout/webdriver"
+	"github.com/adrianliechti/scout/browser"
+	"github.com/adrianliechti/scout/webdriver"
 )
 
 // runDriver serves scout over WebDriver: the classic HTTP protocol

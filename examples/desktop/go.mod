@@ -1,8 +1,8 @@
-module scout/examples/desktop
+module github.com/adrianliechti/scout/examples/desktop
 
 go 1.27.5
 
-require scout v0.0.0
+require github.com/adrianliechti/scout v0.0.0
 
 require (
 	github.com/tetratelabs/wazero v1.12.0 // indirect
@@ -12,4 +12,4 @@ require (
 	golang.org/x/text v0.45.0 // indirect
 )
 
-replace scout => ../..
+replace github.com/adrianliechti/scout => ../..

@@ -9,7 +9,7 @@ import (
 	"strconv"
 	"strings"
 
-	"scout/js"
+	"github.com/adrianliechti/scout/js"
 )
 
 // Helpers between the browser and the JavaScript engine (scout/js). See

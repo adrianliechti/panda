@@ -6,7 +6,7 @@ import (
 	"math/big"
 	"time"
 
-	"scout/js/parser"
+	"github.com/adrianliechti/scout/js/parser"
 )
 
 // ---------------------------------------------------------------------------

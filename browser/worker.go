@@ -7,7 +7,7 @@ import (
 	"strconv"
 	"sync"
 
-	"scout/js"
+	"github.com/adrianliechti/scout/js"
 )
 
 // Dedicated workers (HTML "Web workers"). Each worker runs its script in a

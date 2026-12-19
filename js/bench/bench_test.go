@@ -17,7 +17,7 @@ import (
 	"strings"
 	"testing"
 
-	"scout/js"
+	"github.com/adrianliechti/scout/js"
 )
 
 // node is a stand-in for *html.Node.

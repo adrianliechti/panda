@@ -4,8 +4,8 @@ import (
 	"math"
 	"strconv"
 
+	"github.com/adrianliechti/scout/js"
 	"golang.org/x/net/html"
-	"scout/js"
 )
 
 // The image of an input element in the Image Button state (type=image):

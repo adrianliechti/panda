@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"scout/browser"
+	"github.com/adrianliechti/scout/browser"
 )
 
 func TestNavigateFileURLWithoutAuthority(t *testing.T) {

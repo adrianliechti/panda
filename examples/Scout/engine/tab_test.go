@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"scout/browser"
+	"github.com/adrianliechti/scout/browser"
 )
 
 func TestResolveInput(t *testing.T) {

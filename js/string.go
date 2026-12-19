@@ -5,7 +5,7 @@ import (
 	"unicode/utf16"
 	"unicode/utf8"
 
-	"scout/js/parser"
+	"github.com/adrianliechti/scout/js/parser"
 )
 
 // String is an immutable JavaScript string (a sequence of UTF-16 code

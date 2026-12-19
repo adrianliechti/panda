@@ -13,7 +13,7 @@ import (
 
 	"golang.org/x/net/html"
 
-	"scout/browser"
+	"github.com/adrianliechti/scout/browser"
 )
 
 // Options select what is rendered.

@@ -4,7 +4,7 @@ import (
 	_ "embed"
 	"fmt"
 
-	"scout/js"
+	"github.com/adrianliechti/scout/js"
 )
 
 // The JavaScript part of the platform is split by area. Each file is a

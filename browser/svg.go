@@ -8,7 +8,7 @@ import (
 	_ "embed"
 	"strconv"
 
-	"scout/js"
+	"github.com/adrianliechti/scout/js"
 )
 
 //go:embed svg.js

@@ -1567,7 +1567,7 @@ func (r *fileRW) visitFunc(n ast.Node, ft *ast.FuncType, body *ast.BlockStmt) {
 func (r *fileRW) fixImports(out string) string {
 	q := `"` + gojaPath + `"`
 	if strings.Contains(out, "js.") || r.usesJS {
-		return strings.Replace(out, q, `"scout/js"`, 1)
+		return strings.Replace(out, q, `"github.com/adrianliechti/scout/js"`, 1)
 	}
 	// drop the import line
 	lines := strings.Split(out, "\n")

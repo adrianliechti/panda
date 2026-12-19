@@ -3,9 +3,9 @@ package browser
 import (
 	"strings"
 
+	"github.com/adrianliechti/scout/internal/htmlparse"
 	"golang.org/x/net/html"
 	"golang.org/x/net/html/atom"
-	"scout/internal/htmlparse"
 )
 
 // HTML fragment serialization as specified for innerHTML/outerHTML.

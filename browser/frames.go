@@ -11,9 +11,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/adrianliechti/scout/internal/jsport"
+	"github.com/adrianliechti/scout/js"
 	"golang.org/x/net/html"
-	"scout/internal/jsport"
-	"scout/js"
 )
 
 // Nested browsing contexts.

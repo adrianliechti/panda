@@ -9,7 +9,7 @@ import (
 	"math"
 	"unsafe"
 
-	"scout/wasm/internal/host"
+	"github.com/adrianliechti/scout/wasm/internal/host"
 )
 
 // The ARM64 code generator, as the x86-64 one (native_amd64.go): each

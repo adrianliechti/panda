@@ -15,8 +15,8 @@ import (
 
 	"golang.org/x/net/html"
 
-	"scout/layout"
-	"scout/paint"
+	"github.com/adrianliechti/scout/layout"
+	"github.com/adrianliechti/scout/paint"
 )
 
 // A Renderer paints a page's viewport again and again into one image, as

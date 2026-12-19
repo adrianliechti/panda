@@ -13,8 +13,8 @@ import (
 	xdraw "golang.org/x/image/draw"
 	"golang.org/x/net/html"
 
-	"scout/layout"
-	"scout/layout/font"
+	"github.com/adrianliechti/scout/layout"
+	"github.com/adrianliechti/scout/layout/font"
 )
 
 var (

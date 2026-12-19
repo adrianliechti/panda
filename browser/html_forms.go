@@ -7,8 +7,8 @@ package browser
 import (
 	"strconv"
 
+	"github.com/adrianliechti/scout/js"
 	"golang.org/x/net/html"
-	"scout/js"
 )
 
 // formNamedItems returns the listed elements of a form's collection whose

@@ -3,7 +3,7 @@ package main
 import (
 	"unicode"
 
-	"scout/browser"
+	"github.com/adrianliechti/scout/browser"
 )
 
 // macOS modifier flags (NSEventModifierFlags).

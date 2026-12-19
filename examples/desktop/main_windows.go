@@ -14,7 +14,7 @@ import (
 	"unicode/utf16"
 	"unsafe"
 
-	"scout/browser"
+	"github.com/adrianliechti/scout/browser"
 )
 
 func init() {

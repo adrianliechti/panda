@@ -3,7 +3,7 @@ package js
 import (
 	"errors"
 
-	"scout/js/parser"
+	"github.com/adrianliechti/scout/js/parser"
 )
 
 // ModuleFetcher loads the source of an imported module asynchronously (the

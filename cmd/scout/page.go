@@ -19,9 +19,9 @@ import (
 	"syscall"
 	"time"
 
-	"scout/agent"
-	"scout/browser"
-	"scout/js"
+	"github.com/adrianliechti/scout/agent"
+	"github.com/adrianliechti/scout/browser"
+	"github.com/adrianliechti/scout/js"
 )
 
 type options struct {

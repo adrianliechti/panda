@@ -3,8 +3,8 @@ package webdriver
 import (
 	"golang.org/x/net/html"
 
-	"scout/browser"
-	"scout/js"
+	"github.com/adrianliechti/scout/browser"
+	"github.com/adrianliechti/scout/js"
 )
 
 // The driver's own helper scripts (an element's rectangle, an XPath

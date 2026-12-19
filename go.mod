@@ -1,4 +1,4 @@
-module scout
+module github.com/adrianliechti/scout
 
 go 1.27.5
 

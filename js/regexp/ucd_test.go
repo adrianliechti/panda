@@ -3,7 +3,7 @@ package regexp_test
 import (
 	"testing"
 
-	"scout/js/regexp"
+	"github.com/adrianliechti/scout/js/regexp"
 )
 
 func TestUnicodeProperties(t *testing.T) {

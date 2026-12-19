@@ -17,8 +17,8 @@ import (
 
 	"golang.org/x/net/html"
 
-	"scout/layout"
-	"scout/paint"
+	"github.com/adrianliechti/scout/layout"
+	"github.com/adrianliechti/scout/paint"
 )
 
 // Screenshots: the layout painted by scout/paint. Images the page shows

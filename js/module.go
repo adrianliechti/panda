@@ -4,7 +4,7 @@ import (
 	"sort"
 	"strings"
 
-	"scout/js/parser"
+	"github.com/adrianliechti/scout/js/parser"
 )
 
 // ModuleLoader resolves an import specifier relative to the referring

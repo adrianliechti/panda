@@ -7,9 +7,9 @@ import (
 	"strconv"
 	"time"
 
-	"scout/browser"
-	"scout/internal/jsport"
-	"scout/js"
+	"github.com/adrianliechti/scout/browser"
+	"github.com/adrianliechti/scout/internal/jsport"
+	"github.com/adrianliechti/scout/js"
 
 	"golang.org/x/net/html"
 )

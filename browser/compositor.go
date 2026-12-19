@@ -16,8 +16,8 @@ import (
 
 	"golang.org/x/net/html"
 
-	"scout/layout"
-	"scout/paint"
+	"github.com/adrianliechti/scout/layout"
+	"github.com/adrianliechti/scout/paint"
 )
 
 // A Compositor renders a page for a window that composites its layers and

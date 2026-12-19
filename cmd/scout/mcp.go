@@ -15,9 +15,9 @@ import (
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"scout/agent"
-	"scout/browser"
-	"scout/mcp"
+	"github.com/adrianliechti/scout/agent"
+	"github.com/adrianliechti/scout/browser"
+	"github.com/adrianliechti/scout/mcp"
 )
 
 // runMCP serves scout as a Model Context Protocol server, giving AI agents

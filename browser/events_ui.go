@@ -3,8 +3,8 @@ package browser
 import (
 	"math"
 
+	"github.com/adrianliechti/scout/js"
 	"golang.org/x/net/html"
-	"scout/js"
 )
 
 // Event interface details beyond the plain attribute tables of

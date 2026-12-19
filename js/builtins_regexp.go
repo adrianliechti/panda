@@ -5,7 +5,7 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"scout/js/regexp"
+	"github.com/adrianliechti/scout/js/regexp"
 )
 
 // RegExp objects (§22.2).

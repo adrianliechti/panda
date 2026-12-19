@@ -6,7 +6,7 @@ import (
 	"strconv"
 	"strings"
 
-	"scout/js/parser"
+	"github.com/adrianliechti/scout/js/parser"
 )
 
 // toBoolean implements §7.1.2 ToBoolean.

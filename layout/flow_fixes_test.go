@@ -3,8 +3,8 @@ package layout_test
 import (
 	"testing"
 
-	"scout/layout"
-	"scout/layout/layouttest"
+	"github.com/adrianliechti/scout/layout"
+	"github.com/adrianliechti/scout/layout/layouttest"
 )
 
 // A sticky box moves with the viewport's scroll position (Tree.Scroll),

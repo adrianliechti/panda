@@ -11,7 +11,7 @@ import (
 	"sync"
 	"time"
 
-	"scout/js"
+	"github.com/adrianliechti/scout/js"
 )
 
 // Service workers (Service Workers spec, as Chrome ships them). A

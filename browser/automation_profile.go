@@ -8,7 +8,7 @@ import (
 	"strconv"
 	"strings"
 
-	"scout/js"
+	"github.com/adrianliechti/scout/js"
 )
 
 // A Profile is the device scout presents to pages and servers. All of its

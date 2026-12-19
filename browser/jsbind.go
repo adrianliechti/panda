@@ -1,8 +1,8 @@
 package browser
 
 import (
-	"scout/internal/jsport"
-	"scout/js"
+	"github.com/adrianliechti/scout/internal/jsport"
+	"github.com/adrianliechti/scout/js"
 )
 
 // Helpers emitted by tools/gojaport (implemented in internal/jsport).

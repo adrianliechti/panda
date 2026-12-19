@@ -8,8 +8,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/adrianliechti/scout/js"
 	"golang.org/x/net/html"
-	"scout/js"
 )
 
 // listener is an event listener; handler marks the slot of the target's

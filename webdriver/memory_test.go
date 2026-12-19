@@ -4,7 +4,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"scout/browser"
+	"github.com/adrianliechti/scout/browser"
 )
 
 // TestSessionForgetsDiscardedDocuments checks that a session does not

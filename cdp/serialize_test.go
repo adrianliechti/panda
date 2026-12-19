@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"scout/browser"
+	"github.com/adrianliechti/scout/browser"
 )
 
 // Describing values for Runtime.consoleAPICalled and evaluate results runs

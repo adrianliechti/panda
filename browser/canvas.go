@@ -5,7 +5,7 @@ import (
 	"math"
 	"strings"
 
-	"scout/js"
+	"github.com/adrianliechti/scout/js"
 )
 
 // canvasColor parses a CSS color for the 2D context (fillStyle, strokeStyle,

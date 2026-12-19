@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"scout/js"
+	"github.com/adrianliechti/scout/js"
 )
 
 // End-to-end page startup: a new runtime, ~600 native members on DOM-named

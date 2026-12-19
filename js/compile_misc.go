@@ -1,7 +1,7 @@
 package js
 
 import (
-	"scout/js/parser"
+	"github.com/adrianliechti/scout/js/parser"
 )
 
 // evalContext carries the caller's scope into a direct eval compilation.

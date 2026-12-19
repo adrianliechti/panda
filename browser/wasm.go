@@ -6,8 +6,8 @@ import (
 	"strconv"
 	"sync"
 
-	"scout/js"
-	"scout/wasm"
+	"github.com/adrianliechti/scout/js"
+	"github.com/adrianliechti/scout/wasm"
 )
 
 // WebAssembly. scout/wasm compiles and runs the modules. wasm.js has the

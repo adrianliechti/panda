@@ -18,7 +18,7 @@ import (
 
 	"github.com/coder/websocket"
 
-	"scout/browser"
+	"github.com/adrianliechti/scout/browser"
 )
 
 type client struct {

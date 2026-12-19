@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"sort"
 
-	"scout/browser"
+	"github.com/adrianliechti/scout/browser"
 )
 
 func init() {

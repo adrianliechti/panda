@@ -13,12 +13,12 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/adrianliechti/scout/js"
 	"golang.org/x/net/html/charset"
 	"golang.org/x/text/encoding"
 	"golang.org/x/text/encoding/charmap"
 	"golang.org/x/text/encoding/htmlindex"
 	"golang.org/x/text/transform"
-	"scout/js"
 )
 
 // Natives behind CompressionStream / DecompressionStream, TextDecoder and

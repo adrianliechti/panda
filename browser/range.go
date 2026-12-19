@@ -16,8 +16,8 @@ import (
 	"strings"
 	"weak"
 
+	"github.com/adrianliechti/scout/js"
 	"golang.org/x/net/html"
-	"scout/js"
 )
 
 type boundary struct {

@@ -7,8 +7,8 @@ import (
 
 	"golang.org/x/net/html"
 
-	"scout/browser"
-	"scout/js"
+	"github.com/adrianliechti/scout/browser"
+	"github.com/adrianliechti/scout/js"
 )
 
 // Modifier bits of browser.KeyInit and MouseInit (CDP's bit field).

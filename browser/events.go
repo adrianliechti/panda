@@ -4,7 +4,7 @@ import (
 	"net/http"
 	"time"
 
-	"scout/js"
+	"github.com/adrianliechti/scout/js"
 )
 
 // Event is emitted by a Page to its subscribers (see Page.Subscribe).

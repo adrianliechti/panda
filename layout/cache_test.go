@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	"scout/layout"
-	"scout/layout/layouttest"
+	"github.com/adrianliechti/scout/layout"
+	"github.com/adrianliechti/scout/layout/layouttest"
 )
 
 // nestedPage nests depth containers, cycling through a column flex

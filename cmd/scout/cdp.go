@@ -12,8 +12,8 @@ import (
 	"syscall"
 	"time"
 
-	"scout/browser"
-	"scout/cdp"
+	"github.com/adrianliechti/scout/browser"
+	"github.com/adrianliechti/scout/cdp"
 )
 
 // runCDP serves scout over the Chrome DevTools Protocol, so that Puppeteer

@@ -34,7 +34,7 @@ import (
 	"math/big"
 	"strings"
 
-	"scout/js"
+	"github.com/adrianliechti/scout/js"
 )
 
 // wcKey is the material of an asymmetric CryptoKey: one of the fields is set.

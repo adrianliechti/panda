@@ -10,8 +10,8 @@ import (
 
 	"golang.org/x/net/html"
 
-	"scout/layout"
-	"scout/layout/layouttest"
+	"github.com/adrianliechti/scout/layout"
+	"github.com/adrianliechti/scout/layout/layouttest"
 )
 
 const smokePage = `<!DOCTYPE html><html><head><style>

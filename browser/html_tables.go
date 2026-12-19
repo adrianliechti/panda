@@ -4,8 +4,8 @@ package browser
 // HTMLTableRowElement and HTMLTableCellElement.
 
 import (
+	"github.com/adrianliechti/scout/js"
 	"golang.org/x/net/html"
-	"scout/js"
 )
 
 // tableRows returns a table's rows collection: thead rows, then rows that

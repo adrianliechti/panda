@@ -4,7 +4,7 @@ import (
 	"sync"
 	"time"
 
-	"scout/js"
+	"github.com/adrianliechti/scout/js"
 )
 
 // Navigation Timing: the fetch timing of a document's navigation, and the

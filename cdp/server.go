@@ -19,8 +19,8 @@ import (
 
 	"github.com/coder/websocket"
 
-	"scout"
-	"scout/browser"
+	"github.com/adrianliechti/scout"
+	"github.com/adrianliechti/scout/browser"
 )
 
 // Options configures a Server.

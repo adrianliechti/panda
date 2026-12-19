@@ -1,6 +1,6 @@
 package browser
 
-import "scout/js"
+import "github.com/adrianliechti/scout/js"
 
 // storageQuota is the per-origin Web Storage quota, in UTF-16 code units
 // of the stored values.

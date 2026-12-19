@@ -30,8 +30,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"scout/js"
-	"scout/js/parser"
+	"github.com/adrianliechti/scout/js"
+	"github.com/adrianliechti/scout/js/parser"
 )
 
 type meta struct {

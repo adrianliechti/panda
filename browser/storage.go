@@ -10,7 +10,7 @@ import (
 	"sync"
 	"time"
 
-	"scout/js"
+	"github.com/adrianliechti/scout/js"
 )
 
 // Origin storage: what an origin keeps in the browser, shared by all its

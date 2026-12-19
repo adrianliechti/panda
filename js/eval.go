@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"os"
 
-	"scout/js/parser"
+	"github.com/adrianliechti/scout/js/parser"
 )
 
 // compile compiles a parsed program for this runtime.

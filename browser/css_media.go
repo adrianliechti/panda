@@ -7,7 +7,7 @@ import (
 	"math"
 	"strings"
 
-	"scout/js"
+	"github.com/adrianliechti/scout/js"
 )
 
 // cssMediaList is a parsed media query list.

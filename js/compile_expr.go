@@ -5,8 +5,8 @@ import (
 	"slices"
 	"strconv"
 
-	"scout/js/parser"
-	"scout/js/regexp"
+	"github.com/adrianliechti/scout/js/parser"
+	"github.com/adrianliechti/scout/js/regexp"
 )
 
 // method definition flags (OpDefineMethod B operand)

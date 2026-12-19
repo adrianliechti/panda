@@ -5,7 +5,7 @@ import (
 	"net/url"
 	"strings"
 
-	"scout/js"
+	"github.com/adrianliechti/scout/js"
 )
 
 // ES modules run natively in the engine. The engine's module fetcher

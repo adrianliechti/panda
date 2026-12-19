@@ -13,7 +13,7 @@ import (
 
 	"golang.org/x/net/html"
 
-	"scout/layout"
+	"github.com/adrianliechti/scout/layout"
 )
 
 // Styler computes styles for a parsed document.

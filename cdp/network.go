@@ -8,7 +8,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"scout/browser"
+	"github.com/adrianliechti/scout/browser"
 )
 
 func init() {

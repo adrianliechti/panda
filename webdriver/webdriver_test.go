@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"scout/browser"
+	"github.com/adrianliechti/scout/browser"
 )
 
 const indexHTML = `<!doctype html>

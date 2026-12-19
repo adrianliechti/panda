@@ -18,8 +18,8 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/adrianliechti/scout/js"
 	"golang.org/x/net/html"
-	"scout/js"
 )
 
 // imgState is an img element's current image request.

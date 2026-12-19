@@ -5,7 +5,7 @@ import (
 	"net/url"
 	"strings"
 
-	"scout/js"
+	"github.com/adrianliechti/scout/js"
 )
 
 // Blob URL store (File API "blob URL store"): URL.createObjectURL registers

@@ -4,7 +4,7 @@ import (
 	"net/url"
 	"strings"
 
-	"scout/js"
+	"github.com/adrianliechti/scout/js"
 )
 
 // installServiceWorkerNatives adds the helpers serviceworker.js uses: for

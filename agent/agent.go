@@ -19,7 +19,7 @@ import (
 
 	"golang.org/x/net/html"
 
-	"scout/browser"
+	"github.com/adrianliechti/scout/browser"
 )
 
 // Options configure a Session.

@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"scout"
+	"github.com/adrianliechti/scout"
 )
 
 func TestDeriveProfileBrands(t *testing.T) {

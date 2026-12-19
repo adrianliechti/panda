@@ -4,7 +4,7 @@ import (
 	"math"
 	"time"
 
-	"scout/js"
+	"github.com/adrianliechti/scout/js"
 )
 
 // Window scrolling (CSSOM View "scroll", "scrollTo", "scrollBy", scrollX/Y)

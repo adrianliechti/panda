@@ -5,7 +5,7 @@ import (
 	"time"
 	_ "time/tzdata" // time zones work without the host's zoneinfo (Windows)
 
-	"scout/js"
+	"github.com/adrianliechti/scout/js"
 )
 
 // SetTimeZone makes the page see the IANA time zone name (Date, Intl), as

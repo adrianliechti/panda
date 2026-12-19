@@ -6,7 +6,7 @@ import (
 
 	"golang.org/x/net/html"
 
-	"scout/layout/font"
+	"github.com/adrianliechti/scout/layout/font"
 )
 
 // Styler supplies the computed style of elements. Style returns nil for an

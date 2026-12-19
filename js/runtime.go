@@ -2,10 +2,10 @@ package js
 
 import (
 	"fmt"
+	"github.com/adrianliechti/scout/js/regexp"
 	"math"
 	"reflect"
 	"runtime/debug"
-	"scout/js/regexp"
 	"strings"
 	"sync"
 	"sync/atomic"

@@ -6,7 +6,7 @@ import (
 	"image/draw"
 	"math"
 
-	"scout/layout"
+	"github.com/adrianliechti/scout/layout"
 )
 
 // Shadows (CSS Backgrounds 3 §7.1): an outer box-shadow is the border box

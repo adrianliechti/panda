@@ -12,8 +12,8 @@ import (
 	"golang.org/x/image/math/fixed"
 	"golang.org/x/image/vector"
 
-	"scout/layout"
-	"scout/layout/font"
+	"github.com/adrianliechti/scout/layout"
+	"github.com/adrianliechti/scout/layout/font"
 )
 
 // Glyphs are rasterized once per font, size (1/64 px), horizontal

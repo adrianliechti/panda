@@ -4,8 +4,8 @@ import (
 	"math"
 	"strings"
 
+	"github.com/adrianliechti/scout/layout"
 	"golang.org/x/net/html"
-	"scout/layout"
 )
 
 // Container queries (css-conditional-5 §2, css-contain-3): @container

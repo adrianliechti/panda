@@ -10,7 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"scout/js"
+	"github.com/adrianliechti/scout/js"
 )
 
 func main() {

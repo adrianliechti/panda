@@ -5,8 +5,8 @@ import (
 	"image/color"
 	"testing"
 
-	"scout/layout"
-	"scout/layout/layouttest"
+	"github.com/adrianliechti/scout/layout"
+	"github.com/adrianliechti/scout/layout/layouttest"
 )
 
 // diffPixels counts the pixels of a and b that differ by more than tol in

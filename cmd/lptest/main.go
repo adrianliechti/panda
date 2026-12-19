@@ -30,7 +30,7 @@ import (
 	"sync"
 	"time"
 
-	"scout/browser"
+	"github.com/adrianliechti/scout/browser"
 )
 
 const testRoot = "src/browser/tests"

@@ -42,8 +42,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"scout/browser"
-	"scout/webdriver"
+	"github.com/adrianliechti/scout/browser"
+	"github.com/adrianliechti/scout/webdriver"
 )
 
 // defaultDirs is the "basic" set: the parts of the platform scout implements

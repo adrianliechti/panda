@@ -3,8 +3,8 @@ package browser
 import (
 	"strings"
 
+	"github.com/adrianliechti/scout/js"
 	"golang.org/x/net/html"
-	"scout/js"
 )
 
 const (

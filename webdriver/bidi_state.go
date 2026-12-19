@@ -5,8 +5,8 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"scout/browser"
-	"scout/js"
+	"github.com/adrianliechti/scout/browser"
+	"github.com/adrianliechti/scout/js"
 )
 
 // bidiState is a session's WebDriver BiDi state.

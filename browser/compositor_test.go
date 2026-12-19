@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"scout/layout"
+	"github.com/adrianliechti/scout/layout"
 )
 
 // testWindow is a window that composites a Compositor's frames: it keeps

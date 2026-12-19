@@ -4,8 +4,8 @@ import (
 	"math"
 	"testing"
 
-	"scout/layout"
-	"scout/layout/layouttest"
+	"github.com/adrianliechti/scout/layout"
+	"github.com/adrianliechti/scout/layout/layouttest"
 )
 
 type doc struct {

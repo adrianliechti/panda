@@ -13,8 +13,8 @@ import (
 	"sync"
 	"time"
 
-	"scout/browser"
-	"scout/js"
+	"github.com/adrianliechti/scout/browser"
+	"github.com/adrianliechti/scout/js"
 )
 
 // Session is a WebDriver session: one browser with its windows.

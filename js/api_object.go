@@ -4,7 +4,7 @@ import (
 	"slices"
 	"sort"
 
-	"scout/js/parser"
+	"github.com/adrianliechti/scout/js/parser"
 )
 
 func numberToGoString(f float64) string { return parser.NumberToString(f) }

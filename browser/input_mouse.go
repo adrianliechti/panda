@@ -4,9 +4,9 @@ import (
 	"math"
 	"strings"
 
+	"github.com/adrianliechti/scout/js"
+	"github.com/adrianliechti/scout/layout"
 	"golang.org/x/net/html"
-	"scout/js"
-	"scout/layout"
 )
 
 // Trusted mouse input. A mouse at a viewport point produces Chrome's

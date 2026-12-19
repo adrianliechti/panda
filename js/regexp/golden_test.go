@@ -6,7 +6,7 @@ import (
 	"testing"
 	"unicode/utf16"
 
-	"scout/js/regexp"
+	"github.com/adrianliechti/scout/js/regexp"
 )
 
 // The golden hashes were produced by the previous (closure-based) matcher:

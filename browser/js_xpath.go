@@ -10,8 +10,8 @@ import (
 	"fmt"
 	"math"
 
+	"github.com/adrianliechti/scout/js"
 	"golang.org/x/net/html"
-	"scout/js"
 )
 
 //go:embed xpath.js

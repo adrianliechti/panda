@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"scout/paint"
+	"github.com/adrianliechti/scout/paint"
 )
 
 func TestCanvasDrawsBlobImage(t *testing.T) {

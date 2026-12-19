@@ -9,7 +9,7 @@ import (
 
 	"golang.org/x/net/html"
 
-	"scout/internal/htmlparse"
+	"github.com/adrianliechti/scout/internal/htmlparse"
 )
 
 // The speculative HTML parser (HTML's "speculative HTML parsing", the

@@ -13,10 +13,10 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/adrianliechti/scout/internal/htmlparse"
+	"github.com/adrianliechti/scout/js"
 	"golang.org/x/net/html"
 	"golang.org/x/net/html/charset"
-	"scout/internal/htmlparse"
-	"scout/js"
 )
 
 // ---------------------------------------------------------------------------

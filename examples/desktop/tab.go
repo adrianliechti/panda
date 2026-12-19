@@ -11,8 +11,8 @@ import (
 	"sync"
 	"time"
 
-	"scout/browser"
-	"scout/js"
+	"github.com/adrianliechti/scout/browser"
+	"github.com/adrianliechti/scout/js"
 )
 
 // View is the window that shows a Tab. Its methods are called from the

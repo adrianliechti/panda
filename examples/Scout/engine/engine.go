@@ -40,7 +40,7 @@ import (
 	"time"
 	"unsafe"
 
-	"scout/browser"
+	"github.com/adrianliechti/scout/browser"
 )
 
 func main() {}

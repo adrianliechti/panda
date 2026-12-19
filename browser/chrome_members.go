@@ -6,7 +6,7 @@ import (
 
 	"golang.org/x/net/html"
 
-	"scout/js"
+	"github.com/adrianliechti/scout/js"
 )
 
 // installChromeMembers adds members Chrome has that scripts fingerprinting

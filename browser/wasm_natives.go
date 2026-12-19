@@ -1,8 +1,8 @@
 package browser
 
 import (
-	"scout/js"
-	"scout/wasm"
+	"github.com/adrianliechti/scout/js"
+	"github.com/adrianliechti/scout/wasm"
 )
 
 // installWasmNatives adds the helpers wasm.js builds the WebAssembly

@@ -11,9 +11,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/adrianliechti/scout/js"
+	"github.com/adrianliechti/scout/wasm"
 	"golang.org/x/net/html"
-	"scout/js"
-	"scout/wasm"
 )
 
 // Page is a browser tab. All document and JavaScript state is owned by the

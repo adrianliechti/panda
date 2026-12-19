@@ -6,7 +6,7 @@ import (
 
 	"golang.org/x/net/html"
 
-	"scout/layout"
+	"github.com/adrianliechti/scout/layout"
 )
 
 // Incremental layout: after the document changes, the last layout is

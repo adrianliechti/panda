@@ -4,8 +4,8 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/adrianliechti/scout/js"
 	"golang.org/x/net/html"
-	"scout/js"
 )
 
 // ElementInternals and form-associated custom elements (HTML §4.13.7,

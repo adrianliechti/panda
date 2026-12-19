@@ -10,8 +10,8 @@ import (
 	"strings"
 	"sync"
 
-	"scout/browser"
-	"scout/js"
+	"github.com/adrianliechti/scout/browser"
+	"github.com/adrianliechti/scout/js"
 )
 
 // scoutPage is one scout page, loaded the way chrome.load loads Chrome's.

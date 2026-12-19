@@ -8,7 +8,7 @@ import (
 	"crypto/sha3"
 	"crypto/subtle"
 
-	"scout/js"
+	"github.com/adrianliechti/scout/js"
 )
 
 // wcSha3 is the SHA3-256/384/512 digest of data, or nil for another name.

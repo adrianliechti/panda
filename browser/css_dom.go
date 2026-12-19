@@ -8,8 +8,8 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/adrianliechti/scout/js"
 	"golang.org/x/net/html"
-	"scout/js"
 )
 
 var cssRuleTypeNumbers = map[cssRuleKind]int{

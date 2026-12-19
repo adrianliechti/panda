@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"scout/browser"
+	"github.com/adrianliechti/scout/browser"
 )
 
 // recorder is a View that remembers what it was shown. It keeps its copy

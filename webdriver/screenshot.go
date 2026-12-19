@@ -7,7 +7,7 @@ import (
 
 	"golang.org/x/net/html"
 
-	"scout/browser"
+	"github.com/adrianliechti/scout/browser"
 )
 
 func (ss *Session) capture(o browser.ScreenshotOptions) (any, error) {

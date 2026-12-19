@@ -18,7 +18,7 @@ import (
 	"golang.org/x/image/vector"
 	"golang.org/x/net/html"
 
-	"scout/layout"
+	"github.com/adrianliechti/scout/layout"
 )
 
 // Options control painting.
