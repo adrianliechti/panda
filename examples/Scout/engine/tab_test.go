@@ -233,6 +233,29 @@ func TestTabScrolling(t *testing.T) {
 	}
 }
 
+// A site reloads after dismissing a dialog. The first frame of the
+// replacement document must keep the window where the user scrolled.
+func TestTabScrollDuringReload(t *testing.T) {
+	b := browser.New(browser.Options{})
+	defer b.Close()
+	v := newTestView()
+	page := `<!doctype html><body style="margin:0;height:4000px">
+		<button onclick="this.remove(); document.title = 'Closed'">Close</button>`
+	tab := NewTab(b, v, 400, 300, 1, dataURL(page))
+	defer tab.Close()
+	first := v.wait(t, "the page", func(s shown) bool { return s.f.Height == 4000 })
+	tab.MouseDown(10, 10, 0, 1, 0)
+	tab.MouseUp(10, 10, 0, 1, 0)
+	v.waitFor(t, "the dismissal", func() bool { return v.loc.Title == "Closed" })
+	tab.ScrollTo(0, 850, 1)
+	v.wait(t, "the scroll", func(s shown) bool { return s.f.ScrollY == 850 })
+	tab.do(func(c *browser.Context) { _, _ = c.Evaluate("location.reload()") })
+	next := v.wait(t, "the first frame of the reload", func(s shown) bool { return s.f.Generation > first.f.Generation })
+	if !next.f.Reset || next.f.ScrollY != 850 || next.s.PageScrolled {
+		t.Errorf("reload moved the window: reset=%t scroll=%+v", next.f.Reset, next.s)
+	}
+}
+
 // TestTabClose closes a tab while it renders: the process goes on.
 func TestTabClose(t *testing.T) {
 	b := browser.New(browser.Options{})

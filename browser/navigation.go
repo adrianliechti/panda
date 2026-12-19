@@ -1012,7 +1012,7 @@ func (c *Context) traverseTo(h *sessionHistory, e *historyEntry, browserUI bool)
 		c.applyTraversal(h, i)
 		return
 	}
-	req := &navRequest{url: e.url, method: http.MethodGet, histEntry: e, histIndex: i, browserUI: true}
+	req := &navRequest{url: e.url, method: http.MethodGet, histEntry: e, histIndex: i, browserUI: true, userActivated: browserUI}
 	if c.isTopTraversable() {
 		c.page.pendingNav = req
 		return

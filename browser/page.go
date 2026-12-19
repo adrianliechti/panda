@@ -127,6 +127,7 @@ type navRequest struct {
 	histEntry     *historyEntry // the entry a traversal goes to
 	initialBlank  bool          // the page's initial about:blank document
 	browserUI     bool          // started by the user agent (no navigate event)
+	userActivated bool          // its initiator had transient activation (Sec-Fetch-User)
 	emptyFragment bool          // the URL ends with an empty fragment ("#")
 	initiator     *Context      // the document that started the navigation
 	initiatorURL  *url.URL      // its URL when the fetch starts (Sec-Fetch-Site)
@@ -741,7 +742,8 @@ func (p *Page) navigate(req *navRequest) {
 		res = &fetchedDocument{url: u, body: []byte(*req.content), contentType: "text/html"}
 	} else {
 		if req.initiator != nil {
-			req.initiatorURL = req.initiator.url
+			req.initiatorURL = req.initiator.siteURL()
+			_, req.userActivated = req.initiator.activationState()
 		}
 		res, err = p.fetchDocument(req, loaderID)
 	}
@@ -755,8 +757,16 @@ func (p *Page) navigate(req *navRequest) {
 		return
 	}
 
-	// Commit: discard the old document.
+	// Commit: discard the old document. A reload keeps its scroll
+	// position unless the page opted out or the request redirected.
+	var reloadScroll *[2]float64
 	if old := p.ctx; old != nil {
+		if req.reload && old.scrollRestoration == "auto" && old.url.String() == res.url.String() {
+			x, y := old.windowScroll()
+			if x != 0 || y != 0 || old.url.Fragment != "" {
+				reloadScroll = &[2]float64{x, y}
+			}
+		}
 		old.dispose()
 		p.emit(ContextDestroyedEvent{Context: old})
 	}
@@ -767,6 +777,7 @@ func (p *Page) navigate(req *navRequest) {
 
 	p.nextNavTiming = res.timing
 	c := newContext(p, res.url, res.body, res.contentType, loaderID)
+	c.reloadScroll = reloadScroll
 	c.charset = res.encoding                                             // encoding.go
 	c.isolated = res.coop && res.coep && potentiallyTrustworthy(res.url) // window_surface.go
 	p.ctx = c
@@ -846,7 +857,7 @@ func (p *Page) historyGo(delta int) {
 		c.traverseTo(&p.hist, e, true)
 		return
 	}
-	p.navigate(&navRequest{url: e.url, method: http.MethodGet, histEntry: e, histIndex: idx, browserUI: true})
+	p.navigate(&navRequest{url: e.url, method: http.MethodGet, histEntry: e, histIndex: idx, browserUI: true, userActivated: true})
 }
 
 func sameDocumentURL(a, b *url.URL) bool {

@@ -199,7 +199,7 @@ func (c *Context) buildRequest(spec *js.Object) (resourceRequest, time.Duration)
 	if r := jsGet(spec, "referrer"); !isNullish(r) {
 		referrer, explicitRef = toStr(r), true
 	}
-	initiator := c.url
+	initiator := c.siteURL()
 	// Origin (Fetch's "append a request Origin header"): CORS requests to
 	// another origin, and other requests that are not GET or HEAD (unless
 	// the referrer policy withholds it)

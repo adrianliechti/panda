@@ -53,13 +53,44 @@ func (c *Context) windowScroll() (float64, float64) {
 // smooth scrolling), within the document: for a window that scrolls by
 // itself, see Compositor. The page gets its scroll events at its next
 // animation frame.
-func (c *Context) ScrollViewportTo(x, y float64) { c.scrollViewportTo(x, y) }
+func (c *Context) ScrollViewportTo(x, y float64) {
+	if c.reloadScroll != nil && c.scrollRestoration == "auto" {
+		// The window can keep scrolling while the parser is still building
+		// the new document. Keep its latest position if it doesn't fit yet.
+		*c.reloadScroll = [2]float64{x, y}
+		c.restoreReloadScroll(false)
+		return
+	}
+	c.scrollViewportTo(x, y)
+}
 
 // ViewportScroll returns the viewport's scroll position.
 func (c *Context) ViewportScroll() (x, y float64) { return c.windowScroll() }
 
+// restoreReloadScroll waits for enough of the document to scroll to the
+// saved position. At load, clamp it to the new document's extent.
+func (c *Context) restoreReloadScroll(final bool) {
+	p := c.reloadScroll
+	if p == nil || c.scrollRestoration == "manual" {
+		c.reloadScroll = nil
+		return
+	}
+	if !final {
+		root := documentElement(c.doc)
+		if root == nil {
+			return
+		}
+		mx, my, _ := c.maxScroll(root)
+		if p[0] > mx || p[1] > my {
+			return
+		}
+	}
+	c.scrollViewportTo(p[0], p[1])
+}
+
 // scrollViewportTo moves the viewport to (x, y).
 func (c *Context) scrollViewportTo(x, y float64) {
+	c.reloadScroll = nil // a new user or script scroll takes precedence
 	clamp := func(v float64) float64 {
 		if math.IsNaN(v) || v < 0 {
 			return 0

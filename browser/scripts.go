@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 
@@ -87,38 +88,65 @@ type scriptFetch struct {
 	ctype  string // the response's Content-Type
 }
 
-// fetchScript fetches a script, adopting a preload (the preload scanner's
-// or a <link rel=preload/modulepreload> hint's) of the same URL if any.
-func (c *Context) fetchScript(u *url.URL) *scriptFetch {
-	c.noteFetched(u.String())
-	if f := c.preloads[u.String()]; f != nil {
-		delete(c.preloads, u.String())
-		return f
+// scriptCORS is the CORS setting of the script fetch for n, a <script> or
+// a <link rel=preload as=script> or <link rel=modulepreload>: "" for a
+// no-cors request (a classic script without crossorigin), else the
+// credentials of a cors one, "anonymous" (a module's default) or
+// "use-credentials".
+func scriptCORS(n *html.Node) string {
+	if n == nil {
+		return ""
 	}
-	return c.startFetch(u, "no-cors")
+	v, ok := getAttr(n, "crossorigin")
+	module := false
+	switch n.Data {
+	case "script":
+		module = scriptKindOf(n) == scriptModule
+	case "link":
+		module = slices.Contains(strings.Fields(strings.ToLower(attr(n, "rel"))), "modulepreload")
+	}
+	if !ok && !module {
+		return ""
+	}
+	if strings.EqualFold(strings.TrimSpace(v), "use-credentials") {
+		return "use-credentials"
+	}
+	return "anonymous"
 }
 
-// moduleFetch is fetchScript for a module script (a cors request), adopting
-// a preload of it.
-func (c *Context) moduleFetch(u *url.URL) *scriptFetch {
+// scriptKey keys a script download among the preloads: its URL, and its
+// CORS setting, which the consumer's request must match to adopt it.
+func scriptKey(u *url.URL, cors string) string {
+	if cors == "" {
+		return u.String()
+	}
+	return u.String() + "\x00" + cors
+}
+
+// fetchScript fetches a script with CORS setting cors (scriptCORS),
+// adopting a preload (the preload scanner's or a <link rel=preload/
+// modulepreload> hint's) of the same request if any.
+func (c *Context) fetchScript(u *url.URL, cors string) *scriptFetch {
 	c.noteFetched(u.String())
-	if f := c.preloads[u.String()]; f != nil {
-		delete(c.preloads, u.String())
+	k := scriptKey(u, cors)
+	if f := c.preloads[k]; f != nil {
+		delete(c.preloads, k)
 		return f
 	}
-	return c.startFetch(u, "cors")
+	return c.startFetch(u, cors)
 }
 
 // preload starts a speculative fetch of u for a later consumer.
-func (c *Context) preload(u *url.URL) *scriptFetch {
+func (c *Context) preload(u *url.URL, cors string) *scriptFetch {
 	if c.preloads == nil {
 		c.preloads = map[string]*scriptFetch{}
 	}
-	if f := c.preloads[u.String()]; f != nil {
+	k := scriptKey(u, cors)
+	if f := c.preloads[k]; f != nil {
 		return f
 	}
-	f := c.startFetch(u, "no-cors")
-	c.preloads[u.String()] = f
+	f := c.startFetch(u, cors)
+	c.preloads[k] = f
 	return f
 }
 
@@ -165,7 +193,7 @@ func (c *Context) linkConnected(n *html.Node) {
 		return
 	}
 	c.hintedURLs[u.String()] = true
-	f := c.preload(u)
+	f := c.preload(u, scriptCORS(n))
 	go func() {
 		<-f.done
 		c.page.post(func() {
@@ -178,19 +206,26 @@ func (c *Context) linkConnected(n *html.Node) {
 	}()
 }
 
-// startFetch fetches a script in the given request mode (no-cors for a
-// classic script, cors for a module).
-func (c *Context) startFetch(u *url.URL, mode string) *scriptFetch {
+// startFetch fetches a script with CORS setting cors (scriptCORS): a
+// no-cors request for a classic script, a cors one for a module or a
+// script with a crossorigin attribute.
+func (c *Context) startFetch(u *url.URL, cors string) *scriptFetch {
 	f := &scriptFetch{done: make(chan struct{}), url: u, reqURL: u.String()}
 	p := c.page
 	p.requestStarted()
-	referrer, docURL := c.url.String(), c.url
+	req := resourceRequest{url: u, typ: "Script", loaderID: c.loaderID, referrer: c.url.String(),
+		dest: "script", mode: "no-cors", initiator: c.siteURL(), headers: http.Header{"Accept": {"*/*"}}, client: c}
+	if cors != "" {
+		c.corsRequest(&req, cors)
+	}
+	if cors == "use-credentials" {
+		c.setCredentialed(u.String())
+	}
 	ctx, untrack := c.stoppableLoad() // window.stop() aborts it (navigation.go)
 	go func() {
 		defer close(f.done)
 		defer p.post(func() { untrack(); p.requestFinished() })
-		res, err := p.doRequest(ctx, resourceRequest{url: u, typ: "Script", loaderID: c.loaderID, referrer: referrer,
-			dest: "script", mode: mode, initiator: docURL, headers: http.Header{"Accept": {"*/*"}}, client: c})
+		res, err := p.doRequest(ctx, req)
 		if err != nil {
 			f.err = err
 			return
@@ -526,7 +561,11 @@ func (c *Context) whenScriptReady(r *scriptRun, fn func()) {
 	}
 	d := false
 	sync := true
-	c.loadModuleGraph(base, code, func() {
+	cors := "anonymous"
+	if scriptCORS(r.n) == "use-credentials" {
+		cors = "use-credentials"
+	}
+	c.loadModuleGraph(base, code, cors, func() {
 		r.graphLoaded = true
 		if !sync && c.disposed {
 			return
@@ -546,7 +585,11 @@ func (c *Context) whenScriptReady(r *scriptRun, fn func()) {
 // with a fragment first scrolls to it, now that the whole document is
 // there (HTML "try to scroll to the fragment").
 func (c *Context) afterParsing() {
-	if c.url != nil && (c.url.EscapedFragment() != "" || c.emptyFragment) {
+	if c.reloadScroll != nil {
+		// Keep :target, but the user may have scrolled away from it.
+		c.target, _ = c.indicatedPart()
+		c.restoreReloadScroll(false)
+	} else if c.url != nil && (c.url.EscapedFragment() != "" || c.emptyFragment) {
 		c.scrollToFragment()
 	}
 	c.dispatchSimple(c.wrap(c.doc), "DOMContentLoaded", true, false)
@@ -558,6 +601,7 @@ func (c *Context) afterParsing() {
 	// Async and ordered scripts, and child frames still loading, delay the
 	// load event (frames.go).
 	c.finishLoad(func() {
+		c.restoreReloadScroll(true)
 		c.firingLoad++
 		defer func() { c.firingLoad-- }()
 		c.setReadyState("complete")
@@ -691,7 +735,7 @@ func (c *Context) prepareScript(n *html.Node) {
 			return
 		}
 		r.external = true
-		r.fetch = c.fetchScript(u)
+		r.fetch = c.fetchScript(u, scriptCORS(n))
 		if kind == scriptClassic {
 			r.encoding = c.scriptEncoding(n) // encoding.go
 		}
@@ -890,7 +934,7 @@ func (c *Context) executeScript(r *scriptRun) {
 		c.runScriptSource("(function () {'use strict';"+p+"\n}).call(undefined)", c.url.String())
 	} else {
 		c.currentScript = nil
-		c.runModule(code, srcURL, !r.external)
+		c.runModule(code, srcURL, !r.external, scriptCORS(n) == "use-credentials")
 	}
 	c.currentScript = prev
 	if r.external && !c.disposed {
@@ -934,7 +978,7 @@ func (c *Context) executeScriptElement(n *html.Node, f *scriptFetch) {
 		r.external = true
 		r.fetch = f
 		if r.fetch == nil {
-			r.fetch = c.fetchScript(u)
+			r.fetch = c.fetchScript(u, scriptCORS(n))
 		}
 	} else {
 		r.source = childText(n)
@@ -976,12 +1020,18 @@ func (c *Context) scriptAttrChanged(n *html.Node, name string, had bool) {
 // ---------------------------------------------------------------------------
 // ES modules (modules.go)
 
-func (c *Context) runModule(code string, u *url.URL, inline bool) {
+// runModule runs module code at u, an inline module script's or the
+// source of one fetched from u; credentialed is for a script with
+// crossorigin=use-credentials, whose imports send cookies to any origin.
+func (c *Context) runModule(code string, u *url.URL, inline, credentialed bool) {
 	key := u.String()
 	if inline {
 		// A unique key per inline script (a pointer could be reused after
 		// garbage collection and alias an earlier module).
 		key = fmt.Sprintf("%s#%s%d", u.String(), inlineModuleTag, seqCounter.Add(1))
+	}
+	if credentialed {
+		c.setCredentialed(key)
 	}
 	_, _ = c.guard(func() (js.Value, error) {
 		c.realm.LoadModule(key, code, func(ns *js.Object, err error) {
@@ -1118,7 +1168,7 @@ func (sp *srcPositions) preloadHint(n *html.Node) {
 		switch {
 		case href == "":
 		case strings.Contains(rel, " modulepreload ") || (strings.Contains(rel, " preload ") && strings.EqualFold(attr(n, "as"), "script")):
-			sp.preloads = append(sp.preloads, href)
+			sp.preloads = append(sp.preloads, scriptHint(n, href))
 		case strings.Contains(rel, " stylesheet ") && !strings.Contains(rel, " alternate ") && !hasAttr(n, "disabled"):
 			if t := strings.TrimSpace(attr(n, "type")); t == "" || strings.EqualFold(t, "text/css") {
 				sp.preloads = append(sp.preloads, "\x01"+href)
@@ -1130,9 +1180,18 @@ func (sp *srcPositions) preloadHint(n *html.Node) {
 			return
 		}
 		if src := strings.TrimSpace(attr(n, "src")); src != "" {
-			sp.preloads = append(sp.preloads, src)
+			sp.preloads = append(sp.preloads, scriptHint(n, src))
 		}
 	}
+}
+
+// scriptHint is the preloads entry of script URL ref for element n: the
+// URL, or for a cors fetch, STX, its CORS setting, STX and the URL.
+func scriptHint(n *html.Node, ref string) string {
+	if cors := scriptCORS(n); cors != "" {
+		return "\x02" + cors + "\x02" + ref
+	}
+	return ref
 }
 
 // preload starts the preload scanner's fetches (the source's external
@@ -1140,7 +1199,11 @@ func (sp *srcPositions) preloadHint(n *html.Node) {
 // <base>.
 func (sp *srcPositions) preload(c *Context, base *url.URL) {
 	for _, ref := range sp.preloads {
-		r, err := url.Parse(strings.TrimLeft(ref, "\x00\x01"))
+		href, cors := strings.TrimLeft(ref, "\x00\x01"), ""
+		if ref[0] == 2 {
+			cors, href, _ = strings.Cut(ref[1:], "\x02")
+		}
+		r, err := url.Parse(href)
 		if err != nil {
 			continue
 		}
@@ -1150,7 +1213,7 @@ func (sp *srcPositions) preload(c *Context, base *url.URL) {
 		case 1:
 			c.cssPreload(base.ResolveReference(r))
 		default:
-			c.preload(base.ResolveReference(r))
+			c.preload(base.ResolveReference(r), cors)
 		}
 	}
 	sp.preloads = nil
