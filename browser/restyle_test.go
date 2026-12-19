@@ -104,6 +104,7 @@ func TestLayoutRestyledOnHover(t *testing.T) {
 				rect0 = c.box(findByID(c.doc, "spin"))
 			}
 			old := c.layoutTree()
+			snap := snapBoxes(old)
 			l0, r0 := layoutCounts(c)
 			hoverOver(c, tc.hover)
 			tree := c.layoutTree()
@@ -115,7 +116,7 @@ func TestLayoutRestyledOnHover(t *testing.T) {
 				if tree == old {
 					t.Errorf("hover %s: the layout tree is the old one", tc.hover)
 				}
-				checkRestyledTree(t, tc.hover, old, tree)
+				checkRestyledTree(t, tc.hover, snap, tree)
 			}
 			if tc.hover == "spin" {
 				if r := c.box(findByID(c.doc, "spin")); r.w <= rect0.w {
@@ -134,23 +135,38 @@ func TestLayoutRestyledOnHover(t *testing.T) {
 
 // checkRestyledTree checks that a restyled tree has the geometry of the
 // old one, and new style pointers only where the styles changed.
-func checkRestyledTree(t *testing.T, name string, old, tree *layout.Tree) {
+// boxSnap is what checkRestyledTree compares of a layout's boxes: a
+// layout restyled in place shares its boxes with the one before.
+type boxSnap struct {
+	node   *html.Node
+	style  *layout.Style
+	border layout.Rect
+}
+
+func snapBoxes(tree *layout.Tree) []boxSnap {
+	var out []boxSnap
+	tree.Root.Walk(func(x *layout.Box) bool {
+		out = append(out, boxSnap{x.Node, x.Style, x.BorderBox()})
+		return true
+	})
+	return out
+}
+
+func checkRestyledTree(t *testing.T, name string, a []boxSnap, tree *layout.Tree) {
 	t.Helper()
-	var a, b []*layout.Box
-	old.Root.Walk(func(x *layout.Box) bool { a = append(a, x); return true })
-	tree.Root.Walk(func(x *layout.Box) bool { b = append(b, x); return true })
+	b := snapBoxes(tree)
 	if len(a) != len(b) {
 		t.Errorf("%s: %d boxes, were %d", name, len(b), len(a))
 		return
 	}
 	changed := 0
 	for i := range a {
-		if a[i].BorderBox() != b[i].BorderBox() || a[i].Node != b[i].Node {
-			t.Errorf("%s: box %d moved or changed: %v, was %v", name, i, b[i].BorderBox(), a[i].BorderBox())
+		if a[i].border != b[i].border || a[i].node != b[i].node {
+			t.Errorf("%s: box %d moved or changed: %v, was %v", name, i, b[i].border, a[i].border)
 		}
-		if a[i].Style != b[i].Style {
+		if a[i].style != b[i].style {
 			changed++
-			if a[i].Style.Equal(b[i].Style) {
+			if a[i].style.Equal(b[i].style) {
 				t.Errorf("%s: box %d has a new style pointer for an equal style", name, i)
 			}
 		}
@@ -183,8 +199,8 @@ body { margin: 0 }
 	// frames: the layout at a later frame time
 	frames := func(n int) (layouts, restyles int, values []string) {
 		var l0, r0 int
-		var prev *layout.Tree
-		p.Do(func(c *Context) { prev = c.layoutTree(); l0, r0 = layoutCounts(c) })
+		var prev []boxSnap
+		p.Do(func(c *Context) { prev = snapBoxes(c.layoutTree()); l0, r0 = layoutCounts(c) })
 		for range n {
 			time.Sleep(40 * time.Millisecond)
 			p.Do(func(c *Context) {
@@ -192,7 +208,7 @@ body { margin: 0 }
 				if l, _ := layoutCounts(c); l == l0 {
 					checkRestyledTree(t, "frame", prev, tree)
 				}
-				prev = tree
+				prev = snapBoxes(tree)
 				v, _ := c.Evaluate(`getComputedStyle(t).color + ' ' + getComputedStyle(dot).opacity`)
 				values = append(values, v.String())
 			})

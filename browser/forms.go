@@ -146,7 +146,7 @@ func (c *Context) setControlValue(n *html.Node, v string) {
 			if v != old {
 				c.caretToEnd(n)
 			}
-			c.mutationVersion++
+			c.lyStateChanged(n)
 		case "default", "default/on":
 			c.setAttribute(n, "value", v)
 		case "filename":
@@ -160,7 +160,7 @@ func (c *Context) setControlValue(n *html.Node, v string) {
 		if c.values[n] != old {
 			c.caretToEnd(n)
 		}
-		c.mutationVersion++
+		c.lyStateChanged(n)
 	case isTag(n, "select"):
 		c.syncSelect(n)
 		found := false
@@ -173,7 +173,7 @@ func (c *Context) setControlValue(n *html.Node, v string) {
 			}
 			c.selectedState[o] = sel
 		}
-		c.mutationVersion++
+		c.lyStateChanged(n)
 	}
 }
 
@@ -195,7 +195,7 @@ func (c *Context) Checked(n *html.Node) bool { return c.isChecked(n) }
 
 func (c *Context) setChecked(n *html.Node, v bool) {
 	c.checkedState[n] = v
-	c.mutationVersion++
+	c.lyStateChanged(n)
 	if v && inputType(n) == "radio" {
 		for _, o := range c.radioGroup(n) {
 			if o != n {
@@ -320,7 +320,7 @@ func (c *Context) selectednessSetting(sel *html.Node) {
 			for _, o := range opts {
 				if !c.isDisabled(o) {
 					c.selectedState[o] = true
-					c.mutationVersion++
+					c.lyStateChanged(o)
 					break
 				}
 			}
@@ -329,7 +329,7 @@ func (c *Context) selectednessSetting(sel *html.Node) {
 	}
 	for _, o := range selected[:len(selected)-1] {
 		c.selectedState[o] = false
-		c.mutationVersion++
+		c.lyStateChanged(o)
 	}
 }
 
@@ -376,7 +376,7 @@ func (c *Context) setSelectedIndex(sel *html.Node, i int) {
 			hs.optDirty[o] = true
 		}
 	}
-	c.mutationVersion++
+	c.lyStateChanged(sel)
 }
 
 func (c *Context) optionSelected(o *html.Node) bool {
@@ -391,7 +391,7 @@ func (c *Context) setOptionSelected(o *html.Node, v bool) {
 	old := c.optionSelectedRaw(o)
 	c.selectedState[o] = v
 	c.hstate().optDirty[o] = true
-	c.mutationVersion++
+	c.lyStateChanged(o)
 	if sel == nil {
 		return
 	}
@@ -976,7 +976,7 @@ func (c *Context) installFormElements() {
 			} else {
 				delete(c.indeterminate, n)
 			}
-			c.mutationVersion++
+			c.lyStateChanged(c.thisElement(this))
 			return nil
 		})
 	for _, a := range []string{"placeholder", "min", "max", "step", "pattern", "accept", "alt", "autocomplete", "dirName"} { // inputMode: HTMLElement's

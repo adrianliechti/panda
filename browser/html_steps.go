@@ -214,5 +214,5 @@ func (c *Context) inputTypeChanged(n *html.Node, oldAttr *string) {
 	}
 	delete(c.selection, n)
 	delete(hs.selDir, n)
-	c.mutationVersion++
+	c.lyStateChanged(n)
 }

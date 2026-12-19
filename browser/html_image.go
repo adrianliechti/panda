@@ -481,6 +481,7 @@ func (c *Context) updateImage(n *html.Node, force bool) {
 		}
 		c.imgSupersede(st)
 		st.url, st.broken, st.natW, st.natH = "", true, 0, 0
+		c.lyImageChanged(n)
 		if hasAttr(n, "src") || usesSrcset {
 			c.imgQueue(n, st.gen, false)
 		}
@@ -490,6 +491,7 @@ func (c *Context) updateImage(n *html.Node, force bool) {
 	if u == nil {
 		c.imgSupersede(st)
 		st.url, st.broken, st.natW, st.natH = sel, true, 0, 0
+		c.lyImageChanged(n)
 		c.imgQueue(n, st.gen, false)
 		return
 	}
@@ -623,6 +625,7 @@ func (c *Context) imgSettle(n *html.Node, gen int, ok bool, w, h int) {
 	st.pending = false
 	st.broken = !ok
 	st.natW, st.natH = w, h
+	c.lyImageChanged(n)
 	c.imgSettleDecodes(st, ok)
 	typ := "error"
 	if ok {

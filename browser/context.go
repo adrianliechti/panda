@@ -155,6 +155,7 @@ type docState struct {
 	emptyFragment           bool                    // the URL ends with an empty fragment ("#")
 	nextEmptyFragment       bool                    // the fragment navigation in progress is to "#"
 	treeVersion             int                     // bumped on every DOM mutation record
+	childListVersion        int                     // bumped on every childList mutation record (sibling indexes)
 	nthShared               map[nthKey]int64        // sibling indexes of :nth-*() without "of S", valid for nthSharedVer
 	nthSharedVer            int
 	ids                     idIndex                     // getElementById's index (dom.go)
@@ -227,6 +228,7 @@ type docState struct {
 	eventParents map[*js.Object]*js.Object
 
 	values         map[*html.Node]string
+	valueHashes    map[*html.Node]cssValueHash // hashes of values (cssFormFingerprint)
 	checkedState   map[*html.Node]bool
 	selectedState  map[*html.Node]bool
 	focused        *html.Node

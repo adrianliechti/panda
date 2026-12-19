@@ -1238,7 +1238,7 @@ func (st *cssState) moveStale(n *html.Node) bool {
 // it, it styles all.
 const cssMaxDropped = 1 << 14
 
-// noteDropped records that the styles of n were dropped (lyRestyle).
+// noteDropped records that the styles of n were dropped (lyUpdate).
 func (st *cssState) noteDropped(n *html.Node) {
 	if st.droppedAll {
 		return

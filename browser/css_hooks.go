@@ -175,6 +175,7 @@ func (c *Context) cssShadowAttached(host *html.Node) {
 func (c *Context) cssDropHost(host *html.Node) {
 	st := c.cssState()
 	c.layoutCache = nil
+	c.lyRelayoutAll() // (the host's children in the flat tree change)
 	var walk func(n *html.Node)
 	walk = func(n *html.Node) {
 		if n.Type == html.ElementNode {
