@@ -485,6 +485,12 @@ type BackgroundLayer struct {
 	Clip, Origin uint8 // 0 border-box, 1 padding-box, 2 content-box
 }
 
+// FilterOp is a filter function and its amount (1 is 100%).
+type FilterOp struct {
+	Fn string
+	V  float64
+}
+
 // Background size kinds.
 const (
 	SizeAuto uint8 = iota
@@ -630,6 +636,11 @@ type Style struct {
 	// clamps (Chrome lays it out as a block container): its content ends
 	// after that many lines (0: no clamp).
 	LineClamp int
+	// ColumnCount and ColumnWidth make a block container a multi-column
+	// container (css-multicol-1): 0 and Auto are auto. ColumnGap is the
+	// gap between its columns (normal: 1em).
+	ColumnCount int
+	ColumnWidth Length
 	// LegacyBox marks a -webkit-box (or -webkit-inline-box) flex
 	// container: its items take their flexibility and order from
 	// BoxFlex and BoxOrdinal, and its alignment ignores their align-self.
@@ -655,6 +666,13 @@ type Style struct {
 	// Background
 	BgColor  color.NRGBA
 	BgLayers []BackgroundLayer
+	// MaskLayers are the mask-image layers (alpha masks, the first on
+	// top), positioned and sized like background layers.
+	MaskLayers []BackgroundLayer
+	// Filter is the filter property's color functions, in order (invert,
+	// brightness, grayscale, sepia, saturate, contrast, opacity,
+	// hue-rotate in degrees); others are left out.
+	Filter []FilterOp
 	// BoxShadow are the box-shadow layers, the first on top.
 	BoxShadow []Shadow
 	Outline   Outline
@@ -814,6 +832,7 @@ func NewStyle() *Style {
 		JustifySelf:     AlignAuto,
 		RowGap:          Auto,
 		ColumnGap:       Auto,
+		ColumnWidth:     Auto,
 		GridColumnStart: GridLine{Auto: true}, GridColumnEnd: GridLine{Auto: true},
 		GridRowStart: GridLine{Auto: true}, GridRowEnd: GridLine{Auto: true},
 		BorderSpacingX: 0, BorderSpacingY: 0,
@@ -880,6 +899,9 @@ func (s *Style) isOutOfFlow() bool {
 func (s *Style) isScrollContainer() bool {
 	return s.OverflowX.IsScroll() || s.OverflowY.IsScroll()
 }
+
+// multicol reports whether column-count or column-width is set.
+func (s *Style) multicol() bool { return s.ColumnCount > 0 || !s.ColumnWidth.IsAuto() }
 
 func (s *Style) clips() bool { return s.OverflowX != OverflowVisible || s.OverflowY != OverflowVisible }
 

@@ -43,6 +43,10 @@ type SVG struct {
 	// whose style rules then apply to it; nil, or a nil element, draws
 	// nothing.
 	External func(href string) (*html.Node, *SVG)
+	// ByID resolves a local <use> reference ("#icon") that is not under
+	// Root: an inline <svg> may use a symbol of another <svg> of its HTML
+	// document (an icon sprite). nil: only Root's own elements.
+	ByID func(id string) *html.Node
 
 	once  sync.Once
 	img   *image.RGBA
@@ -75,6 +79,13 @@ func (s *SVG) Locked(mu sync.Locker) *SVG {
 			mu.Lock()
 			defer mu.Unlock()
 			return f(href)
+		}
+	}
+	if f := s.ByID; f != nil {
+		l.ByID = func(id string) *html.Node {
+			mu.Lock()
+			defer mu.Unlock()
+			return f(id)
 		}
 	}
 	return l
@@ -219,6 +230,10 @@ func (s *SVG) Render(w, h int) *image.RGBA {
 	r := &svgRenderer{s: s, dst: img}
 	// the root's viewport
 	m := s.viewportTransform(s.Root, float64(w), float64(h))
+	r.vw, r.vh = s.IntrinsicSize()
+	if vb, ok := svgViewBox(svgAttr(s.Root, "viewBox")); ok && vb[2] > 0 && vb[3] > 0 {
+		r.vw, r.vh = vb[2], vb[3]
+	}
 	st := svgState{fill: color.NRGBA{A: 255}, hasFill: true, fillOp: 1, strokeOp: 1, strokeW: 1, opacity: 1}
 	if s.Color != nil {
 		st.color = s.Color(s.Root)
@@ -307,14 +322,28 @@ type svgRenderer struct {
 	s   *SVG
 	dst *image.RGBA
 	z   vector.Rasterizer
+	// vw and vh are the size of the nearest viewport in user units, for
+	// percentages and for the default size of a used <symbol>.
+	vw, vh float64
+	// used counts the <use>s being drawn: their content is a copy that
+	// inherits from the <use>, not from where it is in the document.
+	used int
 }
 
 // lookup resolves the href of a <use>: an element of this document, or
 // through External one of another, with a renderer that reads that
 // document's style rules.
 func (r *svgRenderer) lookup(href string) (*html.Node, *svgRenderer) {
-	if strings.HasPrefix(href, "#") {
-		return r.s.ids[href[1:]], r
+	if id, ok := strings.CutPrefix(href, "#"); ok {
+		if n := r.s.ids[id]; n != nil {
+			return n, r
+		}
+		if r.s.ByID != nil {
+			if n := r.s.ByID(id); n != nil {
+				return n, r
+			}
+		}
+		return nil, nil
 	}
 	if href == "" || r.s.External == nil {
 		return nil, nil
@@ -324,7 +353,7 @@ func (r *svgRenderer) lookup(href string) (*html.Node, *svgRenderer) {
 		return nil, nil
 	}
 	doc.prepare()
-	return n, &svgRenderer{s: doc, dst: r.dst}
+	return n, &svgRenderer{s: doc, dst: r.dst, vw: r.vw, vh: r.vh}
 }
 
 func (r *svgRenderer) children(n *html.Node, m svgMatrix, st svgState, depth int) {
@@ -378,20 +407,17 @@ func (r *svgRenderer) element(n *html.Node, m svgMatrix, st svgState, depth int)
 		r.children(n, m, st, depth+1)
 		return
 	case "svg":
-		x, _ := svgLen(svgAttr(n, "x"))
-		y, _ := svgLen(svgAttr(n, "y"))
-		w, wok := svgLen(svgAttr(n, "width"))
-		h, hok := svgLen(svgAttr(n, "height"))
-		if !wok || !hok {
-			if vb, ok := svgViewBox(svgAttr(n, "viewBox")); ok {
-				w, h = vb[2], vb[3]
-			}
+		x, _ := r.length(svgAttr(n, "x"), r.vw)
+		y, _ := r.length(svgAttr(n, "y"), r.vh)
+		w, wok := r.length(svgAttr(n, "width"), r.vw)
+		h, hok := r.length(svgAttr(n, "height"), r.vh)
+		if !wok {
+			w = r.vw // auto: 100%
 		}
-		inner := m.mul(svgMatrix{1, 0, 0, 1, x, y})
-		if vb, ok := svgViewBox(svgAttr(n, "viewBox")); ok && w > 0 && h > 0 {
-			inner = inner.mul(svgMatrix{w / vb[2], 0, 0, h / vb[3], -vb[0] * w / vb[2], -vb[1] * h / vb[3]})
+		if !hok {
+			h = r.vh
 		}
-		r.children(n, inner, st, depth+1)
+		r.viewport(n, m.mul(svgMatrix{1, 0, 0, 1, x, y}), w, h, st, depth)
 		return
 	case "use":
 		href := svgAttr(n, "href")
@@ -402,29 +428,39 @@ func (r *svgRenderer) element(n *html.Node, m svgMatrix, st svgState, depth int)
 		if ref == nil || ref == n {
 			return
 		}
-		x, _ := svgLen(svgAttr(n, "x"))
-		y, _ := svgLen(svgAttr(n, "y"))
+		x, _ := r.length(svgAttr(n, "x"), r.vw)
+		y, _ := r.length(svgAttr(n, "y"), r.vh)
 		um := m.mul(svgMatrix{1, 0, 0, 1, x, y})
 		if ref.Data == "symbol" || ref.Data == "svg" {
-			w, wok := svgLen(svgAttr(n, "width"))
-			h, hok := svgLen(svgAttr(n, "height"))
-			vb, vbok := svgViewBox(svgAttr(ref, "viewBox"))
-			if !wok || !hok {
-				if vbok {
-					w, h = vb[2], vb[3]
-				} else {
-					w, h = 0, 0
+			// The <use>'s width and height size the referenced viewport;
+			// auto is the symbol's or svg's own, which is 100% unless an
+			// <svg> sets its size.
+			w, wok := r.length(svgAttr(n, "width"), r.vw)
+			h, hok := r.length(svgAttr(n, "height"), r.vh)
+			if !wok {
+				if w, wok = rr.length(svgAttr(ref, "width"), r.vw); !wok {
+					w = r.vw
 				}
 			}
-			if vbok && w > 0 && h > 0 {
-				sx, sy := w/vb[2], h/vb[3]
-				f := math.Min(sx, sy)
-				um = um.mul(svgMatrix{f, 0, 0, f, -vb[0]*f + (w-vb[2]*f)/2, -vb[1]*f + (h-vb[3]*f)/2})
+			if !hok {
+				if h, hok = rr.length(svgAttr(ref, "height"), r.vh); !hok {
+					h = r.vh
+				}
 			}
-			rr.children(ref, um, rr.style(ref, st), depth+1)
+			if ref.Data == "svg" {
+				rx, _ := rr.length(svgAttr(ref, "x"), r.vw)
+				ry, _ := rr.length(svgAttr(ref, "y"), r.vh)
+				um = um.mul(svgMatrix{1, 0, 0, 1, rx, ry})
+			}
+			rr.vw, rr.vh = r.vw, r.vh
+			rr.used++
+			rr.viewport(ref, um, w, h, rr.style(ref, st), depth)
+			rr.used--
 			return
 		}
+		rr.used++
 		rr.element(ref, um, st, depth+1)
+		rr.used--
 		return
 	}
 	var p svgPath
@@ -509,7 +545,7 @@ func (r *svgRenderer) element(n *html.Node, m svgMatrix, st svgState, depth int)
 // style applies an element's presentation properties to the inherited
 // state.
 func (r *svgRenderer) style(n *html.Node, st svgState) svgState {
-	if r.s.Color != nil {
+	if r.s.Color != nil && r.used == 0 {
 		st.color = r.s.Color(n)
 	} else if v := r.prop(n, "color"); v != "" {
 		if c, ok := r.parseColor(v, st.color); ok {
@@ -1183,6 +1219,35 @@ func attrNS(n *html.Node, ns, key string) string {
 		}
 	}
 	return ""
+}
+
+// viewport renders the children of an <svg> or <symbol> as a new viewport
+// of w×h user units at m, mapping its viewBox (with preserveAspectRatio)
+// onto it.
+func (r *svgRenderer) viewport(n *html.Node, m svgMatrix, w, h float64, st svgState, depth int) {
+	if w <= 0 || h <= 0 {
+		return
+	}
+	inner := m.mul(r.s.viewportTransform(n, w, h))
+	vw, vh := r.vw, r.vh
+	r.vw, r.vh = w, h
+	if vb, ok := svgViewBox(svgAttr(n, "viewBox")); ok && vb[2] > 0 && vb[3] > 0 {
+		r.vw, r.vh = vb[2], vb[3]
+	}
+	r.children(n, inner, st, depth+1)
+	r.vw, r.vh = vw, vh
+}
+
+// length parses a length in user units, a percentage of ref.
+func (r *svgRenderer) length(s string, ref float64) (float64, bool) {
+	if p, ok := strings.CutSuffix(strings.TrimSpace(s), "%"); ok {
+		f, err := strconv.ParseFloat(strings.TrimSpace(p), 64)
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+			return 0, false
+		}
+		return f * ref / 100, true
+	}
+	return svgLen(s)
 }
 
 // svgLen parses a length in user units (px; em as 16px; % unsupported).

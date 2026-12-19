@@ -79,6 +79,11 @@ func TestChromeSurface(t *testing.T) {
 		   return [p instanceof DOMPoint, m instanceof DOMMatrix, Object.prototype.toString.call(q), q.x, q.y, 'z' in p, typeof m.flipX].join(); })()`, "false,false,[object SVGPoint],4,2,false,function"},
 		{`(() => { try { document.createElementNS('http://www.w3.org/2000/svg', 'svg').createSVGPoint().matrixTransform(new DOMMatrix()); } catch (e) { return e.message; } })()`,
 			"Failed to execute 'matrixTransform' on 'SVGPoint': parameter 1 is not of type 'SVGMatrix'."},
+		// SVGScriptElement exists: chloe.com's script guard tests nodes with
+		// instanceof against it, and an undefined right-hand side throws.
+		{`(() => { const s = document.createElementNS('http://www.w3.org/2000/svg', 'script');
+		   return [typeof SVGScriptElement, s instanceof SVGScriptElement, s instanceof SVGElement, document.createElement('script') instanceof SVGScriptElement, Object.prototype.toString.call(s)].join(); })()`,
+			"function,true,true,false,[object SVGScriptElement]"},
 		// SVG presentation attributes are in the cascade; paints compute
 		{`(() => { document.body.innerHTML = '<svg><g stroke-width="3"><rect width=10 height=5 fill="red" fill-rule="evenodd" stroke-dasharray="5 3"/></g></svg>';
 		   const r = document.querySelector('rect'), cs = getComputedStyle(r);
