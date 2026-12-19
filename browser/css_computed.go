@@ -993,6 +993,8 @@ func (c *Context) cssCompute(es *cssElemStyle, prop string) string {
 		return c.cssComputeContent(es, spec)
 	case "transform":
 		return c.cssComputeTransform(es, spec)
+	case "object-position":
+		return cssComputePosition(c.cssComputeLengths(es, spec, false))
 	}
 	switch info.kind {
 	case pkColor:
@@ -2182,4 +2184,70 @@ func (c *Context) cssTransformCompose(es *cssElemStyle, spec string, bw, bh floa
 		m = m.mul(t)
 	}
 	return m, true
+}
+
+// cssComputePosition is the computed value of a <position> (lengths
+// already in px), as Chrome writes it: an x and a y, keywords as
+// percentages, and offsets from the right or bottom edge as calc()
+// ("right 20px top 10px" is "calc(100% - 20px) 10px").
+func cssComputePosition(spec string) string {
+	f := lyFields(strings.ToLower(spec))
+	kw := map[string]struct {
+		pct  string
+		axis int // 0 either, 1 x, 2 y
+	}{"left": {"0%", 1}, "right": {"100%", 1}, "top": {"0%", 2}, "bottom": {"100%", 2}, "center": {"50%", 0}}
+	isKw := func(s string) bool { _, ok := kw[s]; return ok }
+	switch len(f) {
+	case 1:
+		if k, ok := kw[f[0]]; ok {
+			if k.axis == 2 {
+				return "50% " + k.pct
+			}
+			return k.pct + " 50%"
+		}
+		return f[0] + " 50%"
+	case 2:
+		x, y := f[0], f[1]
+		if isKw(x) && isKw(y) && (kw[x].axis == 2 || kw[y].axis == 1) || isKw(x) && kw[x].axis == 2 && !isKw(y) {
+			x, y = y, x
+		}
+		if k, ok := kw[x]; ok {
+			x = k.pct
+		}
+		if k, ok := kw[y]; ok {
+			y = k.pct
+		}
+		return x + " " + y
+	case 3, 4:
+		out := [2]string{"50%", "50%"}
+		for i := 0; i < len(f); i++ {
+			k, ok := kw[f[i]]
+			if !ok {
+				continue
+			}
+			v := k.pct
+			if i+1 < len(f) && !isKw(f[i+1]) {
+				off := f[i+1]
+				switch {
+				case k.pct != "100%":
+					v = off
+				case strings.HasSuffix(off, "%"):
+					if p, err := strconv.ParseFloat(strings.TrimSuffix(off, "%"), 64); err == nil {
+						v = cssNumberString(100-p) + "%"
+					}
+				default:
+					v = "calc(100% - " + off + ")"
+				}
+				i++
+			}
+			switch k.axis {
+			case 1:
+				out[0] = v
+			case 2:
+				out[1] = v
+			}
+		}
+		return out[0] + " " + out[1]
+	}
+	return spec
 }

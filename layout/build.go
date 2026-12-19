@@ -173,7 +173,8 @@ func (bd *builder) newBox(n *html.Node, st *Style, parent *Box) *Box {
 	b.bfcRoot = b.kind != kBlock && b.kind != kInline || b.inlineLevel || st.Float != FloatNone ||
 		st.isOutOfFlow() || st.Display == DisplayFlowRoot || st.clips() || st.Contain != 0 || disp == DisplayTableCaption ||
 		b.kind == kCell || (parent != nil && (parent.kind == kFlex || parent.kind == kGrid)) ||
-		b.kind == kBlock && isTag(n, "button") // a button lays out its content on its own
+		b.kind == kBlock && isTag(n, "button") || // a button lays out its content on its own
+		b.kind == kBlock && st.multicol() // a multi-column container
 	if b.kind == kInline {
 		b.bfcRoot = false
 	}
