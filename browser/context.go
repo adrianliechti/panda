@@ -257,6 +257,7 @@ type docState struct {
 	mutationVersion                int
 	layoutCache                    *layoutState
 	ly                             *lyState                  // layout inputs and caches (layout.go)
+	webFonts                       *fontsState               // @font-face faces and their loading (fonts.go)
 	cvColors                       map[cvColorKey][4]float64 // parsed canvas colors (canvas2d.go)
 	// css is the style sheet and cascade state (css_cascade.go).
 	css          *cssState

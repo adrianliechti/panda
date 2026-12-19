@@ -642,6 +642,9 @@ func (s *Server) startSession(req map[string]any, host string, bidiOnly bool) (*
 		if v, ok := po["loadImages"].(bool); ok {
 			bo.LoadImages = v
 		}
+		if v, ok := po["loadFonts"].(bool); ok {
+			bo.LoadFonts = v
+		}
 		if v, ok := po["skipStylesheets"].(bool); ok {
 			bo.SkipStylesheets = v
 		}

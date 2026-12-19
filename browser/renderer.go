@@ -124,6 +124,9 @@ func (r *Renderer) Render(o RenderOptions) (RenderFrame, error) {
 // fetch.
 func (r *Renderer) frame(c *Context, o RenderOptions) (RenderFrame, []string, error) {
 	selection := c.fieldSelection(o.Live)
+	if c == r.ctx {
+		r.loader.settleFonts(c)
+	}
 	tree := c.layoutTree() // (moves sticky boxes to the scroll position)
 	if tree == nil || tree.Root == nil {
 		return RenderFrame{}, nil, errors.New("render: no document")
@@ -678,10 +681,53 @@ type imageLoader struct {
 	fetching map[string]bool
 	failed   map[string]bool
 	merged   bool // images were added to the document since takeMerged
+	// the font downloads the document waits for (fonts.go)
+	fonts map[*fontLoad]bool
 }
 
 func newImageLoader(p *Page, onChange func()) imageLoader {
-	return imageLoader{page: p, onChange: onChange, fetching: map[string]bool{}, failed: map[string]bool{}}
+	return imageLoader{page: p, onChange: onChange, fetching: map[string]bool{}, failed: map[string]bool{},
+		fonts: map[*fontLoad]bool{}}
+}
+
+// settleFonts gives c's document the fonts that loaded since the last
+// frame (their completion tasks may still be queued), before a layout.
+func (l *imageLoader) settleFonts(c *Context) {
+	l.mu.Lock()
+	var done []*fontLoad
+	for f := range l.fonts {
+		if f.finished() {
+			done = append(done, f)
+			delete(l.fonts, f)
+		}
+	}
+	l.mu.Unlock()
+	if len(done) > 0 {
+		c.fontsSettleAll(done)
+	}
+}
+
+// watchFonts starts loading the fonts c's document asked for and calls
+// onChange as each loads.
+func (l *imageLoader) watchFonts(c *Context) {
+	loads := c.fontsPending()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, f := range loads {
+		if l.fonts[f] {
+			continue
+		}
+		l.fonts[f] = true
+		go func() {
+			select {
+			case <-f.done:
+				if l.onChange != nil {
+					l.onChange()
+				}
+			case <-l.page.closed:
+			}
+		}()
+	}
 }
 
 // takeMerged reports whether images were added to the document since it
@@ -700,12 +746,14 @@ func (l *imageLoader) forget() {
 	defer l.mu.Unlock()
 	clear(l.fetching)
 	clear(l.failed)
+	clear(l.fonts)
 }
 
 // missing lists the images c's document and its frames show that are not
 // loaded, fetched or failed.
 func (l *imageLoader) missing(c *Context) []string {
 	urls := c.paintImageURLs()
+	l.watchFonts(c)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	out := urls[:0]

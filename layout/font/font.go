@@ -4,8 +4,13 @@
 // which are metric-compatible with Arial/Helvetica (Liberation Sans), Times
 // New Roman (Liberation Serif) and Courier New (Liberation Mono), so text set
 // in those common families measures as in a real browser. Every CSS family
-// name maps to one of the three; glyphs the fonts lack get approximate
-// advances (an em for East Asian wide characters).
+// name maps to one of the three (Lookup); glyphs the fonts lack get
+// approximate advances (an em for East Asian wide characters).
+//
+// Web fonts load from TrueType, OpenType, WOFF and WOFF2 data (Parse),
+// variable ones instanced at axis coordinates (Instance). A composite font
+// (NewComposite) sets each character in the first of its faces that has
+// it, falling back to an embedded font.
 //
 // Measurement is shaping-free: glyph advances plus GPOS pair kerning, which
 // browsers apply by default. Line metrics are rounded like Chrome's (ascent,
@@ -16,6 +21,8 @@ import (
 	"bytes"
 	"compress/gzip"
 	"embed"
+	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"sync"
@@ -46,12 +53,23 @@ func (c Class) String() string {
 	return "sans-serif"
 }
 
-// Font is one face: a family class in one weight and slant.
+// Font is a face: one of the embedded fonts (Face, Lookup), a font loaded
+// from data (Parse) or an instance of a variable one (Instance). A
+// composite font (NewComposite) is a list of faces, each character set in
+// the first that has it.
 type Font struct {
 	file  string
 	class Class
 	bold  bool
 	ital  bool
+
+	// a font loaded from data: its variation axes, and its instances by
+	// their coordinates
+	axes      []Axis
+	instMu    sync.Mutex
+	instances map[string]*Font
+
+	comp *composite
 
 	once sync.Once
 	err  error
@@ -70,6 +88,9 @@ type Font struct {
 	other map[rune]glyphInfo
 
 	kern kernTable
+
+	ligOnce sync.Once
+	ligs    map[uint16][]ligature // GSUB standard ligatures (gsub.go)
 }
 
 type glyphInfo struct {
@@ -159,6 +180,13 @@ func ClassOf(families []string) Class {
 	return Serif
 }
 
+// Known reports whether the embedded fonts stand for a family: a generic
+// family, or a font they are metric-compatible with or close to.
+func Known(name string) bool {
+	_, ok := classOfName(name)
+	return ok
+}
+
 var cache sync.Map // family name → Class (or -1: unknown)
 
 func classOfName(name string) (Class, bool) {
@@ -199,23 +227,26 @@ func classOfName(name string) (Class, bool) {
 	return Class(c), c >= 0
 }
 
-// Class returns the font's generic family.
+// Class returns the font's generic family (a composite's fallback's).
 func (f *Font) Class() Class { return f.class }
 
-// Bold reports whether the face is bold.
-func (f *Font) Bold() bool { return f.bold }
+// Bold reports whether the face is bold (a composite's primary face).
+func (f *Font) Bold() bool { return f.primary().bold }
 
-// Italic reports whether the face is italic.
-func (f *Font) Italic() bool { return f.ital }
+// Italic reports whether the face is italic (a composite's primary face).
+func (f *Font) Italic() bool { return f.primary().ital }
 
-// Name returns the face's name, such as "LiberationSans-Bold".
-func (f *Font) Name() string { return f.file }
+// Name returns the face's name, such as "LiberationSans-Bold" (a
+// composite's primary face's).
+func (f *Font) Name() string { return f.primary().file }
 
-// SFNT returns the parsed font, for outlines.
-func (f *Font) SFNT() *sfnt.Font { f.load(); return f.sf }
+// SFNT returns the parsed font, for outlines (a composite's primary
+// face's).
+func (f *Font) SFNT() *sfnt.Font { p := f.primary(); p.load(); return p.sf }
 
-// UnitsPerEm returns the font's design units per em.
-func (f *Font) UnitsPerEm() float64 { return f.upem }
+// UnitsPerEm returns the font's design units per em (a composite's
+// primary face's).
+func (f *Font) UnitsPerEm() float64 { p := f.primary(); p.load(); return p.upem }
 
 func (f *Font) load() {
 	f.once.Do(func() {
@@ -242,7 +273,107 @@ func (f *Font) parse() error {
 	if _, err := io.Copy(&b, zr); err != nil {
 		return err
 	}
-	f.data = b.Bytes()
+	return f.setup(b.Bytes())
+}
+
+// maxFontData bounds the size of a font loaded from data, decoded.
+const maxFontData = 64 << 20
+
+// Parse loads a font from TrueType, OpenType, WOFF or WOFF2 data (the
+// first font of a collection). A variable font is its default instance;
+// Instance returns others.
+func Parse(data []byte) (*Font, error) {
+	b, err := unwrapFont(data)
+	if err != nil {
+		return nil, err
+	}
+	return parseSFNT(b)
+}
+
+func parseSFNT(b []byte) (*Font, error) {
+	if len(b) > maxFontData {
+		return nil, errors.New("font: too large")
+	}
+	f := &Font{class: Sans}
+	f.once.Do(func() {
+		// (golang.org/x/image/font/sfnt can panic on malformed tables)
+		defer func() {
+			if r := recover(); r != nil {
+				f.err = fmt.Errorf("font: malformed font: %v", r)
+			}
+		}()
+		f.err = f.setup(b)
+	})
+	if f.err != nil {
+		return nil, f.err
+	}
+	f.axes = fontAxes(b)
+	var buf sfnt.Buffer
+	if n, err := f.sf.Name(&buf, sfnt.NameIDPostScript); err == nil && n != "" {
+		f.file = n
+	} else if n, err := f.sf.Name(&buf, sfnt.NameIDFamily); err == nil {
+		f.file = n
+	}
+	if t := tableDir(b)["OS/2"]; len(t) >= 64 {
+		f.bold = u16(t, 4) >= 600
+		f.ital = u16(t, 62)&1 != 0
+	}
+	return f, nil
+}
+
+// Axes returns the variation axes of a font loaded from data, nil when it
+// is not variable.
+func (f *Font) Axes() []Axis { return f.axes }
+
+// Instance returns the instance of a variable font at user-space axis
+// coordinates by tag ("wght": 700); axes not given keep their default.
+// It returns f for coordinates at the defaults and for fonts that are not
+// variable, or whose variations scout cannot apply.
+func (f *Font) Instance(coords map[string]float64) *Font {
+	if len(f.axes) == 0 || f.comp != nil {
+		return f
+	}
+	var key strings.Builder
+	use := map[string]float64{}
+	for _, a := range f.axes {
+		v, ok := coords[a.Tag]
+		if !ok {
+			continue
+		}
+		v = min(max(v, a.Min), a.Max)
+		if v == a.Default {
+			continue
+		}
+		use[a.Tag] = v
+		fmt.Fprintf(&key, "%s=%g;", a.Tag, v)
+	}
+	if len(use) == 0 {
+		return f
+	}
+	f.instMu.Lock()
+	defer f.instMu.Unlock()
+	if g, ok := f.instances[key.String()]; ok {
+		return g
+	}
+	g := f
+	if b, err := instantiate(f.data, use); err == nil {
+		if i, err := parseSFNT(b); err == nil {
+			i.axes = nil
+			i.class = f.class
+			g = i
+		}
+	}
+	if f.instances == nil {
+		f.instances = map[string]*Font{}
+	}
+	f.instances[key.String()] = g
+	return g
+}
+
+// setup reads the sfnt data of the font.
+func (f *Font) setup(data []byte) error {
+	var err error
+	f.data = data
 	if f.sf, err = sfnt.Parse(f.data); err != nil {
 		return err
 	}
@@ -318,11 +449,19 @@ func (f *Font) glyph(r rune) glyphInfo {
 	return gi
 }
 
-// Glyph returns the glyph index of r, 0 if the font lacks it.
-func (f *Font) Glyph(r rune) sfnt.GlyphIndex { return sfnt.GlyphIndex(f.glyph(r).g) }
+// Glyph returns the glyph index of r, 0 if the font lacks it (in a
+// composite, the index in the face that has it).
+func (f *Font) Glyph(r rune) sfnt.GlyphIndex {
+	if f.comp != nil {
+		face, _ := f.comp.pick(r)
+		return sfnt.GlyphIndex(face.glyph(r).g)
+	}
+	f.load()
+	return sfnt.GlyphIndex(f.glyph(r).g)
+}
 
 // HasGlyph reports whether the font has a glyph for r.
-func (f *Font) HasGlyph(r rune) bool { return f.glyph(r).g != 0 }
+func (f *Font) HasGlyph(r rune) bool { return f.Glyph(r) != 0 }
 
 // Metrics are a font's line metrics at a size, in px, rounded like Chrome.
 type Metrics struct {
@@ -344,8 +483,12 @@ func round(x float64) float64 {
 	return float64(int64(x + 0.5))
 }
 
-// Metrics returns the line metrics at size px.
+// Metrics returns the line metrics at size px: a composite's are its
+// primary face's.
 func (f *Font) Metrics(size float64) Metrics {
+	if f.comp != nil {
+		f = f.comp.primaryFace()
+	}
 	f.load()
 	s := size / f.upem
 	m := Metrics{
