@@ -21,6 +21,22 @@ type builder struct {
 	ps      PseudoStyler
 	buf     []*html.Node
 	counter map[*html.Node]int
+
+	// Relayout: the previous layout, whose boxes of unchanged elements
+	// are reused (reuse), and what changed since
+	prev    *Tree
+	dirty   func(*html.Node) bool
+	reused  map[*Box]bool
+	pending map[*html.Node]markerSrc // marker sources a reuse check computed
+	// the previous boxes of the nodes whose entries the build replaced
+	// (the map of boxes is the previous layout's)
+	replaced map[*html.Node]*Box
+}
+
+// markerSrc is what a list item's marker is made from.
+type markerSrc struct {
+	text string
+	st   *Style
 }
 
 func (bd *builder) children(n *html.Node) []*html.Node {
@@ -100,7 +116,7 @@ func (bd *builder) newBox(n *html.Node, st *Style, parent *Box) *Box {
 	if n.Namespace == "svg" && n.Data != "svg" {
 		return nil // SVG content outside an <svg> renders nothing
 	}
-	b := &Box{Node: n, Style: st}
+	b := &Box{Node: n, Style: st, made: madeIn(parent)}
 	disp := st.Display
 	blockify := parent == nil || st.isOutOfFlow() || st.Float != FloatNone || parent.blockifiesItems()
 	if blockify {
@@ -161,10 +177,118 @@ func (bd *builder) newBox(n *html.Node, st *Style, parent *Box) *Box {
 	if b.kind == kInline {
 		b.bfcRoot = false
 	}
-	if _, ok := bd.t.boxes[n]; !ok {
+	bd.register(n, b)
+	return b
+}
+
+// register makes b the box of node n: its first one in a layout of its
+// own, its new one in a relayout, whose map has the previous boxes.
+func (bd *builder) register(n *html.Node, b *Box) {
+	if bd.prev != nil {
+		if _, ok := bd.replaced[n]; !ok {
+			bd.replaced[n] = bd.t.boxes[n]
+		}
+		bd.t.boxes[n] = b
+	} else if _, ok := bd.t.boxes[n]; !ok {
 		bd.t.boxes[n] = b
 	}
-	return b
+}
+
+// oldBox returns the box node n had in the previous layout.
+func (bd *builder) oldBox(n *html.Node) *Box {
+	if b, ok := bd.replaced[n]; ok {
+		return b
+	}
+	return bd.t.boxes[n]
+}
+
+// discard notes that a fixup left out the text run c of b's children
+// (white space): it is still its node's box, which a relayout that
+// rebuilds b forgets (cleanup).
+func (b *Box) discard(c *Box) {
+	if c.kind == kText && c.Node != nil {
+		b.discarded = append(b.discarded, c)
+	}
+}
+
+// madeIn returns what of the parent box newBox (and the parent's fixup)
+// reads to make a box: a box made in another kind of parent is made
+// otherwise.
+func madeIn(parent *Box) uint8 {
+	if parent == nil {
+		return 1
+	}
+	m := uint8(2)
+	if parent.blockifiesItems() {
+		m |= 4
+	}
+	if parent.kind == kFlex || parent.kind == kGrid {
+		m |= 8
+	}
+	if parent.kind == kFlex && parent.Style.LegacyBox {
+		m |= 16
+	}
+	return m
+}
+
+// reuse returns the box element c had in the previous layout when it,
+// with its subtree, stands for the box c gets now in parent: nothing in
+// c's flat subtree changed (dirty), and what building it read besides
+// its style is the same (the kind of its parent box, its pseudo-elements'
+// styles, its list marker). Split inlines are built anew (their pieces
+// are their parent's). nil: c is built anew.
+func (bd *builder) reuse(c *html.Node, cs *Style, parent *Box, kidsOK bool) *Box {
+	if !kidsOK || bd.dirty(c) {
+		return nil
+	}
+	old := bd.oldBox(c)
+	if old == nil || old.Node != c || old.Pseudo != "" || old.Style != cs || old.styleMod != 0 ||
+		old.kind == kInline || old.cont != nil || old.made != madeIn(parent) || bd.reused[old] {
+		return nil
+	}
+	if bd.ps != nil && (bd.ps.PseudoStyle(c, "before") != old.pseudoSt[0] || bd.ps.PseudoStyle(c, "after") != old.pseudoSt[1]) {
+		return nil
+	}
+	if cs.Display == DisplayListItem && old.kind == kBlock {
+		// (the item counts in its list now: its marker is made from this)
+		m := bd.markerSource(c, cs)
+		if m != (markerSrc{old.mkText, old.mkStyle}) {
+			bd.pending[c] = m
+			return nil
+		}
+	}
+	bd.reused[old] = true
+	return old
+}
+
+// kidsReusable reports whether the boxes of b's children may be the
+// previous layout's: b's style is the one its previous box had (laying
+// out a child reads its parent's style here and there).
+func (bd *builder) kidsReusable(b *Box) bool {
+	if bd.prev == nil || b.Node == nil {
+		return false
+	}
+	old := bd.oldBox(b.Node)
+	return old != nil && old.Style == b.Style && old.Pseudo == "" && b.Pseudo == ""
+}
+
+// cleanup forgets the boxes of the previous layout below old that are
+// not in the new one: their nodes have no box now, or another.
+func (bd *builder) cleanup(old *Box) {
+	for _, d := range old.discarded {
+		if bd.t.boxes[d.Node] == d {
+			delete(bd.t.boxes, d.Node)
+		}
+	}
+	for _, ch := range old.Children {
+		if bd.reused[ch] {
+			continue
+		}
+		if ch.Node != nil && bd.t.boxes[ch.Node] == ch {
+			delete(bd.t.boxes, ch.Node)
+		}
+		bd.cleanup(ch)
+	}
 }
 
 // blockifiesItems reports whether b is a flex or grid container, whose
@@ -202,13 +326,14 @@ func (bd *builder) fill(b *Box, n *html.Node, st *Style) {
 	if st.Display == DisplayListItem && b.kind == kBlock {
 		bd.marker(b, n, st)
 	}
-	bd.pseudo(b, n, "before")
+	b.pseudoSt[0] = bd.pseudo(b, n, "before")
 	bd.addChildren(b, n, st)
-	bd.pseudo(b, n, "after")
+	b.pseudoSt[1] = bd.pseudo(b, n, "after")
 	bd.fixup(b)
 }
 
 func (bd *builder) addChildren(b *Box, n *html.Node, st *Style) {
+	kidsOK := bd.kidsReusable(b)
 	for _, c := range bd.children(n) {
 		switch c.Type {
 		case html.TextNode:
@@ -216,9 +341,7 @@ func (bd *builder) addChildren(b *Box, n *html.Node, st *Style) {
 				continue
 			}
 			t := &Box{Node: c, Style: st, kind: kText, inlineLevel: true, styleOf: n}
-			if _, ok := bd.t.boxes[c]; !ok {
-				bd.t.boxes[c] = t
-			}
+			bd.register(c, t)
 			b.add(t)
 		case html.ElementNode:
 			cs := bd.s.Style(c)
@@ -231,6 +354,10 @@ func (bd *builder) addChildren(b *Box, n *html.Node, st *Style) {
 				bd.pseudo(b, c, "after")
 				continue
 			}
+			if old := bd.reuse(c, cs, b, kidsOK); old != nil {
+				b.add(old)
+				continue
+			}
 			cb := bd.newBox(c, cs, b)
 			if cb == nil {
 				continue
@@ -241,13 +368,15 @@ func (bd *builder) addChildren(b *Box, n *html.Node, st *Style) {
 	}
 }
 
-func (bd *builder) pseudo(b *Box, n *html.Node, which string) {
+// pseudo adds the box of n's ::before or ::after to b, and returns the
+// pseudo-element's style (nil: it has none).
+func (bd *builder) pseudo(b *Box, n *html.Node, which string) *Style {
 	if bd.ps == nil {
-		return
+		return nil
 	}
 	st := bd.ps.PseudoStyle(n, which)
 	if st == nil || st.Display == DisplayNone || st.Display == DisplayContents && st.Content == "" {
-		return
+		return st
 	}
 	pb := &Box{Node: n, Style: st, Pseudo: which}
 	disp := st.Display
@@ -278,20 +407,15 @@ func (bd *builder) pseudo(b *Box, n *html.Node, which string) {
 		bd.fixup(pb)
 	}
 	b.add(pb)
+	return st
 }
 
 // marker adds a list item's marker: an inline text box for an inside
 // marker, painting data for an outside one.
 func (bd *builder) marker(b *Box, n *html.Node, st *Style) {
-	text := ""
-	if bd.ps != nil {
-		if ms := bd.ps.PseudoStyle(n, "marker"); ms != nil && ms.Content != "" {
-			text = ms.Content
-		}
-	}
-	if text == "" {
-		text = bd.markerText(n, st)
-	}
+	m := bd.markerSource(n, st)
+	b.mkText, b.mkStyle = m.text, m.st
+	text := m.text
 	if text == "" {
 		return
 	}
@@ -312,6 +436,24 @@ func (bd *builder) marker(b *Box, n *html.Node, st *Style) {
 	case "square":
 		b.Marker.Bullet = '▪'
 	}
+}
+
+// markerSource returns what a list item's marker is made from: the
+// content of its ::marker, else its list-style-type's text, which counts
+// the item in its list (ordinal). An item counts once per layout: a
+// reuse check that built nothing leaves the source for marker.
+func (bd *builder) markerSource(n *html.Node, st *Style) markerSrc {
+	if m, ok := bd.pending[n]; ok {
+		delete(bd.pending, n)
+		return m
+	}
+	var ms *Style
+	if bd.ps != nil {
+		if ms = bd.ps.PseudoStyle(n, "marker"); ms != nil && ms.Content != "" {
+			return markerSrc{ms.Content, ms}
+		}
+	}
+	return markerSrc{bd.markerText(n, st), ms}
 }
 
 func (bd *builder) markerText(n *html.Node, st *Style) string {
@@ -517,6 +659,8 @@ func (bd *builder) fixupBlock(b *Box) {
 			for _, c := range run { // floats and positioned boxes stay
 				if c.kind != kText {
 					b.add(c)
+				} else {
+					b.discard(c)
 				}
 			}
 			run = run[:0]
@@ -664,6 +808,11 @@ func (bd *builder) fixupItems(b *Box) {
 				content = true
 			}
 		}
+		if !content {
+			for _, c := range run {
+				b.discard(c)
+			}
+		}
 		if content {
 			a := &Box{Style: Inherit(b.Style), kind: kBlock, anonymous: true, inlineFC: true, bfcRoot: true}
 			a.Style.Display = DisplayBlock
@@ -727,6 +876,8 @@ func (bd *builder) fixupTable(b *Box) {
 				b.add(rows)
 			}
 			rows.add(c)
+		default:
+			b.discard(c)
 		}
 	}
 	for _, c := range b.Children {
@@ -747,6 +898,7 @@ func (bd *builder) fixupRowGroup(b *Box) {
 			continue
 		}
 		if isWhitespaceText(c) {
+			b.discard(c)
 			continue
 		}
 		if row == nil {
@@ -774,6 +926,7 @@ func (bd *builder) fixupRow(b *Box) {
 			continue
 		}
 		if isWhitespaceText(c) && cell == nil {
+			b.discard(c)
 			continue
 		}
 		if cell == nil {

@@ -360,6 +360,8 @@ func (lc *lctx) layoutTable(b *Box, c cons) {
 				last = i
 			}
 		}
+		grp.placed()
+		grp.Margin, grp.Padding, grp.Border = [4]float64{}, [4]float64{}, [4]float64{}
 		grp.x, grp.W = ox, innerW
 		if first < 0 {
 			grp.y, grp.H = oy+gridTop, 0
@@ -369,6 +371,7 @@ func (lc *lctx) layoutTable(b *Box, c cons) {
 		grp.H = rowY[last] + rowH[last] - rowY[first]
 		for i := first; i <= last; i++ {
 			row := g.rows[i]
+			row.placed()
 			row.edges(innerW)
 			row.x, row.y = colX[0]-hs+hs, rowY[i]-rowY[first]
 			row.x = hs
@@ -662,4 +665,13 @@ func (lc *lctx) tableDistribute(g *tgrid, cols, mins, maxs []float64, avail floa
 		return true
 	}
 	return true
+}
+
+// placed clears what a layout as a block container left in a row group or
+// row, which the table places and sizes, as it does in a box made anew: a
+// table part split out of an inline is laid out as a block, and its box
+// may be reused in a table after (Relayout).
+func (b *Box) placed() {
+	b.baseline, b.firstBL, b.hasBaseline, b.hasFirstBL = 0, 0, false, false
+	b.hDef, b.laidOut, b.endStrut = false, false, strut{}
 }

@@ -8,9 +8,13 @@
 // layout (approximately). Text is measured with the metric-compatible fonts
 // of scout/layout/font.
 //
-// Layout runs on demand: Layout lays out a whole document; the result is
-// immutable and can be queried (boxes, rectangles, hit testing) and
-// painted.
+// Layout runs on demand: Layout lays out a whole document, and the
+// result can be queried (boxes, rectangles, hit testing) and painted.
+// After the document changes, Relayout lays it out again from the last
+// layout, rebuilding and laying out only the boxes of what changed and
+// their ancestors, and RestyleNodes gives new styles that change only
+// painting to the boxes in place. Both take over the boxes of the layout
+// they start from: that one is not to be used after.
 package layout
 
 import (
@@ -48,13 +52,44 @@ type Tree struct {
 // Layout lays out the document of root (a document node or its root
 // element).
 func Layout(root *html.Node, s Styler, opt Options) *Tree {
+	return layoutTree(nil, root, s, nil, opt)
+}
+
+// Relayout lays out the document of root again after changes since prev
+// was laid out from the same document, styles and options, reusing the
+// boxes of prev, and their layouts, where nothing changed: dirty reports
+// whether a node (an element or a text node), or one in its subtree of
+// the flat tree, changed since (its children, data, attributes, styles,
+// or the state of a control or image). The result is the layout Layout
+// computes. Relayout takes prev's boxes: prev is not to be used after.
+//
+// Changing a box's subtree changes only the layout of the box and its
+// ancestors; the others' are their cached layouts (lctx.layout), under
+// the same constraints, so a small change in a large document costs
+// about the depth of the change times the size of the containers on the
+// way, not the document.
+func Relayout(prev *Tree, root *html.Node, s Styler, dirty func(*html.Node) bool, opt Options) *Tree {
+	opt = opt.defaults()
+	if prev == nil || prev.Root == nil || prev.boxes == nil || dirty == nil ||
+		prev.Viewport.W != opt.ViewportWidth || prev.Viewport.H != opt.ViewportHeight {
+		return Layout(root, s, opt)
+	}
+	return layoutTree(prev, root, s, dirty, opt)
+}
+
+func (opt Options) defaults() Options {
 	if opt.ViewportWidth <= 0 {
 		opt.ViewportWidth = 1280
 	}
 	if opt.ViewportHeight <= 0 {
 		opt.ViewportHeight = 720
 	}
-	t := &Tree{Viewport: Rect{0, 0, opt.ViewportWidth, opt.ViewportHeight}, boxes: map[*html.Node]*Box{}}
+	return opt
+}
+
+func layoutTree(prev *Tree, root *html.Node, s Styler, dirty func(*html.Node) bool, opt Options) *Tree {
+	opt = opt.defaults()
+	t := &Tree{Viewport: Rect{0, 0, opt.ViewportWidth, opt.ViewportHeight}}
 	t.Width, t.Height = opt.ViewportWidth, opt.ViewportHeight
 	if root != nil && root.Type == html.DocumentNode {
 		var el *html.Node
@@ -66,14 +101,33 @@ func Layout(root *html.Node, s Styler, opt Options) *Tree {
 		}
 		root = el
 	}
+	bd := &builder{t: t, s: s}
+	if prev != nil {
+		// the new tree takes over the map of the boxes: build overwrites
+		// the entries of the boxes it makes, cleanup drops the others'
+		t.boxes, prev.boxes, prev.all, prev.paint = prev.boxes, nil, nil, nil
+		bd.prev, bd.dirty = prev, dirty
+		bd.reused, bd.pending, bd.replaced = map[*Box]bool{}, map[*html.Node]markerSrc{}, map[*html.Node]*Box{}
+	} else {
+		t.boxes = map[*html.Node]*Box{}
+	}
 	if root == nil || root.Type != html.ElementNode {
+		clear(t.boxes)
 		return t
 	}
-	bd := &builder{t: t, s: s}
 	bd.ft, _ = s.(FlatTree)
 	bd.ps, _ = s.(PseudoStyler)
 	t.Root = bd.build(root)
+	if prev != nil {
+		if prev.Root != nil && !bd.reused[prev.Root] {
+			if t.boxes[prev.Root.Node] == prev.Root {
+				delete(t.boxes, prev.Root.Node)
+			}
+			bd.cleanup(prev.Root)
+		}
+	}
 	if t.Root == nil {
+		clear(t.boxes)
 		return t
 	}
 	lc := &lctx{t: t, vw: opt.ViewportWidth, vh: opt.ViewportHeight, sx: opt.ScrollX, sy: opt.ScrollY}
@@ -287,17 +341,24 @@ type result struct {
 	margin, padding         [4]float64
 	baseline, firstBL       float64
 	hasBaseline, hasFirstBL bool
+	hDef                    bool
+	endStrut                strut // the margins collapsing through its bottom edge
+	// a block in flow: the layout placed no float in its block formatting
+	// context (else laying it out places them again)
+	noFloats bool
 }
 
 func (b *Box) result(c cons) result {
 	return result{c: c, w: b.W, h: b.H, margin: b.Margin, padding: b.Padding,
-		baseline: b.baseline, firstBL: b.firstBL, hasBaseline: b.hasBaseline, hasFirstBL: b.hasFirstBL}
+		baseline: b.baseline, firstBL: b.firstBL, hasBaseline: b.hasBaseline, hasFirstBL: b.hasFirstBL,
+		hDef: b.hDef, endStrut: b.endStrut}
 }
 
 // apply gives b its own values from r, as laying it out under r.c does.
 func (r *result) apply(b *Box) {
 	b.W, b.H, b.Margin, b.Padding = r.w, r.h, r.margin, r.padding
 	b.baseline, b.firstBL, b.hasBaseline, b.hasFirstBL = r.baseline, r.firstBL, r.hasBaseline, r.hasFirstBL
+	b.hDef, b.endStrut = r.hDef, r.endStrut
 }
 
 // itemBaseline is the baseline a flex or grid item aligns by.
@@ -465,8 +526,13 @@ func (b *Box) specH(cbH float64) (float64, bool) {
 // the subtree out again. Without that, nested flex and grid containers
 // lay out their contents a number of times exponential in their depth.
 // A box's layout depends on nothing but its subtree and its constraints
-// (the float context aside: boxes in one are not cached), and every
-// layout builds a new box tree, so nothing needs invalidating.
+// (the float context aside), so a box whose subtree did not change keeps
+// its layouts across layouts of the document (Relayout reuses boxes).
+// That holds for the boxes that establish a block formatting context,
+// and for blocks in flow laid out where their formatting context has no
+// floats and that place none: no float makes their lines or children go
+// elsewhere, and the margins collapsing through their bottom edge are
+// part of the result.
 
 // maxEarlier is how many results of layouts before the current one a box
 // keeps: flex items are measured under up to three constraints.
@@ -482,7 +548,9 @@ var noCache bool
 // and of b's border-box top.
 func (lc *lctx) layout(b *Box, c cons, f *floats, fx, fy float64) {
 	c = c.normalize(b)
-	if b.bfcRoot && b.laidOut && b.cur.c == c && !noCache {
+	// a block in flow where there are no floats
+	inFlow := !b.bfcRoot && b.kind == kBlock && f != nil && len(f.list) == 0
+	if (b.bfcRoot || inFlow && b.cur.noFloats) && b.laidOut && b.cur.c == c && !noCache {
 		// a measure since may have given b other values, and the parent
 		// other edges (flexBase, layoutGrid)
 		b.cur.apply(b)
@@ -502,11 +570,17 @@ func (lc *lctx) layout(b *Box, c cons, f *floats, fx, fy float64) {
 	default:
 		lc.layoutFlow(b, c, f, fx, fy)
 	}
-	if b.bfcRoot {
+	switch {
+	case b.bfcRoot:
 		if b.laidOut {
 			b.keep(b.cur)
 		}
 		b.cur, b.laidOut = b.result(c), true
+	case inFlow:
+		b.cur, b.laidOut = b.result(c), true
+		b.cur.noFloats = len(f.list) == 0
+	default:
+		b.laidOut = false
 	}
 }
 
