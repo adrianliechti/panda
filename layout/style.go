@@ -630,6 +630,11 @@ type Style struct {
 	// clamps (Chrome lays it out as a block container): its content ends
 	// after that many lines (0: no clamp).
 	LineClamp int
+	// ColumnCount and ColumnWidth make a block container a multi-column
+	// container (css-multicol-1): 0 and Auto are auto. ColumnGap is the
+	// gap between its columns (normal: 1em).
+	ColumnCount int
+	ColumnWidth Length
 	// LegacyBox marks a -webkit-box (or -webkit-inline-box) flex
 	// container: its items take their flexibility and order from
 	// BoxFlex and BoxOrdinal, and its alignment ignores their align-self.
@@ -814,6 +819,7 @@ func NewStyle() *Style {
 		JustifySelf:     AlignAuto,
 		RowGap:          Auto,
 		ColumnGap:       Auto,
+		ColumnWidth:     Auto,
 		GridColumnStart: GridLine{Auto: true}, GridColumnEnd: GridLine{Auto: true},
 		GridRowStart: GridLine{Auto: true}, GridRowEnd: GridLine{Auto: true},
 		BorderSpacingX: 0, BorderSpacingY: 0,
@@ -880,6 +886,9 @@ func (s *Style) isOutOfFlow() bool {
 func (s *Style) isScrollContainer() bool {
 	return s.OverflowX.IsScroll() || s.OverflowY.IsScroll()
 }
+
+// multicol reports whether column-count or column-width is set.
+func (s *Style) multicol() bool { return s.ColumnCount > 0 || !s.ColumnWidth.IsAuto() }
 
 func (s *Style) clips() bool { return s.OverflowX != OverflowVisible || s.OverflowY != OverflowVisible }
 

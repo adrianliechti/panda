@@ -710,6 +710,12 @@ func (s *lyStyler) compute(es *cssElemStyle, n *html.Node, pseudo string) *layou
 	} else {
 		st.ColumnGap = layout.Auto
 	}
+	if n, err := strconv.Atoi(get("column-count")); err == nil && n > 0 {
+		st.ColumnCount = n
+	}
+	if w := get("column-width"); w != "auto" && w != "" {
+		st.ColumnWidth = s.length(es, w, fs)
+	}
 	if st.Display == layout.DisplayGrid || st.Display == layout.DisplayInlineGrid {
 		cols, rows := get("grid-template-columns"), get("grid-template-rows")
 		st.GridTemplateColumns, st.SubgridColumns = s.tracks(es, cols, fs), strings.HasPrefix(cols, "subgrid")

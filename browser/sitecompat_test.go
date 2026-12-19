@@ -4,6 +4,7 @@ import (
 	"context"
 	"image/color"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -739,5 +740,31 @@ func TestSVGSpriteUse(t *testing.T) {
 	}
 	if c := img.RGBAAt(10, 30); c != (color.RGBA{0, 0xff, 0, 0xff}) {
 		t.Errorf("currentColor from the <use>: %v, want green", c)
+	}
+}
+
+// Multi-column containers (zalando.ch's footer lists are
+// <ul style="columns:4 200px">): children balance into columns; positions
+// are Chrome's. scout keeps each child whole, where Chrome may split one
+// across columns.
+func TestMultiColumn(t *testing.T) {
+	_, p := newTestPage(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := p.SetContent(ctx, `<!DOCTYPE html><style>body{margin:0;font:16px Arial} ul{margin:0;padding:0;list-style:none} li{line-height:20px}</style>
+		<ul id=a style="columns:4 200px;width:1000px">`+strings.Repeat("<li>item</li>", 22)+`</ul>
+		<div id=b style="column-count:3;column-gap:40px;width:900px">`+strings.Repeat(`<p style="margin:10px 0">p</p>`, 7)+`</div>
+		<div id=c style="column-width:150px;width:700px">`+strings.Repeat("<div>x</div>", 9)+`</div>
+		<div id=n style="column-count:1;width:300px"><div>one</div><div>two</div></div>`); err != nil {
+		t.Fatal(err)
+	}
+	got := eval(t, p, `['a', 'b', 'c', 'n'].map(id => { const c = document.getElementById(id), cr = c.getBoundingClientRect();
+		return id + ' h=' + Math.round(cr.height) + ': ' + [...c.children].map(e => { const b = e.getBoundingClientRect(); return Math.round(b.left - cr.left) + ',' + Math.round(b.top - cr.top) }).join(' ') }).join('\n')`)
+	want := "a h=120: 0,0 0,20 0,40 0,60 0,80 0,100 254,0 254,20 254,40 254,60 254,80 254,100 508,0 508,20 508,40 508,60 508,80 508,100 762,0 762,20 762,40 762,60\n" +
+		"b h=74: 0,10 0,38 313,0 313,28 313,56 627,0 627,28\n" +
+		"c h=54: 0,0 0,18 0,36 179,0 179,18 179,36 358,0 358,18 358,36\n" +
+		"n h=36: 0,0 0,18"
+	if got != want {
+		t.Errorf("columns:\n%s\nwant\n%s", got, want)
 	}
 }
