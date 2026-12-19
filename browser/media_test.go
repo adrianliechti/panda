@@ -3,6 +3,7 @@ package browser
 import (
 	"bytes"
 	"fmt"
+	"image"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/adrianliechti/scout/internal/mp4"
+	"github.com/adrianliechti/scout/layout"
 )
 
 // mediaServer serves the MP4 test files with range requests (http.ServeContent)
@@ -28,7 +30,7 @@ func newMediaServer(t *testing.T) *mediaServer {
 	ms := &mediaServer{}
 	ms.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ms.hits.Add(1)
-		name := r.URL.Path[strings.LastIndexByte(r.URL.Path, '/')+1:]
+		name := strings.TrimPrefix(strings.TrimPrefix(r.URL.Path, "/"), "noranges/")
 		switch name {
 		case "clip.webm":
 			w.Header().Set("Content-Type", "video/webm")
@@ -305,8 +307,10 @@ func TestMediaControlsClick(t *testing.T) {
 
 // fakeHost records what a page asks of its MediaHost.
 type fakeHost struct {
-	gate     chan struct{} // Enqueue waits until it is closed (nil: never)
+	gate     chan struct{}   // Enqueue waits until it is closed (nil: never)
+	deny     map[string]bool // codecs it doesn't decode
 	mu       sync.Mutex
+	reformat map[int][]int // by player, the tracks reformatted
 	opened   map[int][]MediaTrack
 	samples  map[int][][]MediaSample // by player, by track
 	flushes  map[int]int
@@ -355,6 +359,17 @@ func (h *fakeHost) SetPlayback(id int, p MediaPlayback) {
 	defer h.mu.Unlock()
 	h.playback[id] = append(h.playback[id], p)
 }
+
+func (h *fakeHost) Reformat(id, track int, t MediaTrack) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.reformat == nil {
+		h.reformat = map[int][]int{}
+	}
+	h.reformat[id] = append(h.reformat[id], track)
+}
+
+func (h *fakeHost) Decodes(codec string) bool { return !h.deny[codec] }
 
 func (h *fakeHost) ClosePlayer(id int) {
 	h.mu.Lock()
@@ -528,5 +543,95 @@ v.src = '`+ms.URL+`/av.mp4'; document.body.append(v); 0`)
 	waitFor(t, p, `log.includes('v:canplaythrough') && log.includes('v:seeked')`, "true")
 	if got := eval(t, p, `[v.readyState, v.seeking, v.currentTime].join()`); got != "4,false,0.5" {
 		t.Errorf("primed: %s", got)
+	}
+}
+
+// A video in a frame: the frame is painted in parts around it, and the
+// video's layer is where the frame shows it.
+func TestMediaFrameVideo(t *testing.T) {
+	ms := newMediaServer(t)
+	_, p := newTestPage(t)
+	p.SetMediaHost(newFakeHost())
+	frame := `<body style='margin:0;background:white;height:400px'>` +
+		`<video id=fv src='` + ms.URL + `/av.mp4' poster='data:image/gif;base64,R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw==' style='display:block;width:200px;height:100px;margin:10px 0 0 20px'></video>` +
+		`<div style='position:absolute;left:30px;top:20px;width:40px;height:30px;background:rgb(255,0,0)'></div></body>`
+	loadHTML(t, p, `<body style="margin:0"><div style="height:50px"></div>
+<iframe id=f style="display:block;margin-left:5px;border:3px solid black;width:300px;height:150px" srcdoc="`+frame+`"></iframe>
+<p style="position:relative">after</p></body>`)
+	waitFor(t, p, `f.contentDocument.getElementById('fv').readyState`, "4")
+	comp := p.NewCompositor(nil)
+	var layers []CompositorLayer
+	videoLayer := func() VideoPlacement {
+		t.Helper()
+		for range 3 { // (until the layers settle)
+			g, err := comp.Frame(CompositeOptions{Scale: 1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if g.LayersChanged {
+				layers = g.Layers
+			}
+		}
+		for _, l := range layers {
+			if l.Kind == VideoLayer {
+				return l.Video
+			}
+		}
+		t.Fatalf("no video layer")
+		return VideoPlacement{}
+	}
+	v := videoLayer()
+	var kinds []LayerKind
+	for _, l := range layers {
+		kinds = append(kinds, l.Kind)
+	}
+	if fmt.Sprint(kinds) != fmt.Sprint([]LayerKind{DocumentLayer, VideoLayer, DocumentLayer}) {
+		t.Fatalf("layers: %v", kinds)
+	}
+	// the frame's content box is at (8, 53); the video at (20, 10) in it;
+	// its poster shows until it plays
+	want := layout.Rect{X: 28, Y: 63, W: 200, H: 100}
+	if v.Rect != want || v.Clip != (layout.Rect{X: 8, Y: 53, W: 300, H: 150}) || v.Show || v.Fixed {
+		t.Errorf("video layer: %+v, want rect %+v", v, want)
+	}
+	eval(t, p, `f.contentDocument.getElementById('fv').play(); 0`)
+	waitFor(t, p, `f.contentDocument.getElementById('fv').paused`, "false")
+	if v := videoLayer(); !v.Show {
+		t.Errorf("the playing video in the frame doesn't show its frames")
+	}
+	// the frame scrolls: the video moves with it
+	eval(t, p, `f.contentWindow.scrollTo(0, 5); 0`)
+	if v := videoLayer(); v.Rect.Y != want.Y-5 {
+		t.Errorf("after the frame scrolled: %+v", v.Rect)
+	}
+	eval(t, p, `f.contentWindow.scrollTo(0, 0); 0`)
+	videoLayer()
+	// the layer above has what the frame paints after the video, and not
+	// the frame's canvas
+	g, err := comp.Frame(CompositeOptions{Scale: 1, Full: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	px := func(layer int, x, y int) (r, a uint8) {
+		for _, u := range g.Tiles {
+			if u.Layer == layer {
+				off := image.Pt(u.X*g.TileSize, u.Y*g.TileSize)
+				if pt := image.Pt(x, y).Sub(off); pt.In(u.Image.Bounds()) {
+					c := u.Image.RGBAAt(pt.X, pt.Y)
+					return c.R, c.A
+				}
+			}
+		}
+		return 0, 0
+	}
+	above := g.Layers[len(g.Layers)-1]
+	if r, a := px(above.ID, 8+30+5, 53+20+5); r != 255 || a != 255 {
+		t.Errorf("the frame's overlay above the video: red %d alpha %d", r, a)
+	}
+	if _, a := px(above.ID, 8+150, 53+60); a != 0 {
+		t.Errorf("the layer above paints over the video: alpha %d", a)
+	}
+	if r, a := px(g.Layers[0].ID, 8+250, 53+140); r != 255 || a != 255 {
+		t.Errorf("the frame's canvas below: red %d alpha %d", r, a)
 	}
 }

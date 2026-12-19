@@ -343,11 +343,12 @@ go run ./tools/pagecompare -snapshot -font Arial https://www.blick.ch/
   memory64, multiple memories or relaxed SIMD. Workers share the page's
   event loop, so `memory.atomic.wait` cannot block.
 - No audio or video decoding. With `browser.Options.LoadMedia`, `<audio>`
-  and `<video>` read MP4 files for their duration and video size and play
-  on a clock, with their events; a `browser.MediaHost` (the
-  [Scout app](examples/Scout)'s) decodes and presents them. Other formats
-  play on the clock alone, for an unknown duration. No Media Source
-  Extensions, which most streaming sites need.
+  and `<video>` read MP4 files, and Media Source Extensions take
+  fragmented MP4 (hls.js, dash.js and the like), for their duration and
+  video size, and play on a clock, with their events; a
+  `browser.MediaHost` (the [Scout app](examples/Scout)'s) decodes and
+  presents them. Other formats play on the clock alone, for an unknown
+  duration.
 
 ## License
 

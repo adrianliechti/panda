@@ -51,6 +51,7 @@ type Compositor struct {
 	ctx                  *Context
 	gen                  uint64
 	images, canvasImages uint64
+	frames               uint64 // the frames' documents (framesRevision)
 	tree                 *layout.Tree
 	scale                float64
 	tile                 int
@@ -259,6 +260,10 @@ type compLayer struct {
 	// a document layer's tiles the window has
 	tiles map[image.Point]*compTile
 
+	// the parts of frames' documents its frame elements show, where a
+	// frame's video cuts it (media_frames.go)
+	frameParts map[*html.Node]framePart
+
 	// a fixed or sticky layer's content: the area its items paint
 	// (device px), the image's top left corner and size (device px), and
 	// whether the window has it as painted
@@ -378,9 +383,10 @@ func (cp *Compositor) frame(c *Context, o CompositeOptions) (CompositorFrame, []
 	}
 	var fetch []string
 	images := c.sampleImages(time.Now(), 0)
+	frames := c.framesRevision(0)
 	layoutChanged := f.Reset || tree != cp.tree || merged || cp.selection != selection
-	relayered := layoutChanged || cp.images != images
-	cp.images = images
+	relayered := layoutChanged || cp.images != images || cp.frames != frames
+	cp.images, cp.frames = images, frames
 	cp.selection = selection
 	if layoutChanged {
 		fetch = cp.loader.missing(c)
@@ -570,6 +576,42 @@ func (cp *Compositor) relayer(c *Context, tree *layout.Tree, opt paint.Options, 
 				cur = vl
 			}
 		}
+		// a frame whose videos the host plays: it is painted in parts, the
+		// videos between them (not in sticky boxes)
+		if it.Kind == layout.ItemReplaced && b != nil && b.Pseudo == "" && b.Node != nil && isFrameElement(b.Node) && stuck[b] == nil && videos < maxVideoLayers {
+			fvs := c.frameVideos(b)
+			if len(fvs) > maxVideoLayers-videos {
+				fvs = fvs[:maxVideoLayers-videos]
+			}
+			if len(fvs) > 0 {
+				cc := c.frameOf(b.Node).ctx
+				l.setFramePart(b.Node, framePart{cc: cc, to: fvs[0].node})
+				for k, fv := range fvs {
+					vl := add(layerKey{kind: VideoLayer, node: fv.node}, VideoLayer)
+					vl.Video = fv.v
+					videos++
+					// the rest of the frame, up to its next video, above
+					var up *compLayer
+					switch {
+					case b.Fixed() && len(fixed) < maxFixedLayers:
+						up = add(layerKey{kind: FixedLayer, n: len(fixed)}, FixedLayer)
+					case b.Fixed():
+						up = fixed[len(fixed)-1]
+					case len(docs) < maxDocLayers:
+						up = add(layerKey{kind: DocumentLayer, n: len(docs)}, DocumentLayer)
+					default:
+						up = docs[len(docs)-1]
+					}
+					up.add(list, open, it, sig)
+					part := framePart{cc: cc, from: fv.node}
+					if k+1 < len(fvs) {
+						part.to = fvs[k+1].node
+					}
+					up.setFramePart(b.Node, part)
+					cur = up
+				}
+			}
+		}
 	}
 
 	// match the layers with those of the frame before, and find what
@@ -636,6 +678,13 @@ func (l *compLayer) add(list []layout.DisplayItem, open []int, it *layout.Displa
 	if sig.live {
 		l.live = append(l.live, sig.area)
 	}
+}
+
+func (l *compLayer) setFramePart(n *html.Node, p framePart) {
+	if l.frameParts == nil {
+		l.frameParts = map[*html.Node]framePart{}
+	}
+	l.frameParts[n] = p
 }
 
 // bounds returns the area a fixed or sticky layer's items paint, cut to
@@ -895,9 +944,23 @@ func (cp *Compositor) paint(jobs []compJob, tree *layout.Tree, opt paint.Options
 	if budget <= 0 {
 		budget = 8 * time.Millisecond
 	}
+	// the parts of frames the layers show, painted here, on the event
+	// loop, before the painters share them
+	parts := map[*compLayer]map[*html.Node]image.Image{}
+	for i := range jobs {
+		l := jobs[i].l
+		if l.frameParts == nil || parts[l] != nil || jobs[i].empty {
+			continue
+		}
+		m := map[*html.Node]image.Image{}
+		for n, p := range l.frameParts {
+			m[n] = cp.ctx.framePartImage(n, p, f.Scale)
+		}
+		parts[l] = m
+	}
 	opt = serializeCallbacks(opt)
 	opt.Parallel = 1
-	painted := cp.run(jobs, tree, opt, f.TileSize, time.Now().Add(budget))
+	painted := cp.run(jobs, tree, opt, f.TileSize, time.Now().Add(budget), parts)
 	for i := range jobs {
 		if painted[i] {
 			cp.commit(&jobs[i], f)
@@ -910,7 +973,7 @@ func (cp *Compositor) paint(jobs []compJob, tree *layout.Tree, opt paint.Options
 // run paints jobs in parallel, in order: the workers take the next job as
 // they finish one, all of those in view, and those out of view until the
 // deadline. It reports the jobs painted.
-func (cp *Compositor) run(jobs []compJob, tree *layout.Tree, opt paint.Options, ts int, deadline time.Time) []bool {
+func (cp *Compositor) run(jobs []compJob, tree *layout.Tree, opt paint.Options, ts int, deadline time.Time, parts map[*compLayer]map[*html.Node]image.Image) []bool {
 	painted := make([]bool, len(jobs))
 	work := func(j *compJob) {
 		if j.empty {
@@ -918,6 +981,14 @@ func (cp *Compositor) run(jobs []compJob, tree *layout.Tree, opt paint.Options, 
 		}
 		o := opt
 		o.Items = j.l.items
+		if p := parts[j.l]; p != nil {
+			o.Image = func(n *html.Node) image.Image {
+				if im, ok := p[n]; ok {
+					return im
+				}
+				return opt.Image(n)
+			}
+		}
 		o.NoCanvas = !j.l.Opaque
 		s := opt.Scale
 		switch j.l.Kind {

@@ -46,6 +46,7 @@ type Renderer struct {
 	scale  float64
 	items  []itemSig // its display items
 	images uint64
+	frames uint64 // the frames' documents (framesRevision)
 	canvas uint64 // its canvas background's signature
 	sticky bool   // its layout has sticky boxes
 	live   bool   // it has live items in view
@@ -156,9 +157,10 @@ func (r *Renderer) frame(c *Context, o RenderOptions) (RenderFrame, []string, er
 	}
 	full := o.Full || stale || r.img == nil || r.img.Bounds() != bounds || c != r.ctx || scale != r.scale
 	images := c.sampleImages(time.Now(), 0)
+	frames := c.framesRevision(0)
 	layoutChanged := tree != r.tree || r.selection != selection
-	changed := layoutChanged || images != r.images
-	r.images = images
+	changed := layoutChanged || images != r.images || frames != r.frames
+	r.images, r.frames = images, frames
 	r.selection = selection
 	if !full && !changed && sx == r.sx && sy == r.sy {
 		// (sticky boxes move with the scroll position only)

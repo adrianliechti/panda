@@ -303,6 +303,14 @@ final class EngineTab {
             guard let ctx else { return }
             Unmanaged<CallbackBox>.fromOpaque(ctx).takeUnretainedValue().tab?.player(id)?.flush()
         }
+        cb.media_reformat = { ctx, id, track, t in
+            guard let ctx, let t else { return }
+            Unmanaged<CallbackBox>.fromOpaque(ctx).takeUnretainedValue().tab?.player(id)?.reformat(track: Int(track), t.pointee)
+        }
+        cb.media_decodes = { _, codec in
+            guard let codec else { return 0 }
+            return MediaPlayer.decodes(String(cString: codec)) ? 1 : 0
+        }
         cb.media_playback = { ctx, id, time, rate, volume, muted in
             guard let ctx else { return }
             Unmanaged<CallbackBox>.fromOpaque(ctx).takeUnretainedValue().tab?.player(id)?

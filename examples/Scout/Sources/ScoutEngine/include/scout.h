@@ -206,11 +206,17 @@ typedef struct {
     // media_flush drops the samples it was given (a seek: those of the
     // new position follow);
     void (*media_flush)(void *context, int32_t player);
+    // media_reformat changes the format of a track's samples, from the
+    // next ones given (a media source's new initialization segment);
+    void (*media_reformat)(void *context, int32_t player, int32_t track, const scout_media_track *t);
     // media_playback sets its clock (the position in seconds, and the
     // rate: 0 stopped) and its volume (0 to 1);
     void (*media_playback)(void *context, int32_t player, double time, double rate, double volume, int32_t muted);
     // media_close closes it.
     void (*media_close)(void *context, int32_t player);
+    // media_decodes reports whether the window decodes a codec (an RFC
+    // 6381 codecs parameter, "avc1.64001f"), for MediaSource.isTypeSupported.
+    int32_t (*media_decodes)(void *context, const char *codec);
 } scout_callbacks;
 
 // (The Go side includes this file for its types, and exports the

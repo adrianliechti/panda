@@ -2,6 +2,7 @@ package browser
 
 import (
 	"math"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -30,10 +31,18 @@ type MediaHost interface {
 	// Flush drops the samples a player was given, before those of a new
 	// position (a seek).
 	Flush(id int)
+	// Reformat changes the format of a track's samples, from the next
+	// ones given: a Media Source's new initialization segment (another
+	// quality of a stream, say).
+	Reformat(id, track int, t MediaTrack)
 	// SetPlayback sets a player's clock and volume.
 	SetPlayback(id int, p MediaPlayback)
 	// ClosePlayer closes a player.
 	ClosePlayer(id int)
+	// Decodes reports whether the host decodes a codec (an RFC 6381
+	// codecs parameter, "avc1.64001f"): a Media Source takes the types
+	// whose codecs it decodes. It is called on the page's event loop.
+	Decodes(codec string) bool
 }
 
 // MediaTrack is a track of a player's resource.
@@ -106,13 +115,13 @@ const (
 	mediaPrime     = 0.5
 )
 
-// mediaFeed gives a host player the samples of a resource, ahead of the
-// clock, from its own goroutine.
+// mediaFeed gives a host player the samples of an element's resource,
+// ahead of the clock, from its own goroutine: those of a file (fileTrack)
+// or of a media source's track buffers (sourceTrack).
 type mediaFeed struct {
 	host   MediaHost
 	id     int
-	res    *mediaResource
-	tracks []*mp4.Track
+	tracks []feedTrack
 	video  bool
 	done   <-chan struct{} // the page closed
 
@@ -127,16 +136,132 @@ type mediaFeed struct {
 	closed  bool
 }
 
-// newMediaFeed opens a host player for an element's resource: its first
-// video track and its first audio track. It returns nil when the resource
-// has neither, or the element is in a frame (whose video the compositor
-// doesn't show).
-func (c *Context) newMediaFeed(m *mediaState, host MediaHost, res *mediaResource, movie *mp4.Movie) *mediaFeed {
-	if c.isChildBrowsingContext() {
-		return nil
+// feedTrack is a track whose samples a feed gives.
+type feedTrack interface {
+	kind() mp4.Kind
+	timescale() uint32
+	// seek makes the next samples those from the sync sample at or
+	// before t.
+	seek(t float64)
+	// next returns the next sample if it is decoded before limit (in
+	// seconds), and the format of the samples from it when that changed.
+	next(limit float64) (s MediaSample, format *MediaTrack, st feedState)
+}
+
+type feedState int
+
+const (
+	feedSample feedState = iota
+	feedWait             // none before limit, or none yet
+	feedEnd              // no more
+)
+
+// fileTrack is a track of a file, read through its resource.
+type fileTrack struct {
+	t   *mp4.Track
+	res *mediaResource
+	i   int
+}
+
+func (t *fileTrack) kind() mp4.Kind    { return t.t.Kind }
+func (t *fileTrack) timescale() uint32 { return t.t.Timescale }
+
+func (t *fileTrack) seek(target float64) {
+	t.i = t.t.DecodeStart(t.t.Time(target))
+	if t.t.Kind == mp4.Audio && t.i > 0 {
+		t.i-- // (a frame before, for the decoder's overlap)
 	}
-	f := &mediaFeed{host: host, id: int(mediaPlayerSeq.Add(1)), res: res, wake: make(chan struct{}, 1), done: c.page.closed}
-	var tracks []MediaTrack
+}
+
+func (t *fileTrack) next(limit float64) (MediaSample, *MediaTrack, feedState) {
+	if t.i >= len(t.t.Samples) {
+		return MediaSample{}, nil, feedEnd
+	}
+	s := t.t.Samples[t.i]
+	if t.t.Seconds(s.DTS) >= limit {
+		return MediaSample{}, nil, feedWait
+	}
+	data := make([]byte, s.Size)
+	if _, err := t.res.ReadAt(data, s.Offset); err != nil {
+		t.i = len(t.t.Samples) // (the rest can't be read: the track ends here)
+		return MediaSample{}, nil, feedEnd
+	}
+	t.i++
+	return MediaSample{Data: data, DTS: s.DTS, PTS: s.PTS, Duration: s.Duration, Sync: s.Sync}, nil, feedSample
+}
+
+// sourceTrack is a track buffer of a media source: its frames come as the
+// page appends them.
+type sourceTrack struct {
+	ms     *msObj
+	tb     *trackBuffer
+	target float64
+	sought bool
+	cursor int64 // the decode time of the last frame given
+	format *msFormat
+}
+
+func (t *sourceTrack) kind() mp4.Kind    { return t.tb.kind }
+func (t *sourceTrack) timescale() uint32 { return t.tb.timescale }
+
+func (t *sourceTrack) seek(target float64) { t.target, t.sought = target, false }
+
+func (t *sourceTrack) next(limit float64) (MediaSample, *MediaTrack, feedState) {
+	t.ms.mu.Lock()
+	defer t.ms.mu.Unlock()
+	fr := t.tb.frames
+	if !t.sought {
+		// the sync frame at or before the position, else the first after
+		at, first := -1, -1
+		pos := t.tb.units(t.target)
+		for i, f := range fr {
+			if !f.sync {
+				continue
+			}
+			if f.pts <= pos {
+				at = i
+			} else if first < 0 || f.pts < fr[first].pts {
+				first = i
+			}
+		}
+		if at < 0 {
+			at = first
+		}
+		if at < 0 {
+			if t.ms.ended {
+				return MediaSample{}, nil, feedEnd
+			}
+			return MediaSample{}, nil, feedWait
+		}
+		t.sought, t.cursor = true, fr[at].dts-1
+	}
+	i := sort.Search(len(fr), func(k int) bool { return fr[k].dts > t.cursor })
+	if i >= len(fr) {
+		if t.ms.ended {
+			return MediaSample{}, nil, feedEnd
+		}
+		return MediaSample{}, nil, feedWait
+	}
+	f := fr[i]
+	if t.tb.seconds(f.dts) >= limit {
+		return MediaSample{}, nil, feedWait
+	}
+	t.cursor = f.dts
+	var format *MediaTrack
+	if f.format != t.format {
+		t.format = f.format
+		ft := f.format.track
+		format = &ft
+	}
+	return MediaSample{Data: f.data, DTS: f.dts, PTS: f.pts, Duration: f.dur, Sync: f.sync}, format, feedSample
+}
+
+// newMediaFeed opens a host player for an element's file: its first video
+// track and its first audio track. It returns nil when the file has
+// neither.
+func (c *Context) newMediaFeed(m *mediaState, host MediaHost, res *mediaResource, movie *mp4.Movie) *mediaFeed {
+	var tracks []feedTrack
+	var infos []MediaTrack
 	var hasVideo, hasAudio bool
 	for _, t := range movie.Tracks {
 		if len(t.Samples) == 0 || t.Kind == mp4.Video && hasVideo || t.Kind == mp4.Audio && hasAudio {
@@ -144,32 +269,54 @@ func (c *Context) newMediaFeed(m *mediaState, host MediaHost, res *mediaResource
 		}
 		hasVideo = hasVideo || t.Kind == mp4.Video
 		hasAudio = hasAudio || t.Kind == mp4.Audio
-		f.tracks = append(f.tracks, t)
-		tracks = append(tracks, MediaTrack{Kind: t.Kind.String(), Format: t.Format, Codec: t.Codec, ConfigBox: t.ConfigBox,
-			Config: t.Config, ObjectType: t.ObjectType, Timescale: t.Timescale, Width: t.Width, Height: t.Height,
-			CodedWidth: t.CodedWidth, CodedHeight: t.CodedHeight, SampleRate: t.SampleRate, Channels: t.Channels})
+		tracks = append(tracks, &fileTrack{t: t, res: res})
+		infos = append(infos, mediaTrackOf(t))
 	}
+	return c.openFeed(m, host, tracks, infos)
+}
+
+// newSourceFeed opens a host player for an element's media source: its
+// track buffers.
+func (c *Context) newSourceFeed(m *mediaState, host MediaHost, tbs []*trackBuffer) *mediaFeed {
+	var tracks []feedTrack
+	var infos []MediaTrack
+	m.ms.mu.Lock()
+	for _, tb := range tbs {
+		tracks = append(tracks, &sourceTrack{ms: m.ms, tb: tb, format: tb.format})
+		info := tb.format.track
+		infos = append(infos, info)
+	}
+	m.ms.mu.Unlock()
+	return c.openFeed(m, host, tracks, infos)
+}
+
+func (c *Context) openFeed(m *mediaState, host MediaHost, tracks []feedTrack, infos []MediaTrack) *mediaFeed {
 	if len(tracks) == 0 {
 		return nil
 	}
-	f.video = hasVideo && isHTMLTag(m.n, "video")
-	host.OpenPlayer(f.id, tracks)
+	f := &mediaFeed{host: host, id: int(mediaPlayerSeq.Add(1)), tracks: tracks, wake: make(chan struct{}, 1), done: c.page.closed}
+	for _, t := range tracks {
+		f.video = f.video || t.kind() == mp4.Video && isHTMLTag(m.n, "video")
+	}
+	host.OpenPlayer(f.id, infos)
 	go f.run()
 	return f
 }
 
-// start starts giving samples from pos; primed is called once those
-// around it are given.
+// start starts giving samples from pos; primed (if not nil) is called
+// once those around it are given.
 func (f *mediaFeed) start(pos float64, primed func()) { f.seek(pos, primed) }
 
-// seek starts again at pos: the host flushes what it was given. primed is
-// called once the samples around pos are given (or those of a later
-// seek: a seek doesn't wait for one it replaced).
+// seek starts again at pos: the host flushes what it was given. primed (if
+// not nil) is called once the samples around pos are given (or those of a
+// later seek: a seek doesn't wait for one it replaced).
 func (f *mediaFeed) seek(pos float64, primed func()) {
 	f.mu.Lock()
 	f.gen++
 	f.target = pos
-	f.waiting = append(f.waiting, primed)
+	if primed != nil {
+		f.waiting = append(f.waiting, primed)
+	}
 	f.mu.Unlock()
 	f.signal()
 }
@@ -209,7 +356,8 @@ func (f *mediaFeed) signal() {
 	}
 }
 
-// now returns the clock's position and the position asked for.
+// state returns the position asked for, the clock's position (or that,
+// when it is later), and whether the feed closed.
 func (f *mediaFeed) state() (gen int, now float64, closed bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -222,7 +370,6 @@ func (f *mediaFeed) state() (gen int, now float64, closed bool) {
 func (f *mediaFeed) run() {
 	defer f.host.ClosePlayer(f.id)
 	gen := 0
-	next := make([]int, len(f.tracks))
 	var target float64
 	var primed []func() // (those of seeks replaced too)
 	for {
@@ -246,11 +393,8 @@ func (f *mediaFeed) run() {
 			f.waiting, f.ahead = nil, target
 			f.mu.Unlock()
 			f.host.Flush(f.id)
-			for i, t := range f.tracks {
-				next[i] = t.DecodeStart(t.Time(target))
-				if t.Kind == mp4.Audio && next[i] > 0 {
-					next[i]-- // (a frame before, for the decoder's overlap)
-				}
+			for _, t := range f.tracks {
+				t.seek(target)
 			}
 		} else {
 			f.mu.Unlock()
@@ -264,38 +408,41 @@ func (f *mediaFeed) run() {
 		ahead := math.Inf(1)
 		for i, t := range f.tracks {
 			var batch []MediaSample
-			for next[i] < len(t.Samples) && !aborted {
-				s := t.Samples[next[i]]
-				if t.Seconds(s.DTS) >= limit {
-					done = false
-					break
-				}
-				data := make([]byte, s.Size)
-				if _, err := f.res.ReadAt(data, s.Offset); err != nil {
-					next[i] = len(t.Samples) // (the rest can't be read: the track ends here)
-					break
-				}
-				end := t.Seconds(s.PTS + int64(s.Duration))
-				pre := t.Seconds(s.PTS) < target
-				if t.Kind == mp4.Audio {
-					pre = end <= target
-				}
-				batch = append(batch, MediaSample{Data: data, DTS: s.DTS, PTS: s.PTS, Duration: s.Duration, Sync: s.Sync, Preroll: pre})
-				next[i]++
-				if len(batch) == 32 {
+			flush := func() {
+				if len(batch) > 0 {
 					f.host.Enqueue(f.id, i, batch)
 					batch = nil
+				}
+			}
+			ts := float64(t.timescale())
+			reach := math.Inf(1)
+			for !aborted {
+				s, format, st := t.next(limit)
+				if st == feedWait {
+					done, reach = false, limit
+					break
+				}
+				if st == feedEnd {
+					break
+				}
+				if format != nil {
+					flush()
+					f.host.Reformat(f.id, i, *format)
+				}
+				s.Preroll = float64(s.PTS)/ts < target
+				if t.kind() == mp4.Audio {
+					s.Preroll = float64(s.PTS+int64(s.Duration))/ts <= target
+				}
+				batch = append(batch, s)
+				if len(batch) == 32 {
+					flush()
 					if g, _, closed := f.state(); g != gen || closed {
 						aborted = true
 					}
 				}
 			}
-			if len(batch) > 0 && !aborted {
-				f.host.Enqueue(f.id, i, batch)
-			}
-			reach := limit
-			if next[i] >= len(t.Samples) {
-				reach = math.Inf(1)
+			if !aborted {
+				flush()
 			}
 			ahead = math.Min(ahead, reach)
 		}
@@ -351,19 +498,7 @@ func (c *Context) videoPlacement(b *layout.Box) (VideoPlacement, bool) {
 	default:
 		v.Fit = "contain"
 	}
-	// the overflow clips of its ancestors, to a fixed one's containing
-	// block
-	clip, clipped := v.Rect, false
-	for p := b.Parent; p != nil; p = p.Parent {
-		if p.Fixed() != b.Fixed() {
-			break
-		}
-		if st := p.Style; st != nil && (st.OverflowX != layout.OverflowVisible || st.OverflowY != layout.OverflowVisible) {
-			clip = clip.Intersect(p.Xform().Rect(p.PaddingBox()))
-			clipped = true
-		}
-	}
-	if clipped {
+	if clip, clipped := ancestorClip(b, v.Rect); clipped {
 		v.Clip = clip
 	}
 	return v, true

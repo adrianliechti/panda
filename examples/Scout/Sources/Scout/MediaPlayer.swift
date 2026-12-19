@@ -10,6 +10,7 @@ import AVFoundation
 import CoreMedia
 import QuartzCore
 import ScoutEngine
+import VideoToolbox
 
 /// A track of a player, and the format description of its samples (nil:
 /// a format AVFoundation doesn't decode, whose samples are dropped).
@@ -29,7 +30,9 @@ final class MediaPlayer {
     /// The renderers are fed and driven on this queue, in the order of the
     /// engine's calls.
     private let queue: DispatchQueue
-    private let tracks: [PlayerTrack]
+    /// (the engine's goroutines read and reformat them)
+    private let tracksLock = NSLock()
+    private var tracks: [PlayerTrack]
     private var rate: Float = 0
     private var closed = false
 
@@ -71,6 +74,37 @@ final class MediaPlayer {
     }
 
     // MARK: Formats
+
+    /// decodes reports whether a codec (an RFC 6381 codecs parameter)
+    /// plays here: H.264, HEVC, AV1 where the Mac decodes it in hardware,
+    /// AAC and MP3.
+    static func decodes(_ codec: String) -> Bool {
+        let c = codec.lowercased()
+        if c.hasPrefix("avc1") || c.hasPrefix("avc3") || c.hasPrefix("hvc1") || c.hasPrefix("hev1") {
+            return true
+        }
+        if c.hasPrefix("av01") {
+            return VTIsHardwareDecodeSupported(0x6176_3031) // 'av01'
+        }
+        switch c {
+        case "mp4a.40.2", "mp4a.40.02", "mp4a.40.5", "mp4a.40.05", "mp4a.40.29", "mp4a.40.34", "mp4a.69", "mp4a.6b", "mp3":
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// reformat changes the format of a track's samples, from the next
+    /// ones enqueued (a media source's new initialization segment).
+    func reformat(track index: Int, _ t: scout_media_track) {
+        let isVideo = t.kind == Int32(SCOUT_TRACK_VIDEO)
+        let format = isVideo ? MediaPlayer.videoFormat(t) : MediaPlayer.audioFormat(t)
+        tracksLock.lock()
+        if index >= 0, index < tracks.count, tracks[index].video == isVideo {
+            tracks[index].format = format
+        }
+        tracksLock.unlock()
+    }
 
     /// The format description of a video track: its decoder configuration
     /// record as the sample description's extension atom.
@@ -145,8 +179,10 @@ final class MediaPlayer {
     /// enqueue copies samples of a track (valid during the engine's call)
     /// into sample buffers, and queues them for its renderer.
     func enqueue(track index: Int, samples: UnsafeBufferPointer<scout_media_sample>) {
-        guard index >= 0, index < tracks.count, tracks[index].format != nil else { return }
-        let track = tracks[index]
+        tracksLock.lock()
+        let track = index >= 0 && index < tracks.count ? tracks[index] : nil
+        tracksLock.unlock()
+        guard let track, track.format != nil else { return }
         var buffers: [CMSampleBuffer] = []
         buffers.reserveCapacity(samples.count)
         for s in samples {

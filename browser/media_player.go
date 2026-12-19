@@ -91,6 +91,9 @@ type mediaState struct {
 	tick     *time.Timer
 	feed     *mediaFeed // the page's host plays the resource
 	lastTick time.Time
+	ms       *msObj  // the media source attached (media_source.go)
+	hadData  bool    // loadeddata fired
+	limit    float64 // the clock stops here: where a media source's data ends
 }
 
 func (c *Context) media(n *html.Node) *mediaState {
@@ -102,7 +105,7 @@ func (c *Context) media(n *html.Node) *mediaState {
 	m := hs.media[n]
 	if m == nil {
 		m = &mediaState{n: n, paused: true, volume: 1, rate: 1, defRate: 1, muted: hasAttr(n, "muted"), preservePitch: true,
-			duration: math.NaN(), showPoster: true, autoplaying: true}
+			duration: math.NaN(), showPoster: true, autoplaying: true, limit: math.Inf(1)}
 		hs.media[n] = m
 	}
 	return m
@@ -205,6 +208,10 @@ func (c *Context) mediaAbort(m *mediaState) {
 		m.feed = nil
 		c.mediaShown(m)
 	}
+	if m.ms != nil {
+		c.msDetach(m.ms)
+	}
+	m.limit = math.Inf(1)
 	c.mediaStopTick(m)
 	m.suspended = nil
 	m.waiting = false
@@ -240,7 +247,7 @@ func (c *Context) mediaLoad(n *html.Node) {
 	m.rate = m.defRate
 	m.errCode, m.errMsg, m.errMade = 0, "", false
 	m.autoplaying = true
-	m.movie, m.simulated, m.currentSrc = nil, false, ""
+	m.movie, m.simulated, m.currentSrc, m.hadData = nil, false, "", false
 	m.tried = nil
 	c.mediaSelect(m)
 }
@@ -396,6 +403,10 @@ func (c *Context) mediaFetch(m *mediaState, cands []mediaCandidate, children boo
 		c.mediaFailed(m, children)
 		return
 	}
+	if ms := c.msForURL(cands[0].url.String()); ms != nil {
+		c.msAttach(m, ms, cands[0].url.String())
+		return
+	}
 	if !c.mediaFetches(cands[0].url) {
 		c.mediaSimulate(m, cands[0].url.String())
 		return
@@ -521,6 +532,7 @@ func (c *Context) mediaReady(m *mediaState) {
 		m.res.close()
 	}
 	if was < haveCurrentData {
+		m.hadData = true
 		c.mediaFire(m, "loadeddata")
 		c.mediaUndelay(m)
 		c.mediaShown(m)
@@ -542,8 +554,13 @@ func (c *Context) mediaReady(m *mediaState) {
 // mediaShown relays a video out when what its video layer shows may have
 // changed: the compositor places the layers anew.
 func (c *Context) mediaShown(m *mediaState) {
-	if isHTMLTag(m.n, "video") {
-		c.lyImageChanged(m.n)
+	if !isHTMLTag(m.n, "video") {
+		return
+	}
+	c.lyImageChanged(m.n)
+	// a frame's: the page's layers change too
+	for f := c.bctx(); f != nil && f.parent != nil && f.owner != nil && f.element != nil && !f.owner.disposed; f = f.owner.bctx() {
+		f.owner.lyImageChanged(f.element)
 	}
 }
 
@@ -573,7 +590,7 @@ func (c *Context) mediaNotifyPlaying(m *mediaState) {
 func (m *mediaState) position() float64 {
 	p := m.pos
 	if m.running {
-		p += m.rate * time.Since(m.since).Seconds()
+		p = math.Min(p+m.rate*time.Since(m.since).Seconds(), math.Max(m.limit, m.pos))
 	}
 	if !math.IsNaN(m.duration) {
 		p = math.Min(p, m.duration)
@@ -692,6 +709,14 @@ func (c *Context) mediaSeek(m *mediaState, t float64) {
 	c.mediaFire(m, "seeking")
 	sg, gen := m.seekGen, m.gen
 	done := func() { c.mediaSeeked(m, sg) }
+	if m.ms != nil {
+		// (it completes once the source buffers have the position)
+		if m.feed != nil {
+			m.feed.seek(t, nil)
+		}
+		c.msUpdateReadyState(m)
+		return
+	}
 	if m.feed != nil {
 		m.feed.seek(t, func() { c.mediaPost(m, gen, done) })
 		return
@@ -733,9 +758,14 @@ func (c *Context) mediaScheduleTick(m *mediaState) {
 		return
 	}
 	d := 250 * time.Millisecond
-	if !math.IsNaN(m.duration) && m.rate > 0 {
+	if !math.IsNaN(m.duration) && !math.IsInf(m.duration, 1) && m.rate > 0 {
 		left := time.Duration((m.duration - m.position()) / m.rate * float64(time.Second))
 		d = max(min(d, left), time.Millisecond)
+	}
+	if m.ms != nil {
+		if left, ok := c.msTick(m); ok { // (the data runs out)
+			d = max(min(d, left), time.Millisecond)
+		}
 	}
 	gen := m.gen
 	m.tick = time.AfterFunc(d, func() { c.mediaPost(m, gen, func() { c.mediaTick(m) }) })
@@ -757,6 +787,12 @@ func (c *Context) mediaTick(m *mediaState) {
 	if m.atEnd() {
 		c.mediaReachedEnd(m)
 		return
+	}
+	if m.ms != nil {
+		c.msUpdateReadyState(m) // (it waits where the data runs out)
+		if !m.running {
+			return
+		}
 	}
 	gen := m.gen
 	if time.Since(m.lastTick) >= 15*time.Millisecond {
@@ -813,6 +849,15 @@ func (c *Context) mediaErrorObject(m *mediaState) js.Value {
 
 // mediaRanges returns the buffered and seekable ranges.
 func (c *Context) mediaRanges(m *mediaState, which string) []float64 {
+	if m.ms != nil {
+		switch which {
+		case "buffered":
+			return c.msBuffered(m.ms)
+		case "seekable":
+			return c.msSeekable(m)
+		}
+		return nil
+	}
 	if m.readyState < haveMetadata || math.IsNaN(m.duration) {
 		return nil
 	}

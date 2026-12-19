@@ -67,10 +67,20 @@ video layer puts it, in paint order (what the page paints over the video,
 its own controls say, is in the layers above), clipped as the page clips
 it and fitted by its `object-fit`. Until a video plays, its poster shows.
 
+Streaming players (hls.js, dash.js, Shaka...) build the resource
+themselves with Media Source Extensions: the engine parses the
+fragmented MP4 segments they append into track buffers, and its player
+gets their frames as they come, with a new format when the stream
+switches quality (`media_reformat`). The element plays while the data
+lasts and waits for more, as Chrome's does; `MediaSource.isTypeSupported`
+asks the window what it decodes (`media_decodes`). A video in a frame
+(an embed) shows the same way: the engine paints the frame's document in
+parts, below and above the video's layer.
+
 It plays H.264, HEVC (and AV1 where the Mac decodes it) with AAC or MP3,
-in progressive MP4 files: no Media Source Extensions yet, which most
-streaming sites need, no WebM, and no media in frames. scout draws no
-media controls: a click on a video with `controls` plays or pauses it.
+in MP4: no WebM (players that offer it fall back to MP4), and no
+encrypted media. scout draws no media controls: a click on a video with
+`controls` plays or pauses it.
 
 ## Web Inspector
 

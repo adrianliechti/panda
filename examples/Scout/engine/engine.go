@@ -47,6 +47,12 @@ static void callMediaPlayback(scout_callbacks *cb, int32_t player, double time, 
 static void callMediaClose(scout_callbacks *cb, int32_t player) {
 	if (cb->media_close) cb->media_close(cb->context, player);
 }
+static void callMediaReformat(scout_callbacks *cb, int32_t player, int32_t track, const scout_media_track *t) {
+	if (cb->media_reformat) cb->media_reformat(cb->context, player, track, t);
+}
+static int32_t callMediaDecodes(scout_callbacks *cb, const char *codec) {
+	return cb->media_decodes ? cb->media_decodes(cb->context, codec) : 0;
+}
 */
 import "C"
 
@@ -519,17 +525,11 @@ func videoFit(fit string) C.int32_t {
 // The window plays the page's media (browser.MediaHost): the callbacks
 // get the tracks and samples, valid during the call.
 
-func (v *cView) OpenPlayer(id int, tracks []browser.MediaTrack) {
+// cTracks fills C tracks of tracks, valid until free is called.
+func cTracks(tracks []browser.MediaTrack) (ct []C.scout_media_track, free func()) {
 	var pin runtime.Pinner
-	defer pin.Unpin()
 	ct, freeTracks := calloc[C.scout_media_track](len(tracks))
-	defer freeTracks()
 	var strs []*C.char
-	defer func() {
-		for _, s := range strs {
-			C.free(unsafe.Pointer(s))
-		}
-	}()
 	cstr := func(s string) *C.char {
 		p := C.CString(s)
 		strs = append(strs, p)
@@ -551,11 +551,35 @@ func (v *cView) OpenPlayer(id int, tracks []browser.MediaTrack) {
 		c.coded_width, c.coded_height = C.int32_t(t.CodedWidth), C.int32_t(t.CodedHeight)
 		c.sample_rate, c.channels = C.double(t.SampleRate), C.int32_t(t.Channels)
 	}
+	return ct, func() {
+		for _, s := range strs {
+			C.free(unsafe.Pointer(s))
+		}
+		freeTracks()
+		pin.Unpin()
+	}
+}
+
+func (v *cView) OpenPlayer(id int, tracks []browser.MediaTrack) {
+	ct, free := cTracks(tracks)
+	defer free()
 	var first *C.scout_media_track
 	if len(ct) > 0 {
 		first = &ct[0]
 	}
 	C.callMediaOpen(v.cb, C.int32_t(id), first, C.int32_t(len(ct)))
+}
+
+func (v *cView) Reformat(id, track int, t browser.MediaTrack) {
+	ct, free := cTracks([]browser.MediaTrack{t})
+	defer free()
+	C.callMediaReformat(v.cb, C.int32_t(id), C.int32_t(track), &ct[0])
+}
+
+func (v *cView) Decodes(codec string) bool {
+	c := C.CString(codec)
+	defer C.free(unsafe.Pointer(c))
+	return C.callMediaDecodes(v.cb, c) != 0
 }
 
 func (v *cView) Enqueue(id, track int, samples []browser.MediaSample) {

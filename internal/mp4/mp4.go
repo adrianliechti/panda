@@ -90,6 +90,8 @@ type Track struct {
 	// edit list applied: the first sample presented is at 0, unless the
 	// track starts later.
 	Samples []Sample
+
+	shift int64 // the edit list's: added to the times of the media
 }
 
 // Sample is a sample (an access unit: a coded picture, or audio frame) of
@@ -232,7 +234,7 @@ func parseMovie(body []byte, size int64) (m *Movie, err error) {
 	}
 	m = &Movie{}
 	for _, tc := range traks {
-		t := parseTrack(tc, timescale, size)
+		t := parseTrack(tc, timescale, size, false)
 		if t == nil {
 			continue
 		}
@@ -257,7 +259,9 @@ type edit struct {
 	ok        bool
 }
 
-func parseTrack(c cursor, movieScale uint32, size int64) *Track {
+// parseTrack reads a track box. A fragmented file's track (frag) has its
+// samples in movie fragments: its sample table may be missing.
+func parseTrack(c cursor, movieScale uint32, size int64, frag bool) *Track {
 	t := &Track{}
 	var mdia cursor
 	var ed edit
@@ -336,7 +340,7 @@ func parseTrack(c cursor, movieScale uint32, size int64) *Track {
 			t.Width, t.Height = t.CodedWidth, t.CodedHeight
 		}
 	}
-	if err := tables.samples(t, size); err != nil {
+	if err := tables.samples(t, size); err != nil && !frag {
 		return nil
 	}
 
@@ -346,6 +350,7 @@ func parseTrack(c cursor, movieScale uint32, size int64) *Track {
 	if ed.ok {
 		shift += int64(ed.delay * uint64(t.Timescale) / uint64(movieScale))
 	}
+	t.shift = shift
 	var end int64
 	for i := range t.Samples {
 		s := &t.Samples[i]
