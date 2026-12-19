@@ -485,6 +485,12 @@ type BackgroundLayer struct {
 	Clip, Origin uint8 // 0 border-box, 1 padding-box, 2 content-box
 }
 
+// FilterOp is a filter function and its amount (1 is 100%).
+type FilterOp struct {
+	Fn string
+	V  float64
+}
+
 // Background size kinds.
 const (
 	SizeAuto uint8 = iota
@@ -663,6 +669,10 @@ type Style struct {
 	// MaskLayers are the mask-image layers (alpha masks, the first on
 	// top), positioned and sized like background layers.
 	MaskLayers []BackgroundLayer
+	// Filter is the filter property's color functions, in order (invert,
+	// brightness, grayscale, sepia, saturate, contrast, opacity,
+	// hue-rotate in degrees); others are left out.
+	Filter []FilterOp
 	// BoxShadow are the box-shadow layers, the first on top.
 	BoxShadow []Shadow
 	Outline   Outline

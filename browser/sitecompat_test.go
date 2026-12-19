@@ -853,3 +853,44 @@ func TestMaskImage(t *testing.T) {
 		t.Errorf("gradient mask: left %d, right %d", l, r)
 	}
 }
+
+// filter's color functions apply to images (chloe.com whitens its black
+// logo with filter: invert(1) brightness(2)); values are Chrome's.
+func TestImageFilter(t *testing.T) {
+	img := image.NewRGBA(image.Rect(0, 0, 4, 4))
+	for i := range img.Pix {
+		img.Pix[i] = []uint8{200, 100, 50, 255}[i%4]
+	}
+	var buf bytes.Buffer
+	png.Encode(&buf, img)
+	src := "data:image/png;base64," + base64.StdEncoding.EncodeToString(buf.Bytes())
+	filters := []string{"invert(1)", "invert(1) brightness(2)", "grayscale(1)", "sepia(100%)", "brightness(0.5)", "opacity(.5)", "hue-rotate(180deg)", "contrast(2)"}
+	html := `<!DOCTYPE html><body style="margin:0;background:#fff">`
+	for _, f := range filters {
+		html += `<img src="` + src + `" style="display:block;width:4px;height:4px;filter:` + f + `">`
+	}
+	_, p := newTestPage(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := p.SetContent(ctx, html); err != nil {
+		t.Fatal(err)
+	}
+	shot, err := p.ScreenshotImage(ctx, ScreenshotOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := [][3]uint8{{55, 155, 205}, {110, 255, 255}, {118, 118, 118}, {165, 147, 114}, {100, 50, 25}, {228, 178, 152}, {35, 135, 185}, {255, 73, 0}}
+	for i, w := range want {
+		c := shot.RGBAAt(2, i*4+2)
+		if d := max(absDiff(c.R, w[0]), absDiff(c.G, w[1]), absDiff(c.B, w[2])); d > 2 {
+			t.Errorf("filter: %s: %v, want %v", filters[i], c, w)
+		}
+	}
+}
+
+func absDiff(a, b uint8) uint8 {
+	if a > b {
+		return a - b
+	}
+	return b - a
+}

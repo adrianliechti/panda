@@ -63,6 +63,7 @@ func clearPaint(s *Style) {
 	s.BgColor = color.NRGBA{}
 	s.BgLayers = nil
 	s.MaskLayers = nil
+	s.Filter = nil
 	s.BoxShadow = nil
 	s.Outline = Outline{}
 	s.ListStyleImage = ""

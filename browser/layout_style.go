@@ -608,6 +608,9 @@ func (s *lyStyler) compute(es *cssElemStyle, n *html.Node, pseudo string) *layou
 	if img := get("mask-image"); img != "" && img != "none" {
 		st.MaskLayers = s.imageLayers(es, img, fs, true)
 	}
+	if f := get("filter"); f != "" && f != "none" {
+		st.Filter = lyFilter(f)
+	}
 
 	// lists
 	st.ListStyleType = get("list-style-type")
@@ -1993,4 +1996,48 @@ func lyIsIconFont(f string) bool {
 		}
 	}
 	return false
+}
+
+// lyFilter parses the color functions of a filter value ("invert(1)
+// brightness(2)"); an empty argument is the function's default.
+func lyFilter(v string) []layout.FilterOp {
+	var out []layout.FilterOp
+	for _, f := range lyFields(strings.ToLower(v)) {
+		name, arg, ok := strings.Cut(f, "(")
+		if !ok {
+			continue
+		}
+		arg = strings.TrimSpace(strings.TrimSuffix(arg, ")"))
+		switch name {
+		case "invert", "brightness", "grayscale", "sepia", "saturate", "contrast", "opacity":
+			amt := 1.0
+			if arg != "" {
+				pct := strings.HasSuffix(arg, "%")
+				n, err := strconv.ParseFloat(strings.TrimSuffix(arg, "%"), 64)
+				if err != nil {
+					continue
+				}
+				if pct {
+					n /= 100
+				}
+				amt = n
+			}
+			out = append(out, layout.FilterOp{Fn: name, V: amt})
+		case "hue-rotate":
+			deg := 0.0
+			for _, u := range []struct {
+				suf string
+				f   float64
+			}{{"deg", 1}, {"grad", 0.9}, {"rad", 180 / math.Pi}, {"turn", 360}} {
+				if strings.HasSuffix(arg, u.suf) {
+					if n, err := strconv.ParseFloat(strings.TrimSuffix(arg, u.suf), 64); err == nil {
+						deg = n * u.f
+					}
+					break
+				}
+			}
+			out = append(out, layout.FilterOp{Fn: name, V: deg})
+		}
+	}
+	return out
 }
