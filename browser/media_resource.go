@@ -49,15 +49,21 @@ var (
 
 var errMediaFetch = errors.New("media: the resource could not be fetched")
 
-// mediaRequest is the request for the media resource u of element n.
+// mediaRequest is the request for the media resource u of element n: a
+// CORS request when n has a crossorigin attribute.
 func (c *Context) mediaRequest(n *html.Node, u *url.URL) resourceRequest {
 	dest := "video"
 	if n != nil && n.Data == "audio" {
 		dest = "audio"
 	}
 	r := resourceRequest{url: u, method: http.MethodGet, typ: "Media", loaderID: c.loaderID, referrer: c.url.String(),
-		dest: dest, mode: "no-cors", initiator: c.url, client: c,
+		dest: dest, mode: "no-cors", initiator: c.siteURL(), client: c,
 		headers: http.Header{"Accept": {"*/*"}, "Accept-Encoding": {"identity;q=1, *;q=0"}}}
+	if n != nil {
+		if v, ok := getAttr(n, "crossorigin"); ok {
+			c.corsRequest(&r, v) // (a CORS request, as an image's)
+		}
+	}
 	setFetchMetadata(&r, r.headers)
 	return r
 }

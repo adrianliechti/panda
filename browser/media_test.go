@@ -21,15 +21,21 @@ import (
 // under /, without them under /noranges/, and a 404 and a WebM header.
 type mediaServer struct {
 	*httptest.Server
-	ranges atomic.Int32 // range requests served
-	hits   atomic.Int32 // requests
+	mu      sync.Mutex
+	headers map[string]http.Header // the last request's, by path
+	ranges  atomic.Int32           // range requests served
+	hits    atomic.Int32           // requests
 }
 
 func newMediaServer(t *testing.T) *mediaServer {
 	t.Helper()
 	ms := &mediaServer{}
+	ms.headers = map[string]http.Header{}
 	ms.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ms.hits.Add(1)
+		ms.mu.Lock()
+		ms.headers[r.URL.Path] = r.Header.Clone()
+		ms.mu.Unlock()
 		name := strings.TrimPrefix(strings.TrimPrefix(r.URL.Path, "/"), "noranges/")
 		switch name {
 		case "clip.webm":
@@ -666,5 +672,22 @@ func TestMediaFrameVideo(t *testing.T) {
 	}
 	if r, a := px(g.Layers[0].ID, 8+250, 53+140); r != 255 || a != 255 {
 		t.Errorf("the frame's canvas below: red %d alpha %d", r, a)
+	}
+}
+
+// Media requests are Chrome's: no-cors, or CORS for crossorigin.
+func TestMediaRequests(t *testing.T) {
+	ms := newMediaServer(t)
+	p := newMediaPage(t)
+	loadHTML(t, p, mediaLog+`<video id=v src="`+ms.URL+`/av.mp4"></video><audio id=a crossorigin src="`+ms.URL+`/audio.m4a"></audio>`)
+	waitFor(t, p, `log.includes('v:canplaythrough') && log.includes('a:canplaythrough')`, "true")
+	ms.mu.Lock()
+	v, a := ms.headers["/av.mp4"], ms.headers["/audio.m4a"]
+	ms.mu.Unlock()
+	if v.Get("Sec-Fetch-Dest") != "video" || v.Get("Sec-Fetch-Mode") != "no-cors" || v.Get("Range") == "" || v.Get("Origin") != "" {
+		t.Errorf("video request: %v", v)
+	}
+	if a.Get("Sec-Fetch-Dest") != "audio" || a.Get("Sec-Fetch-Mode") != "cors" || a.Get("Origin") == "" {
+		t.Errorf("crossorigin audio request: %v", a)
 	}
 }
