@@ -162,6 +162,9 @@ type Scroller struct {
 // applies it in the order of its fields: Reset, Layers, Drops, Tiles and
 // Contents.
 type CompositorFrame struct {
+	// Deferred: keep the previous frame until the new document can
+	// restore its scroll position. No other fields are set.
+	Deferred bool
 	// Reset: the window drops all layers and their tiles (another
 	// document, scale or tile size). Generation counts the resets.
 	Reset      bool
@@ -292,6 +295,11 @@ func (cp *Compositor) Frame(o CompositeOptions) (CompositorFrame, error) {
 // frame renders the next frame on the event loop, and lists the images to
 // fetch.
 func (cp *Compositor) frame(c *Context, o CompositeOptions) (CompositorFrame, []string, error) {
+	// A live window would take an intermediate frame at (0, 0) for a
+	// request to scroll back to the top.
+	if o.Live && !o.Full && c.reloadScroll != nil {
+		return CompositorFrame{Deferred: true}, nil, nil
+	}
 	selection := c.fieldSelection(o.Live)
 	tree := c.layoutTree() // (moves sticky boxes to the scroll position)
 	if tree == nil || tree.Root == nil {

@@ -752,8 +752,16 @@ func (p *Page) navigate(req *navRequest) {
 		return
 	}
 
-	// Commit: discard the old document.
+	// Commit: discard the old document. A reload keeps its scroll
+	// position unless the page opted out or the request redirected.
+	var reloadScroll *[2]float64
 	if old := p.ctx; old != nil {
+		if req.reload && old.scrollRestoration == "auto" && old.url.String() == res.url.String() {
+			x, y := old.windowScroll()
+			if x != 0 || y != 0 || old.url.Fragment != "" {
+				reloadScroll = &[2]float64{x, y}
+			}
+		}
 		old.dispose()
 		p.emit(ContextDestroyedEvent{Context: old})
 	}
@@ -764,6 +772,7 @@ func (p *Page) navigate(req *navRequest) {
 
 	p.nextNavTiming = res.timing
 	c := newContext(p, res.url, res.body, res.contentType, loaderID)
+	c.reloadScroll = reloadScroll
 	c.charset = res.encoding                                             // encoding.go
 	c.isolated = res.coop && res.coep && potentiallyTrustworthy(res.url) // window_surface.go
 	p.ctx = c

@@ -598,7 +598,7 @@ func (t *Tab) paint() {
 			})
 		}
 		f, err := comp.Frame(browser.CompositeOptions{Scale: scale, Live: true})
-		if err == nil {
+		if err == nil && !f.Deferred {
 			s := t.scrollState(&f)
 			if !sent || f.Changed() || s.PageScrolled || s.WheelCanceled || !sameMetrics(&last, &f) {
 				t.view.ShowFrame(f, s)

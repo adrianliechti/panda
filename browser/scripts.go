@@ -546,7 +546,11 @@ func (c *Context) whenScriptReady(r *scriptRun, fn func()) {
 // with a fragment first scrolls to it, now that the whole document is
 // there (HTML "try to scroll to the fragment").
 func (c *Context) afterParsing() {
-	if c.url != nil && (c.url.EscapedFragment() != "" || c.emptyFragment) {
+	if c.reloadScroll != nil {
+		// Keep :target, but the user may have scrolled away from it.
+		c.target, _ = c.indicatedPart()
+		c.restoreReloadScroll(false)
+	} else if c.url != nil && (c.url.EscapedFragment() != "" || c.emptyFragment) {
 		c.scrollToFragment()
 	}
 	c.dispatchSimple(c.wrap(c.doc), "DOMContentLoaded", true, false)
@@ -558,6 +562,7 @@ func (c *Context) afterParsing() {
 	// Async and ordered scripts, and child frames still loading, delay the
 	// load event (frames.go).
 	c.finishLoad(func() {
+		c.restoreReloadScroll(true)
 		c.firingLoad++
 		defer func() { c.firingLoad-- }()
 		c.setReadyState("complete")

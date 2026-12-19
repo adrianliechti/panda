@@ -213,6 +213,7 @@ type docState struct {
 	spaceTarget             *html.Node  // the control Space went down on
 	target                  *html.Node
 	scrollRestoration       string
+	reloadScroll            *[2]float64 // viewport to restore once the reloaded document has layout
 	cloneDepth              int
 	storages                map[*js.Object]*storageMap
 	sel                     selectorState // selector.go
