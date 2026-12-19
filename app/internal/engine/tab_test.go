@@ -1,0 +1,317 @@
+package engine
+
+import (
+	"encoding/json/v2"
+	"fmt"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/adrianliechti/scout/browser"
+	"github.com/adrianliechti/scout/devtools"
+)
+
+func TestResolveInput(t *testing.T) {
+	for in, want := range map[string]string{
+		"https://go.dev/doc": "https://go.dev/doc",
+		"example.com":        "https://example.com",
+		"example.com/a?b=c":  "https://example.com/a?b=c",
+		"localhost:8080/x":   "http://localhost:8080/x",
+		"127.0.0.1":          "http://127.0.0.1",
+		"about:blank":        "about:blank",
+		"  go.dev  ":         "https://go.dev",
+		"giant panda":        "https://html.duckduckgo.com/html/?q=giant+panda",
+		"golang":             "https://html.duckduckgo.com/html/?q=golang",
+		"":                   "",
+	} {
+		if got := resolveInput(in); got != want {
+			t.Errorf("resolveInput(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// testView records what a Tab shows.
+type testView struct {
+	mu         sync.Mutex
+	frames     []shown
+	loc        Location
+	ch         chan struct{}
+	devtools   []string // the inspector's messages
+	highlights []*devtools.Highlight
+	modes      []bool
+}
+
+type shown struct {
+	f browser.CompositorFrame
+	s ScrollState
+}
+
+func newTestView() *testView { return &testView{ch: make(chan struct{}, 1)} }
+
+func (v *testView) ShowFrame(f browser.CompositorFrame, s ScrollState) {
+	v.mu.Lock()
+	f.Tiles, f.Contents = nil, nil // (the Tab's images: valid during the call)
+	v.frames = append(v.frames, shown{f, s})
+	v.mu.Unlock()
+	v.poke()
+}
+
+func (v *testView) ShowLocation(loc Location) {
+	v.mu.Lock()
+	v.loc = loc
+	v.mu.Unlock()
+	v.poke()
+}
+
+func (v *testView) poke() {
+	select {
+	case v.ch <- struct{}{}:
+	default:
+	}
+}
+
+func (v *testView) ShowHover(cursor, link string) {}
+func (v *testView) OpenTab(url string)            {}
+func (v *testView) SetClipboard(text string)      {}
+
+func (v *testView) DevToolsMessages(messages []byte) {
+	var batch []any
+	if json.Unmarshal(messages, &batch) != nil {
+		panic("not a JSON array: " + string(messages))
+	}
+	v.mu.Lock()
+	v.devtools = append(v.devtools, string(messages))
+	v.mu.Unlock()
+	v.poke()
+}
+
+func (v *testView) ShowHighlight(h *devtools.Highlight) {
+	v.mu.Lock()
+	v.highlights = append(v.highlights, h)
+	v.mu.Unlock()
+	v.poke()
+}
+
+func (v *testView) ShowInspectMode(on bool) {
+	v.mu.Lock()
+	v.modes = append(v.modes, on)
+	v.mu.Unlock()
+	v.poke()
+}
+
+// waitFor waits until ok holds for the view.
+func (v *testView) waitFor(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	deadline := time.After(20 * time.Second)
+	for {
+		v.mu.Lock()
+		done := ok()
+		v.mu.Unlock()
+		if done {
+			return
+		}
+		select {
+		case <-v.ch:
+		case <-time.After(20 * time.Millisecond):
+		case <-deadline:
+			t.Fatalf("waiting for %s", what)
+		}
+	}
+}
+
+// TestTabDevTools connects the web inspector to a tab: it has the page's
+// console from the start, highlights elements, and its element picker
+// takes a click from the page.
+func TestTabDevTools(t *testing.T) {
+	b := browser.New(browser.Options{})
+	defer b.Close()
+	v := newTestView()
+	page := `<!doctype html><title>Inspect</title><body style="margin:0">
+		<div id="box" style="height:100px" onclick="console.log('clicked')">box</div>
+		<script>console.log('early', 1)</script>`
+	tab := NewTab(b, v, 400, 300, 1, dataURL(page))
+	defer tab.Close()
+	v.wait(t, "the page", func(s shown) bool { return s.f.Height > 0 })
+
+	tab.DevToolsConnect()
+	tab.DevToolsSend(`{"id":1,"method":"Inspector.enable"}`)
+	has := func(s string) func() bool {
+		return func() bool { return strings.Contains(strings.Join(v.devtools, "\n"), s) }
+	}
+	v.waitFor(t, "the console's history", has(`"text":"early 1"`))
+	tab.DevToolsSend(`{"id":2,"method":"DOM.getDocument"}`)
+	v.waitFor(t, "the document", has(`"id":2,"result":{"root"`))
+
+	// the picker: the mouse highlights, a click picks (not clicking the page)
+	tab.DevToolsSend(`{"id":3,"method":"DOM.setInspectMode","params":{"enabled":true}}`)
+	v.waitFor(t, "the picker on", func() bool { return len(v.modes) == 1 && v.modes[0] })
+	tab.MouseMove(50, 50, 0)
+	v.waitFor(t, "a highlight", func() bool {
+		return len(v.highlights) > 0 && v.highlights[len(v.highlights)-1] != nil &&
+			strings.HasPrefix(v.highlights[len(v.highlights)-1].Label, "div#box  400 × 100")
+	})
+	tab.MouseDown(50, 50, 0, 1, 0)
+	tab.MouseUp(50, 50, 0, 1, 0)
+	v.waitFor(t, "the element picked", has(`"method":"DOM.inspect"`))
+	v.waitFor(t, "the picker off", func() bool { return len(v.modes) == 2 && !v.modes[1] })
+	if has(`"text":"clicked"`)() {
+		t.Error("the page got the picker's click")
+	}
+	// a click now goes to the page
+	tab.MouseDown(50, 50, 0, 1, 0)
+	tab.MouseUp(50, 50, 0, 1, 0)
+	v.waitFor(t, "the page's click", has(`"text":"clicked"`))
+
+	// Escape turns the picker off
+	tab.DevToolsSend(`{"id":4,"method":"DOM.setInspectMode","params":{"enabled":true}}`)
+	v.waitFor(t, "the picker on again", func() bool { return len(v.modes) == 3 })
+	k := browser.KeyInit{Key: "Escape", Code: "Escape", KeyCode: 27}
+	tab.Key(true, k)
+	v.waitFor(t, "the picker off again", func() bool { return len(v.modes) == 4 && !v.modes[3] })
+
+	tab.DevToolsDisconnect()
+}
+
+// wait waits for a frame for which ok holds.
+func (v *testView) wait(t *testing.T, what string, ok func(shown) bool) shown {
+	t.Helper()
+	deadline := time.After(20 * time.Second)
+	for {
+		v.mu.Lock()
+		for _, f := range v.frames {
+			if ok(f) {
+				v.mu.Unlock()
+				return f
+			}
+		}
+		v.frames = v.frames[:0]
+		v.mu.Unlock()
+		select {
+		case <-v.ch:
+		case <-deadline:
+			t.Fatalf("no frame: %s", what)
+		}
+	}
+}
+
+// TestTabScrolling checks the handshake of the window's scrolling with the
+// page's: the window's isn't the page's own, a key's is, smoothly.
+func TestTabScrolling(t *testing.T) {
+	b := browser.New(browser.Options{})
+	defer b.Close()
+	var page strings.Builder
+	page.WriteString("<!doctype html><title>Tall</title><body style='margin:0'>")
+	for i := range 100 {
+		fmt.Fprintf(&page, "<p style='height:40px;margin:0'>Line %d</p>", i)
+	}
+	v := newTestView()
+	tab := NewTab(b, v, 400, 300, 1, dataURL(page.String()))
+	defer tab.Close()
+
+	v.wait(t, "the page", func(s shown) bool { return s.f.Height >= 4000 })
+
+	tab.ScrollTo(0, 500, 1)
+	s := v.wait(t, "scrolled by the window", func(s shown) bool { return s.s.UserSeq == 1 && s.f.ScrollY == 500 })
+	if s.s.PageScrolled {
+		t.Errorf("the window's scrolling taken for the page's: %+v", s.s)
+	}
+
+	k := browser.KeyInit{Key: "PageDown", Code: "PageDown", KeyCode: 34}
+	tab.Key(true, k)
+	tab.Key(false, k)
+	s = v.wait(t, "scrolled by a key", func(s shown) bool { return s.s.PageScrolled })
+	if want := 500 + 300*0.875; s.s.Y != want || !s.s.Smooth || s.s.UserSeq != 1 {
+		t.Errorf("Page Down: %+v, want the page at %v, smoothly", s.s, want)
+	}
+
+	v.mu.Lock()
+	loc := v.loc
+	v.mu.Unlock()
+	if loc.Title != "Tall" || loc.Loading {
+		t.Errorf("location %+v", loc)
+	}
+}
+
+// A site reloads after dismissing a dialog. The first frame of the
+// replacement document must keep the window where the user scrolled.
+func TestTabScrollDuringReload(t *testing.T) {
+	b := browser.New(browser.Options{})
+	defer b.Close()
+	v := newTestView()
+	page := `<!doctype html><body style="margin:0;height:4000px">
+		<button onclick="this.remove(); document.title = 'Closed'">Close</button>`
+	tab := NewTab(b, v, 400, 300, 1, dataURL(page))
+	defer tab.Close()
+	first := v.wait(t, "the page", func(s shown) bool { return s.f.Height == 4000 })
+	tab.MouseDown(10, 10, 0, 1, 0)
+	tab.MouseUp(10, 10, 0, 1, 0)
+	v.waitFor(t, "the dismissal", func() bool { return v.loc.Title == "Closed" })
+	tab.ScrollTo(0, 850, 1)
+	v.wait(t, "the scroll", func(s shown) bool { return s.f.ScrollY == 850 })
+	tab.do(func(c *browser.Context) { _, _ = c.Evaluate("location.reload()") })
+	next := v.wait(t, "the first frame of the reload", func(s shown) bool { return s.f.Generation > first.f.Generation })
+	if !next.f.Reset || next.f.ScrollY != 850 || next.s.PageScrolled {
+		t.Errorf("reload moved the window: reset=%t scroll=%+v", next.f.Reset, next.s)
+	}
+}
+
+// TestTabClose closes a tab while it renders: the process goes on.
+func TestTabClose(t *testing.T) {
+	b := browser.New(browser.Options{})
+	defer b.Close()
+	v := newTestView()
+	tab := NewTab(b, v, 400, 300, 2, "")
+	v.wait(t, "the start page", func(s shown) bool { return s.f.Height > 0 })
+	tab.MouseMove(100, 100, 0)
+	tab.ScrollTo(0, 10, 1)
+	tab.Close()
+	tab.MouseMove(120, 100, 0)
+	tab.Resize(500, 300, 2)
+	time.Sleep(time.Second)
+}
+
+// TestTabCloseLoading closes tabs while they load, scroll and render pages.
+func TestTabCloseLoading(t *testing.T) {
+	if testing.Short() {
+		t.Skip("loads pages from the network")
+	}
+	b := browser.New(browser.Options{})
+	defer b.Close()
+	for _, u := range []string{"https://en.wikipedia.org/wiki/Giant_panda", "https://www.blick.ch", "https://go.dev"} {
+		for _, after := range []time.Duration{300 * time.Millisecond, 3 * time.Second} {
+			v := newTestView()
+			tab := NewTab(b, v, 800, 600, 2, u)
+			time.Sleep(after)
+			tab.ScrollTo(0, 400, 1)
+			tab.MouseMove(200, 200, 0)
+			time.Sleep(50 * time.Millisecond)
+			tab.Close()
+		}
+	}
+	time.Sleep(2 * time.Second)
+}
+
+// A tab's icon follows the document and is cleared on navigation.
+func TestTabIcon(t *testing.T) {
+	b := browser.New(browser.Options{})
+	defer b.Close()
+	v := newTestView()
+	page := "<!doctype html><title>Icon</title><link rel=icon href='data:image/x-icon;base64,AAABAAEAAQEAAAEAIAAwAAAAFgAAACgAAAABAAAAAgAAAAEAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAP//AAAAAA=='>"
+	tab := NewTab(b, v, 400, 300, 1, dataURL(page))
+	defer tab.Close()
+	v.waitFor(t, "tab icon", func() bool { return v.loc.Icon != nil && v.loc.Icon.RGBAAt(16, 16).R == 255 })
+	tab.Navigate(dataURL("<!doctype html><title>Next</title>"))
+	v.waitFor(t, "next tab location without stale icon", func() bool { return v.loc.Title == "Next" && !v.loc.Loading && v.loc.Icon == nil })
+}
+
+func TestParseTypes(t *testing.T) {
+	got := ParseMediaTypes(" video/mp4:avc1, mp4a.40.2 ;video/webm:vp09;; audio/mpeg")
+	if len(got) != 3 || got[0].MIME != "video/mp4" || len(got[0].Codecs) != 2 || got[0].Codecs[1] != "mp4a.40.2" ||
+		got[1].Codecs[0] != "vp09" || got[2].MIME != "audio/mpeg" || got[2].Codecs != nil {
+		t.Errorf("ParseMediaTypes: %+v", got)
+	}
+	if ParseMediaTypes("") != nil {
+		t.Errorf("ParseMediaTypes of nothing")
+	}
+}

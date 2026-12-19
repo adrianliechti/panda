@@ -224,17 +224,20 @@ allow the agent to navigate to files. File reads bypass `HTTPClient`.
 The module path is `scout`. To use it from another module, add a `replace`
 directive that points to a checkout.
 
-[`examples/desktop`](examples/desktop) does this: it's a minimal browser
-for macOS (Cocoa) and Windows (Win32), with scout rendering the pages in a
-native window. Its frames come from `browser.Renderer`, which repaints
-only what changed since the frame before. It has its own `go.mod`, so it
-adds nothing to scout's dependencies.
+## Desktop apps
 
-[`examples/Scout`](examples/Scout) is a native macOS app in Swift that
-links scout as a C archive. Its window scrolls by itself at the display's
-rate, compositing the layers of `browser.Compositor` (tiles, fixed and
-sticky boxes) on the GPU, while scout paints what comes into view. It has
-a web inspector, [`devtools`](devtools/README.md), docked under the page.
+Both [desktop apps](app) run pages in scout, display the layers painted
+by `browser.Compositor` and dock the [web inspector](devtools/README.md)
+under the page. They share a tab engine and a separate Go module that
+points at the local checkout.
+
+| App | Platforms | Run from the repository root |
+|---|---|---|
+| [Scout Desktop](app/desktop) | macOS and Windows 11 | `task -d app/desktop run -- go.dev` |
+| [Scout for Mac](app/mac) | macOS | `task -d app/mac run -- go.dev` |
+
+Each app has its own [Taskfile](https://taskfile.dev). Run `task build`
+or `task test` in the app's directory.
 
 ## Web inspector
 
@@ -349,7 +352,7 @@ go run ./tools/pagecompare -snapshot -font Arial https://www.blick.ch/
   `<video>` read MP4, WebM and MP3 files, and Media Source Extensions
   take fragmented MP4 and WebM (hls.js, dash.js and the like), for their
   duration and video size, and play on a clock, with their events; a
-  `browser.MediaHost` (the [Scout app](examples/Scout)'s) decodes and
+  `browser.MediaHost` (the [Scout app](app/mac)'s) decodes and
   presents them. `controls` show Chrome's bar (play, time, timeline,
   mute), in screenshots too. No WebCodecs decoding, and Web Audio is
   silent.

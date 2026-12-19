@@ -374,10 +374,10 @@ func TestLayoutKeptAfterLoad(t *testing.T) {
 	}
 }
 
-// TestLayoutRestyledWhileScrolling scrolls a page under a still mouse, as
-// the desktop example does on wheel input: the element under the mouse
-// changes at each step, its :hover styles start color transitions, and
-// a sticky header follows the viewport. None of it lays out again.
+// TestLayoutRestyledWhileScrolling scrolls a page under a still mouse.
+// The element under the mouse changes at each step, its :hover styles
+// start color transitions, and a sticky header follows the viewport.
+// None of it lays out again.
 func TestLayoutRestyledWhileScrolling(t *testing.T) {
 	_, p := newTestPage(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
