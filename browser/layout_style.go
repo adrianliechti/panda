@@ -769,8 +769,10 @@ func (s *lyStyler) compute(es *cssElemStyle, n *html.Node, pseudo string) *layou
 		case "scale-down":
 			st.ObjectFit = layout.ObjectScaleDown
 		}
-		if op := lyFields(get("object-position")); len(op) == 2 {
-			st.ObjectPosition = [2]layout.Length{s.position(es, op[0], fs), s.position(es, op[1], fs)}
+		// one to four values (object-position: center; right 20px top 10px)
+		if op := lyFields(get("object-position")); len(op) > 0 {
+			x, y := s.bgPosition(es, op, fs)
+			st.ObjectPosition = [2]layout.Length{x, y}
 		}
 		if n.Namespace == "" {
 			if isTag(n, "textarea", "input") {

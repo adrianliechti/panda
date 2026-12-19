@@ -1,8 +1,12 @@
 package browser
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
+	"image"
 	"image/color"
+	"image/png"
 	"strconv"
 	"strings"
 	"testing"
@@ -766,5 +770,53 @@ func TestMultiColumn(t *testing.T) {
 		"n h=36: 0,0 0,18"
 	if got != want {
 		t.Errorf("columns:\n%s\nwant\n%s", got, want)
+	}
+}
+
+// object-position takes one to four values (hermes.com's hero is
+// object-position: center; scout drew it from the left edge), and computes
+// as Chrome writes it.
+func TestObjectPosition(t *testing.T) {
+	// a 40×10 image, red on the left half and blue on the right
+	img := image.NewRGBA(image.Rect(0, 0, 40, 10))
+	for x := 0; x < 40; x++ {
+		for y := 0; y < 10; y++ {
+			c := color.RGBA{0xff, 0, 0, 0xff}
+			if x >= 20 {
+				c = color.RGBA{0, 0, 0xff, 0xff}
+			}
+			img.Set(x, y, c)
+		}
+	}
+	var buf bytes.Buffer
+	png.Encode(&buf, img)
+	src := "data:image/png;base64," + base64.StdEncoding.EncodeToString(buf.Bytes())
+	_, p := newTestPage(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	vals := []string{"center", "left", "right", "right 5px top 0", "bottom"}
+	html := `<!DOCTYPE html><body style="margin:0">`
+	for _, v := range vals {
+		// cover scales it to 80×20 in a 20×20 box: 60px of it is cut off
+		html += `<img src="` + src + `" style="display:block;width:20px;height:20px;object-fit:cover;object-position:` + v + `">`
+	}
+	if err := p.SetContent(ctx, html); err != nil {
+		t.Fatal(err)
+	}
+	if got := eval(t, p, `[...document.images].map(i => getComputedStyle(i).objectPosition).join(' | ')`); got != "50% 50% | 0% 50% | 100% 50% | calc(100% - 5px) 0px | 50% 100%" {
+		t.Errorf("computed object-position: %q", got)
+	}
+	shot, err := p.ScreenshotImage(ctx, ScreenshotOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	red, blue, white := color.RGBA{0xff, 0, 0, 0xff}, color.RGBA{0, 0, 0xff, 0xff}, color.RGBA{0xff, 0xff, 0xff, 0xff}
+	// the two pixel columns sampled in each box, and the colors Chrome
+	// shows there (5px from the right edge, the image has ended)
+	for i, want := range [][2]color.RGBA{{red, blue}, {red, red}, {blue, blue}, {blue, white}, {red, blue}} {
+		y := i*20 + 10
+		if a, b := shot.RGBAAt(2, y), shot.RGBAAt(17, y); a != want[0] || b != want[1] {
+			t.Errorf("object-position: %s: %v %v, want %v %v", vals[i], a, b, want[0], want[1])
+		}
 	}
 }
