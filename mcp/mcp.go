@@ -332,10 +332,10 @@ func (h *handlers) register(srv *sdk.Server) {
 		})
 
 	add(h, srv, &sdk.Tool{Name: "browser_markdown", Title: "Read page as Markdown", Annotations: readOnly,
-		Description: "Return the visible page content as Markdown, in chunks. When more content follows, the result ends with the start_from_char for the next call."},
+		Description: "Return the visible page content as Markdown, in chunks; the whole page's starts with its metadata (title, author, date, description) as front matter. When more content follows, the result ends with the start_from_char for the next call."},
 		func(ctx context.Context, in markdownIn) (*sdk.CallToolResult, any, error) {
 			chunk, next, total, err := h.s.Markdown(ctx, agent.MarkdownOptions{StartFrom: in.StartFromChar, Max: in.MaxChars,
-				Links: in.Links, Images: in.Images, Selector: in.Selector})
+				Links: in.Links, Images: in.Images, Selector: in.Selector, Meta: true})
 			if err != nil {
 				return nil, nil, err
 			}

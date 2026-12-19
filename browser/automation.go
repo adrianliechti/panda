@@ -4,6 +4,8 @@ import (
 	"strings"
 
 	"golang.org/x/net/html"
+
+	"scout/layout"
 )
 
 // Read-only node helpers for automation front-ends (CDP DOM domain, MCP).
@@ -52,6 +54,12 @@ func (p *Page) LoopContext() *Context { return p.ctx }
 
 // InnerText returns the innerText of an element (the rendered text).
 func (c *Context) InnerText(n *html.Node) string { return c.innerText(n) }
+
+// LayoutTree returns the document's layout, laying it out first if it is
+// stale; nil without a document. Read it right away: it is valid until
+// the document, its styles or the viewport change, and the next layout
+// may take over its boxes.
+func (c *Context) LayoutTree() *layout.Tree { return c.layoutTree() }
 
 // ShadowHost returns the host of a shadow root (nil if root is not one).
 func (c *Context) ShadowHost(root *html.Node) *html.Node { return c.shadowHosts[root] }
