@@ -232,7 +232,11 @@ func (c *Context) resolveAgainst(ref string, base *url.URL) (*url.URL, error) {
 		}
 		return nil, err
 	}
-	return base.ResolveReference(r), nil
+	u := base.ResolveReference(r)
+	// The fragment is always the reference's: Go keeps the base's for "#"
+	// and "", the WHATWG parser never does (href="#" scrolls to the top).
+	u.Fragment, u.RawFragment = r.Fragment, r.RawFragment
+	return u, nil
 }
 
 // resolveNav resolves a navigation URL (location setters, window.open):
@@ -537,8 +541,13 @@ func (c *Context) whenScriptReady(r *scriptRun, fn func()) {
 	}
 }
 
-// afterParsing fires DOMContentLoaded and schedules the load event.
+// afterParsing fires DOMContentLoaded and schedules the load event. A URL
+// with a fragment first scrolls to it, now that the whole document is
+// there (HTML "try to scroll to the fragment").
 func (c *Context) afterParsing() {
+	if c.url != nil && (c.url.EscapedFragment() != "" || c.emptyFragment) {
+		c.scrollToFragment()
+	}
 	c.dispatchSimple(c.wrap(c.doc), "DOMContentLoaded", true, false)
 	c.page.emit(LifecycleEvent{Name: "DOMContentLoaded", LoaderID: c.loaderID})
 	c.emitFrame(FrameDOMContentLoaded)

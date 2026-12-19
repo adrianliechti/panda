@@ -883,7 +883,7 @@ func (c *Context) navigateFragment(req *navRequest) {
 		c.page.emit(NavigatedEvent{URL: c.href(), LoaderID: c.loaderID, Context: c, SameDocument: true})
 	}
 	c.emitFrame(FrameFragment)
-	c.updateTarget()
+	c.scrollToFragment()
 	c.navEntriesChanged(typ, cur, disposed)
 	newFrag, newHas := fragmentOf(c.url, empty)
 	c.fireHistoryEvents(js.Null, oldHref, c.href(), oldFrag != newFrag || oldHas != newHas)
@@ -892,11 +892,45 @@ func (c *Context) navigateFragment(req *navRequest) {
 // updateTarget makes the element the URL's fragment names the document's
 // target element (:target).
 func (c *Context) updateTarget() {
-	c.target = nil
-	if id := c.url.Fragment; id != "" {
-		if t := findFirst(c.doc, func(n *html.Node) bool { return attr(n, "id") == id || (isTag(n, "a") && attr(n, "name") == id) }); t != nil {
-			c.target = t
+	c.target, _ = c.indicatedPart()
+}
+
+// indicatedPart is HTML's "indicated part" of the document for its URL's
+// fragment: the element it names (by id, else the first <a> with that
+// name; as written, then percent-decoded), or the top of the document
+// for an empty fragment and "top".
+func (c *Context) indicatedPart() (el *html.Node, top bool) {
+	if c.url == nil || c.doc == nil {
+		return nil, false
+	}
+	raw := c.url.EscapedFragment()
+	if raw == "" {
+		return nil, c.emptyFragment
+	}
+	if el = c.indicatedElement(raw); el != nil {
+		return el, false
+	}
+	dec := c.url.Fragment
+	if dec != raw {
+		if el = c.indicatedElement(dec); el != nil {
+			return el, false
 		}
+	}
+	return nil, strings.EqualFold(dec, "top")
+}
+
+// scrollToFragment is HTML "scroll to the fragment": the indicated element
+// becomes the target (:target) and scrolls to the start of the viewport;
+// the top of the document scrolls the viewport to its start. A URL
+// without a fragment changes nothing.
+func (c *Context) scrollToFragment() {
+	el, top := c.indicatedPart()
+	c.target = el
+	switch {
+	case el != nil:
+		c.scrollIntoView(el, "start", "nearest")
+	case top:
+		c.scrollViewportTo(0, 0)
 	}
 }
 
