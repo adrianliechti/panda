@@ -822,14 +822,22 @@ func (r *Runtime) constructTypedArray(kind taKind, args []Value, nt *Object) *Ob
 			r.forEachIter(r.getIteratorFromMethod(first, using), func(v Value) { vals = append(vals, v) })
 		}
 	} else {
+		// an array-like: the typed array first (a length too large throws
+		// before anything is read), then each element into it
 		n := r.lengthOf(fo)
 		if n > 1<<32 {
 			panic(r.newRangeError("invalid typed array length: %d", n))
 		}
-		vals = make([]Value, n)
+		buf := r.allocateArrayBuffer(r.arrayBufferCtor, n*int64(size), -1, false)
+		o := r.newTypedArrayObject(kind, proto, buf, 0, int(n), false)
+		ta := o.internal.(*typedArray)
 		for i := int64(0); i < n; i++ {
-			vals[i] = r.getIdx(fo, i)
+			num := r.toNumericForKind(kind, r.getIdx(fo, i))
+			if int(i) < ta.length(r) {
+				r.taSet(ta, int(i), num)
+			}
 		}
+		return o
 	}
 	buf := r.allocateArrayBuffer(r.arrayBufferCtor, int64(len(vals)*size), -1, false)
 	o := r.newTypedArrayObject(kind, proto, buf, 0, len(vals), false)
@@ -1126,12 +1134,22 @@ func (r *Runtime) initTypedArrayMethods(tap *Object) {
 				if sta.kind.isBigInt() != ta.kind.isBigInt() {
 					panic(r.newTypeError("Cannot mix BigInt and other types, use explicit conversions"))
 				}
-				vals := make([]Value, slen)
-				for i := range vals {
-					vals[i] = r.taRawGet(sta, i)
+				// §23.2.3.26.2: the same element type copies the bytes as
+				// they are (copy handles views that overlap); another
+				// converts each element, from a copy of the source bytes
+				// when both views share a buffer. No Value per element: a
+				// 2 GiB source would need 48 GiB of them.
+				esz := taSizes[sta.kind]
+				src := sta.ab().data[sta.offset : sta.offset+slen*esz]
+				if sta.kind == ta.kind {
+					copy(ta.ab().data[ta.offset+int(off)*esz:], src)
+					return Undefined
 				}
-				for i, v := range vals {
-					r.taSet(ta, int(off)+i, v)
+				if sta.ab() == ta.ab() {
+					src = append([]byte(nil), src...)
+				}
+				for i := 0; i < slen; i++ {
+					r.taSet(ta, int(off)+i, rawBytesToValue(src[i*esz:], sta.kind, true))
 				}
 				return Undefined
 			}

@@ -1,0 +1,30 @@
+package js
+
+import "testing"
+
+// Strings longer than V8's String::kMaxLength throw RangeError (as in
+// Chrome) instead of running the process out of memory, and typed arrays
+// copy bytes, not a Value per element (a 2 GiB set() needed 48 GiB).
+func TestMemoryLimits(t *testing.T) {
+	cases := []struct{ src, want string }{
+		{`try { '\xe9'.repeat(2 ** 30); 'no' } catch (e) { e.name }`, "RangeError"},
+		{`try { let s = 'x'; for (let i = 0; i < 40; i++) s += s; 'no' } catch (e) { e.name }`, "RangeError"},
+		{`try { 'a'.concat('b'.repeat(2 ** 29 - 24)); 'no' } catch (e) { e.name }`, "RangeError"},
+		{`try { ''.padEnd(2 ** 29); 'no' } catch (e) { e.name }`, "RangeError"},
+		{`'a'.repeat(2 ** 29 - 24).length`, "536870888"},
+		{`try { new Uint8Array({length: 2 ** 32}); 'no' } catch (e) { e.name }`, "RangeError"},
+		// set() from a typed array: the same type copies bytes (overlapping
+		// views like memmove), another converts each element
+		{`const u = new Uint8Array([1, 2, 3, 4, 5, 6]); u.set(u.subarray(0, 4), 2); u.join()`, "1,2,1,2,3,4"},
+		{`const u = new Uint8Array([1, 2, 3, 4, 5, 6]); u.subarray(0, 4).set(u.subarray(2)); u.join()`, "3,4,5,6,5,6"},
+		{`const f = new Float32Array(4); f.set(new Uint8Array([1, 2, 3]), 1); f.join()`, "0,1,2,3"},
+		{`const g = new Uint8Array(4); g.set(new Uint16Array([258, 772])); g.join()`, "2,4,0,0"},
+		{`const b = new Uint8Array([1, 2, 3, 4]); const w = new Uint16Array(b.buffer, 0, 2); b.set(w); b.join()`, "1,3,3,4"},
+		{`new Uint8Array({length: 3, 0: 7, 2: 300}).join()`, "7,0,44"},
+	}
+	for _, c := range cases {
+		if got := runJS(t, c.src); got != c.want {
+			t.Errorf("%s = %q, want %q", c.src, got, c.want)
+		}
+	}
+}

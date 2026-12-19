@@ -220,7 +220,7 @@ func (r *Runtime) initString() {
 	})
 	def("concat", 1, func(s *String, args []Value) Value {
 		for _, a := range args {
-			s = concatStrings(s, r.toString(a))
+			s = r.concat(s, r.toString(a))
 		}
 		return strVal(s)
 	})
@@ -321,7 +321,7 @@ func (r *Runtime) initString() {
 				return strVal(s)
 			}
 			fillLen := int(maxLen) - s.Len()
-			if maxLen > 1<<30 {
+			if maxLen > maxStringLength {
 				panic(r.newRangeError("Invalid string length"))
 			}
 			var b stringBuilder
@@ -345,7 +345,7 @@ func (r *Runtime) initString() {
 		if n == 0 || s.Len() == 0 {
 			return strVal(emptyString)
 		}
-		if float64(s.Len())*n > 1<<30 {
+		if float64(s.Len())*n > maxStringLength {
 			panic(r.newRangeError("Invalid string length"))
 		}
 		s.flatten()
