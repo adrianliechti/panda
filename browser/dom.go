@@ -122,6 +122,43 @@ func walkDescendants(n *html.Node, fn func(*html.Node) bool) {
 	}
 }
 
+// idIndex maps the ids under one root (a document or a fragment) to their
+// first element in tree order, as of one tree version.
+type idIndex struct {
+	root    *html.Node
+	version int
+	lookups int
+	m       map[string]*html.Node
+}
+
+// elementByID is getElementById: the first element under root, in tree
+// order, whose id is id. The second lookup without a DOM change in between
+// indexes the root's ids, so pages that look up many ids pay one tree walk;
+// a lookup after every change walks the tree as before.
+func (c *Context) elementByID(root *html.Node, id string) *html.Node {
+	x := &c.ids
+	if x.root != root || x.version != c.treeVersion {
+		*x = idIndex{root: root, version: c.treeVersion}
+	}
+	if x.m == nil {
+		if x.lookups++; x.lookups < 2 {
+			return findFirst(root, func(n *html.Node) bool { return attr(n, "id") == id })
+		}
+		x.m = map[string]*html.Node{}
+		walkDescendants(root, func(n *html.Node) bool {
+			if n.Type == html.ElementNode {
+				if v := attr(n, "id"); v != "" {
+					if _, ok := x.m[v]; !ok {
+						x.m[v] = n
+					}
+				}
+			}
+			return true
+		})
+	}
+	return x.m[id]
+}
+
 // findFirst returns the first descendant element matching pred.
 func findFirst(n *html.Node, pred func(*html.Node) bool) *html.Node {
 	for c := n.FirstChild; c != nil; c = c.NextSibling {

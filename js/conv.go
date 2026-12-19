@@ -899,6 +899,15 @@ func (r *Runtime) canonicalNumericIndexString(key Atom) (float64, bool) {
 		return 0, false
 	}
 	s := r.atoms.toString(key)
+	if s.n == 0 {
+		return 0, false
+	}
+	// ToString of a Number starts with a digit, '-', 'I' (Infinity) or 'N'
+	// (NaN): other keys ("length", "set", …) are not canonical numeric
+	// strings, without the round trip below
+	if c := s.At(0); (c < '0' || c > '9') && c != '-' && c != 'I' && c != 'N' {
+		return 0, false
+	}
 	if s.n == 2 && s.At(0) == '-' && s.At(1) == '0' {
 		return math.Copysign(0, -1), true
 	}

@@ -149,12 +149,15 @@ type docState struct {
 	linkHints               map[*html.Node]bool
 	hintedURLs              map[string]bool
 	scriptPos               map[*html.Node][2]int
-	handlerPos              map[*html.Node][2]int       // where handler attributes' code starts
-	moduleSrc               map[string]*scriptFetch     // module URL -> prefetched source
-	docDomain               string                      // document.domain after a valid assignment
-	emptyFragment           bool                        // the URL ends with an empty fragment ("#")
-	nextEmptyFragment       bool                        // the fragment navigation in progress is to "#"
-	treeVersion             int                         // bumped on every DOM mutation record
+	handlerPos              map[*html.Node][2]int   // where handler attributes' code starts
+	moduleSrc               map[string]*scriptFetch // module URL -> prefetched source
+	docDomain               string                  // document.domain after a valid assignment
+	emptyFragment           bool                    // the URL ends with an empty fragment ("#")
+	nextEmptyFragment       bool                    // the fragment navigation in progress is to "#"
+	treeVersion             int                     // bumped on every DOM mutation record
+	nthShared               map[nthKey]int64        // sibling indexes of :nth-*() without "of S", valid for nthSharedVer
+	nthSharedVer            int
+	ids                     idIndex                     // getElementById's index (dom.go)
 	suppressObservers       int                         // >0: mutation records aren't delivered (replace)
 	firingLoad              int                         // >0 while the window load event is dispatched
 	slotAssigned            map[*html.Node][]*html.Node // last known assigned nodes per slot (slotchange.go)
