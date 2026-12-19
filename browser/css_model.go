@@ -636,6 +636,9 @@ func (bc *cssBuildCtx) buildStyleRule(raw *cssRawRule, parent *cssRule, depth in
 		return nil
 	}
 	r := &cssRule{kind: cssRuleStyle, parent: parent, sheet: bc.sheet, sel: sl, selText: sl.String()}
+	if nested && parent != nil && (parent.kind == cssRuleStyle || parent.inStyleRule()) {
+		r.selText = sl.nestedString()
+	}
 	blk := cssParseBlock(raw.srcBody, true)
 	r.decls = &cssDeclBlock{rule: r}
 	for _, d := range blk.decls {
