@@ -52,6 +52,23 @@ moves them itself; the page never draws the window's frames.
 Each window is a tab (native window tabs: ⌘T, the tab bar's +); ⌘L, ⌘R,
 ⌘[ ⌘], ⌘+ ⌘− ⌘0 do what they do in Safari.
 
+## Web Inspector
+
+The ⓘ button of the toolbar (or ⌥⌘I, the Develop menu) docks scout's web
+inspector, [`devtools`](../../devtools/README.md), under the page: its
+DOM and styles, its console, its network requests and its storage
+(cookies, localStorage, sessionStorage, IndexedDB, the origin private file
+system). ⌥⌘C opens the console, ⇧⌘C picks an element on the page (Escape
+stops). A tab records its console and network from the start, so they are
+there when the inspector opens.
+
+The inspector's frontend is HTML, in a WKWebView (`InspectorView.swift`):
+it posts its messages to the engine (`scout_tab_devtools_send`), and the
+engine's come back through the `devtools` callback. The element the
+inspector highlights is drawn by the window, over the page's layers, from
+the boxes the `highlight` callback gives; while the picker is on, the
+engine takes the mouse over the page for it.
+
 The mascot, Scout the meerkat, is `engine/mascot.svg`: the start page
 shows it, and `Tools/icon.swift` draws the app's icons from it, a light
 one and a dark one, which the Dock shows in dark mode. (Finder shows the

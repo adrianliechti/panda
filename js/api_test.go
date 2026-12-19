@@ -369,3 +369,47 @@ func TestPrototypeCacheInvalidation(t *testing.T) {
 		}
 	}
 }
+
+func TestPeekOwnProperties(t *testing.T) {
+	r := New()
+	re := r.Realm()
+	v := mustRun(t, re, `(() => {
+		let calls = 0;
+		const o = { b: 1, [Symbol("s")]: 2, 0: "zero" };
+		Object.defineProperty(o, "hidden", { value: 3, enumerable: false });
+		Object.defineProperty(o, "acc", { get() { calls++; return 4 }, enumerable: true });
+		globalThis.calls = () => calls;
+		return o;
+	})()`)
+	props := v.Object().PeekOwnProperties()
+	var got []string
+	for _, p := range props {
+		s := p.Name
+		if p.Symbol {
+			s += "(sym)"
+		}
+		if p.Accessor {
+			s += "(get)"
+			if !p.Getter.IsCallable() || !p.Setter.IsUndefined() {
+				t.Errorf("accessor %s: getter %v setter %v", p.Name, p.Getter, p.Setter)
+			}
+		} else {
+			s += "=" + p.Value.String()
+		}
+		if !p.Enumerable {
+			s += "(hidden)"
+		}
+		got = append(got, s)
+	}
+	want := "0=zero b=1 hidden=3(hidden) acc(get) Symbol(s)(sym)=2"
+	if strings.Join(got, " ") != want {
+		t.Errorf("properties %q, want %q", strings.Join(got, " "), want)
+	}
+	if c := mustRun(t, re, `calls()`); c.Float() != 0 {
+		t.Errorf("the getter ran %v times", c.Float())
+	}
+	p := mustRun(t, re, `new Proxy({a: 1}, {})`)
+	if props := p.Object().PeekOwnProperties(); props != nil {
+		t.Errorf("a Proxy's properties: %v", props)
+	}
+}

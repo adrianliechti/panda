@@ -58,8 +58,11 @@ func (ss *Session) onConsole(ps *pageState, e browser.ConsoleEvent) {
 		args = append(args, v)
 	}
 	method := e.Level
-	if method == "warning" {
+	switch method {
+	case "warning":
 		method = "warn"
+	case "startGroup", "startGroupCollapsed", "endGroup":
+		method = map[string]string{"startGroup": "group", "startGroupCollapsed": "groupCollapsed", "endGroup": "groupEnd"}[method]
 	}
 	level := consoleLevels[e.Level]
 	if level == "" {

@@ -757,11 +757,17 @@ func (c *Context) installConsole() {
 		}
 		return js.Undefined, nil
 	}))
-	for _, name := range []string{"group", "groupCollapsed"} {
-		_ = console.Set(name, newFn(vm, name, func(call *js.Call) (js.Value, error) {
-			if call.Len() > 0 {
-				emit("startGroup", call.Args())
+	// Groups and clear are reported with the types Chrome's DevTools
+	// protocol gives them (startGroup, startGroupCollapsed, endGroup,
+	// clear), for a console to nest messages and clear itself.
+	for _, g := range []struct{ name, level string }{{"group", "startGroup"}, {"groupCollapsed", "startGroupCollapsed"}} {
+		g := g
+		_ = console.Set(g.name, newFn(vm, g.name, func(call *js.Call) (js.Value, error) {
+			args := call.Args()
+			if len(args) == 0 {
+				args = []js.Value{js.Str("console." + g.name)}
 			}
+			emit(g.level, args)
 			group++
 			return js.Undefined, nil
 		}))
@@ -769,10 +775,15 @@ func (c *Context) installConsole() {
 	_ = console.Set("groupEnd", newFn(vm, "groupEnd", func(call *js.Call) (js.Value, error) {
 		if group > 0 {
 			group--
+			emit("endGroup", nil)
 		}
 		return js.Undefined, nil
 	}))
-	_ = console.Set("clear", newFn(vm, "clear", func(call *js.Call) (js.Value, error) { return js.Undefined, nil }))
+	_ = console.Set("clear", newFn(vm, "clear", func(call *js.Call) (js.Value, error) {
+		group = 0
+		emit("clear", nil)
+		return js.Undefined, nil
+	}))
 	label := func(call *js.Call) string {
 		if call.Arg(0).IsUndefined() {
 			return "default"

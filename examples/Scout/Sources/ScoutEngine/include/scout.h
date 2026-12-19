@@ -105,6 +105,14 @@ typedef struct {
     const scout_scroller *scrollers;
 } scout_frame;
 
+// An element's boxes, which the web inspector highlights over the page:
+// rectangles x, y, width, height in CSS px of the document (where they
+// are at the page's scroll position).
+typedef struct {
+    double content[4], padding[4], border[4], margin[4];
+    const char *label; // what the element is and its size: "div#main.wide  640 × 480"
+} scout_highlight;
+
 // The tab calls these from its goroutines; context is the callbacks'.
 typedef struct {
     void *context;
@@ -120,6 +128,14 @@ typedef struct {
     void (*open)(void *context, const char *url);
     // text to put on the pasteboard (scout_tab_copy)
     void (*clipboard)(void *context, const char *text);
+    // messages of the web inspector for its frontend: a JSON array, for
+    // the frontend's DevTools.receive
+    void (*devtools)(void *context, const char *messages);
+    // highlight an element's boxes over the page (NULL: none)
+    void (*highlight)(void *context, const scout_highlight *highlight);
+    // the element picker turned on or off: while it is on, a click on the
+    // page picks the element under the mouse (Escape turns it off)
+    void (*inspect_mode)(void *context, int32_t on);
 } scout_callbacks;
 
 // (The Go side includes this file for its types, and exports the
@@ -164,6 +180,18 @@ void scout_tab_insert_text(scout_tab tab, const char *text);
 // scout_tab_select_all selects the focused field's text or the page's.
 void scout_tab_copy(scout_tab tab);
 void scout_tab_select_all(scout_tab tab);
+
+// The web inspector (scout's devtools package). A tab records its page's
+// console and network from the start. Its frontend is an HTML document,
+// scout_devtools_frontend's (static), in a web view: it posts its messages
+// (JSON strings) to the script message handler "devtools", which gives
+// them to scout_tab_devtools_send; the devtools callback's messages go to
+// its DevTools.receive. scout_tab_devtools_connect connects a frontend (a
+// tab serves one at a time), and scout_tab_devtools_disconnect lets it go.
+const char *scout_devtools_frontend(void);
+void scout_tab_devtools_connect(scout_tab tab);
+void scout_tab_devtools_send(scout_tab tab, const char *message);
+void scout_tab_devtools_disconnect(scout_tab tab);
 
 #endif // SCOUT_TYPES_ONLY
 

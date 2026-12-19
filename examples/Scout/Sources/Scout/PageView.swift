@@ -35,6 +35,7 @@ final class PageView: NSView, EngineTabDelegate {
     let scrollView = PageScrollView()
     let documentView = DocumentView()
     private let pageLayer = CALayer() // the page's layers, in CSS px, scaled by the zoom
+    private let overlay = CALayer()   // the web inspector's highlight, in CSS px, scaled by the zoom
     private let progress = ProgressLine()
     private let status = StatusBubble()
 
@@ -60,6 +61,9 @@ final class PageView: NSView, EngineTabDelegate {
     private var hoverTimer: Timer?
 
     private(set) var location = PageLocation()
+    private var pageCursor = "default"
+    /// The web inspector's element picker is on: a click picks an element.
+    private(set) var inspecting = false
 
     init(input: String, size: NSSize, scale backing: CGFloat) {
         tab = EngineTab(width: size.width, height: size.height, scale: backing, input: input)
@@ -85,6 +89,11 @@ final class PageView: NSView, EngineTabDelegate {
         pageLayer.anchorPoint = .zero
         pageLayer.position = .zero
         documentView.layer?.addSublayer(pageLayer)
+        // (beside the page's layers, which relayer replaces)
+        overlay.anchorPoint = .zero
+        overlay.position = .zero
+        overlay.zPosition = 1
+        documentView.layer?.addSublayer(overlay)
 
         progress.frame = NSRect(x: 0, y: bounds.height - 3, width: bounds.width, height: 3)
         progress.autoresizingMask = [.width, .minYMargin]
@@ -146,6 +155,7 @@ final class PageView: NSView, EngineTabDelegate {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         pageLayer.setAffineTransform(CGAffineTransform(scaleX: z, y: z))
+        overlay.setAffineTransform(CGAffineTransform(scaleX: z, y: z))
         CATransaction.commit()
         resized()
         scroll(toCSS: at, animated: false)
@@ -437,7 +447,10 @@ final class PageView: NSView, EngineTabDelegate {
     }
 
     func tab(_ tab: EngineTab, cursor: String, link: String) {
-        documentView.showCursor(PageView.cursor(named: cursor))
+        pageCursor = cursor
+        if !inspecting {
+            documentView.showCursor(PageView.cursor(named: cursor))
+        }
         status.show(link)
         let size = status.fittingSize
         status.frame = NSRect(x: 6, y: bounds.height - size.height - 6, width: min(size.width, bounds.width * 0.6), height: size.height)
@@ -445,6 +458,71 @@ final class PageView: NSView, EngineTabDelegate {
 
     func tab(_ tab: EngineTab, open url: String) {
         host?.page(self, open: url)
+    }
+
+    // MARK: The web inspector
+
+    func tab(_ tab: EngineTab, inspectMode on: Bool) {
+        inspecting = on
+        documentView.showCursor(on ? .crosshair : PageView.cursor(named: pageCursor))
+    }
+
+    /// Highlights an element's boxes as Chrome's inspector does: the
+    /// margin orange, the border yellow, the padding green, the content
+    /// blue, and a label with its name and size.
+    func tab(_ tab: EngineTab, highlight h: PageHighlight?) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        overlay.sublayers = nil
+        guard let h else { return }
+        func ring(_ outer: CGRect, _ inner: CGRect, _ r: CGFloat, _ g: CGFloat, _ b: CGFloat, _ a: CGFloat) -> CAShapeLayer {
+            let l = CAShapeLayer()
+            let path = CGMutablePath()
+            path.addRect(outer)
+            path.addRect(inner)
+            l.path = path
+            l.fillRule = .evenOdd
+            l.fillColor = CGColor(srgbRed: r / 255, green: g / 255, blue: b / 255, alpha: a)
+            return l
+        }
+        let content = CAShapeLayer()
+        content.path = CGPath(rect: h.content, transform: nil)
+        content.fillColor = CGColor(srgbRed: 111 / 255, green: 168 / 255, blue: 220 / 255, alpha: 0.66)
+        overlay.addSublayer(ring(h.margin, h.border, 246, 178, 107, 0.66))
+        overlay.addSublayer(ring(h.border, h.padding, 255, 229, 153, 0.66))
+        overlay.addSublayer(ring(h.padding, h.content, 147, 196, 125, 0.55))
+        overlay.addSublayer(content)
+
+        // the label, above the element (below when there is no room)
+        let text = NSAttributedString(string: h.label, attributes: [
+            .font: NSFont.monospacedSystemFont(ofSize: 11, weight: .regular),
+            .foregroundColor: NSColor.black,
+        ])
+        let size = text.size()
+        let pad = CGSize(width: 6, height: 3)
+        let box = CGSize(width: ceil(size.width) + 2 * pad.width, height: ceil(size.height) + 2 * pad.height)
+        let top = scrollCSS.y
+        var y = h.border.minY - box.height - 6
+        if y < top {
+            y = h.border.maxY + 6
+        }
+        let x = max(scrollCSS.x, min(h.border.minX, scrollCSS.x + viewportSize.width - box.width))
+        let label = CALayer()
+        label.frame = CGRect(x: x, y: y, width: box.width, height: box.height)
+        label.backgroundColor = NSColor.white.cgColor
+        label.cornerRadius = 3
+        label.borderColor = NSColor(white: 0, alpha: 0.2).cgColor
+        label.borderWidth = 0.5
+        label.shadowOpacity = 0.25
+        label.shadowRadius = 3
+        label.shadowOffset = CGSize(width: 0, height: 1)
+        let textLayer = CATextLayer()
+        textLayer.string = text
+        textLayer.frame = CGRect(x: pad.width, y: pad.height, width: ceil(size.width), height: ceil(size.height))
+        textLayer.contentsScale = backingScale * zoom
+        label.addSublayer(textLayer)
+        overlay.addSublayer(label)
     }
 
     static func cursor(named name: String) -> NSCursor {
