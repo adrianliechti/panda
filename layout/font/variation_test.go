@@ -23,6 +23,7 @@ type goldenFont struct {
 	Instances []struct {
 		Coords  map[string]float64
 		Metrics map[string][]int
+		Kern    [][3]int
 		Glyphs  []struct {
 			Name     string
 			Adv, Lsb int
@@ -266,27 +267,63 @@ func TestInstantiateCoords(t *testing.T) {
 
 // TestKernDeviceTables checks that kerning reads the GPOS pair values of a
 // variable font, whose value records have device (variation) offsets, as
-// fontTools does, and reads the same from an instance.
+// fontTools does.
 func TestKernDeviceTables(t *testing.T) {
 	for _, gf := range readGolden(t) {
+		checkKern(t, gf.Font, readVarFont(t, gf.Font), gf.Kern)
+	}
+}
+
+// TestInstantiateKern checks the kerning of instances, the deltas of their
+// pair adjustments applied, against fontTools'.
+func TestInstantiateKern(t *testing.T) {
+	for _, gf := range readGolden(t) {
 		data := readVarFont(t, gf.Font)
-		inst, err := instantiate(data, map[string]float64{"wght": 700})
+		for _, inst := range gf.Instances {
+			out, err := instantiate(data, inst.Coords)
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkKern(t, gf.Font, out, inst.Kern)
+		}
+	}
+	// Roboto's "To" tightens from -99 to -208 units at weight 900
+	data := readVarFont(t, "Roboto-subset.ttf")
+	f, err := sfnt.Parse(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf sfnt.Buffer
+	T, _ := f.GlyphIndex(&buf, 'T')
+	o, _ := f.GlyphIndex(&buf, 'o')
+	for w, want := range map[float64]int16{400: -99, 900: -208} {
+		out, err := instantiate(data, map[string]float64{"wght": w})
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, b := range [][]byte{data, inst} {
-			n := int(u16(tableDir(b)["maxp"], 4))
-			k := parseGPOSKern(tableDir(b)["GPOS"], n)
-			want := map[[2]int]int{}
-			for _, p := range gf.Kern {
-				want[[2]int{p[0], p[1]}] = p[2]
-			}
-			for a := 0; a < n; a++ {
-				for c := 0; c < n; c++ {
-					if got := int(k.kern(uint16(a), uint16(c))); got != want[[2]int{a, c}] {
-						t.Errorf("%s: kern %d %d: %d, want %d", gf.Font, a, c, got, want[[2]int{a, c}])
-					}
-				}
+		tabs := tableDir(out)
+		k := parseGPOSKern(tabs["GPOS"], int(u16(tabs["maxp"], 4)))
+		if got := k.kern(uint16(T), uint16(o)); got != want {
+			t.Errorf("To at weight %v: %d, want %d", w, got, want)
+		}
+	}
+}
+
+// checkKern compares the kerning kern.go reads of a font, for all glyph
+// pairs, with the pairs want (the others: 0).
+func checkKern(t *testing.T, name string, data []byte, want [][3]int) {
+	t.Helper()
+	tabs := tableDir(data)
+	n := int(u16(tabs["maxp"], 4))
+	k := parseGPOSKern(tabs["GPOS"], n)
+	pairs := map[[2]int]int{}
+	for _, p := range want {
+		pairs[[2]int{p[0], p[1]}] = p[2]
+	}
+	for a := 0; a < n; a++ {
+		for b := 0; b < n; b++ {
+			if got, want := int(k.kern(uint16(a), uint16(b))), pairs[[2]int{a, b}]; got != want {
+				t.Errorf("%s: kern %d %d: %d, want %d", name, a, b, got, want)
 			}
 		}
 	}

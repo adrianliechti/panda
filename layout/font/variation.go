@@ -12,10 +12,11 @@ import (
 // static font is built for given axis coordinates and parsed as any other,
 // since the sfnt package ignores variations. Deltas from gvar move the
 // outline points (and the phantom points, which carry the advance), HVAR
-// gives the advances, MVAR the font-wide metrics and cvar the hinting
-// control values. The arithmetic follows fontTools' instancer: per-axis
-// scalars multiply each delta in axis tag order, deltas accumulate as
-// floats, and each coordinate is rounded once, half up.
+// gives the advances, MVAR the font-wide metrics, cvar the hinting control
+// values and GDEF's variation store the kerning. The arithmetic follows
+// fontTools' instancer: per-axis scalars multiply each delta in axis tag
+// order, deltas accumulate as floats, and each value is rounded once, half
+// up.
 
 // Axis is a variation axis of a font (fvar), in user-space units.
 type Axis struct {
@@ -327,6 +328,9 @@ func (in *instancer) run(version uint32) ([]byte, error) {
 	}
 	if c := in.t["cvar"]; c != nil && len(in.t["cvt "]) >= 2 {
 		out["cvt "] = in.applyCvar(c, slices.Clone(in.t["cvt "]))
+	}
+	if gpos := in.t["GPOS"]; gpos != nil {
+		out["GPOS"] = in.applyKernVariations(gpos, in.t["GDEF"])
 	}
 	return sfntFromTables(version, out), nil
 }

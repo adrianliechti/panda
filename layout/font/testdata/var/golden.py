@@ -8,8 +8,8 @@ few glyphs. It adds two composite glyphs to Roboto, with transformed and
 point-aligned components and variations of their own, and gives Inter an
 HVAR table without an advance width map. The second writes golden.json:
 what fontTools' instancer makes of the subsets at several coordinates
-(glyph points, or component offsets, advances, bounds and metrics), and the
-default GPOS kerning.
+(glyph points, or component offsets, advances, bounds, metrics and GPOS
+kerning), and the default kerning.
 """
 import io
 import json
@@ -25,7 +25,7 @@ from fontTools.varLib.instancer import instantiateVariableFont
 
 FONTS = {
     "Roboto-subset.ttf": ("AHVaenoézEZTÁ", [
-        {}, {"wght": 100}, {"wght": 700}, {"wght": 900, "wdth": 75},
+        {}, {"wght": 100}, {"wght": 700}, {"wght": 900}, {"wght": 900, "wdth": 75},
         {"wght": 650, "wdth": 87.5}, {"wght": 553.7, "wdth": 93.25},
     ]),
     "Inter-subset.ttf": ("Hnoxé", [
@@ -160,7 +160,7 @@ def instance(path, coords):
         "strikeout": [os2.yStrikeoutSize, os2.yStrikeoutPosition],
         "head": [head.xMin, head.yMin, head.xMax, head.yMax],
     }
-    return {"coords": coords, "metrics": metrics, "glyphs": glyphs}
+    return {"coords": coords, "metrics": metrics, "kern": kerning(f), "glyphs": glyphs}
 
 
 def golden():
