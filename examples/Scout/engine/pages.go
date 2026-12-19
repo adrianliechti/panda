@@ -1,5 +1,11 @@
 package main
 
+import (
+	_ "embed"
+	"encoding/base64"
+	"strings"
+)
+
 // hoverJS returns the cursor to show over an element and the link under
 // it, on two lines.
 const hoverJS = `function () {
@@ -57,7 +63,14 @@ const selectAllJS = `function () {
 	getSelection().selectAllChildren(document.body);
 }`
 
-var startURL = dataURL(startPage)
+var startURL = dataURL(strings.Replace(startPage, "{{mascot}}",
+	"data:image/svg+xml;base64,"+base64.StdEncoding.EncodeToString(mascotSVG), 1))
+
+// mascotSVG is Scout, the meerkat, who stands at the start page's corner
+// (and is the app's icon).
+//
+//go:embed mascot.svg
+var mascotSVG []byte
 
 const startPage = `<!doctype html>
 <html>
@@ -65,7 +78,7 @@ const startPage = `<!doctype html>
 <meta charset="utf-8">
 <title>Scout</title>
 <style>
-  body { margin: 0; font: 16px/1.5 -apple-system, "Helvetica Neue", Helvetica, Arial, sans-serif; color: #1d1d1f; background: #f5f5f7; }
+  body { margin: 0; font: 16px/1.5 -apple-system, "Helvetica Neue", Helvetica, Arial, sans-serif; color: #1d1d1f; background: #fbf4e8; }
   main { max-width: 600px; margin: 0 auto; padding: 96px 24px; }
   h1 { font-size: 44px; margin: 0 0 4px; letter-spacing: -1px; }
   p { margin: 0 0 32px; color: #6e6e73; }
@@ -75,9 +88,13 @@ const startPage = `<!doctype html>
   ul { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
   li a { display: block; padding: 14px 16px; border-radius: 12px; background: #fff; box-shadow: 0 1px 3px rgba(0,0,0,.08); color: #1d1d1f; text-decoration: none; }
   li a span { display: block; color: #6e6e73; font-size: 13px; }
+  /* the mascot, in the room below the links */
+  .mascot { position: fixed; right: 5vw; bottom: 0; height: min(300px, calc(100vh - 490px)); z-index: -1; }
+  @media (max-height: 640px) { .mascot { display: none; } }
 </style>
 </head>
 <body>
+<img class="mascot" src="{{mascot}}" alt="">
 <main>
   <h1>Scout</h1>
   <p>A browser engine in pure Go, composited on the GPU in a native macOS app.</p>

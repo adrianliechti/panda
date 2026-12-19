@@ -52,6 +52,12 @@ moves them itself; the page never draws the window's frames.
 Each window is a tab (native window tabs: ⌘T, the tab bar's +); ⌘L, ⌘R,
 ⌘[ ⌘], ⌘+ ⌘− ⌘0 do what they do in Safari.
 
+The mascot, Scout the meerkat, is `engine/mascot.svg`: the start page
+shows it, and `Tools/icon.swift` draws the app's icons from it, a light
+one and a dark one, which the Dock shows in dark mode. (Finder shows the
+light one: an icon with a dark variant takes an asset catalog, which only
+Xcode's tools build.)
+
 ## Measuring
 
 `task bench` opens a page, scrolls it down at a fling's speed (3000 points
@@ -69,3 +75,8 @@ bench: frames showing unpainted tiles: 12 of 601 (2.0%), 5 tiles missing at most
 `SCOUT_BENCH_SPEED` sets the speed; `build/bench` gets what the window
 showed before and after, as PNGs. `SCOUT_CPUPROFILE=<file>` profiles the
 engine.
+
+When the engine crashes, Go's account of it (the panic, or the signal and
+the goroutines' stacks) goes to `~/Library/Logs/Scout/engine-crash.log`:
+macOS's crash report shows only a bare `raise` on the thread that
+crashed.

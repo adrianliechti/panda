@@ -10,7 +10,7 @@ ENGINE  := build/engine/libscoutengine.a
 URL     ?= https://en.wikipedia.org/wiki/Giant_panda
 
 # the engine and the scout packages it is built from
-GO_SOURCES := $(wildcard engine/*.go) $(shell find ../.. -path ../../examples -prune -o -name '*.go' -not -name '*_test.go' -print)
+GO_SOURCES := $(wildcard engine/*.go engine/*.svg) $(shell find ../.. -path ../../examples -prune -o -name '*.go' -not -name '*_test.go' -print)
 SWIFT_SOURCES := $(wildcard Sources/Scout/*.swift) Sources/ScoutEngine/include/scout.h Package.swift
 
 .PHONY: all engine run bench test clean
@@ -25,11 +25,22 @@ $(ENGINE): $(GO_SOURCES) go.mod Sources/ScoutEngine/include/scout.h
 .build/release/Scout: $(ENGINE) $(SWIFT_SOURCES)
 	swift build -c release
 
-$(APP): .build/release/Scout Resources/Info.plist
+ICONS := build/icons/AppIcon.icns build/icons/AppIconDark.icns
+
+# the icons, light and dark, drawn from the mascot (one rule makes both)
+build/icons/AppIcon.icns: engine/mascot.svg Tools/icon.swift
+	swift Tools/icon.swift engine/mascot.svg build/icons
+	iconutil -c icns -o build/icons/AppIcon.icns build/icons/AppIcon.iconset
+	iconutil -c icns -o build/icons/AppIconDark.icns build/icons/AppIconDark.iconset
+
+build/icons/AppIconDark.icns: build/icons/AppIcon.icns
+
+$(APP): .build/release/Scout Resources/Info.plist $(ICONS)
 	rm -rf $@
 	mkdir -p $@/Contents/MacOS $@/Contents/Resources
 	cp Resources/Info.plist $@/Contents/
 	cp .build/release/Scout $@/Contents/MacOS/
+	cp $(ICONS) $@/Contents/Resources/
 	codesign --force --sign - $@ >/dev/null 2>&1 || true
 
 run: $(APP)

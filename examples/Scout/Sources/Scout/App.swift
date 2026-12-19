@@ -5,6 +5,7 @@ import AppKit
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     static var shared: AppDelegate!
     private var windows: [BrowserWindowController] = []
+    private var appearance: NSKeyValueObservation?
 
     override init() {
         super.init()
@@ -14,6 +15,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSWindow.allowsAutomaticWindowTabbing = true
         NSApp.mainMenu = makeMenu()
+        appearance = NSApp.observe(\.effectiveAppearance, options: [.initial]) { _, _ in
+            DispatchQueue.main.async { AppDelegate.updateIcon() }
+        }
         // scout [url]
         let args = CommandLine.arguments.dropFirst().filter { !$0.hasPrefix("-") }
         openWindow(args.first ?? Bench.shared?.url ?? "")
@@ -23,6 +27,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+
+    /// updateIcon shows the dark icon in the Dock in dark mode. (Finder
+    /// shows the bundle's icon, the light one: an icon with a dark variant
+    /// takes an asset catalog, which only Xcode's tools build.)
+    private static func updateIcon() {
+        let dark = NSApp.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+        if let icon = Bundle.main.image(forResource: dark ? "AppIconDark" : "AppIcon") {
+            NSApp.applicationIconImage = icon
+        }
+    }
 
     // MARK: Windows
 

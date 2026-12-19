@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="100 100 824 824" width="824" height="824">
+  <!-- Scout, the meerkat: drawn on the start page and in the app icon
+       (whose rounded square is this view box). Flat colors and plain
+       shapes, for the engine's SVG renderer as much as for AppKit's. -->
+  <g stroke="#2a1c12" stroke-width="14" stroke-linecap="round" stroke-linejoin="round">
+    <!-- ears -->
+    <circle cx="306" cy="440" r="48" fill="#f4b03c"/>
+    <circle cx="718" cy="440" r="48" fill="#f4b03c"/>
+    <circle cx="298" cy="442" r="24" fill="#6b3f1f" stroke="none"/>
+    <circle cx="726" cy="442" r="24" fill="#6b3f1f" stroke="none"/>
+    <!-- body, belly and the satchel's strap -->
+    <path d="M346,940 C346,812 408,700 512,700 C616,700 678,812 678,940 Z" fill="#f4b03c"/>
+    <path d="M432,940 C432,842 468,776 512,776 C556,776 592,842 592,940 Z" fill="#fff1d8" stroke="none"/>
+    <path d="M414,752 L664,940" stroke-width="40" stroke-linecap="butt"/>
+    <path d="M414,752 L664,940" stroke="#94602e" stroke-width="20" stroke-linecap="butt"/>
+    <!-- scarf: tails, the band around the neck, knot -->
+    <path d="M498,790 C478,828 462,856 450,890 C484,882 510,860 520,830 Z" fill="#3f8a3a"/>
+    <path d="M526,790 C546,828 562,856 574,890 C540,882 514,860 504,830 Z" fill="#3f8a3a"/>
+    <path d="M402,674 C440,744 584,744 622,674 C608,812 416,812 402,674 Z" fill="#4c9a3f"/>
+    <circle cx="512" cy="776" r="30" fill="#4c9a3f"/>
+    <!-- head -->
+    <path d="M512,262 C632,262 712,346 712,456 C712,566 624,700 512,700 C400,700 312,566 312,456 C312,346 392,262 512,262 Z" fill="#f4b03c"/>
+    <path d="M512,432 C590,426 660,476 662,548 C664,626 592,686 512,686 C432,686 360,626 362,548 C364,476 434,426 512,432 Z" fill="#fff1d8" stroke="none"/>
+    <!-- eye patches and eyes -->
+    <ellipse cx="438" cy="468" rx="54" ry="38" transform="rotate(-26 438 468)" fill="#b0713a" stroke="none"/>
+    <ellipse cx="586" cy="468" rx="54" ry="38" transform="rotate(26 586 468)" fill="#b0713a" stroke="none"/>
+    <circle cx="448" cy="472" r="20" fill="#2a1c12" stroke="none"/>
+    <circle cx="576" cy="472" r="20" fill="#2a1c12" stroke="none"/>
+    <circle cx="455" cy="464" r="7" fill="#fff" stroke="none"/>
+    <circle cx="583" cy="464" r="7" fill="#fff" stroke="none"/>
+    <!-- nose and smile -->
+    <path d="M478,574 C478,552 546,552 546,574 C546,594 528,608 512,608 C496,608 478,594 478,574 Z" fill="#2a1c12" stroke="none"/>
+    <ellipse cx="499" cy="567" rx="10" ry="5" fill="#fff" fill-opacity="0.55" stroke="none"/>
+    <path d="M482,628 C496,648 528,648 542,628" fill="none" stroke-width="12"/>
+    <!-- tufts -->
+    <path d="M500,268 C494,232 482,212 462,198" fill="none" stroke-width="13"/>
+    <path d="M526,266 C530,228 544,208 566,196" fill="none" stroke-width="13"/>
+  </g>
+</svg>

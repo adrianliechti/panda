@@ -25,12 +25,14 @@ tasks:
     cmds:
       - task: engine
       - task: swift
+      - task: icons
       - task: bundle
 
   engine:
     desc: Build the engine, Go, as a C archive for the app to link
     sources:
       - engine/*.go
+      - engine/*.svg
       - go.mod
       - Sources/ScoutEngine/include/scout.h
       # the scout packages it is built from
@@ -55,11 +57,25 @@ tasks:
     cmds:
       - swift build -c release
 
+  icons:
+    desc: Draw the app's icons, light and dark, from the mascot
+    sources:
+      - engine/mascot.svg
+      - Tools/icon.swift
+    generates:
+      - build/icons/AppIcon.icns
+      - build/icons/AppIconDark.icns
+    cmds:
+      - swift Tools/icon.swift engine/mascot.svg build/icons
+      - iconutil -c icns -o build/icons/AppIcon.icns build/icons/AppIcon.iconset
+      - iconutil -c icns -o build/icons/AppIconDark.icns build/icons/AppIconDark.iconset
+
   bundle:
-    desc: Put the executable in build/Scout.app
+    desc: Put the executable and the icons in build/Scout.app
     sources:
       - .build/release/Scout
       - Resources/Info.plist
+      - build/icons/*.icns
     generates:
       - '{{.APP}}/Contents/MacOS/Scout'
     cmds:
@@ -67,6 +83,7 @@ tasks:
       - mkdir -p {{.APP}}/Contents/MacOS {{.APP}}/Contents/Resources
       - cp Resources/Info.plist {{.APP}}/Contents/
       - cp .build/release/Scout {{.APP}}/Contents/MacOS/
+      - cp build/icons/AppIcon.icns build/icons/AppIconDark.icns {{.APP}}/Contents/Resources/
       - codesign --force --sign - {{.APP}} >/dev/null 2>&1 || true
 
   run:
