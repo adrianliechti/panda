@@ -9,8 +9,9 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/adrianliechti/scout/js"
 	"golang.org/x/net/html"
+
+	"github.com/adrianliechti/scout/js"
 )
 
 // toInt32 is WebIDL's conversion to long (ECMAScript ToInt32).

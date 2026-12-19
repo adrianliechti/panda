@@ -6,8 +6,8 @@ import (
 	"encoding/base64"
 	"encoding/json/v2"
 	"fmt"
-	jpegpkg "image/jpeg"
-	pngpkg "image/png"
+	"image/jpeg"
+	"image/png"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -250,18 +250,18 @@ func TestCDPFlow(t *testing.T) {
 		t.Fatalf("content size: %v", lm)
 	}
 	shot := c.call(sid, "Page.captureScreenshot", map[string]any{"format": "png"})
-	png, err := base64.StdEncoding.DecodeString(shot["data"].(string))
+	pngData, err := base64.StdEncoding.DecodeString(shot["data"].(string))
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg, err := pngpkg.DecodeConfig(bytes.NewReader(png))
+	cfg, err := png.DecodeConfig(bytes.NewReader(pngData))
 	if err != nil || cfg.Width != 800 || cfg.Height != 600 {
 		t.Fatalf("screenshot: %v %+v", err, cfg)
 	}
 	shot = c.call(sid, "Page.captureScreenshot", map[string]any{"format": "jpeg", "quality": 50,
 		"clip": map[string]any{"x": 0, "y": 0, "width": 100, "height": 50, "scale": 1}})
 	jpg, _ := base64.StdEncoding.DecodeString(shot["data"].(string))
-	if cfg, err := jpegpkg.DecodeConfig(bytes.NewReader(jpg)); err != nil || cfg.Width != 200 || cfg.Height != 100 {
+	if cfg, err := jpeg.DecodeConfig(bytes.NewReader(jpg)); err != nil || cfg.Width != 200 || cfg.Height != 100 {
 		t.Fatalf("clip screenshot: %v %+v", err, cfg)
 	}
 	ev = c.call(sid, "Runtime.evaluate", map[string]any{"expression": "devicePixelRatio", "returnByValue": true})

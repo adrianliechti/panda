@@ -7,8 +7,9 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/adrianliechti/scout/js"
 	"golang.org/x/net/html"
+
+	"github.com/adrianliechti/scout/js"
 )
 
 // htmlState is per-document state of HTML elements that isn't stored in

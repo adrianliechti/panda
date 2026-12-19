@@ -13,8 +13,9 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/adrianliechti/scout/js"
 	"golang.org/x/net/idna"
+
+	"github.com/adrianliechti/scout/js"
 )
 
 // wURL is a URL record.

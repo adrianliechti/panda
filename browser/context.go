@@ -11,9 +11,10 @@ import (
 	"sync/atomic"
 	"time"
 
+	"golang.org/x/net/html"
+
 	"github.com/adrianliechti/scout/internal/htmlparse"
 	"github.com/adrianliechti/scout/js"
-	"golang.org/x/net/html"
 )
 
 var contextSeq atomic.Int64

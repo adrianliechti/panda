@@ -3,8 +3,9 @@ package browser
 import (
 	"strings"
 
-	"github.com/adrianliechti/scout/internal/htmlparse"
 	"golang.org/x/net/html"
+
+	"github.com/adrianliechti/scout/internal/htmlparse"
 )
 
 // liveParser runs the incremental HTML parser (internal/htmlparse) on input

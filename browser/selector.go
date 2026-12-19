@@ -27,8 +27,9 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/adrianliechti/scout/js"
 	"golang.org/x/net/html"
+
+	"github.com/adrianliechti/scout/js"
 )
 
 // ---------------------------------------------------------------------------

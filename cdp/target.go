@@ -9,10 +9,10 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/adrianliechti/scout/js"
 	"golang.org/x/net/html"
 
 	"github.com/adrianliechti/scout/browser"
+	"github.com/adrianliechti/scout/js"
 )
 
 var execSeq atomic.Int64

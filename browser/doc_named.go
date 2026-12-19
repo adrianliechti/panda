@@ -3,8 +3,9 @@ package browser
 import (
 	"strings"
 
-	"github.com/adrianliechti/scout/js"
 	"golang.org/x/net/html"
+
+	"github.com/adrianliechti/scout/js"
 )
 
 // docNamed backs the named properties of an HTML document (HTML "DOM tree

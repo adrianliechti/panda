@@ -8,8 +8,9 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/adrianliechti/scout/js"
 	"golang.org/x/net/html"
+
+	"github.com/adrianliechti/scout/js"
 )
 
 var inputTypes = map[string]bool{

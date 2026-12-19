@@ -11,12 +11,12 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/adrianliechti/scout/internal/wire"
-	"github.com/adrianliechti/scout/js"
-	"github.com/adrianliechti/scout/js/parser"
 	"golang.org/x/net/html"
 
 	"github.com/adrianliechti/scout/browser"
+	"github.com/adrianliechti/scout/internal/wire"
+	"github.com/adrianliechti/scout/js"
+	"github.com/adrianliechti/scout/js/parser"
 )
 
 func init() {

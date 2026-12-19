@@ -3,11 +3,10 @@ package paint
 import (
 	"image"
 	"image/color"
-	"image/draw"
 	"math"
 	"strings"
 
-	xdraw "golang.org/x/image/draw"
+	"golang.org/x/image/draw"
 	"golang.org/x/net/html"
 
 	"github.com/adrianliechti/scout/layout"
@@ -356,9 +355,9 @@ func (p *painter) imageLayers(dst *image.RGBA, b *layout.Box, layers []layout.Ba
 				return svg.Render(itw, ith) // vector: sharp at any size
 			}
 			tile := image.NewRGBA(image.Rect(0, 0, itw, ith))
-			xdraw.ApproxBiLinear.Scale(tile, tile.Bounds(), img, img.Bounds(), xdraw.Src, nil)
+			draw.ApproxBiLinear.Scale(tile, tile.Bounds(), img, img.Bounds(), draw.Src, nil)
 			if itw <= img.Bounds().Dx() && ith <= img.Bounds().Dy() && (itw*2 < img.Bounds().Dx() || ith*2 < img.Bounds().Dy()) {
-				xdraw.CatmullRom.Scale(tile, tile.Bounds(), img, img.Bounds(), xdraw.Src, nil)
+				draw.CatmullRom.Scale(tile, tile.Bounds(), img, img.Bounds(), draw.Src, nil)
 			}
 			return tile
 		}

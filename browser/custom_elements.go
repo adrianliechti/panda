@@ -3,8 +3,9 @@ package browser
 import (
 	"strings"
 
-	"github.com/adrianliechti/scout/js"
 	"golang.org/x/net/html"
+
+	"github.com/adrianliechti/scout/js"
 )
 
 // Custom elements (HTML §4.13): the registry, element creation and

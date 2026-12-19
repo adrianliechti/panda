@@ -6,8 +6,9 @@ import (
 	"strings"
 	"unicode/utf16"
 
-	"github.com/adrianliechti/scout/js"
 	"golang.org/x/net/html"
+
+	"github.com/adrianliechti/scout/js"
 )
 
 // HTML drag and drop on pointer input

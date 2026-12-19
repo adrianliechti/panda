@@ -1,10 +1,9 @@
 package devtools
 
 import (
+	"encoding/json/jsontext"
 	"strings"
 	"testing"
-
-	"encoding/json/jsontext"
 )
 
 // TestInvalidUTF8 logs a string with a lone surrogate: its message still

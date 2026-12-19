@@ -10,8 +10,9 @@ import (
 	"unicode/utf16"
 	"weak"
 
-	"github.com/adrianliechti/scout/js"
 	"golang.org/x/net/html"
+
+	"github.com/adrianliechti/scout/js"
 )
 
 type selectionState struct {

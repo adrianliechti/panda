@@ -1,8 +1,9 @@
 package browser
 
 import (
-	"github.com/adrianliechti/scout/js"
 	"golang.org/x/net/html"
+
+	"github.com/adrianliechti/scout/js"
 )
 
 // windowNamed is the WindowProperties object of the window's prototype

@@ -12,7 +12,7 @@ import (
 	"slices"
 	"strings"
 
-	a "golang.org/x/net/html/atom"
+	"golang.org/x/net/html/atom"
 )
 
 // A parser implements the HTML5 parsing algorithm:
@@ -83,10 +83,10 @@ func (p *parser) top() *Node {
 
 // Stop tags for use in popUntil. These come from section 12.2.4.2.
 var (
-	defaultScopeStopTags = map[string][]a.Atom{
-		"":     {a.Applet, a.Caption, a.Html, a.Table, a.Td, a.Th, a.Marquee, a.Object, a.Template, a.Select},
-		"math": {a.AnnotationXml, a.Mi, a.Mn, a.Mo, a.Ms, a.Mtext},
-		"svg":  {a.Desc, a.ForeignObject, a.Title},
+	defaultScopeStopTags = map[string][]atom.Atom{
+		"":     {atom.Applet, atom.Caption, atom.Html, atom.Table, atom.Td, atom.Th, atom.Marquee, atom.Object, atom.Template, atom.Select},
+		"math": {atom.AnnotationXml, atom.Mi, atom.Mn, atom.Mo, atom.Ms, atom.Mtext},
+		"svg":  {atom.Desc, atom.ForeignObject, atom.Title},
 	}
 )
 
@@ -118,7 +118,7 @@ const (
 // no higher element in the stack that was also in the stop tags). For example,
 // popUntil(tableScope, "table") returns true and leaves:
 // ["html", "body", "font"]
-func (p *parser) popUntil(s scope, matchTags ...a.Atom) bool {
+func (p *parser) popUntil(s scope, matchTags ...atom.Atom) bool {
 	if i := p.indexOfElementInScope(s, matchTags...); i != -1 {
 		p.oe = p.oe[:i]
 		return true
@@ -129,7 +129,7 @@ func (p *parser) popUntil(s scope, matchTags ...a.Atom) bool {
 // indexOfElementInScope returns the index in p.oe of the highest element whose
 // tag is in matchTags that is in scope. If no matching element is in scope, it
 // returns -1.
-func (p *parser) indexOfElementInScope(s scope, matchTags ...a.Atom) int {
+func (p *parser) indexOfElementInScope(s scope, matchTags ...atom.Atom) int {
 	for i := len(p.oe) - 1; i >= 0; i-- {
 		tagAtom := p.oe[i].DataAtom
 		if p.oe[i].Namespace == "" {
@@ -142,15 +142,15 @@ func (p *parser) indexOfElementInScope(s scope, matchTags ...a.Atom) int {
 			case defaultScope:
 				// No-op.
 			case listItemScope:
-				if tagAtom == a.Ol || tagAtom == a.Ul {
+				if tagAtom == atom.Ol || tagAtom == atom.Ul {
 					return -1
 				}
 			case buttonScope:
-				if tagAtom == a.Button {
+				if tagAtom == atom.Button {
 					return -1
 				}
 			case tableScope:
-				if tagAtom == a.Html || tagAtom == a.Table || tagAtom == a.Template {
+				if tagAtom == atom.Html || tagAtom == atom.Table || tagAtom == atom.Template {
 					return -1
 				}
 			default:
@@ -171,7 +171,7 @@ func (p *parser) indexOfElementInScope(s scope, matchTags ...a.Atom) int {
 
 // elementInScope is like popUntil, except that it doesn't modify the stack of
 // open elements.
-func (p *parser) elementInScope(s scope, matchTags ...a.Atom) bool {
+func (p *parser) elementInScope(s scope, matchTags ...atom.Atom) bool {
 	return p.indexOfElementInScope(s, matchTags...) != -1
 }
 
@@ -182,17 +182,17 @@ func (p *parser) clearStackToContext(s scope) {
 		tagAtom := p.oe[i].DataAtom
 		switch s {
 		case tableScope:
-			if tagAtom == a.Html || tagAtom == a.Table || tagAtom == a.Template {
+			if tagAtom == atom.Html || tagAtom == atom.Table || tagAtom == atom.Template {
 				p.oe = p.oe[:i+1]
 				return
 			}
 		case tableRowScope:
-			if tagAtom == a.Html || tagAtom == a.Tr || tagAtom == a.Template {
+			if tagAtom == atom.Html || tagAtom == atom.Tr || tagAtom == atom.Template {
 				p.oe = p.oe[:i+1]
 				return
 			}
 		case tableBodyScope:
-			if tagAtom == a.Html || tagAtom == a.Tbody || tagAtom == a.Tfoot || tagAtom == a.Thead || tagAtom == a.Template {
+			if tagAtom == atom.Html || tagAtom == atom.Tbody || tagAtom == atom.Tfoot || tagAtom == atom.Thead || tagAtom == atom.Template {
 				p.oe = p.oe[:i+1]
 				return
 			}
@@ -225,7 +225,7 @@ loop:
 			break
 		}
 		switch n.DataAtom {
-		case a.Dd, a.Dt, a.Li, a.Optgroup, a.Option, a.P, a.Rb, a.Rp, a.Rt, a.Rtc:
+		case atom.Dd, atom.Dt, atom.Li, atom.Optgroup, atom.Option, atom.P, atom.Rb, atom.Rp, atom.Rt, atom.Rtc:
 			for _, except := range exceptions {
 				if n.Data == except {
 					break loop
@@ -265,7 +265,7 @@ func (p *parser) insertOpenElement(n *Node) {
 func (p *parser) shouldFosterParent() bool {
 	if p.fosterParenting {
 		switch p.top().DataAtom {
-		case a.Table, a.Tbody, a.Tfoot, a.Thead, a.Tr:
+		case atom.Table, atom.Tbody, atom.Tfoot, atom.Thead, atom.Tr:
 			return true
 		}
 	}
@@ -278,7 +278,7 @@ func (p *parser) fosterParent(n *Node) {
 	var table, parent, prev, template *Node
 	var i int
 	for i = len(p.oe) - 1; i >= 0; i-- {
-		if p.oe[i].DataAtom == a.Table {
+		if p.oe[i].DataAtom == atom.Table {
 			table = p.oe[i]
 			break
 		}
@@ -286,7 +286,7 @@ func (p *parser) fosterParent(n *Node) {
 
 	var j int
 	for j = len(p.oe) - 1; j >= 0; j-- {
-		if p.oe[j].DataAtom == a.Template {
+		if p.oe[j].DataAtom == atom.Template {
 			template = p.oe[j]
 			break
 		}
@@ -499,39 +499,39 @@ func (p *parser) resetInsertionMode() {
 		}
 
 		switch n.DataAtom {
-		case a.Td, a.Th:
+		case atom.Td, atom.Th:
 			// TODO: remove this divergence from the HTML5 spec.
 			//
 			// See https://bugs.chromium.org/p/chromium/issues/detail?id=829668
 			p.im = inCellIM
-		case a.Tr:
+		case atom.Tr:
 			p.im = inRowIM
-		case a.Tbody, a.Thead, a.Tfoot:
+		case atom.Tbody, atom.Thead, atom.Tfoot:
 			p.im = inTableBodyIM
-		case a.Caption:
+		case atom.Caption:
 			p.im = inCaptionIM
-		case a.Colgroup:
+		case atom.Colgroup:
 			p.im = inColumnGroupIM
-		case a.Table:
+		case atom.Table:
 			p.im = inTableIM
-		case a.Template:
+		case atom.Template:
 			// TODO: remove this divergence from the HTML5 spec.
 			if n.Namespace != "" {
 				continue
 			}
 			p.im = p.templateStack.top()
-		case a.Head:
+		case atom.Head:
 			if last && !p.headInHead {
 				// A head context element parses as in body.
 				p.im = inBodyIM
 			} else {
 				p.im = inHeadIM
 			}
-		case a.Body:
+		case atom.Body:
 			p.im = inBodyIM
-		case a.Frameset:
+		case atom.Frameset:
 			p.im = inFramesetIM
-		case a.Html:
+		case atom.Html:
 			if p.head == nil {
 				p.im = beforeHeadIM
 			} else {
@@ -587,15 +587,15 @@ func beforeHTMLIM(p *parser) bool {
 			return true
 		}
 	case StartTagToken:
-		if p.tok.DataAtom == a.Html {
+		if p.tok.DataAtom == atom.Html {
 			p.addElement()
 			p.im = beforeHeadIM
 			return true
 		}
 	case EndTagToken:
 		switch p.tok.DataAtom {
-		case a.Head, a.Body, a.Html, a.Br:
-			p.parseImpliedToken(StartTagToken, a.Html, a.Html.String())
+		case atom.Head, atom.Body, atom.Html, atom.Br:
+			p.parseImpliedToken(StartTagToken, atom.Html, atom.Html.String())
 			return false
 		default:
 			// Ignore the token.
@@ -605,7 +605,7 @@ func beforeHTMLIM(p *parser) bool {
 		p.appendChild(p.doc, p.commentNode())
 		return true
 	}
-	p.parseImpliedToken(StartTagToken, a.Html, a.Html.String())
+	p.parseImpliedToken(StartTagToken, atom.Html, atom.Html.String())
 	return false
 }
 
@@ -620,18 +620,18 @@ func beforeHeadIM(p *parser) bool {
 		}
 	case StartTagToken:
 		switch p.tok.DataAtom {
-		case a.Head:
+		case atom.Head:
 			p.addElement()
 			p.head = p.top()
 			p.im = inHeadIM
 			return true
-		case a.Html:
+		case atom.Html:
 			return inBodyIM(p)
 		}
 	case EndTagToken:
 		switch p.tok.DataAtom {
-		case a.Head, a.Body, a.Html, a.Br:
-			p.parseImpliedToken(StartTagToken, a.Head, a.Head.String())
+		case atom.Head, atom.Body, atom.Html, atom.Br:
+			p.parseImpliedToken(StartTagToken, atom.Head, atom.Head.String())
 			return false
 		default:
 			// Ignore the token.
@@ -645,7 +645,7 @@ func beforeHeadIM(p *parser) bool {
 		return true
 	}
 
-	p.parseImpliedToken(StartTagToken, a.Head, a.Head.String())
+	p.parseImpliedToken(StartTagToken, atom.Head, atom.Head.String())
 	return false
 }
 
@@ -664,14 +664,14 @@ func inHeadIM(p *parser) bool {
 		}
 	case StartTagToken:
 		switch p.tok.DataAtom {
-		case a.Html:
+		case atom.Html:
 			return inBodyIM(p)
-		case a.Base, a.Basefont, a.Bgsound, a.Link, a.Meta:
+		case atom.Base, atom.Basefont, atom.Bgsound, atom.Link, atom.Meta:
 			p.addElement()
 			p.oe.pop()
 			p.acknowledgeSelfClosingTag()
 			return true
-		case a.Noscript:
+		case atom.Noscript:
 			if p.scripting {
 				p.parseGenericRawTextElement()
 				return true
@@ -681,18 +681,18 @@ func inHeadIM(p *parser) bool {
 			// Don't let the tokenizer go into raw text mode when scripting is disabled.
 			p.tokenizer.NextIsNotRawText()
 			return true
-		case a.Script, a.Title:
+		case atom.Script, atom.Title:
 			p.addElement()
 			p.setOriginalIM()
 			p.im = textIM
 			return true
-		case a.Noframes, a.Style:
+		case atom.Noframes, atom.Style:
 			p.parseGenericRawTextElement()
 			return true
-		case a.Head:
+		case atom.Head:
 			// Ignore the token.
 			return true
-		case a.Template:
+		case atom.Template:
 			// TODO: remove this divergence from the HTML5 spec.
 			//
 			// We don't handle all of the corner cases when mixing foreign
@@ -722,15 +722,15 @@ func inHeadIM(p *parser) bool {
 		}
 	case EndTagToken:
 		switch p.tok.DataAtom {
-		case a.Head:
+		case atom.Head:
 			p.oe.pop()
 			p.im = afterHeadIM
 			return true
-		case a.Body, a.Html, a.Br:
-			p.parseImpliedToken(EndTagToken, a.Head, a.Head.String())
+		case atom.Body, atom.Html, atom.Br:
+			p.parseImpliedToken(EndTagToken, atom.Head, atom.Head.String())
 			return false
-		case a.Template:
-			if !p.oe.contains(a.Template) {
+		case atom.Template:
+			if !p.oe.contains(atom.Template) {
 				return true
 			}
 			// TODO: remove this further divergence from the HTML5 spec.
@@ -738,7 +738,7 @@ func inHeadIM(p *parser) bool {
 			// See https://bugs.chromium.org/p/chromium/issues/detail?id=829668
 			p.generateImpliedEndTags()
 			for i := len(p.oe) - 1; i >= 0; i-- {
-				if n := p.oe[i]; n.Namespace == "" && n.DataAtom == a.Template {
+				if n := p.oe[i]; n.Namespace == "" && n.DataAtom == atom.Template {
 					p.oe = p.oe[:i]
 					p.endPatch(n)
 					break
@@ -760,7 +760,7 @@ func inHeadIM(p *parser) bool {
 		return true
 	}
 
-	p.parseImpliedToken(EndTagToken, a.Head, a.Head.String())
+	p.parseImpliedToken(EndTagToken, atom.Head, atom.Head.String())
 	return false
 }
 
@@ -772,14 +772,14 @@ func inHeadNoscriptIM(p *parser) bool {
 		return true
 	case StartTagToken:
 		switch p.tok.DataAtom {
-		case a.Html:
+		case atom.Html:
 			return inBodyIM(p)
-		case a.Basefont, a.Bgsound, a.Link, a.Meta, a.Noframes, a.Style:
+		case atom.Basefont, atom.Bgsound, atom.Link, atom.Meta, atom.Noframes, atom.Style:
 			return inHeadIM(p)
-		case a.Head:
+		case atom.Head:
 			// Ignore the token.
 			return true
-		case a.Noscript:
+		case atom.Noscript:
 			// Don't let the tokenizer go into raw text mode even when a <noscript>
 			// tag is in "in head noscript" insertion mode.
 			p.tokenizer.NextIsNotRawText()
@@ -788,7 +788,7 @@ func inHeadNoscriptIM(p *parser) bool {
 		}
 	case EndTagToken:
 		switch p.tok.DataAtom {
-		case a.Noscript, a.Br:
+		case atom.Noscript, atom.Br:
 		default:
 			// Ignore the token.
 			return true
@@ -803,11 +803,11 @@ func inHeadNoscriptIM(p *parser) bool {
 		return inHeadIM(p)
 	}
 	p.oe.pop()
-	if p.top().DataAtom != a.Head {
+	if p.top().DataAtom != atom.Head {
 		panic("html: the new current node will be a head element.")
 	}
 	p.im = inHeadIM
-	if p.tok.DataAtom == a.Noscript {
+	if p.tok.DataAtom == atom.Noscript {
 		return true
 	}
 	return false
@@ -828,30 +828,30 @@ func afterHeadIM(p *parser) bool {
 		}
 	case StartTagToken:
 		switch p.tok.DataAtom {
-		case a.Html:
+		case atom.Html:
 			return inBodyIM(p)
-		case a.Body:
+		case atom.Body:
 			p.addElement()
 			p.framesetOK = false
 			p.im = inBodyIM
 			return true
-		case a.Frameset:
+		case atom.Frameset:
 			p.addElement()
 			p.im = inFramesetIM
 			return true
-		case a.Base, a.Basefont, a.Bgsound, a.Link, a.Meta, a.Noframes, a.Script, a.Style, a.Template, a.Title:
+		case atom.Base, atom.Basefont, atom.Bgsound, atom.Link, atom.Meta, atom.Noframes, atom.Script, atom.Style, atom.Template, atom.Title:
 			p.insertOpenElement(p.head)
 			defer p.oe.remove(p.head)
 			return inHeadIM(p)
-		case a.Head:
+		case atom.Head:
 			// Ignore the token.
 			return true
 		}
 	case EndTagToken:
 		switch p.tok.DataAtom {
-		case a.Body, a.Html, a.Br:
+		case atom.Body, atom.Html, atom.Br:
 			// Drop down to creating an implied <body> tag.
-		case a.Template:
+		case atom.Template:
 			return inHeadIM(p)
 		default:
 			// Ignore the token.
@@ -865,7 +865,7 @@ func afterHeadIM(p *parser) bool {
 		return true
 	}
 
-	p.parseImpliedToken(StartTagToken, a.Body, a.Body.String())
+	p.parseImpliedToken(StartTagToken, atom.Body, atom.Body.String())
 	p.framesetOK = true
 	if p.tok.Type == ErrorToken {
 		// Stop parsing.
@@ -913,26 +913,26 @@ func inBodyIM(p *parser) bool {
 		}
 	case StartTagToken:
 		switch p.tok.DataAtom {
-		case a.Html:
-			if p.oe.contains(a.Template) {
+		case atom.Html:
+			if p.oe.contains(atom.Template) {
 				return true
 			}
 			p.copyAttributes(p.oe[0], p.tok)
-		case a.Base, a.Basefont, a.Bgsound, a.Link, a.Meta, a.Noframes, a.Script, a.Style, a.Template, a.Title:
+		case atom.Base, atom.Basefont, atom.Bgsound, atom.Link, atom.Meta, atom.Noframes, atom.Script, atom.Style, atom.Template, atom.Title:
 			return inHeadIM(p)
-		case a.Body:
-			if p.oe.contains(a.Template) {
+		case atom.Body:
+			if p.oe.contains(atom.Template) {
 				return true
 			}
 			if len(p.oe) >= 2 {
 				body := p.oe[1]
-				if body.Type == ElementNode && body.DataAtom == a.Body {
+				if body.Type == ElementNode && body.DataAtom == atom.Body {
 					p.framesetOK = false
 					p.copyAttributes(body, p.tok)
 				}
 			}
-		case a.Frameset:
-			if !p.framesetOK || len(p.oe) < 2 || p.oe[1].DataAtom != a.Body {
+		case atom.Frameset:
+			if !p.framesetOK || len(p.oe) < 2 || p.oe[1].DataAtom != atom.Body {
 				// Ignore the token.
 				return true
 			}
@@ -944,40 +944,40 @@ func inBodyIM(p *parser) bool {
 			p.addElement()
 			p.im = inFramesetIM
 			return true
-		case a.Address, a.Article, a.Aside, a.Blockquote, a.Center, a.Details, a.Dialog, a.Dir, a.Div, a.Dl, a.Fieldset, a.Figcaption, a.Figure, a.Footer, a.Header, a.Hgroup, a.Main, a.Menu, a.Nav, a.Ol, a.P, a.Search, a.Section, a.Summary, a.Ul:
-			p.popUntil(buttonScope, a.P)
+		case atom.Address, atom.Article, atom.Aside, atom.Blockquote, atom.Center, atom.Details, atom.Dialog, atom.Dir, atom.Div, atom.Dl, atom.Fieldset, atom.Figcaption, atom.Figure, atom.Footer, atom.Header, atom.Hgroup, atom.Main, atom.Menu, atom.Nav, atom.Ol, atom.P, atom.Search, atom.Section, atom.Summary, atom.Ul:
+			p.popUntil(buttonScope, atom.P)
 			p.addElement()
-		case a.H1, a.H2, a.H3, a.H4, a.H5, a.H6:
-			p.popUntil(buttonScope, a.P)
+		case atom.H1, atom.H2, atom.H3, atom.H4, atom.H5, atom.H6:
+			p.popUntil(buttonScope, atom.P)
 			switch n := p.top(); n.DataAtom {
-			case a.H1, a.H2, a.H3, a.H4, a.H5, a.H6:
+			case atom.H1, atom.H2, atom.H3, atom.H4, atom.H5, atom.H6:
 				p.oe.pop()
 			}
 			p.addElement()
-		case a.Pre, a.Listing:
-			p.popUntil(buttonScope, a.P)
+		case atom.Pre, atom.Listing:
+			p.popUntil(buttonScope, atom.P)
 			p.addElement()
 			// A newline right after the start tag is ignored.
 			p.ignoreLF = true
 			p.framesetOK = false
-		case a.Form:
-			if p.form != nil && !p.oe.contains(a.Template) {
+		case atom.Form:
+			if p.form != nil && !p.oe.contains(atom.Template) {
 				// Ignore the token
 				return true
 			}
-			p.popUntil(buttonScope, a.P)
+			p.popUntil(buttonScope, atom.P)
 			p.addElement()
-			if !p.oe.contains(a.Template) {
+			if !p.oe.contains(atom.Template) {
 				p.form = p.top()
 			}
-		case a.Li:
+		case atom.Li:
 			p.framesetOK = false
 			for i := len(p.oe) - 1; i >= 0; i-- {
 				node := p.oe[i]
 				switch node.DataAtom {
-				case a.Li:
+				case atom.Li:
 					p.oe = p.oe[:i]
-				case a.Address, a.Div, a.P:
+				case atom.Address, atom.Div, atom.P:
 					continue
 				default:
 					if !isSpecialElement(node) {
@@ -986,16 +986,16 @@ func inBodyIM(p *parser) bool {
 				}
 				break
 			}
-			p.popUntil(buttonScope, a.P)
+			p.popUntil(buttonScope, atom.P)
 			p.addElement()
-		case a.Dd, a.Dt:
+		case atom.Dd, atom.Dt:
 			p.framesetOK = false
 			for i := len(p.oe) - 1; i >= 0; i-- {
 				node := p.oe[i]
 				switch node.DataAtom {
-				case a.Dd, a.Dt:
+				case atom.Dd, atom.Dt:
 					p.oe = p.oe[:i]
-				case a.Address, a.Div, a.P:
+				case atom.Address, atom.Div, atom.P:
 					continue
 				default:
 					if !isSpecialElement(node) {
@@ -1004,23 +1004,23 @@ func inBodyIM(p *parser) bool {
 				}
 				break
 			}
-			p.popUntil(buttonScope, a.P)
+			p.popUntil(buttonScope, atom.P)
 			p.addElement()
-		case a.Plaintext:
-			p.popUntil(buttonScope, a.P)
+		case atom.Plaintext:
+			p.popUntil(buttonScope, atom.P)
 			p.addElement()
-		case a.Button:
-			if p.elementInScope(defaultScope, a.Button) {
+		case atom.Button:
+			if p.elementInScope(defaultScope, atom.Button) {
 				p.generateImpliedEndTags()
-				p.popUntil(defaultScope, a.Button)
+				p.popUntil(defaultScope, atom.Button)
 			}
 			p.reconstructActiveFormattingElements()
 			p.addElement()
 			p.framesetOK = false
-		case a.A:
+		case atom.A:
 			for i := len(p.afe) - 1; i >= 0 && p.afe[i].Type != scopeMarkerNode; i-- {
-				if n := p.afe[i]; n.Type == ElementNode && n.DataAtom == a.A {
-					p.inBodyEndTagFormatting(a.A, "a")
+				if n := p.afe[i]; n.Type == ElementNode && n.DataAtom == atom.A {
+					p.inBodyEndTagFormatting(atom.A, "a")
 					p.oe.remove(n)
 					p.afe.remove(n)
 					break
@@ -1028,46 +1028,46 @@ func inBodyIM(p *parser) bool {
 			}
 			p.reconstructActiveFormattingElements()
 			p.addFormattingElement()
-		case a.B, a.Big, a.Code, a.Em, a.Font, a.I, a.S, a.Small, a.Strike, a.Strong, a.Tt, a.U:
+		case atom.B, atom.Big, atom.Code, atom.Em, atom.Font, atom.I, atom.S, atom.Small, atom.Strike, atom.Strong, atom.Tt, atom.U:
 			p.reconstructActiveFormattingElements()
 			p.addFormattingElement()
-		case a.Nobr:
+		case atom.Nobr:
 			p.reconstructActiveFormattingElements()
-			if p.elementInScope(defaultScope, a.Nobr) {
-				p.inBodyEndTagFormatting(a.Nobr, "nobr")
+			if p.elementInScope(defaultScope, atom.Nobr) {
+				p.inBodyEndTagFormatting(atom.Nobr, "nobr")
 				p.reconstructActiveFormattingElements()
 			}
 			p.addFormattingElement()
-		case a.Applet, a.Marquee, a.Object:
+		case atom.Applet, atom.Marquee, atom.Object:
 			p.reconstructActiveFormattingElements()
 			p.addElement()
 			p.afe = append(p.afe, &scopeMarker)
 			p.framesetOK = false
-		case a.Table:
+		case atom.Table:
 			if !p.quirks {
-				p.popUntil(buttonScope, a.P)
+				p.popUntil(buttonScope, atom.P)
 			}
 			p.addElement()
 			p.framesetOK = false
 			p.im = inTableIM
 			return true
-		case a.Area, a.Br, a.Embed, a.Img, a.Keygen, a.Wbr:
+		case atom.Area, atom.Br, atom.Embed, atom.Img, atom.Keygen, atom.Wbr:
 			p.reconstructActiveFormattingElements()
 			p.addElement()
 			p.oe.pop()
 			p.acknowledgeSelfClosingTag()
 			p.framesetOK = false
-		case a.Input:
-			if p.fragment && p.context.DataAtom == a.Select {
+		case atom.Input:
+			if p.fragment && p.context.DataAtom == atom.Select {
 				// Ignore the token.
 				return true
 			}
-			p.popUntil(defaultScope, a.Select)
+			p.popUntil(defaultScope, atom.Select)
 			p.reconstructActiveFormattingElements()
 			p.addElement()
 			p.oe.pop()
 			p.acknowledgeSelfClosingTag()
-			if p.tok.DataAtom == a.Input {
+			if p.tok.DataAtom == atom.Input {
 				for _, t := range p.tok.Attr {
 					if t.Key == "type" {
 						if strings.EqualFold(t.Val, "hidden") {
@@ -1078,43 +1078,43 @@ func inBodyIM(p *parser) bool {
 				}
 			}
 			p.framesetOK = false
-		case a.Param, a.Source, a.Track:
+		case atom.Param, atom.Source, atom.Track:
 			p.addElement()
 			p.oe.pop()
 			p.acknowledgeSelfClosingTag()
-		case a.Hr:
-			if p.elementInScope(buttonScope, a.P) {
+		case atom.Hr:
+			if p.elementInScope(buttonScope, atom.P) {
 				p.generateImpliedEndTags("p")
-				p.popUntil(defaultScope, a.P)
+				p.popUntil(defaultScope, atom.P)
 			}
-			if p.elementInScope(defaultScope, a.Select) {
+			if p.elementInScope(defaultScope, atom.Select) {
 				p.generateImpliedEndTags()
 			}
 			p.addElement()
 			p.oe.pop()
 			p.acknowledgeSelfClosingTag()
 			p.framesetOK = false
-		case a.Image:
-			p.tok.DataAtom = a.Img
-			p.tok.Data = a.Img.String()
+		case atom.Image:
+			p.tok.DataAtom = atom.Img
+			p.tok.Data = atom.Img.String()
 			return false
-		case a.Textarea:
+		case atom.Textarea:
 			p.addElement()
 			p.ignoreLF = true
 			p.setOriginalIM()
 			p.framesetOK = false
 			p.im = textIM
-		case a.Xmp:
-			p.popUntil(buttonScope, a.P)
+		case atom.Xmp:
+			p.popUntil(buttonScope, atom.P)
 			p.reconstructActiveFormattingElements()
 			p.framesetOK = false
 			p.parseGenericRawTextElement()
-		case a.Iframe:
+		case atom.Iframe:
 			p.framesetOK = false
 			p.parseGenericRawTextElement()
-		case a.Noembed:
+		case atom.Noembed:
 			p.parseGenericRawTextElement()
-		case a.Noscript:
+		case atom.Noscript:
 			if p.scripting {
 				p.parseGenericRawTextElement()
 				return true
@@ -1123,48 +1123,48 @@ func inBodyIM(p *parser) bool {
 			p.addElement()
 			// Don't let the tokenizer go into raw text mode when scripting is disabled.
 			p.tokenizer.NextIsNotRawText()
-		case a.Select:
-			if p.fragment && p.context.DataAtom == a.Select {
+		case atom.Select:
+			if p.fragment && p.context.DataAtom == atom.Select {
 				// Ignore the token.
 				return true
-			} else if p.popUntil(defaultScope, a.Select) {
+			} else if p.popUntil(defaultScope, atom.Select) {
 				return true
 			}
 			p.reconstructActiveFormattingElements()
 			p.addElement()
 			p.framesetOK = false
 			return true
-		case a.Option:
-			if p.elementInScope(defaultScope, a.Select) {
+		case atom.Option:
+			if p.elementInScope(defaultScope, atom.Select) {
 				p.generateImpliedEndTags("optgroup")
 				// If oe has option element in scope, parse error?
-			} else if p.top().DataAtom == a.Option {
+			} else if p.top().DataAtom == atom.Option {
 				p.oe.pop()
 			}
 			p.reconstructActiveFormattingElements()
 			p.addElement()
-		case a.Optgroup:
-			if p.elementInScope(defaultScope, a.Select) {
+		case atom.Optgroup:
+			if p.elementInScope(defaultScope, atom.Select) {
 				p.generateImpliedEndTags()
 				// If oe has option or optgroup element in scope, parse error?
-			} else if p.top().DataAtom == a.Option {
+			} else if p.top().DataAtom == atom.Option {
 				p.oe.pop()
 			}
 			p.reconstructActiveFormattingElements()
 			p.addElement()
-		case a.Rb, a.Rtc:
-			if p.elementInScope(defaultScope, a.Ruby) {
+		case atom.Rb, atom.Rtc:
+			if p.elementInScope(defaultScope, atom.Ruby) {
 				p.generateImpliedEndTags()
 			}
 			p.addElement()
-		case a.Rp, a.Rt:
-			if p.elementInScope(defaultScope, a.Ruby) {
+		case atom.Rp, atom.Rt:
+			if p.elementInScope(defaultScope, atom.Ruby) {
 				p.generateImpliedEndTags("rtc")
 			}
 			p.addElement()
-		case a.Math, a.Svg:
+		case atom.Math, atom.Svg:
 			p.reconstructActiveFormattingElements()
-			if p.tok.DataAtom == a.Math {
+			if p.tok.DataAtom == atom.Math {
 				adjustAttributeNames(p.tok.Attr, mathMLAttributeAdjustments)
 			} else {
 				adjustAttributeNames(p.tok.Attr, svgAttributeAdjustments)
@@ -1176,7 +1176,7 @@ func inBodyIM(p *parser) bool {
 				p.acknowledgeSelfClosingTag()
 			}
 			return true
-		case a.Caption, a.Col, a.Colgroup, a.Frame, a.Head, a.Tbody, a.Td, a.Tfoot, a.Th, a.Thead, a.Tr:
+		case atom.Caption, atom.Col, atom.Colgroup, atom.Frame, atom.Head, atom.Tbody, atom.Td, atom.Tfoot, atom.Th, atom.Thead, atom.Tr:
 			// Ignore the token.
 		default:
 			p.reconstructActiveFormattingElements()
@@ -1184,40 +1184,40 @@ func inBodyIM(p *parser) bool {
 		}
 	case EndTagToken:
 		switch p.tok.DataAtom {
-		case a.Body:
-			if p.elementInScope(defaultScope, a.Body) {
+		case atom.Body:
+			if p.elementInScope(defaultScope, atom.Body) {
 				p.im = afterBodyIM
 			}
-		case a.Html:
-			if p.elementInScope(defaultScope, a.Body) {
-				p.parseImpliedToken(EndTagToken, a.Body, a.Body.String())
+		case atom.Html:
+			if p.elementInScope(defaultScope, atom.Body) {
+				p.parseImpliedToken(EndTagToken, atom.Body, atom.Body.String())
 				return false
 			}
 			return true
-		case a.Address, a.Article, a.Aside, a.Blockquote, a.Button, a.Center, a.Details, a.Dialog, a.Dir, a.Div, a.Dl, a.Fieldset, a.Figcaption, a.Figure, a.Footer, a.Header, a.Hgroup, a.Listing, a.Main, a.Menu, a.Nav, a.Ol, a.Pre, a.Search, a.Section, a.Select, a.Summary, a.Ul:
+		case atom.Address, atom.Article, atom.Aside, atom.Blockquote, atom.Button, atom.Center, atom.Details, atom.Dialog, atom.Dir, atom.Div, atom.Dl, atom.Fieldset, atom.Figcaption, atom.Figure, atom.Footer, atom.Header, atom.Hgroup, atom.Listing, atom.Main, atom.Menu, atom.Nav, atom.Ol, atom.Pre, atom.Search, atom.Section, atom.Select, atom.Summary, atom.Ul:
 			if !p.elementInScope(defaultScope, p.tok.DataAtom) {
 				// Ignore the token.
 				return true
 			}
 			p.generateImpliedEndTags()
 			p.popUntil(defaultScope, p.tok.DataAtom)
-		case a.Form:
-			if p.oe.contains(a.Template) {
-				i := p.indexOfElementInScope(defaultScope, a.Form)
+		case atom.Form:
+			if p.oe.contains(atom.Template) {
+				i := p.indexOfElementInScope(defaultScope, atom.Form)
 				if i == -1 {
 					// Ignore the token.
 					return true
 				}
 				p.generateImpliedEndTags()
-				if p.oe[i].DataAtom != a.Form {
+				if p.oe[i].DataAtom != atom.Form {
 					// Ignore the token.
 					return true
 				}
-				p.popUntil(defaultScope, a.Form)
+				p.popUntil(defaultScope, atom.Form)
 			} else {
 				node := p.form
 				p.form = nil
-				i := p.indexOfElementInScope(defaultScope, a.Form)
+				i := p.indexOfElementInScope(defaultScope, atom.Form)
 				if node == nil || i == -1 || p.oe[i] != node {
 					// Ignore the token.
 					return true
@@ -1225,27 +1225,27 @@ func inBodyIM(p *parser) bool {
 				p.generateImpliedEndTags()
 				p.oe.remove(node)
 			}
-		case a.P:
-			if !p.elementInScope(buttonScope, a.P) {
-				p.parseImpliedToken(StartTagToken, a.P, a.P.String())
+		case atom.P:
+			if !p.elementInScope(buttonScope, atom.P) {
+				p.parseImpliedToken(StartTagToken, atom.P, atom.P.String())
 			}
-			p.popUntil(buttonScope, a.P)
-		case a.Li:
-			p.popUntil(listItemScope, a.Li)
-		case a.Dd, a.Dt:
+			p.popUntil(buttonScope, atom.P)
+		case atom.Li:
+			p.popUntil(listItemScope, atom.Li)
+		case atom.Dd, atom.Dt:
 			p.popUntil(defaultScope, p.tok.DataAtom)
-		case a.H1, a.H2, a.H3, a.H4, a.H5, a.H6:
-			p.popUntil(defaultScope, a.H1, a.H2, a.H3, a.H4, a.H5, a.H6)
-		case a.A, a.B, a.Big, a.Code, a.Em, a.Font, a.I, a.Nobr, a.S, a.Small, a.Strike, a.Strong, a.Tt, a.U:
+		case atom.H1, atom.H2, atom.H3, atom.H4, atom.H5, atom.H6:
+			p.popUntil(defaultScope, atom.H1, atom.H2, atom.H3, atom.H4, atom.H5, atom.H6)
+		case atom.A, atom.B, atom.Big, atom.Code, atom.Em, atom.Font, atom.I, atom.Nobr, atom.S, atom.Small, atom.Strike, atom.Strong, atom.Tt, atom.U:
 			p.inBodyEndTagFormatting(p.tok.DataAtom, p.tok.Data)
-		case a.Applet, a.Marquee, a.Object:
+		case atom.Applet, atom.Marquee, atom.Object:
 			if p.popUntil(defaultScope, p.tok.DataAtom) {
 				p.clearActiveFormattingElements()
 			}
-		case a.Br:
+		case atom.Br:
 			p.tok.Type = StartTagToken
 			return false
-		case a.Template:
+		case atom.Template:
 			return inHeadIM(p)
 		default:
 			p.inBodyEndTagOther(p.tok.DataAtom, p.tok.Data)
@@ -1260,8 +1260,8 @@ func inBodyIM(p *parser) bool {
 		}
 		for _, e := range p.oe {
 			switch e.DataAtom {
-			case a.Dd, a.Dt, a.Li, a.Optgroup, a.Option, a.P, a.Rb, a.Rp, a.Rt, a.Rtc, a.Tbody, a.Td, a.Tfoot, a.Th,
-				a.Thead, a.Tr, a.Body, a.Html:
+			case atom.Dd, atom.Dt, atom.Li, atom.Optgroup, atom.Option, atom.P, atom.Rb, atom.Rp, atom.Rt, atom.Rtc, atom.Tbody, atom.Td, atom.Tfoot, atom.Th,
+				atom.Thead, atom.Tr, atom.Body, atom.Html:
 			default:
 				return true
 			}
@@ -1271,7 +1271,7 @@ func inBodyIM(p *parser) bool {
 	return true
 }
 
-func (p *parser) inBodyEndTagFormatting(tagAtom a.Atom, tagName string) {
+func (p *parser) inBodyEndTagFormatting(tagAtom atom.Atom, tagName string) {
 	// This is the "adoption agency" algorithm, described at
 	// https://html.spec.whatwg.org/multipage/syntax.html#adoptionAgency
 
@@ -1398,7 +1398,7 @@ func (p *parser) inBodyEndTagFormatting(tagAtom a.Atom, tagName string) {
 			p.removeChild(lastNode.Parent, lastNode)
 		}
 		switch commonAncestor.DataAtom {
-		case a.Table, a.Tbody, a.Tfoot, a.Thead, a.Tr:
+		case atom.Table, atom.Tbody, atom.Tfoot, atom.Thead, atom.Tr:
 			p.fosterParent(lastNode)
 		default:
 			p.appendChild(commonAncestor, lastNode)
@@ -1425,7 +1425,7 @@ func (p *parser) inBodyEndTagFormatting(tagAtom a.Atom, tagName string) {
 }
 
 // inBodyEndTagOther performs the "any other end tag" algorithm for inBodyIM.
-func (p *parser) inBodyEndTagOther(tagAtom a.Atom, tagName string) {
+func (p *parser) inBodyEndTagOther(tagAtom atom.Atom, tagName string) {
 	for i := len(p.oe) - 1; i >= 0; i-- {
 		// Two element nodes have the same tag if they have the same Data (a
 		// string-typed field). As an optimization, for common HTML tags, each
@@ -1458,7 +1458,7 @@ func textIM(p *parser) bool {
 		p.addText(d)
 		return true
 	case EndTagToken:
-		if n := p.oe.pop(); n.DataAtom == a.Script && n.Namespace == "" {
+		if n := p.oe.pop(); n.DataAtom == atom.Script && n.Namespace == "" {
 			p.scriptEnded = n
 		}
 	}
@@ -1498,7 +1498,7 @@ func inTableIM(p *parser) bool {
 	case TextToken:
 		p.tok.Data = strings.Replace(p.tok.Data, "\x00", "", -1)
 		switch p.oe.top().DataAtom {
-		case a.Table, a.Tbody, a.Tfoot, a.Thead, a.Tr:
+		case atom.Table, atom.Tbody, atom.Tfoot, atom.Thead, atom.Tr:
 			// Section 13.2.6.4.10, "in table text".
 			p.tableTextIM = p.im
 			p.im = inTableTextIM
@@ -1506,38 +1506,38 @@ func inTableIM(p *parser) bool {
 		}
 	case StartTagToken:
 		switch p.tok.DataAtom {
-		case a.Caption:
+		case atom.Caption:
 			p.clearStackToContext(tableScope)
 			p.afe = append(p.afe, &scopeMarker)
 			p.addElement()
 			p.im = inCaptionIM
 			return true
-		case a.Colgroup:
+		case atom.Colgroup:
 			p.clearStackToContext(tableScope)
 			p.addElement()
 			p.im = inColumnGroupIM
 			return true
-		case a.Col:
-			p.parseImpliedToken(StartTagToken, a.Colgroup, a.Colgroup.String())
+		case atom.Col:
+			p.parseImpliedToken(StartTagToken, atom.Colgroup, atom.Colgroup.String())
 			return false
-		case a.Tbody, a.Tfoot, a.Thead:
+		case atom.Tbody, atom.Tfoot, atom.Thead:
 			p.clearStackToContext(tableScope)
 			p.addElement()
 			p.im = inTableBodyIM
 			return true
-		case a.Td, a.Th, a.Tr:
-			p.parseImpliedToken(StartTagToken, a.Tbody, a.Tbody.String())
+		case atom.Td, atom.Th, atom.Tr:
+			p.parseImpliedToken(StartTagToken, atom.Tbody, atom.Tbody.String())
 			return false
-		case a.Table:
-			if p.popUntil(tableScope, a.Table) {
+		case atom.Table:
+			if p.popUntil(tableScope, atom.Table) {
 				p.resetInsertionMode()
 				return false
 			}
 			// Ignore the token.
 			return true
-		case a.Style, a.Script, a.Template:
+		case atom.Style, atom.Script, atom.Template:
 			return inHeadIM(p)
-		case a.Input:
+		case atom.Input:
 			for _, t := range p.tok.Attr {
 				if t.Key == "type" && strings.EqualFold(t.Val, "hidden") {
 					p.addElement()
@@ -1546,8 +1546,8 @@ func inTableIM(p *parser) bool {
 				}
 			}
 			// Otherwise drop down to the default action.
-		case a.Form:
-			inTemplate := p.oe.contains(a.Template)
+		case atom.Form:
+			inTemplate := p.oe.contains(atom.Template)
 			if !inTemplate && p.form != nil {
 				// Ignore the token.
 				return true
@@ -1560,17 +1560,17 @@ func inTableIM(p *parser) bool {
 		}
 	case EndTagToken:
 		switch p.tok.DataAtom {
-		case a.Table:
-			if p.popUntil(tableScope, a.Table) {
+		case atom.Table:
+			if p.popUntil(tableScope, atom.Table) {
 				p.resetInsertionMode()
 				return true
 			}
 			// Ignore the token.
 			return true
-		case a.Body, a.Caption, a.Col, a.Colgroup, a.Html, a.Tbody, a.Td, a.Tfoot, a.Th, a.Thead, a.Tr:
+		case atom.Body, atom.Caption, atom.Col, atom.Colgroup, atom.Html, atom.Tbody, atom.Td, atom.Tfoot, atom.Th, atom.Thead, atom.Tr:
 			// Ignore the token.
 			return true
-		case a.Template:
+		case atom.Template:
 			return inHeadIM(p)
 		}
 	case CommentToken:
@@ -1594,8 +1594,8 @@ func inCaptionIM(p *parser) bool {
 	switch p.tok.Type {
 	case StartTagToken:
 		switch p.tok.DataAtom {
-		case a.Caption, a.Col, a.Colgroup, a.Tbody, a.Td, a.Tfoot, a.Thead, a.Tr:
-			if !p.popUntil(tableScope, a.Caption) {
+		case atom.Caption, atom.Col, atom.Colgroup, atom.Tbody, atom.Td, atom.Tfoot, atom.Thead, atom.Tr:
+			if !p.popUntil(tableScope, atom.Caption) {
 				// Ignore the token.
 				return true
 			}
@@ -1605,21 +1605,21 @@ func inCaptionIM(p *parser) bool {
 		}
 	case EndTagToken:
 		switch p.tok.DataAtom {
-		case a.Caption:
-			if p.popUntil(tableScope, a.Caption) {
+		case atom.Caption:
+			if p.popUntil(tableScope, atom.Caption) {
 				p.clearActiveFormattingElements()
 				p.im = inTableIM
 			}
 			return true
-		case a.Table:
-			if !p.popUntil(tableScope, a.Caption) {
+		case atom.Table:
+			if !p.popUntil(tableScope, atom.Caption) {
 				// Ignore the token.
 				return true
 			}
 			p.clearActiveFormattingElements()
 			p.im = inTableIM
 			return false
-		case a.Body, a.Col, a.Colgroup, a.Html, a.Tbody, a.Td, a.Tfoot, a.Th, a.Thead, a.Tr:
+		case atom.Body, atom.Col, atom.Colgroup, atom.Html, atom.Tbody, atom.Td, atom.Tfoot, atom.Th, atom.Thead, atom.Tr:
 			// Ignore the token.
 			return true
 		}
@@ -1648,34 +1648,34 @@ func inColumnGroupIM(p *parser) bool {
 		return true
 	case StartTagToken:
 		switch p.tok.DataAtom {
-		case a.Html:
+		case atom.Html:
 			return inBodyIM(p)
-		case a.Col:
+		case atom.Col:
 			p.addElement()
 			p.oe.pop()
 			p.acknowledgeSelfClosingTag()
 			return true
-		case a.Template:
+		case atom.Template:
 			return inHeadIM(p)
 		}
 	case EndTagToken:
 		switch p.tok.DataAtom {
-		case a.Colgroup:
-			if p.oe.top().DataAtom == a.Colgroup {
+		case atom.Colgroup:
+			if p.oe.top().DataAtom == atom.Colgroup {
 				p.oe.pop()
 				p.im = inTableIM
 			}
 			return true
-		case a.Col:
+		case atom.Col:
 			// Ignore the token.
 			return true
-		case a.Template:
+		case atom.Template:
 			return inHeadIM(p)
 		}
 	case ErrorToken:
 		return inBodyIM(p)
 	}
-	if p.oe.top().DataAtom != a.Colgroup {
+	if p.oe.top().DataAtom != atom.Colgroup {
 		return true
 	}
 	p.oe.pop()
@@ -1688,16 +1688,16 @@ func inTableBodyIM(p *parser) bool {
 	switch p.tok.Type {
 	case StartTagToken:
 		switch p.tok.DataAtom {
-		case a.Tr:
+		case atom.Tr:
 			p.clearStackToContext(tableBodyScope)
 			p.addElement()
 			p.im = inRowIM
 			return true
-		case a.Td, a.Th:
-			p.parseImpliedToken(StartTagToken, a.Tr, a.Tr.String())
+		case atom.Td, atom.Th:
+			p.parseImpliedToken(StartTagToken, atom.Tr, atom.Tr.String())
 			return false
-		case a.Caption, a.Col, a.Colgroup, a.Tbody, a.Tfoot, a.Thead:
-			if p.popUntil(tableScope, a.Tbody, a.Thead, a.Tfoot) {
+		case atom.Caption, atom.Col, atom.Colgroup, atom.Tbody, atom.Tfoot, atom.Thead:
+			if p.popUntil(tableScope, atom.Tbody, atom.Thead, atom.Tfoot) {
 				p.im = inTableIM
 				return false
 			}
@@ -1706,21 +1706,21 @@ func inTableBodyIM(p *parser) bool {
 		}
 	case EndTagToken:
 		switch p.tok.DataAtom {
-		case a.Tbody, a.Tfoot, a.Thead:
+		case atom.Tbody, atom.Tfoot, atom.Thead:
 			if p.elementInScope(tableScope, p.tok.DataAtom) {
 				p.clearStackToContext(tableBodyScope)
 				p.oe.pop()
 				p.im = inTableIM
 			}
 			return true
-		case a.Table:
-			if p.popUntil(tableScope, a.Tbody, a.Thead, a.Tfoot) {
+		case atom.Table:
+			if p.popUntil(tableScope, atom.Tbody, atom.Thead, atom.Tfoot) {
 				p.im = inTableIM
 				return false
 			}
 			// Ignore the token.
 			return true
-		case a.Body, a.Caption, a.Col, a.Colgroup, a.Html, a.Td, a.Th, a.Tr:
+		case atom.Body, atom.Caption, atom.Col, atom.Colgroup, atom.Html, atom.Td, atom.Th, atom.Tr:
 			// Ignore the token.
 			return true
 		}
@@ -1737,14 +1737,14 @@ func inRowIM(p *parser) bool {
 	switch p.tok.Type {
 	case StartTagToken:
 		switch p.tok.DataAtom {
-		case a.Td, a.Th:
+		case atom.Td, atom.Th:
 			p.clearStackToContext(tableRowScope)
 			p.addElement()
 			p.afe = append(p.afe, &scopeMarker)
 			p.im = inCellIM
 			return true
-		case a.Caption, a.Col, a.Colgroup, a.Tbody, a.Tfoot, a.Thead, a.Tr:
-			if p.elementInScope(tableScope, a.Tr) {
+		case atom.Caption, atom.Col, atom.Colgroup, atom.Tbody, atom.Tfoot, atom.Thead, atom.Tr:
+			if p.elementInScope(tableScope, atom.Tr) {
 				p.clearStackToContext(tableRowScope)
 				p.oe.pop()
 				p.im = inTableBodyIM
@@ -1755,8 +1755,8 @@ func inRowIM(p *parser) bool {
 		}
 	case EndTagToken:
 		switch p.tok.DataAtom {
-		case a.Tr:
-			if p.elementInScope(tableScope, a.Tr) {
+		case atom.Tr:
+			if p.elementInScope(tableScope, atom.Tr) {
 				p.clearStackToContext(tableRowScope)
 				p.oe.pop()
 				p.im = inTableBodyIM
@@ -1764,8 +1764,8 @@ func inRowIM(p *parser) bool {
 			}
 			// Ignore the token.
 			return true
-		case a.Table:
-			if p.elementInScope(tableScope, a.Tr) {
+		case atom.Table:
+			if p.elementInScope(tableScope, atom.Tr) {
 				p.clearStackToContext(tableRowScope)
 				p.oe.pop()
 				p.im = inTableBodyIM
@@ -1773,8 +1773,8 @@ func inRowIM(p *parser) bool {
 			}
 			// Ignore the token.
 			return true
-		case a.Tbody, a.Tfoot, a.Thead:
-			if p.elementInScope(tableScope, p.tok.DataAtom) && p.elementInScope(tableScope, a.Tr) {
+		case atom.Tbody, atom.Tfoot, atom.Thead:
+			if p.elementInScope(tableScope, p.tok.DataAtom) && p.elementInScope(tableScope, atom.Tr) {
 				p.clearStackToContext(tableRowScope)
 				p.oe.pop()
 				p.im = inTableBodyIM
@@ -1782,7 +1782,7 @@ func inRowIM(p *parser) bool {
 			}
 			// Ignore the token.
 			return true
-		case a.Body, a.Caption, a.Col, a.Colgroup, a.Html, a.Td, a.Th:
+		case atom.Body, atom.Caption, atom.Col, atom.Colgroup, atom.Html, atom.Td, atom.Th:
 			// Ignore the token.
 			return true
 		}
@@ -1796,8 +1796,8 @@ func inCellIM(p *parser) bool {
 	switch p.tok.Type {
 	case StartTagToken:
 		switch p.tok.DataAtom {
-		case a.Caption, a.Col, a.Colgroup, a.Tbody, a.Td, a.Tfoot, a.Th, a.Thead, a.Tr:
-			if p.popUntil(tableScope, a.Td, a.Th) {
+		case atom.Caption, atom.Col, atom.Colgroup, atom.Tbody, atom.Td, atom.Tfoot, atom.Th, atom.Thead, atom.Tr:
+			if p.popUntil(tableScope, atom.Td, atom.Th) {
 				// Close the cell and reprocess.
 				p.clearActiveFormattingElements()
 				p.im = inRowIM
@@ -1808,7 +1808,7 @@ func inCellIM(p *parser) bool {
 		}
 	case EndTagToken:
 		switch p.tok.DataAtom {
-		case a.Td, a.Th:
+		case atom.Td, atom.Th:
 			if !p.popUntil(tableScope, p.tok.DataAtom) {
 				// Ignore the token.
 				return true
@@ -1816,16 +1816,16 @@ func inCellIM(p *parser) bool {
 			p.clearActiveFormattingElements()
 			p.im = inRowIM
 			return true
-		case a.Body, a.Caption, a.Col, a.Colgroup, a.Html:
+		case atom.Body, atom.Caption, atom.Col, atom.Colgroup, atom.Html:
 			// Ignore the token.
 			return true
-		case a.Table, a.Tbody, a.Tfoot, a.Thead, a.Tr:
+		case atom.Table, atom.Tbody, atom.Tfoot, atom.Thead, atom.Tr:
 			if !p.elementInScope(tableScope, p.tok.DataAtom) {
 				// Ignore the token.
 				return true
 			}
 			// Close the cell and reprocess.
-			if p.popUntil(tableScope, a.Td, a.Th) {
+			if p.popUntil(tableScope, atom.Td, atom.Th) {
 				p.clearActiveFormattingElements()
 			}
 			p.im = inRowIM
@@ -1842,24 +1842,24 @@ func inTemplateIM(p *parser) bool {
 		return inBodyIM(p)
 	case StartTagToken:
 		switch p.tok.DataAtom {
-		case a.Base, a.Basefont, a.Bgsound, a.Link, a.Meta, a.Noframes, a.Script, a.Style, a.Template, a.Title:
+		case atom.Base, atom.Basefont, atom.Bgsound, atom.Link, atom.Meta, atom.Noframes, atom.Script, atom.Style, atom.Template, atom.Title:
 			return inHeadIM(p)
-		case a.Caption, a.Colgroup, a.Tbody, a.Tfoot, a.Thead:
+		case atom.Caption, atom.Colgroup, atom.Tbody, atom.Tfoot, atom.Thead:
 			p.templateStack.pop()
 			p.templateStack = append(p.templateStack, inTableIM)
 			p.im = inTableIM
 			return false
-		case a.Col:
+		case atom.Col:
 			p.templateStack.pop()
 			p.templateStack = append(p.templateStack, inColumnGroupIM)
 			p.im = inColumnGroupIM
 			return false
-		case a.Tr:
+		case atom.Tr:
 			p.templateStack.pop()
 			p.templateStack = append(p.templateStack, inTableBodyIM)
 			p.im = inTableBodyIM
 			return false
-		case a.Td, a.Th:
+		case atom.Td, atom.Th:
 			p.templateStack.pop()
 			p.templateStack = append(p.templateStack, inRowIM)
 			p.im = inRowIM
@@ -1872,14 +1872,14 @@ func inTemplateIM(p *parser) bool {
 		}
 	case EndTagToken:
 		switch p.tok.DataAtom {
-		case a.Template:
+		case atom.Template:
 			return inHeadIM(p)
 		default:
 			// Ignore the token.
 			return true
 		}
 	case ErrorToken:
-		if !p.oe.contains(a.Template) {
+		if !p.oe.contains(atom.Template) {
 			// Ignore the token.
 			return true
 		}
@@ -1888,7 +1888,7 @@ func inTemplateIM(p *parser) bool {
 		// See https://bugs.chromium.org/p/chromium/issues/detail?id=829668
 		p.generateImpliedEndTags()
 		for i := len(p.oe) - 1; i >= 0; i-- {
-			if n := p.oe[i]; n.Namespace == "" && n.DataAtom == a.Template {
+			if n := p.oe[i]; n.Namespace == "" && n.DataAtom == atom.Template {
 				p.oe = p.oe[:i]
 				p.endPatch(n)
 				break
@@ -1915,11 +1915,11 @@ func afterBodyIM(p *parser) bool {
 			return inBodyIM(p)
 		}
 	case StartTagToken:
-		if p.tok.DataAtom == a.Html {
+		if p.tok.DataAtom == atom.Html {
 			return inBodyIM(p)
 		}
 	case EndTagToken:
-		if p.tok.DataAtom == a.Html {
+		if p.tok.DataAtom == atom.Html {
 			if !p.fragment {
 				p.im = afterAfterBodyIM
 			}
@@ -1927,7 +1927,7 @@ func afterBodyIM(p *parser) bool {
 		}
 	case CommentToken:
 		// The comment is attached to the <html> element.
-		if len(p.oe) < 1 || p.oe[0].DataAtom != a.Html {
+		if len(p.oe) < 1 || p.oe[0].DataAtom != atom.Html {
 			panic("html: bad parser state: <html> element not found, in the after-body insertion mode")
 		}
 		p.appendChild(p.oe[0], p.commentNode())
@@ -1956,23 +1956,23 @@ func inFramesetIM(p *parser) bool {
 		}
 	case StartTagToken:
 		switch p.tok.DataAtom {
-		case a.Html:
+		case atom.Html:
 			return inBodyIM(p)
-		case a.Frameset:
+		case atom.Frameset:
 			p.addElement()
-		case a.Frame:
+		case atom.Frame:
 			p.addElement()
 			p.oe.pop()
 			p.acknowledgeSelfClosingTag()
-		case a.Noframes:
+		case atom.Noframes:
 			return inHeadIM(p)
 		}
 	case EndTagToken:
 		switch p.tok.DataAtom {
-		case a.Frameset:
-			if p.oe.top().DataAtom != a.Html {
+		case atom.Frameset:
+			if p.oe.top().DataAtom != atom.Html {
 				p.oe.pop()
-				if p.oe.top().DataAtom != a.Frameset {
+				if p.oe.top().DataAtom != atom.Frameset {
 					p.im = afterFramesetIM
 					return true
 				}
@@ -2003,14 +2003,14 @@ func afterFramesetIM(p *parser) bool {
 		}
 	case StartTagToken:
 		switch p.tok.DataAtom {
-		case a.Html:
+		case atom.Html:
 			return inBodyIM(p)
-		case a.Noframes:
+		case atom.Noframes:
 			return inHeadIM(p)
 		}
 	case EndTagToken:
 		switch p.tok.DataAtom {
-		case a.Html:
+		case atom.Html:
 			p.im = afterAfterFramesetIM
 			return true
 		}
@@ -2033,7 +2033,7 @@ func afterAfterBodyIM(p *parser) bool {
 			return inBodyIM(p)
 		}
 	case StartTagToken:
-		if p.tok.DataAtom == a.Html {
+		if p.tok.DataAtom == atom.Html {
 			return inBodyIM(p)
 		}
 	case CommentToken:
@@ -2066,9 +2066,9 @@ func afterAfterFramesetIM(p *parser) bool {
 		}
 	case StartTagToken:
 		switch p.tok.DataAtom {
-		case a.Html:
+		case atom.Html:
 			return inBodyIM(p)
-		case a.Noframes:
+		case atom.Noframes:
 			return inHeadIM(p)
 		}
 	case DoctypeToken:
@@ -2098,7 +2098,7 @@ func parseForeignContent(p *parser) bool {
 		p.addChild(p.commentNode())
 	case StartTagToken:
 		b := breakout[p.tok.Data]
-		if p.tok.DataAtom == a.Font {
+		if p.tok.DataAtom == atom.Font {
 		loop:
 			for _, attr := range p.tok.Attr {
 				switch attr.Key {
@@ -2126,7 +2126,7 @@ func parseForeignContent(p *parser) bool {
 			// Adjust SVG tag names. The tokenizer lower-cases tag names, but
 			// SVG wants e.g. "foreignObject" with a capital second "O".
 			if x := svgTagNameAdjustments[p.tok.Data]; x != "" {
-				p.tok.DataAtom = a.Lookup([]byte(x))
+				p.tok.DataAtom = atom.Lookup([]byte(x))
 				p.tok.Data = x
 			}
 			adjustAttributeNames(p.tok.Attr, svgAttributeAdjustments)
@@ -2187,14 +2187,14 @@ func (p *parser) inForeignContent() bool {
 		return false
 	}
 	if mathMLTextIntegrationPoint(n) {
-		if p.tok.Type == StartTagToken && p.tok.DataAtom != a.Mglyph && p.tok.DataAtom != a.Malignmark {
+		if p.tok.Type == StartTagToken && p.tok.DataAtom != atom.Mglyph && p.tok.DataAtom != atom.Malignmark {
 			return false
 		}
 		if p.tok.Type == TextToken {
 			return false
 		}
 	}
-	if n.Namespace == "math" && n.DataAtom == a.AnnotationXml && p.tok.Type == StartTagToken && p.tok.DataAtom == a.Svg {
+	if n.Namespace == "math" && n.DataAtom == atom.AnnotationXml && p.tok.Type == StartTagToken && p.tok.DataAtom == atom.Svg {
 		return false
 	}
 	if htmlIntegrationPoint(n) && (p.tok.Type == StartTagToken || p.tok.Type == TextToken) {
@@ -2208,7 +2208,7 @@ func (p *parser) inForeignContent() bool {
 
 // parseImpliedToken parses a token as though it had appeared in the parser's
 // input.
-func (p *parser) parseImpliedToken(t TokenType, dataAtom a.Atom, data string) {
+func (p *parser) parseImpliedToken(t TokenType, dataAtom atom.Atom, data string) {
 	realToken, selfClosing := p.tok, p.hasSelfClosingToken
 	p.tok = Token{
 		Type:     t,
@@ -2375,7 +2375,7 @@ func ParseFragmentWithOptions(r io.Reader, context *Node, opts ...ParseOption) (
 		// The next check isn't just context.DataAtom.String() == context.Data because
 		// it is valid to pass an element whose tag isn't a known atom. For example,
 		// DataAtom == 0 and Data = "tagfromthefuture" is perfectly consistent.
-		if context.DataAtom != a.Lookup([]byte(context.Data)) {
+		if context.DataAtom != atom.Lookup([]byte(context.Data)) {
 			return nil, fmt.Errorf("html: inconsistent Node: DataAtom=%q, Data=%q", context.DataAtom, context.Data)
 		}
 		contextTag = context.DataAtom.String()
@@ -2400,18 +2400,18 @@ func ParseFragmentWithOptions(r io.Reader, context *Node, opts ...ParseOption) (
 
 	root := &Node{
 		Type:     ElementNode,
-		DataAtom: a.Html,
-		Data:     a.Html.String(),
+		DataAtom: atom.Html,
+		Data:     atom.Html.String(),
 	}
 	p.appendChild(p.doc, root)
 	p.oe = nodeStack{root}
-	if context != nil && context.DataAtom == a.Template {
+	if context != nil && context.DataAtom == atom.Template {
 		p.templateStack = append(p.templateStack, inTemplateIM)
 	}
 	p.resetInsertionMode()
 
 	for n := context; n != nil; n = n.Parent {
-		if n.Type == ElementNode && n.DataAtom == a.Form {
+		if n.Type == ElementNode && n.DataAtom == atom.Form {
 			p.form = n
 			break
 		}

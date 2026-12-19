@@ -4,10 +4,10 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/adrianliechti/scout/js"
 	"golang.org/x/net/html"
 
 	"github.com/adrianliechti/scout/browser"
+	"github.com/adrianliechti/scout/js"
 )
 
 // Node is one accessibility node.

@@ -2,7 +2,6 @@ package js
 
 import (
 	"fmt"
-	"github.com/adrianliechti/scout/js/regexp"
 	"math"
 	"reflect"
 	"runtime/debug"
@@ -11,6 +10,8 @@ import (
 	"sync/atomic"
 	"time"
 	"unsafe"
+
+	"github.com/adrianliechti/scout/js/regexp"
 )
 
 // error kinds (native error constructors)

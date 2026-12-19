@@ -10,8 +10,9 @@ import (
 	"strings"
 	"weak"
 
-	"github.com/adrianliechti/scout/js"
 	"golang.org/x/net/html"
+
+	"github.com/adrianliechti/scout/js"
 )
 
 // Session history (HTML "session history", "History interface") and the

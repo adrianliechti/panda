@@ -17,8 +17,9 @@ import (
 	"sync/atomic"
 	"unsafe"
 
-	"github.com/adrianliechti/scout/js"
 	"golang.org/x/net/html"
+
+	"github.com/adrianliechti/scout/js"
 )
 
 // cssState is a context's style state.

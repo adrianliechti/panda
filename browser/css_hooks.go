@@ -6,8 +6,9 @@ package browser
 import (
 	"strings"
 
-	"github.com/adrianliechti/scout/js"
 	"golang.org/x/net/html"
+
+	"github.com/adrianliechti/scout/js"
 )
 
 // cssInstallElementSheets defines HTMLLinkElement.sheet, HTMLStyleElement.sheet

@@ -9,9 +9,10 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/net/html"
+
 	"github.com/adrianliechti/scout/js"
 	"github.com/adrianliechti/scout/paint"
-	"golang.org/x/net/html"
 )
 
 // selectionAPIApplies reports whether selectionStart, selectionEnd,

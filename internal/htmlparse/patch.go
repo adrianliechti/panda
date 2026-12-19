@@ -3,7 +3,7 @@ package htmlparse
 import (
 	"strings"
 
-	a "golang.org/x/net/html/atom"
+	"golang.org/x/net/html/atom"
 )
 
 // Declarative partial updates (WICG): a <template for=name> start tag
@@ -52,7 +52,7 @@ func (p *parser) startPatch() bool {
 	if pt := p.patches[scope]; pt != nil {
 		scope = pt.parent
 	}
-	if scope.DataAtom == a.Body && scope.Namespace == "" && p.context == nil &&
+	if scope.DataAtom == atom.Body && scope.Namespace == "" && p.context == nil &&
 		scope.Parent != nil && scope.Parent.Parent == p.doc {
 		scope = scope.Parent // the body patches the whole document, <head> included
 	}
@@ -122,7 +122,7 @@ func findMarker(scope *Node, name string) *Node {
 		if x.Type == RawNode && (x.Namespace == "start" || x.Namespace == "marker") && piName(x.Data) == name {
 			return x
 		}
-		if x.FirstChild != nil && !(x.Type == ElementNode && x.DataAtom == a.Template && x.Namespace == "") {
+		if x.FirstChild != nil && !(x.Type == ElementNode && x.DataAtom == atom.Template && x.Namespace == "") {
 			x = x.FirstChild
 			continue
 		}

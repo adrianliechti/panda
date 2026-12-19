@@ -1,8 +1,9 @@
 package browser
 
 import (
-	"github.com/adrianliechti/scout/js"
 	"golang.org/x/net/html"
+
+	"github.com/adrianliechti/scout/js"
 )
 
 // All DOM mutations made through the JavaScript API go through these

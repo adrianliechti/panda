@@ -6,7 +6,7 @@ import (
 	"io"
 	"strings"
 
-	a "golang.org/x/net/html/atom"
+	"golang.org/x/net/html/atom"
 )
 
 // This file adds incremental parsing to the x/net/html parser: input arrives
@@ -253,7 +253,7 @@ func NewFragmentParser(context *Node, hooks *Hooks, scripting bool) (*Parser, er
 	if hooks == nil {
 		hooks = &Hooks{}
 	}
-	if context.DataAtom != a.Lookup([]byte(context.Data)) {
+	if context.DataAtom != atom.Lookup([]byte(context.Data)) {
 		return nil, fmt.Errorf("htmlparse: inconsistent Node: DataAtom=%q, Data=%q", context.DataAtom, context.Data)
 	}
 	f := &feed{}
@@ -268,15 +268,15 @@ func NewFragmentParser(context *Node, hooks *Hooks, scripting bool) (*Parser, er
 	} else {
 		p.tokenizer = NewTokenizerFragment(f, context.DataAtom.String())
 	}
-	root := &Node{Type: ElementNode, DataAtom: a.Html, Data: a.Html.String()}
+	root := &Node{Type: ElementNode, DataAtom: atom.Html, Data: atom.Html.String()}
 	p.doc.AppendChild(root)
 	p.oe = nodeStack{root}
-	if context.DataAtom == a.Template {
+	if context.DataAtom == atom.Template {
 		p.templateStack = append(p.templateStack, inTemplateIM)
 	}
 	p.resetInsertionMode()
 	for n := context; n != nil; n = n.Parent {
-		if n.Type == ElementNode && n.DataAtom == a.Form {
+		if n.Type == ElementNode && n.DataAtom == atom.Form {
 			p.form = n
 			break
 		}

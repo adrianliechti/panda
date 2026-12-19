@@ -4,13 +4,12 @@ import (
 	"fmt"
 	"image"
 	"image/color"
-	"image/draw"
 	"math"
 	"strconv"
 	"strings"
 	"time"
 
-	xdraw "golang.org/x/image/draw"
+	"golang.org/x/image/draw"
 	"golang.org/x/net/html"
 
 	"github.com/adrianliechti/scout/layout"
@@ -128,9 +127,9 @@ func (p *painter) drawImage(dst *image.RGBA, img image.Image, r frect) {
 		img = p.svgImage(sv, dr.Dx(), dr.Dy())
 	}
 	sb := img.Bounds()
-	var opts *xdraw.Options
+	var opts *draw.Options
 	if p.alpha < 1 {
-		opts = &xdraw.Options{DstMask: image.NewUniform(color.Alpha{A: uint8(math.Round(p.alpha * 255))})}
+		opts = &draw.Options{DstMask: image.NewUniform(color.Alpha{A: uint8(math.Round(p.alpha * 255))})}
 	}
 	if dr.Dx() == sb.Dx() && dr.Dy() == sb.Dy() {
 		if opts != nil {
@@ -146,7 +145,7 @@ func (p *painter) drawImage(dst *image.RGBA, img image.Image, r frect) {
 	if fx <= 2 && fy <= 2 {
 		// the whole image mapped onto dr, of which only the visible
 		// pixels are computed: the same pixels whatever part is painted
-		xdraw.ApproxBiLinear.Scale(dst.SubImage(vis).(*image.RGBA), dr, img, sb, xdraw.Over, opts)
+		draw.ApproxBiLinear.Scale(dst.SubImage(vis).(*image.RGBA), dr, img, sb, draw.Over, opts)
 		return
 	}
 	// downscaling: scale only the visible part
@@ -165,7 +164,7 @@ func (p *painter) drawImage(dst *image.RGBA, img image.Image, r frect) {
 	if tr.Empty() || sr.Empty() {
 		return
 	}
-	xdraw.CatmullRom.Scale(dst, tr, img, sr, xdraw.Over, opts) // smoother
+	draw.CatmullRom.Scale(dst, tr, img, sr, draw.Over, opts) // smoother
 }
 
 // svgImage renders an SVG image at a size in device pixels, once per

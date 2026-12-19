@@ -10,8 +10,9 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/adrianliechti/scout/js"
 	"golang.org/x/net/html"
+
+	"github.com/adrianliechti/scout/js"
 )
 
 var htmlTagClass = map[string]string{

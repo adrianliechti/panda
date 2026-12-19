@@ -4,8 +4,9 @@ package browser
 // dialog focusing steps.
 
 import (
-	"github.com/adrianliechti/scout/js"
 	"golang.org/x/net/html"
+
+	"github.com/adrianliechti/scout/js"
 )
 
 // dialogFocusDelegate returns the element the dialog focusing steps focus:

@@ -4,10 +4,11 @@ import (
 	_ "embed"
 	"fmt"
 
-	"github.com/adrianliechti/scout/internal/grapheme"
-	"github.com/adrianliechti/scout/js"
 	"golang.org/x/text/language"
 	"golang.org/x/text/language/display"
+
+	"github.com/adrianliechti/scout/internal/grapheme"
+	"github.com/adrianliechti/scout/js"
 )
 
 // The JavaScript part of the platform is split by area. Each file is a

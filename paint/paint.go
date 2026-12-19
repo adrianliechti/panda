@@ -7,12 +7,11 @@ package paint
 import (
 	"image"
 	"image/color"
-	"image/draw"
 	"math"
 	"sync"
 	"sync/atomic"
 
-	xdraw "golang.org/x/image/draw"
+	"golang.org/x/image/draw"
 	"golang.org/x/image/font/sfnt"
 	"golang.org/x/image/math/f64"
 	"golang.org/x/image/vector"
@@ -713,7 +712,7 @@ func (p *painter) layer(run []layout.DisplayItem) {
 		p.s * xf.A / ls, p.s * xf.C / ls, p.s * (xf.A*lx0 + xf.C*ly0 + xf.E + sx - p.ox),
 		p.s * xf.B / ls, p.s * xf.D / ls, p.s * (xf.B*lx0 + xf.D*ly0 + xf.F + sy - p.oy),
 	}
-	xdraw.BiLinear.Transform(p.dst.SubImage(clip).(*image.RGBA), m, img, img.Bounds(), xdraw.Over, nil)
+	draw.BiLinear.Transform(p.dst.SubImage(clip).(*image.RGBA), m, img, img.Bounds(), draw.Over, nil)
 }
 
 // visible reports whether a box rectangle intersects the area painted.

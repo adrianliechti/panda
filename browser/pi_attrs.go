@@ -3,9 +3,10 @@ package browser
 import (
 	"strings"
 
+	"golang.org/x/net/html"
+
 	"github.com/adrianliechti/scout/internal/htmlparse"
 	"github.com/adrianliechti/scout/js"
-	"golang.org/x/net/html"
 )
 
 // Processing instruction attributes (DOM): a processing instruction's

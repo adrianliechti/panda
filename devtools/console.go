@@ -7,10 +7,11 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/net/html"
+
 	"github.com/adrianliechti/scout/browser"
 	"github.com/adrianliechti/scout/internal/jsport"
 	"github.com/adrianliechti/scout/js"
-	"golang.org/x/net/html"
 )
 
 // consoleMessage is a message of the console.
