@@ -22,7 +22,8 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"flag"
 	"fmt"
 	"io"
@@ -43,6 +44,7 @@ import (
 	"time"
 
 	"github.com/adrianliechti/scout/browser"
+	"github.com/adrianliechti/scout/internal/wire"
 	"github.com/adrianliechti/scout/webdriver"
 )
 
@@ -316,7 +318,7 @@ func main() {
 			"time_start": start.UnixMilli(),
 			"time_end":   time.Now().UnixMilli(),
 			"results":    results,
-		})
+		}, wire.Encode)
 		if err := os.WriteFile(*jsonOut, b, 0o644); err != nil {
 			fatal(err)
 		}
@@ -333,20 +335,20 @@ func loadManifest(path string) ([]testCase, error) {
 		return nil, fmt.Errorf("%w (generate it with ./wpt manifest)", err)
 	}
 	var m struct {
-		Version int                        `json:"version"`
-		Items   map[string]json.RawMessage `json:"items"`
+		Version int                       `json:"version"`
+		Items   map[string]jsontext.Value `json:"items"`
 	}
-	if err := json.Unmarshal(b, &m); err != nil {
+	if err := json.Unmarshal(b, &m, wire.Decode); err != nil {
 		return nil, err
 	}
 	if m.Version != 9 {
 		return nil, fmt.Errorf("manifest version %d, want 9", m.Version)
 	}
 	var out []testCase
-	var walk func(prefix string, raw json.RawMessage) error
-	walk = func(prefix string, raw json.RawMessage) error {
-		var node map[string]json.RawMessage
-		if err := json.Unmarshal(raw, &node); err != nil {
+	var walk func(prefix string, raw jsontext.Value) error
+	walk = func(prefix string, raw jsontext.Value) error {
+		var node map[string]jsontext.Value
+		if err := json.Unmarshal(raw, &node, wire.Decode); err != nil {
 			return err
 		}
 		for name, v := range node {
@@ -357,23 +359,23 @@ func loadManifest(path string) ([]testCase, error) {
 				}
 				continue
 			}
-			var entries []json.RawMessage
-			if err := json.Unmarshal(v, &entries); err != nil {
+			var entries []jsontext.Value
+			if err := json.Unmarshal(v, &entries, wire.Decode); err != nil {
 				return err
 			}
 			for _, e := range entries[1:] { // entries[0] is the file hash
-				var item []json.RawMessage
-				if err := json.Unmarshal(e, &item); err != nil || len(item) < 2 {
+				var item []jsontext.Value
+				if err := json.Unmarshal(e, &item, wire.Decode); err != nil || len(item) < 2 {
 					return fmt.Errorf("%s: bad item", p)
 				}
 				var u *string
-				_ = json.Unmarshal(item[0], &u)
+				_ = json.Unmarshal(item[0], &u, wire.Decode)
 				var extras struct {
 					Timeout    string `json:"timeout"`
 					Testdriver bool   `json:"testdriver"`
 					JSShell    bool   `json:"jsshell"`
 				}
-				_ = json.Unmarshal(item[1], &extras)
+				_ = json.Unmarshal(item[1], &extras, wire.Decode)
 				tc := testCase{path: p, url: "/" + p, long: extras.Timeout == "long", testdrive: extras.Testdriver}
 				if u != nil {
 					tc.url = "/" + strings.TrimPrefix(*u, "/")
@@ -522,7 +524,7 @@ func runOne(t testCase, rawURL string, timeout time.Duration, transport http.Rou
 				Message  *string   `json:"message"`
 				Subtests []subtest `json:"subtests"`
 			}
-			if err := json.Unmarshal([]byte(s), &r); err != nil {
+			if err := json.Unmarshal([]byte(s), &r, wire.Decode); err != nil {
 				res.Status = "ERROR"
 				res.Message = ptr("bad results: " + err.Error())
 				return
@@ -771,7 +773,7 @@ func summarizeReports(w io.Writer, manifest []testCase, files []string) error {
 			End     int64        `json:"time_end"`
 			Results []testResult `json:"results"`
 		}
-		if err := json.Unmarshal(b, &rep); err != nil {
+		if err := json.Unmarshal(b, &rep, wire.Decode); err != nil {
 			return fmt.Errorf("%s: %w", f, err)
 		}
 		elapsed += time.Duration(rep.End-rep.Start) * time.Millisecond

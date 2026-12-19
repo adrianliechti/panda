@@ -4,7 +4,8 @@ import (
 	"bufio"
 	"context"
 	"encoding/base64"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"net/http"
@@ -18,6 +19,8 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+
+	"github.com/adrianliechti/scout/internal/wire"
 )
 
 // findChrome returns the Chrome to compare with: -chrome, $CHROME_BIN, or
@@ -87,10 +90,10 @@ type chrome struct {
 type pageError struct{ msg, stack string }
 
 type cdpMsg struct {
-	ID     int             `json:"id"`
-	Method string          `json:"method"`
-	Params json.RawMessage `json:"params"`
-	Result json.RawMessage `json:"result"`
+	ID     int            `json:"id"`
+	Method string         `json:"method"`
+	Params jsontext.Value `json:"params"`
+	Result jsontext.Value `json:"result"`
 	Error  *struct {
 		Message string `json:"message"`
 	} `json:"error"`
@@ -144,7 +147,7 @@ func startChrome(ctx context.Context, bin string, w, h int) (*chrome, error) {
 		return nil, err
 	}
 	var targets []struct{ Type, WebSocketDebuggerURL string }
-	err = json.NewDecoder(resp.Body).Decode(&targets)
+	err = json.UnmarshalRead(resp.Body, &targets, wire.Decode)
 	resp.Body.Close()
 	if err != nil {
 		c.close()
@@ -184,7 +187,7 @@ func (c *chrome) read() {
 			return
 		}
 		var m cdpMsg
-		if json.Unmarshal(data, &m) != nil {
+		if json.Unmarshal(data, &m, wire.Decode) != nil {
 			continue
 		}
 		if m.Method == "Runtime.exceptionThrown" {
@@ -196,7 +199,7 @@ func (c *chrome) read() {
 					} `json:"exception"`
 				} `json:"exceptionDetails"`
 			}
-			json.Unmarshal(m.Params, &p)
+			json.Unmarshal(m.Params, &p, wire.Decode)
 			d := p.ExceptionDetails.Text
 			if e := p.ExceptionDetails.Exception; e != nil && e.Description != "" {
 				d = e.Description
@@ -235,7 +238,7 @@ func (c *chrome) call(ctx context.Context, method string, params any, out any) e
 	if params == nil {
 		params = struct{}{}
 	}
-	msg, _ := json.Marshal(map[string]any{"id": id, "method": method, "params": params})
+	msg, _ := json.Marshal(map[string]any{"id": id, "method": method, "params": params}, wire.Encode)
 	if err := c.conn.Write(ctx, websocket.MessageText, msg); err != nil {
 		return err
 	}
@@ -248,7 +251,7 @@ func (c *chrome) call(ctx context.Context, method string, params any, out any) e
 			return fmt.Errorf("%s: %s", method, m.Error.Message)
 		}
 		if out != nil {
-			return json.Unmarshal(m.Result, out)
+			return json.Unmarshal(m.Result, out, wire.Decode)
 		}
 		return nil
 	case <-ctx.Done():

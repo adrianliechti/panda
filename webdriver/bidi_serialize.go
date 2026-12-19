@@ -1,7 +1,8 @@
 package webdriver
 
 import (
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"fmt"
 	"math"
 	"strconv"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/adrianliechti/scout/browser"
 	"github.com/adrianliechti/scout/internal/jsport"
+	"github.com/adrianliechti/scout/internal/wire"
 	"github.com/adrianliechti/scout/js"
 
 	"golang.org/x/net/html"
@@ -325,11 +327,11 @@ func isoDate(t float64) string {
 // deserialize converts local values to JS values in document c (realm re).
 // Like serialize, it calls nothing the page can replace: objects are built
 // with CreateDataProperty, maps and sets from their entries.
-func (ss *Session) deserialize(c *browser.Context, re *realm, raws ...json.RawMessage) ([]js.Value, error) {
+func (ss *Session) deserialize(c *browser.Context, re *realm, raws ...jsontext.Value) ([]js.Value, error) {
 	out := make([]js.Value, 0, len(raws))
 	for _, raw := range raws {
 		var x any
-		if err := json.Unmarshal(raw, &x); err != nil {
+		if err := json.Unmarshal(raw, &x, wire.Decode); err != nil {
 			return nil, errorf(errInvalidArgument, "invalid local value: %v", err)
 		}
 		v, err := ss.localValue(c, re, x)
@@ -498,7 +500,7 @@ func (ss *Session) localValue(c *browser.Context, re *realm, x any) (js.Value, e
 		}
 		return o.Value(), nil
 	case "channel":
-		spec, _ := json.Marshal(v)
+		spec, _ := json.Marshal(v, wire.Encode)
 		return ss.channelFn(c, re, string(spec))
 	}
 	return bad(fmt.Sprintf("unknown type %v", m["type"]))

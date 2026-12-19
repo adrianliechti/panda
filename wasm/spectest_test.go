@@ -1,7 +1,8 @@
 package wasm
 
 import (
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"math"
@@ -11,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/adrianliechti/scout/internal/wire"
 )
 
 // TestSpec runs the WebAssembly specification's tests, as wast2json writes
@@ -79,9 +82,9 @@ type specAction struct {
 }
 
 type specValue struct {
-	Type     string          `json:"type"`
-	LaneType string          `json:"lane_type"`
-	Value    json.RawMessage `json:"value"`
+	Type     string         `json:"type"`
+	LaneType string         `json:"lane_type"`
+	Value    jsontext.Value `json:"value"`
 }
 
 type specRunner struct {
@@ -125,7 +128,7 @@ func runSpecFile(t *testing.T, path string) (n int, fails []string) {
 		t.Fatal(err)
 	}
 	var sf specFile
-	if err := json.Unmarshal(data, &sf); err != nil {
+	if err := json.Unmarshal(data, &sf, wire.Decode); err != nil {
 		t.Fatal(err)
 	}
 	r := newSpecRunner(filepath.Dir(path))
@@ -298,9 +301,9 @@ func (r *specRunner) do(a *specAction) ([]uint64, error) {
 	return nil, fmt.Errorf("unknown action %s", a.Type)
 }
 
-func specString(raw json.RawMessage) string {
+func specString(raw jsontext.Value) string {
 	var s string
-	if json.Unmarshal(raw, &s) == nil {
+	if json.Unmarshal(raw, &s, wire.Decode) == nil {
 		return s
 	}
 	return string(raw)
@@ -310,7 +313,7 @@ func specBits(v specValue) []uint64 {
 	switch v.Type {
 	case "v128":
 		var lanes []string
-		_ = json.Unmarshal(v.Value, &lanes)
+		_ = json.Unmarshal(v.Value, &lanes, wire.Decode)
 		var b vec
 		for i, l := range lanes {
 			x := specUint(l)
@@ -385,7 +388,7 @@ func checkResults(got []uint64, want []specValue) error {
 			le.PutUint64(b[:8], g)
 			le.PutUint64(b[8:], hi)
 			var lanes []string
-			_ = json.Unmarshal(w.Value, &lanes)
+			_ = json.Unmarshal(w.Value, &lanes, wire.Decode)
 			for k, l := range lanes {
 				switch w.LaneType {
 				case "f32":

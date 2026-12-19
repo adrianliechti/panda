@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/adrianliechti/scout/browser"
+	"github.com/adrianliechti/scout/devtools"
 	"github.com/adrianliechti/scout/js"
 )
 
@@ -33,6 +34,15 @@ type View interface {
 	OpenTab(url string)
 	// SetClipboard puts text on the clipboard.
 	SetClipboard(text string)
+	// DevToolsMessages gives the web inspector's frontend the
+	// Inspector's messages: a JSON array of them.
+	DevToolsMessages(messages []byte)
+	// ShowHighlight highlights an element's boxes over the page for the
+	// web inspector (nil: none).
+	ShowHighlight(h *devtools.Highlight)
+	// ShowInspectMode tells that the element picker turned on or off:
+	// while it is on, the mouse over the page picks an element.
+	ShowInspectMode(on bool)
 }
 
 // ScrollState is what a frame tells the window about the page's
@@ -64,6 +74,13 @@ type Location struct {
 type Tab struct {
 	page *browser.Page
 	view View
+
+	// the web inspector: it records the page's console and network from
+	// the start; a frontend connects while the window shows it
+	insp      *devtools.Inspector
+	frontMu   sync.Mutex
+	front     *devtools.Frontend
+	pickingUp bool // a mouse up to swallow: its down picked an element (input goroutine)
 
 	tasks   chan func()   // input and navigation, in order
 	wake    chan struct{} // pending moves, scrolls or a resize to apply
@@ -134,6 +151,7 @@ func NewTab(b *browser.Browser, view View, width, height, scale float64, input s
 	}
 	t.page.SetViewport(int(math.Round(width)), int(math.Round(height)))
 	t.page.SetDeviceScaleFactor(scale)
+	t.insp = devtools.New(t.page, devtools.Options{Highlight: view.ShowHighlight, InspectMode: view.ShowInspectMode})
 	t.page.Subscribe(t.onEvent)
 	go t.drive()
 	go t.paint()
@@ -149,8 +167,46 @@ func NewTab(b *browser.Browser, view View, width, height, scale float64, input s
 func (t *Tab) Close() {
 	t.close.Do(func() {
 		close(t.done)
+		t.insp.Close()
 		t.page.Close()
 	})
+}
+
+// ---------------------------------------------------------------------------
+// The web inspector
+
+// DevToolsConnect connects the web inspector's frontend (devtools.FrontendHTML
+// in a web view): the Inspector's messages go to the view's
+// DevToolsMessages. A frontend connected before is disconnected.
+func (t *Tab) DevToolsConnect() {
+	t.frontMu.Lock()
+	defer t.frontMu.Unlock()
+	if t.front != nil {
+		t.front.Close()
+	}
+	t.front = t.insp.Connect(t.view.DevToolsMessages)
+}
+
+// DevToolsSend gives the Inspector a message of the frontend.
+func (t *Tab) DevToolsSend(message string) {
+	t.frontMu.Lock()
+	f := t.front
+	t.frontMu.Unlock()
+	if f != nil {
+		f.Handle([]byte(message))
+	}
+}
+
+// DevToolsDisconnect disconnects the frontend: the Inspector goes on
+// recording the page's console and network.
+func (t *Tab) DevToolsDisconnect() {
+	t.frontMu.Lock()
+	f := t.front
+	t.front = nil
+	t.frontMu.Unlock()
+	if f != nil {
+		f.Close()
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -238,6 +294,16 @@ func (t *Tab) MouseUp(x, y float64, button, clicks, modifiers int) {
 
 func (t *Tab) mouse(kind string, m browser.MouseInit) {
 	t.post(func() {
+		// the element picker takes a click (both its down and up)
+		if kind == "mousePressed" && m.Button == 0 && t.insp.Inspecting() {
+			t.insp.InspectAt(m.X, m.Y, true)
+			t.pickingUp = true
+			return
+		}
+		if kind == "mouseReleased" && t.pickingUp {
+			t.pickingUp = false
+			return
+		}
 		t.do(func(c *browser.Context) { c.MouseEvent(kind, m) })
 	})
 }
@@ -263,6 +329,12 @@ func (t *Tab) Wheel(x, y, dx, dy float64, scroll bool) {
 // Key presses (down) or releases a key.
 func (t *Tab) Key(down bool, k browser.KeyInit) {
 	t.post(func() {
+		if k.Key == "Escape" && t.insp.Inspecting() {
+			if down {
+				t.insp.SetInspectMode(false)
+			}
+			return
+		}
 		t.do(func(c *browser.Context) {
 			if !down {
 				c.KeyUp(k)
@@ -400,6 +472,11 @@ func (t *Tab) applyPending() {
 // mouseMoved dispatches the mouse events of a move and updates the cursor
 // and the link shown.
 func (t *Tab) mouseMoved(m *mouseMove) {
+	if t.insp.Inspecting() {
+		// the element picker highlights the element under the mouse
+		t.insp.InspectAt(m.x, m.y, false)
+		return
+	}
 	cursor, link := t.cursor, t.link
 	ok := t.do(func(c *browser.Context) {
 		n := c.HitTest(m.x, m.y)

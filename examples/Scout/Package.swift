@@ -32,6 +32,7 @@ let package = Package(
                 .linkedFramework("AppKit"),
                 .linkedFramework("QuartzCore"),
                 .linkedFramework("Accelerate"),
+                .linkedFramework("WebKit"),
             ]
         ),
     ],

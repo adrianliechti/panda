@@ -233,7 +233,23 @@ adds nothing to scout's dependencies.
 [`examples/Scout`](examples/Scout) is a native macOS app in Swift that
 links scout as a C archive. Its window scrolls by itself at the display's
 rate, compositing the layers of `browser.Compositor` (tiles, fixed and
-sticky boxes) on the GPU, while scout paints what comes into view.
+sticky boxes) on the GPU, while scout paints what comes into view. It has
+a web inspector, [`devtools`](devtools/README.md), docked under the page.
+
+## Web inspector
+
+[`devtools`](devtools/README.md) is a web inspector for scout pages, like
+Chrome's DevTools: the DOM and its styles (live, editable, with an element
+picker), the console (from the page's start, with a prompt), the network
+requests, and storage (cookies, localStorage, sessionStorage, IndexedDB
+and the origin private file system). Its frontend is HTML: `Handler`
+serves it to any browser, and an app can show it in a web view of its own.
+
+```go
+insp := devtools.New(page, devtools.Options{})
+defer insp.Close()
+http.ListenAndServe("127.0.0.1:9230", devtools.Handler(insp))
+```
 
 ## Packages
 
@@ -247,6 +263,7 @@ sticky boxes) on the GPU, while scout paints what comes into view.
 | [`agent`](agent) | the agent API: page state with `[id]`s, actions with outcomes, tabs |
 | [`mcp`](mcp) | MCP tools on top of `agent` |
 | [`cdp`](cdp) | Chrome DevTools Protocol server |
+| [`devtools`](devtools) | web inspector: console, network, DOM and styles, storage ([README](devtools/README.md)) |
 | [`webdriver`](webdriver) | WebDriver server, classic and BiDi |
 | [`markdown`](markdown) | page content as Markdown |
 | [`ax`](ax) | accessibility tree |

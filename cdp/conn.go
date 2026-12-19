@@ -4,7 +4,8 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"strings"
 	"sync"
@@ -12,6 +13,8 @@ import (
 
 	"github.com/coder/websocket"
 	"golang.org/x/net/html"
+
+	"github.com/adrianliechti/scout/internal/wire"
 )
 
 // Conn is one WebSocket client connection.
@@ -172,10 +175,10 @@ func (s *Session) detach() {
 // Messages
 
 type inMessage struct {
-	ID        int64           `json:"id"`
-	Method    string          `json:"method"`
-	Params    json.RawMessage `json:"params"`
-	SessionID string          `json:"sessionId"`
+	ID        int64          `json:"id"`
+	Method    string         `json:"method"`
+	Params    jsontext.Value `json:"params"`
+	SessionID string         `json:"sessionId"`
 }
 
 // Error is a protocol error.
@@ -199,7 +202,7 @@ var errAsync = errors.New("async reply")
 type request struct {
 	id      int64
 	method  string
-	params  json.RawMessage
+	params  jsontext.Value
 	s       *Session
 	replied atomic.Bool
 }
@@ -208,7 +211,7 @@ func (r *request) decode(v any) error {
 	if len(r.params) == 0 || string(r.params) == "null" {
 		return nil
 	}
-	if err := json.Unmarshal(r.params, v); err != nil {
+	if err := json.Unmarshal(r.params, v, wire.Decode); err != nil {
 		return invalidParams("Invalid parameters: " + err.Error())
 	}
 	return nil
@@ -238,7 +241,7 @@ func (r *request) reply(result any, err error) {
 }
 
 func (c *Conn) send(v any) {
-	b, err := json.Marshal(v)
+	b, err := json.Marshal(v, wire.Encode)
 	if err != nil {
 		c.srv.log.Error("cdp: marshal", "err", err)
 		return
@@ -295,7 +298,7 @@ func (c *Conn) run(parent context.Context) {
 			tr("<-", data)
 		}
 		var m inMessage
-		if err := json.Unmarshal(data, &m); err != nil {
+		if err := json.Unmarshal(data, &m, wire.Decode); err != nil {
 			c.send(map[string]any{"id": m.ID, "error": errorf(-32700, "Message must be a valid JSON")})
 			continue
 		}

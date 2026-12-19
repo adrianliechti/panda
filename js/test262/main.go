@@ -13,7 +13,8 @@ package main
 import (
 	"bufio"
 	"bytes"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"flag"
 	"fmt"
@@ -30,6 +31,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/adrianliechti/scout/internal/wire"
 	"github.com/adrianliechti/scout/js"
 	"github.com/adrianliechti/scout/js/parser"
 )
@@ -143,7 +145,7 @@ func main() {
 		all = append(all, rs...)
 	}
 	if *out != "" {
-		b, _ := json.MarshalIndent(all, "", " ")
+		b, _ := json.Marshal(all, wire.Encode, jsontext.WithIndent(" "))
 		if err := os.WriteFile(*out, b, 0o644); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 		}
@@ -208,7 +210,7 @@ func (w *workerProc) run(path string) ([]Result, error) {
 			return nil, errors.New("worker died: " + firstLine(msg))
 		}
 		var rs []Result
-		if err := json.Unmarshal(r.line, &rs); err != nil {
+		if err := json.Unmarshal(r.line, &rs, wire.Decode); err != nil {
 			return nil, err
 		}
 		return rs, nil
@@ -221,7 +223,7 @@ func runWorker() {
 	in := bufio.NewScanner(os.Stdin)
 	out := bufio.NewWriter(os.Stdout)
 	for in.Scan() {
-		b, _ := json.Marshal(runFile(in.Text()))
+		b, _ := json.Marshal(runFile(in.Text()), wire.Encode)
 		out.Write(b)
 		out.WriteByte('\n')
 		out.Flush()

@@ -1,11 +1,10 @@
 package webdriver
 
 import (
-	"bytes"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"math"
-	"strconv"
 	"strings"
 	"time"
 
@@ -13,6 +12,7 @@ import (
 
 	"github.com/adrianliechti/scout/browser"
 	"github.com/adrianliechti/scout/internal/jsport"
+	"github.com/adrianliechti/scout/internal/wire"
 	"github.com/adrianliechti/scout/js"
 	"github.com/adrianliechti/scout/js/parser"
 )
@@ -33,9 +33,9 @@ func (ss *Session) execute(r *request, async bool) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	var args []json.RawMessage
+	var args []jsontext.Value
 	if raw, ok := r.body["args"]; ok {
-		if err := json.Unmarshal(raw, &args); err != nil {
+		if err := json.Unmarshal(raw, &args, wire.Decode); err != nil {
 			return nil, errorf(errInvalidArgument, "args must be an array")
 		}
 	} else {
@@ -355,11 +355,9 @@ func (ss *Session) frameByID(id string) browser.Frame {
 
 // fromJSON converts a script argument, resolving element, shadow root,
 // window and frame references in c.
-func (ss *Session) fromJSON(c *browser.Context, raw json.RawMessage) (js.Value, error) {
+func (ss *Session) fromJSON(c *browser.Context, raw jsontext.Value) (js.Value, error) {
 	var x any
-	d := json.NewDecoder(bytes.NewReader(raw))
-	d.UseNumber()
-	if err := d.Decode(&x); err != nil {
+	if err := json.Unmarshal(raw, &x, wire.Decode); err != nil {
 		return js.Undefined, errorf(errInvalidArgument, "invalid script argument: %v", err)
 	}
 	return ss.toJS(c, x, 0)
@@ -375,12 +373,8 @@ func (ss *Session) toJS(c *browser.Context, x any, depth int) (js.Value, error) 
 		return js.Null, nil
 	case bool:
 		return js.Bool(v), nil
-	case json.Number:
-		f, err := strconv.ParseFloat(string(v), 64)
-		if err != nil {
-			return js.Undefined, errorf(errInvalidArgument, "invalid number %s", v)
-		}
-		return js.Number(f), nil
+	case float64:
+		return js.Number(v), nil
 	case string:
 		return js.Str(v), nil
 	case []any:

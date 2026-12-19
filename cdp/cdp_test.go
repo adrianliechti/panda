@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
-	"encoding/json"
+	"encoding/json/v2"
 	"fmt"
 	jpegpkg "image/jpeg"
 	pngpkg "image/png"
@@ -19,6 +19,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/adrianliechti/scout/browser"
+	"github.com/adrianliechti/scout/internal/wire"
 )
 
 type client struct {
@@ -46,7 +47,7 @@ func dial(t *testing.T, u string) *client {
 				return
 			}
 			var m map[string]any
-			if json.Unmarshal(data, &m) != nil {
+			if json.Unmarshal(data, &m, wire.Decode) != nil {
 				continue
 			}
 			if id, ok := m["id"].(float64); ok {
@@ -79,7 +80,7 @@ func (c *client) call(session, method string, params any) map[string]any {
 	if session != "" {
 		msg["sessionId"] = session
 	}
-	b, _ := json.Marshal(msg)
+	b, _ := json.Marshal(msg, wire.Encode)
 	if err := c.ws.Write(context.Background(), websocket.MessageText, b); err != nil {
 		c.t.Fatal(err)
 	}
@@ -131,7 +132,7 @@ func TestCDPFlow(t *testing.T) {
 		t.Fatal(err)
 	}
 	var ver map[string]string
-	_ = json.NewDecoder(resp.Body).Decode(&ver)
+	_ = json.UnmarshalRead(resp.Body, &ver, wire.Decode)
 	resp.Body.Close()
 	if !strings.HasPrefix(ver["webSocketDebuggerUrl"], "ws://") {
 		t.Fatalf("version: %v", ver)
@@ -280,7 +281,7 @@ func TestCDPFlow(t *testing.T) {
 	ch := make(chan map[string]any, 1)
 	c.waits[999] = ch
 	c.mu.Unlock()
-	data, _ := json.Marshal(msg)
+	data, _ := json.Marshal(msg, wire.Encode)
 	_ = c.ws.Write(context.Background(), websocket.MessageText, data)
 	select {
 	case m := <-ch:

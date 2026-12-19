@@ -35,8 +35,10 @@ tasks:
       - engine/*.svg
       - go.mod
       - Sources/ScoutEngine/include/scout.h
-      # the scout packages it is built from
+      # the scout packages it is built from, and the web inspector's
+      # frontend, which it embeds
       - ../../**/*.go
+      - ../../devtools/frontend/*
       - exclude: ../../**/*_test.go
       - exclude: ../../examples/desktop/**
     generates:

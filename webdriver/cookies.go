@@ -1,7 +1,8 @@
 package webdriver
 
 import (
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"math"
 	"net/http"
 	"net/url"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/adrianliechti/scout/browser"
+	"github.com/adrianliechti/scout/internal/wire"
 )
 
 // cookieURL is the address of the current document, if it can have cookies.
@@ -84,7 +86,7 @@ func namedCookie(_ *Server, ss *Session, r *request) (any, error) {
 }
 
 func addCookie(_ *Server, ss *Session, r *request) (any, error) {
-	var ck map[string]json.RawMessage
+	var ck map[string]jsontext.Value
 	if err := r.decode("cookie", &ck); err != nil || ck == nil {
 		return nil, errorf(errInvalidArgument, "invalid argument: 'cookie' must be an object")
 	}
@@ -97,7 +99,7 @@ func addCookie(_ *Server, ss *Session, r *request) (any, error) {
 			return "", false, nil
 		}
 		var s string
-		if err := json.Unmarshal(raw, &s); err != nil {
+		if err := json.Unmarshal(raw, &s, wire.Decode); err != nil {
 			return "", false, errorf(errInvalidArgument, "invalid argument: cookie %s must be a string", k)
 		}
 		return s, true, nil
@@ -108,7 +110,7 @@ func addCookie(_ *Server, ss *Session, r *request) (any, error) {
 			return false, nil
 		}
 		var b bool
-		if err := json.Unmarshal(raw, &b); err != nil {
+		if err := json.Unmarshal(raw, &b, wire.Decode); err != nil {
 			return false, errorf(errInvalidArgument, "invalid argument: cookie %s must be a boolean", k)
 		}
 		return b, nil
@@ -144,7 +146,7 @@ func addCookie(_ *Server, ss *Session, r *request) (any, error) {
 	var expiry *time.Time
 	if raw, ok := ck["expiry"]; ok && string(raw) != "null" {
 		var e float64
-		if err := json.Unmarshal(raw, &e); err != nil || e < 0 || e != math.Trunc(e) || e > 1<<53-1 {
+		if err := json.Unmarshal(raw, &e, wire.Decode); err != nil || e < 0 || e != math.Trunc(e) || e > 1<<53-1 {
 			return nil, errorf(errInvalidArgument, "invalid argument: cookie expiry must be a non-negative integer")
 		}
 		t := time.Unix(int64(e), 0)

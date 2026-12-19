@@ -14,6 +14,17 @@ protocol EngineTabDelegate: AnyObject {
     func tab(_ tab: EngineTab, location: PageLocation)
     func tab(_ tab: EngineTab, cursor: String, link: String)
     func tab(_ tab: EngineTab, open url: String)
+    /// The web inspector highlights an element (nil: none).
+    func tab(_ tab: EngineTab, highlight: PageHighlight?)
+    /// The web inspector's element picker turned on or off.
+    func tab(_ tab: EngineTab, inspectMode on: Bool)
+}
+
+/// An element's boxes, which the web inspector highlights over the page
+/// (scout_highlight): in CSS px of the document.
+struct PageHighlight {
+    var content: CGRect, padding: CGRect, border: CGRect, margin: CGRect
+    var label: String
 }
 
 struct PageLocation: Equatable {
@@ -175,6 +186,9 @@ private final class CallbackBox {
 /// EngineTab is one page of the engine.
 final class EngineTab {
     weak var delegate: EngineTabDelegate?
+    /// The web inspector's messages for its frontend (a JSON array), on
+    /// the main thread, while a frontend is connected (devtoolsConnect).
+    var onDevTools: ((String) -> Void)?
     private var handle: scout_tab = 0
     private let box = CallbackBox()
 
@@ -226,6 +240,33 @@ final class EngineTab {
                 NSPasteboard.general.setString(s, forType: .string)
             }
         }
+        cb.devtools = { ctx, messages in
+            guard let ctx, let messages else { return }
+            let s = String(cString: messages)
+            let box = Unmanaged<CallbackBox>.fromOpaque(ctx).takeUnretainedValue()
+            DispatchQueue.main.async { box.tab?.onDevTools?(s) }
+        }
+        cb.highlight = { ctx, h in
+            guard let ctx else { return }
+            func rect(_ r: (Double, Double, Double, Double)) -> CGRect { CGRect(x: r.0, y: r.1, width: r.2, height: r.3) }
+            // (the label is valid during the call)
+            let highlight = h.map { p -> PageHighlight in
+                let h = p.pointee
+                return PageHighlight(content: rect(h.content), padding: rect(h.padding), border: rect(h.border),
+                                     margin: rect(h.margin), label: h.label.map { String(cString: $0) } ?? "")
+            }
+            let box = Unmanaged<CallbackBox>.fromOpaque(ctx).takeUnretainedValue()
+            DispatchQueue.main.async {
+                if let tab = box.tab { tab.delegate?.tab(tab, highlight: highlight) }
+            }
+        }
+        cb.inspect_mode = { ctx, on in
+            guard let ctx else { return }
+            let box = Unmanaged<CallbackBox>.fromOpaque(ctx).takeUnretainedValue()
+            DispatchQueue.main.async {
+                if let tab = box.tab { tab.delegate?.tab(tab, inspectMode: on != 0) }
+            }
+        }
         handle = input.withCString { scout_tab_new(cb, width, height, scale, $0) }
     }
 
@@ -258,6 +299,15 @@ final class EngineTab {
     func insertText(_ text: String) { text.withCString { scout_tab_insert_text(handle, $0) } }
     func copy() { scout_tab_copy(handle) }
     func selectAll() { scout_tab_select_all(handle) }
+
+    // MARK: The web inspector
+
+    /// The web inspector's frontend: an HTML document.
+    static let frontendHTML = String(cString: scout_devtools_frontend())
+
+    func devtoolsConnect() { scout_tab_devtools_connect(handle) }
+    func devtoolsSend(_ message: String) { message.withCString { scout_tab_devtools_send(handle, $0) } }
+    func devtoolsDisconnect() { scout_tab_devtools_disconnect(handle) }
 
     // MARK: Frames
 

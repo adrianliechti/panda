@@ -1,9 +1,12 @@
 package webdriver
 
 import (
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"net/http"
 	"strings"
+
+	"github.com/adrianliechti/scout/internal/wire"
 )
 
 type handler func(s *Server, ss *Session, r *request) (any, error)
@@ -22,7 +25,7 @@ type route struct {
 
 type request struct {
 	params map[string]string
-	body   map[string]json.RawMessage
+	body   map[string]jsontext.Value
 	http   *http.Request
 }
 
@@ -38,7 +41,7 @@ func (r *request) decode(key string, v any) error {
 	if !ok || string(raw) == "null" {
 		return nil
 	}
-	if err := json.Unmarshal(raw, v); err != nil {
+	if err := json.Unmarshal(raw, v, wire.Decode); err != nil {
 		return errorf(errInvalidArgument, "%s: %v", key, err)
 	}
 	return nil
@@ -51,7 +54,7 @@ func (r *request) str(key string) (string, error) {
 		return "", errorf(errInvalidArgument, "missing %q", key)
 	}
 	var s string
-	if err := json.Unmarshal(raw, &s); err != nil {
+	if err := json.Unmarshal(raw, &s, wire.Decode); err != nil {
 		return "", errorf(errInvalidArgument, "%q must be a string", key)
 	}
 	return s, nil

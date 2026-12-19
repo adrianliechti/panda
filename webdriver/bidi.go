@@ -11,7 +11,8 @@ package webdriver
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"net/http"
@@ -21,6 +22,8 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+
+	"github.com/adrianliechti/scout/internal/wire"
 )
 
 // BiDi error codes not shared with classic WebDriver.
@@ -136,7 +139,7 @@ func (bc *bidiConn) writeLoop() {
 
 // send queues a message; it never blocks (events come from page loops).
 func (bc *bidiConn) send(msg any) {
-	b, err := json.Marshal(msg)
+	b, err := json.Marshal(msg, wire.Encode)
 	if err != nil {
 		bc.srv.log.Error("webdriver: bidi: encoding a message", "err", err)
 		return
@@ -183,9 +186,9 @@ func (bc *bidiConn) close() {
 }
 
 type bidiCommand struct {
-	ID     *int64          `json:"id"`
-	Method string          `json:"method"`
-	Params json.RawMessage `json:"params"`
+	ID     *int64         `json:"id"`
+	Method string         `json:"method"`
+	Params jsontext.Value `json:"params"`
 }
 
 func (bc *bidiConn) fail(id *int64, err error) {
@@ -208,7 +211,7 @@ func (bc *bidiConn) handle(data []byte) {
 		t("<-", data)
 	}
 	var cmd bidiCommand
-	if err := json.Unmarshal(data, &cmd); err != nil {
+	if err := json.Unmarshal(data, &cmd, wire.Decode); err != nil {
 		bc.fail(nil, errorf(errInvalidArgument, "the message is not a JSON object"))
 		return
 	}
@@ -216,10 +219,10 @@ func (bc *bidiConn) handle(data []byte) {
 		bc.fail(cmd.ID, errorf(errInvalidArgument, "a command needs an id and a method"))
 		return
 	}
-	var params map[string]json.RawMessage
+	var params map[string]jsontext.Value
 	if len(cmd.Params) == 0 || string(cmd.Params) == "null" {
-		params = map[string]json.RawMessage{}
-	} else if err := json.Unmarshal(cmd.Params, &params); err != nil || params == nil {
+		params = map[string]jsontext.Value{}
+	} else if err := json.Unmarshal(cmd.Params, &params, wire.Decode); err != nil || params == nil {
 		bc.fail(cmd.ID, errorf(errInvalidArgument, "params must be an object"))
 		return
 	}
@@ -280,7 +283,7 @@ var bidiHandlers = map[string]bidiHandler{}
 type bidiRequest struct {
 	conn   *bidiConn
 	method string
-	params map[string]json.RawMessage
+	params map[string]jsontext.Value
 }
 
 func (r *bidiRequest) has(k string) bool {
@@ -297,7 +300,7 @@ func (r *bidiRequest) decode(k string, v any, required bool) error {
 		}
 		return nil
 	}
-	if err := json.Unmarshal(raw, v); err != nil {
+	if err := json.Unmarshal(raw, v, wire.Decode); err != nil {
 		return errorf(errInvalidArgument, "parameter %q: %v", k, jsonErrText(err))
 	}
 	return nil
@@ -310,9 +313,10 @@ func (r *bidiRequest) str(k string, required bool) (string, error) {
 }
 
 func jsonErrText(err error) string {
-	var te *json.UnmarshalTypeError
-	if errors.As(err, &te) {
-		return fmt.Sprintf("expected %s, got %s", te.Type, te.Value)
+	var se *json.SemanticError
+	if errors.As(err, &se) && se.GoType != nil && se.JSONKind != 0 {
+		got := map[jsontext.Kind]string{'n': "null", 't': "bool", 'f': "bool", '"': "string", '0': "number", '{': "object", '[': "array"}[se.JSONKind]
+		return fmt.Sprintf("expected %s, got %s", se.GoType, got)
 	}
 	return err.Error()
 }

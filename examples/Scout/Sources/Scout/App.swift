@@ -128,6 +128,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             .separator(),
             item("Enter Full Screen", #selector(NSWindow.toggleFullScreen(_:)), "f", [.command, .control]),
         ])
+        _ = submenu("Develop", [
+            item("Show Web Inspector", #selector(BrowserWindowController.toggleInspector(_:)), "i", [.command, .option]),
+            item("Show JavaScript Console", #selector(BrowserWindowController.showConsole(_:)), "c", [.command, .option]),
+            item("Inspect Element", #selector(BrowserWindowController.inspectElement(_:)), "c", [.command, .shift]),
+        ])
         _ = submenu("History", [
             item("Back", #selector(BrowserWindowController.goBack(_:)), "["),
             item("Forward", #selector(BrowserWindowController.goForward(_:)), "]"),

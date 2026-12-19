@@ -77,6 +77,55 @@ func (o *Object) PeekKeys() []string {
 	return keys
 }
 
+// OwnProperty is one of an object's own properties, as PeekOwnProperties
+// reads it.
+type OwnProperty struct {
+	// Name is the property key: a string, or a symbol's descriptive
+	// string ("Symbol(desc)") when Symbol is set.
+	Name   string
+	Symbol bool
+	// Value of a data property. An accessor property has Accessor set and
+	// its functions in Getter and Setter (Undefined when absent): they are
+	// not called.
+	Value                              Value
+	Accessor                           bool
+	Getter, Setter                     Value
+	Enumerable, Writable, Configurable bool
+}
+
+// PeekOwnProperties returns all of o's own properties, enumerable or not,
+// string-keyed then symbol-keyed, in property order, without running
+// script (a debugger's property listing); nil for a Proxy.
+func (o *Object) PeekOwnProperties() []OwnProperty {
+	if o.class == classProxy {
+		return nil
+	}
+	r := o.shape.rt
+	var props, syms []OwnProperty
+	_ = r.enter(nil, func() {
+		for _, k := range r.ownPropertyKeys(o) {
+			d, ok := r.getOwnProperty(o, k)
+			if !ok {
+				continue
+			}
+			p := OwnProperty{Enumerable: d.Enumerable, Configurable: d.Configurable}
+			if d.isAccessor() {
+				p.Accessor, p.Getter, p.Setter = true, d.Getter, d.Setter
+			} else {
+				p.Value, p.Writable = d.Value, d.Writable
+			}
+			if s := r.atoms.symbol(k); s != nil {
+				p.Name, p.Symbol = r.symbolDescriptiveString(s), true
+				syms = append(syms, p)
+				continue
+			}
+			p.Name = r.atoms.goString(k)
+			props = append(props, p)
+		}
+	})
+	return append(props, syms...)
+}
+
 // ProxyTarget returns a Proxy's target and handler (nil once revoked).
 func (o *Object) ProxyTarget() (target, handler *Object, ok bool) {
 	d, ok := o.internal.(*proxyData)

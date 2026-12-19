@@ -1,7 +1,7 @@
 package webdriver
 
 import (
-	"encoding/json"
+	"encoding/json/v2"
 	"fmt"
 	"math"
 	"strconv"
@@ -13,6 +13,7 @@ import (
 	"github.com/adrianliechti/scout/ax"
 	"github.com/adrianliechti/scout/browser"
 	"github.com/adrianliechti/scout/internal/jsport"
+	"github.com/adrianliechti/scout/internal/wire"
 	"github.com/adrianliechti/scout/js"
 )
 
@@ -233,7 +234,7 @@ func parseLocator(r *request) (locator, error) {
 }
 
 func (l locator) String() string {
-	b, _ := json.Marshal(map[string]string{"method": l.using, "selector": l.value})
+	b, _ := json.Marshal(map[string]string{"method": l.using, "selector": l.value}, wire.Encode)
 	return string(b)
 }
 

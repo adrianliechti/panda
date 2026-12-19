@@ -1,7 +1,8 @@
 package cdp
 
 import (
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"math"
@@ -10,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/adrianliechti/scout/internal/wire"
 	"github.com/adrianliechti/scout/js"
 	"github.com/adrianliechti/scout/js/parser"
 	"golang.org/x/net/html"
@@ -266,7 +268,7 @@ func (ec *execContext) jsonValue(v js.Value) (any, error) {
 	if s.IsUndefined() {
 		return nil, nil
 	}
-	return json.RawMessage(toStr(s)), nil
+	return jsontext.Value(toStr(s)), nil
 }
 
 // ---------------------------------------------------------------------------
@@ -490,9 +492,9 @@ func runtimeEvaluate(r *request) (any, error) {
 }
 
 type callArgument struct {
-	Value               json.RawMessage `json:"value"`
-	UnserializableValue string          `json:"unserializableValue"`
-	ObjectID            string          `json:"objectId"`
+	Value               jsontext.Value `json:"value"`
+	UnserializableValue string         `json:"unserializableValue"`
+	ObjectID            string         `json:"objectId"`
 }
 
 var unserializableRe = regexp.MustCompile(`^(NaN|-?Infinity|-0|-?\d+n)$`)
@@ -520,7 +522,7 @@ func (ec *execContext) argValue(a callArgument) (js.Value, error) {
 			return h.parse(js.Undefined, js.Str(string(a.Value)))
 		}
 		var x any
-		_ = json.Unmarshal(a.Value, &x)
+		_ = json.Unmarshal(a.Value, &x, wire.Decode)
 		return toValue(vm, x), nil
 	}
 	return js.Undefined, nil

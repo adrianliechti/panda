@@ -2,7 +2,8 @@ package webdriver
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"net/http"
 	"strings"
 	"sync"
@@ -10,6 +11,8 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+
+	"github.com/adrianliechti/scout/internal/wire"
 )
 
 // bidi is a minimal WebDriver BiDi client.
@@ -45,7 +48,7 @@ func dialBiDi(t *testing.T, u string) *bidi {
 				return
 			}
 			var m map[string]any
-			if json.Unmarshal(b, &m) != nil {
+			if json.Unmarshal(b, &m, wire.Decode) != nil {
 				continue
 			}
 			c.mu.Lock()
@@ -81,7 +84,7 @@ func (c *bidi) send(method string, params map[string]any) map[string]any {
 	ch := make(chan map[string]any, 1)
 	c.pending[id] = ch
 	c.mu.Unlock()
-	b, _ := json.Marshal(map[string]any{"id": id, "method": method, "params": params})
+	b, _ := json.Marshal(map[string]any{"id": id, "method": method, "params": params}, wire.Encode)
 	if err := c.ws.Write(context.Background(), websocket.MessageText, b); err != nil {
 		c.t.Fatal(err)
 	}
@@ -395,5 +398,19 @@ func TestBiDiOnlySession(t *testing.T) {
 	case <-c.closed:
 	case <-time.After(5 * time.Second):
 		t.Error("connection still open after session.end")
+	}
+}
+
+// TestBiDiParamTypeError checks the message of a parameter of the wrong
+// type: what was expected, and what came.
+func TestBiDiParamTypeError(t *testing.T) {
+	r := &bidiRequest{params: map[string]jsontext.Value{"n": jsontext.Value(`"x"`), "s": jsontext.Value(`[1]`)}}
+	var n float64
+	if err := r.decode("n", &n, true); err == nil || !strings.Contains(err.Error(), `parameter "n": expected float64, got string`) {
+		t.Errorf("number: %v", err)
+	}
+	var s string
+	if err := r.decode("s", &s, true); err == nil || !strings.Contains(err.Error(), `parameter "s": expected string, got array`) {
+		t.Errorf("string: %v", err)
 	}
 }

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json/v2"
 	"fmt"
 	"strings"
 	"sync"
@@ -8,6 +9,7 @@ import (
 	"time"
 
 	"github.com/adrianliechti/scout/browser"
+	"github.com/adrianliechti/scout/devtools"
 )
 
 func TestResolveInput(t *testing.T) {
@@ -31,10 +33,13 @@ func TestResolveInput(t *testing.T) {
 
 // testView records what a Tab shows.
 type testView struct {
-	mu     sync.Mutex
-	frames []shown
-	loc    Location
-	ch     chan struct{}
+	mu         sync.Mutex
+	frames     []shown
+	loc        Location
+	ch         chan struct{}
+	devtools   []string // the inspector's messages
+	highlights []*devtools.Highlight
+	modes      []bool
 }
 
 type shown struct {
@@ -69,6 +74,104 @@ func (v *testView) poke() {
 func (v *testView) ShowHover(cursor, link string) {}
 func (v *testView) OpenTab(url string)            {}
 func (v *testView) SetClipboard(text string)      {}
+
+func (v *testView) DevToolsMessages(messages []byte) {
+	var batch []any
+	if json.Unmarshal(messages, &batch) != nil {
+		panic("not a JSON array: " + string(messages))
+	}
+	v.mu.Lock()
+	v.devtools = append(v.devtools, string(messages))
+	v.mu.Unlock()
+	v.poke()
+}
+
+func (v *testView) ShowHighlight(h *devtools.Highlight) {
+	v.mu.Lock()
+	v.highlights = append(v.highlights, h)
+	v.mu.Unlock()
+	v.poke()
+}
+
+func (v *testView) ShowInspectMode(on bool) {
+	v.mu.Lock()
+	v.modes = append(v.modes, on)
+	v.mu.Unlock()
+	v.poke()
+}
+
+// waitFor waits until ok holds for the view.
+func (v *testView) waitFor(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	deadline := time.After(20 * time.Second)
+	for {
+		v.mu.Lock()
+		done := ok()
+		v.mu.Unlock()
+		if done {
+			return
+		}
+		select {
+		case <-v.ch:
+		case <-time.After(20 * time.Millisecond):
+		case <-deadline:
+			t.Fatalf("waiting for %s", what)
+		}
+	}
+}
+
+// TestTabDevTools connects the web inspector to a tab: it has the page's
+// console from the start, highlights elements, and its element picker
+// takes a click from the page.
+func TestTabDevTools(t *testing.T) {
+	b := browser.New(browser.Options{})
+	defer b.Close()
+	v := newTestView()
+	page := `<!doctype html><title>Inspect</title><body style="margin:0">
+		<div id="box" style="height:100px" onclick="console.log('clicked')">box</div>
+		<script>console.log('early', 1)</script>`
+	tab := NewTab(b, v, 400, 300, 1, dataURL(page))
+	defer tab.Close()
+	v.wait(t, "the page", func(s shown) bool { return s.f.Height > 0 })
+
+	tab.DevToolsConnect()
+	tab.DevToolsSend(`{"id":1,"method":"Inspector.enable"}`)
+	has := func(s string) func() bool {
+		return func() bool { return strings.Contains(strings.Join(v.devtools, "\n"), s) }
+	}
+	v.waitFor(t, "the console's history", has(`"text":"early 1"`))
+	tab.DevToolsSend(`{"id":2,"method":"DOM.getDocument"}`)
+	v.waitFor(t, "the document", has(`"id":2,"result":{"root"`))
+
+	// the picker: the mouse highlights, a click picks (not clicking the page)
+	tab.DevToolsSend(`{"id":3,"method":"DOM.setInspectMode","params":{"enabled":true}}`)
+	v.waitFor(t, "the picker on", func() bool { return len(v.modes) == 1 && v.modes[0] })
+	tab.MouseMove(50, 50, 0)
+	v.waitFor(t, "a highlight", func() bool {
+		return len(v.highlights) > 0 && v.highlights[len(v.highlights)-1] != nil &&
+			strings.HasPrefix(v.highlights[len(v.highlights)-1].Label, "div#box  400 × 100")
+	})
+	tab.MouseDown(50, 50, 0, 1, 0)
+	tab.MouseUp(50, 50, 0, 1, 0)
+	v.waitFor(t, "the element picked", has(`"method":"DOM.inspect"`))
+	v.waitFor(t, "the picker off", func() bool { return len(v.modes) == 2 && !v.modes[1] })
+	if has(`"text":"clicked"`)() {
+		t.Error("the page got the picker's click")
+	}
+	// a click now goes to the page
+	tab.MouseDown(50, 50, 0, 1, 0)
+	tab.MouseUp(50, 50, 0, 1, 0)
+	v.waitFor(t, "the page's click", has(`"text":"clicked"`))
+
+	// Escape turns the picker off
+	tab.DevToolsSend(`{"id":4,"method":"DOM.setInspectMode","params":{"enabled":true}}`)
+	v.waitFor(t, "the picker on again", func() bool { return len(v.modes) == 3 })
+	k, _ := macKey(53, "\x1b", 0) // Escape
+	tab.Key(true, k)
+	v.waitFor(t, "the picker off again", func() bool { return len(v.modes) == 4 && !v.modes[3] })
+
+	tab.DevToolsDisconnect()
+}
 
 // wait waits for a frame for which ok holds.
 func (v *testView) wait(t *testing.T, what string, ok func(shown) bool) shown {

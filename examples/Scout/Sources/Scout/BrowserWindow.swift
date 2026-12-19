@@ -1,10 +1,12 @@
-// A browser window: one page, with a unified toolbar. Windows join as
-// native tabs.
+// A browser window: one page, with a unified toolbar, and its web
+// inspector docked under it when shown. Windows join as native tabs.
 
 import AppKit
 
-final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NSTextFieldDelegate, PageViewHost {
+final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NSTextFieldDelegate, NSMenuItemValidation, PageViewHost {
     let page: PageView
+    private let split = NSSplitView()
+    private var inspector: InspectorView?
     private let address = AddressField()
     private let backButton = NSButton()
     private let forwardButton = NSButton()
@@ -15,6 +17,8 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSToo
     private static let toolbarReload = NSToolbarItem.Identifier("reload")
     private static let toolbarAddress = NSToolbarItem.Identifier("address")
     private static let toolbarNewTab = NSToolbarItem.Identifier("newTab")
+    private static let toolbarInspector = NSToolbarItem.Identifier("inspector")
+    private static let inspectorHeightKey = "ScoutInspectorHeight"
 
     init(input: String, frame: NSRect? = nil) {
         let size = frame?.size ?? NSSize(width: 1280, height: 860)
@@ -41,8 +45,14 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSToo
         super.init(window: window)
 
         page.host = self
-        page.autoresizingMask = [.width, .height]
-        window.contentView = page
+        // the page, and the inspector under it when shown
+        split.isVertical = false
+        split.dividerStyle = .thin
+        split.frame = NSRect(origin: .zero, size: content)
+        split.autoresizingMask = [.width, .height]
+        split.addArrangedSubview(page)
+        split.setHoldingPriority(NSLayoutConstraint.Priority(rawValue: NSLayoutConstraint.Priority.defaultLow.rawValue - 1), forSubviewAt: 0)
+        window.contentView = split
         window.delegate = self
 
         let toolbar = NSToolbar(identifier: "ScoutToolbar")
@@ -72,11 +82,11 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSToo
     // MARK: Toolbar
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [Self.toolbarNavigation, Self.toolbarReload, Self.toolbarAddress, Self.toolbarNewTab, .flexibleSpace]
+        [Self.toolbarNavigation, Self.toolbarReload, Self.toolbarAddress, Self.toolbarInspector, Self.toolbarNewTab, .flexibleSpace]
     }
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [Self.toolbarNavigation, Self.toolbarReload, Self.toolbarAddress, Self.toolbarNewTab]
+        [Self.toolbarNavigation, Self.toolbarReload, Self.toolbarAddress, Self.toolbarInspector, Self.toolbarNewTab]
     }
 
     func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier id: NSToolbarItem.Identifier, willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
@@ -121,6 +131,15 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSToo
                 address.widthAnchor.constraint(greaterThanOrEqualToConstant: 240),
                 address.widthAnchor.constraint(lessThanOrEqualToConstant: 2400),
             ])
+            return item
+        case Self.toolbarInspector:
+            let item = NSToolbarItem(itemIdentifier: id)
+            item.label = "Web Inspector"
+            item.toolTip = "Show or hide the Web Inspector (⌥⌘I)"
+            item.image = NSImage(systemSymbolName: "info.circle", accessibilityDescription: "Web Inspector")
+            item.action = #selector(toggleInspector(_:))
+            item.target = self
+            item.isBordered = true
             return item
         case Self.toolbarNewTab:
             let item = NSToolbarItem(itemIdentifier: id)
@@ -189,8 +208,62 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSToo
         case #selector(goBack(_:)): return page.location.canGoBack
         case #selector(goForward(_:)): return page.location.canGoForward
         case #selector(stopLoading(_:)): return page.location.loading
+        case #selector(toggleInspector(_:)):
+            item.title = inspector == nil ? "Show Web Inspector" : "Hide Web Inspector"
+            return true
         default: return true
         }
+    }
+
+    // MARK: The web inspector
+
+    @objc func toggleInspector(_ sender: Any?) {
+        if inspector == nil {
+            showInspector()
+        } else {
+            hideInspector()
+        }
+    }
+
+    /// showConsole shows the inspector's console, ready for input.
+    @objc func showConsole(_ sender: Any?) {
+        showInspector().focusConsole()
+    }
+
+    /// inspectElement turns the inspector's element picker on: the next
+    /// click on the page selects an element.
+    @objc func inspectElement(_ sender: Any?) {
+        let v = showInspector()
+        v.showPanel("elements")
+        v.startPicking()
+        window?.makeFirstResponder(page.documentView) // (Escape turns the picker off)
+    }
+
+    /// showInspector docks the inspector under the page.
+    @discardableResult
+    private func showInspector() -> InspectorView {
+        if let inspector {
+            return inspector
+        }
+        let v = InspectorView(tab: page.tab)
+        inspector = v
+        split.addArrangedSubview(v)
+        split.layoutSubtreeIfNeeded()
+        let total = split.bounds.height
+        let saved = CGFloat(UserDefaults.standard.double(forKey: Self.inspectorHeightKey))
+        let height = min(max(saved > 0 ? saved : total * 0.4, 160), total - 120)
+        split.setPosition(total - height - split.dividerThickness, ofDividerAt: 0)
+        return v
+    }
+
+    private func hideInspector() {
+        guard let v = inspector else { return }
+        UserDefaults.standard.set(Double(v.frame.height), forKey: Self.inspectorHeightKey)
+        v.close()
+        split.removeArrangedSubview(v)
+        v.removeFromSuperview()
+        inspector = nil
+        window?.makeFirstResponder(page.documentView)
     }
 
     // MARK: The page
@@ -211,6 +284,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSToo
     }
 
     func windowWillClose(_ notification: Notification) {
+        inspector?.close()
         page.close()
         onClose?(self)
     }

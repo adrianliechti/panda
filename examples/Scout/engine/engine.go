@@ -23,6 +23,15 @@ static void callOpen(scout_callbacks *cb, const char *url) {
 static void callClipboard(scout_callbacks *cb, const char *text) {
 	if (cb->clipboard) cb->clipboard(cb->context, text);
 }
+static void callDevTools(scout_callbacks *cb, const char *messages) {
+	if (cb->devtools) cb->devtools(cb->context, messages);
+}
+static void callHighlight(scout_callbacks *cb, const scout_highlight *h) {
+	if (cb->highlight) cb->highlight(cb->context, h);
+}
+static void callInspectMode(scout_callbacks *cb, int32_t on) {
+	if (cb->inspect_mode) cb->inspect_mode(cb->context, on);
+}
 */
 import "C"
 
@@ -41,6 +50,7 @@ import (
 	"unsafe"
 
 	"github.com/adrianliechti/scout/browser"
+	"github.com/adrianliechti/scout/devtools"
 )
 
 func main() {}
@@ -241,6 +251,38 @@ func scout_tab_select_all(h C.scout_tab) {
 	}
 }
 
+var (
+	frontendOnce sync.Once
+	frontendHTML *C.char // (never freed)
+)
+
+//export scout_devtools_frontend
+func scout_devtools_frontend() *C.char {
+	frontendOnce.Do(func() { frontendHTML = C.CString(devtools.FrontendHTML()) })
+	return frontendHTML
+}
+
+//export scout_tab_devtools_connect
+func scout_tab_devtools_connect(h C.scout_tab) {
+	if t := tabOf(h); t != nil {
+		t.DevToolsConnect()
+	}
+}
+
+//export scout_tab_devtools_send
+func scout_tab_devtools_send(h C.scout_tab, message *C.char) {
+	if t := tabOf(h); t != nil {
+		t.DevToolsSend(goString(message))
+	}
+}
+
+//export scout_tab_devtools_disconnect
+func scout_tab_devtools_disconnect(h C.scout_tab) {
+	if t := tabOf(h); t != nil {
+		t.DevToolsDisconnect()
+	}
+}
+
 func goString(s *C.char) string {
 	if s == nil {
 		return ""
@@ -405,4 +447,31 @@ func (v *cView) SetClipboard(text string) {
 	t := C.CString(text)
 	defer C.free(unsafe.Pointer(t))
 	C.callClipboard(v.cb, t)
+}
+
+func (v *cView) DevToolsMessages(messages []byte) {
+	m := C.CString(string(messages))
+	defer C.free(unsafe.Pointer(m))
+	C.callDevTools(v.cb, m)
+}
+
+func (v *cView) ShowHighlight(h *devtools.Highlight) {
+	if h == nil {
+		C.callHighlight(v.cb, nil)
+		return
+	}
+	rect := func(r devtools.Rect) [4]C.double {
+		return [4]C.double{C.double(r.X), C.double(r.Y), C.double(r.W), C.double(r.H)}
+	}
+	label := C.CString(h.Label)
+	defer C.free(unsafe.Pointer(label))
+	ch := (*C.scout_highlight)(C.calloc(1, C.sizeof_scout_highlight))
+	defer C.free(unsafe.Pointer(ch))
+	ch.content, ch.padding, ch.border, ch.margin = rect(h.Content), rect(h.Padding), rect(h.Border), rect(h.Margin)
+	ch.label = label
+	C.callHighlight(v.cb, ch)
+}
+
+func (v *cView) ShowInspectMode(on bool) {
+	C.callInspectMode(v.cb, cbool(on))
 }

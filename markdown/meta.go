@@ -1,7 +1,7 @@
 package markdown
 
 import (
-	"encoding/json"
+	"encoding/json/v2"
 	"regexp"
 	"strconv"
 	"strings"
@@ -10,6 +10,7 @@ import (
 	"golang.org/x/net/html"
 
 	"github.com/adrianliechti/scout/browser"
+	"github.com/adrianliechti/scout/internal/wire"
 )
 
 // The page's metadata, as Readability reads it: JSON-LD first (schema.org
@@ -122,7 +123,7 @@ func jsonLDArticle(src string) map[string]any {
 	src = strings.TrimSpace(src)
 	src = strings.TrimSuffix(strings.TrimPrefix(src, "<![CDATA["), "]]>")
 	var v any
-	if json.Unmarshal([]byte(src), &v) != nil {
+	if json.Unmarshal([]byte(src), &v, wire.Decode) != nil {
 		return nil
 	}
 	var found map[string]any
