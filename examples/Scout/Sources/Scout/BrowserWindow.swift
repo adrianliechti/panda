@@ -8,6 +8,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSToo
     private let split = NSSplitView()
     private var inspector: InspectorView?
     private let address = AddressField()
+    private var submittedFromURL: String?
     private let backButton = NSButton()
     private let forwardButton = NSButton()
     private let reloadButton = NSButton()
@@ -172,6 +173,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSToo
     @objc func go(_ sender: Any?) {
         let input = address.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !input.isEmpty else { return }
+        submittedFromURL = page.location.url
         page.tab.navigate(input)
         window?.makeFirstResponder(page.documentView)
     }
@@ -281,8 +283,13 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSToo
     }
 
     func page(_ page: PageView, location: PageLocation) {
-        if window?.firstResponder != address.currentEditor() || address.currentEditor() == nil {
-            address.stringValue = location.url
+        // Loading starts with the previous document's URL. Keep the submitted
+        // text until the URL changes or a same-URL navigation finishes.
+        if location.url != submittedFromURL || !location.loading {
+            submittedFromURL = nil
+            if address.currentEditor() == nil {
+                address.stringValue = location.url
+            }
         }
         let title = location.title.isEmpty ? (location.url.isEmpty ? "New Tab" : location.url) : location.title
         window?.title = title
