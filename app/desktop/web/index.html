@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="color-scheme" content="light dark">
+  <title>Scout</title>
+  <link rel="stylesheet" href="scout.css">
+  <script type="module" src="scout.js"></script>
+</head>
+<body data-start="{{.}}">
+  <header>
+    <div id="tabs" role="tablist" aria-label="Tabs"></div>
+    <button id="new" title="New tab" aria-label="New tab">
+      <svg viewBox="0 0 24 24"><path d="M5 12h14M12 5v14"/></svg>
+    </button>
+  </header>
+  <nav aria-label="Navigation">
+    <button id="back" disabled title="Back" aria-label="Back">
+      <svg viewBox="0 0 24 24"><path d="M11 4l-8 8 8 8M4 12h17"/></svg>
+    </button>
+    <button id="forward" disabled title="Forward" aria-label="Forward">
+      <svg viewBox="0 0 24 24"><path d="M13 4l8 8-8 8M20 12H3"/></svg>
+    </button>
+    <button id="reload" title="Reload" aria-label="Reload">
+      <svg viewBox="0 0 24 24"><path d="M20 10a8 8 0 1 0-.5 6M20 4v6h-6"/></svg>
+      <svg viewBox="0 0 24 24"><path d="M5 5l14 14M5 19L19 5"/></svg>
+    </button>
+    <button id="home" title="Start page" aria-label="Start page">
+      <svg viewBox="0 0 24 24"><path d="M3 10l9-8 9 8v10a1 1 0 0 1-1 1h-5v-7H9v7H4a1 1 0 0 1-1-1z"/></svg>
+    </button>
+    <form>
+      <svg viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="M15 15l6 6"/></svg>
+      <input id="address" aria-label="Address" placeholder="Search DuckDuckGo or enter an address"
+             autocomplete="off" autocapitalize="off" spellcheck="false">
+    </form>
+    <button id="inspect" title="Web Inspector" aria-label="Web Inspector" aria-pressed="false">
+      <svg viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="18" rx="3"/><path d="M2 15h20M6 18h3M12 18h1"/></svg>
+    </button>
+  </nav>
+  <main></main>
+  <template id="tab">
+    <div class="tab" draggable="true">
+      <button role="tab">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><ellipse cx="12" cy="12" rx="4" ry="10"/><path d="M2 12h20"/></svg>
+        <img hidden width="16" height="16" alt="">
+        <span></span>
+      </button>
+      <button class="close" title="Close tab" aria-label="Close tab" tabindex="-1">
+        <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>
+      </button>
+    </div>
+  </template>
+  <template id="panel">
+    <section role="tabpanel">
+      <div class="viewport" tabindex="0" aria-label="Web page">
+        <div class="page"></div>
+      </div>
+      <output></output>
+      <div role="alert" hidden>Tab disconnected. <button>Reload tab</button></div>
+    </section>
+  </template>
+</body>
+</html>

@@ -1,0 +1,273 @@
+import { Page } from './page.js';
+
+const byId = id => document.getElementById(id);
+const clone = id => byId(id).content.firstElementChild.cloneNode(true);
+const strip = byId('tabs'), address = byId('address');
+const tabs = [];
+let active, dragging, serial = 0;
+
+class Tab {
+  constructor(text) {
+    this.item = clone('tab');
+    this.button = this.item.querySelector('[role=tab]');
+    this.panel = clone('panel');
+    this.panel.id = 'page-' + ++serial;
+    this.button.id = 'tab-' + serial;
+    this.button.setAttribute('aria-controls', this.panel.id);
+    this.panel.setAttribute('aria-labelledby', this.button.id);
+    this.button.onclick = () => activate(this);
+    this.item.querySelector('.close').onclick = () => closeTab(this);
+    this.item.onauxclick = e => { if (e.button === 1) closeTab(this); };
+    this.button.onkeydown = e => {
+      let i = tabs.indexOf(this);
+      switch (e.key) {
+        case 'ArrowLeft': i--; break;
+        case 'ArrowRight': i++; break;
+        case 'Home': i = 0; break;
+        case 'End': i = tabs.length - 1; break;
+        case 'Delete': closeTab(this); active.button.focus(); return;
+        default: return;
+      }
+      e.preventDefault();
+      activate(tabs[(i + tabs.length) % tabs.length]);
+      active.button.focus();
+    };
+    this.item.ondragstart = e => {
+      dragging = this;
+      e.dataTransfer.setData('text/plain', this.button.id);
+      e.dataTransfer.effectAllowed = 'move';
+      this.item.classList.add('dragging');
+    };
+    this.item.ondragend = () => {
+      dragging = null;
+      this.item.classList.remove('dragging');
+    };
+    this.page = new Page(this.panel, (type, data) => this.send(type, data));
+    this.location({ URL: text, Title: '', Loading: true });
+    this.connect(text);
+  }
+
+  connect(text) {
+    this.panel.querySelector('[role=alert]').hidden = true;
+    this.page.seq = 0;
+    const ws = this.socket = new WebSocket('ws://' + location.host + '/tab');
+    ws.binaryType = 'arraybuffer';
+    const pending = this.pending = [];
+    ws.onopen = () => {
+      this.send('open', { Text: text, ...this.page.size() });
+      for (const msg of pending) ws.send(msg);
+      this.pending = null;
+    };
+    ws.onmessage = e => {
+      if (typeof e.data !== 'string') return this.page.apply(e.data);
+      const { Type, Data } = JSON.parse(e.data);
+      switch (Type) {
+        case 'location': this.location(Data); break;
+        case 'open': newTab(Data); break;
+        case 'hover':
+          this.page.view.style.cursor = Data.Cursor;
+          this.panel.querySelector('output').textContent = Data.Link;
+          break;
+        case 'clipboard': navigator.clipboard.writeText(Data).catch(console.warn); break;
+        case 'devtools': this.inspector?.contentWindow.receive?.(Data); break;
+        case 'highlight': this.page.highlight(Data); break;
+        case 'picking': this.page.view.classList.toggle('picking', Data); break;
+      }
+    };
+    ws.onclose = () => {
+      if (this.inspector) this.toggleInspector();
+      const error = this.panel.querySelector('[role=alert]');
+      error.hidden = false;
+      error.querySelector('button').onclick = () => this.connect(this.loc.URL);
+    };
+  }
+
+  send(Type, data) {
+    const msg = JSON.stringify({ Type, ...data });
+    if (this.socket.readyState === WebSocket.OPEN) this.socket.send(msg);
+    else if (this.socket.readyState === WebSocket.CONNECTING) this.pending.push(msg);
+  }
+
+  location(loc) {
+    if (loc.URL !== this.loc?.URL || !loc.Loading) this.submitted = null;
+    this.loc = loc;
+    this.title = loc.Title || loc.URL || 'New Tab';
+    this.button.title = this.title;
+    this.button.querySelector('span').textContent = this.title;
+    this.item.classList.toggle('loading', loc.Loading);
+    const img = this.button.querySelector('img');
+    img.hidden = !loc.Icon;
+    if (loc.Icon) img.src = loc.Icon;
+    this.button.querySelector('svg').style.display = loc.Icon ? 'none' : '';
+    if (this === active) toolbar();
+  }
+
+  toggleInspector() {
+    if (this.inspector) {
+      this.send('disconnect');
+      this.inspector.remove();
+      this.inspector = null;
+      this.page.highlight(null);
+      this.page.view.classList.remove('picking');
+    } else {
+      const frame = this.inspector = document.createElement('iframe');
+      frame.title = 'Scout Web Inspector';
+      frame.post = text => this.send('devtools', { Text: text });
+      frame.src = '/inspector';
+      frame.onload = () => frame.contentWindow.addEventListener('keydown', shortcut, true);
+      this.send('connect');
+      this.panel.append(frame);
+    }
+    if (this === active) toolbar();
+  }
+}
+
+function newTab(text = '') {
+  const tab = new Tab(text);
+  tabs.push(tab);
+  strip.append(tab.item);
+  document.querySelector('main').append(tab.panel);
+  activate(tab);
+  if (!text) focusAddress();
+}
+
+function activate(tab) {
+  if (active !== tab) {
+    if (active) {
+      active.button.setAttribute('aria-selected', 'false');
+      active.button.tabIndex = -1;
+      active.panel.inert = true;
+      active.send('hidden', { Hidden: true });
+      resize.disconnect();
+    }
+    active = tab;
+    tab.button.setAttribute('aria-selected', 'true');
+    tab.button.tabIndex = 0;
+    tab.panel.inert = false;
+    tab.send('hidden', { Hidden: document.hidden });
+    resize.observe(tab.page.view);
+  }
+  tab.button.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  tab.page.view.focus({ preventScroll: true });
+  toolbar();
+}
+
+function closeTab(tab) {
+  const i = tabs.indexOf(tab);
+  tabs.splice(i, 1);
+  tab.socket.onopen = tab.socket.onmessage = tab.socket.onclose = null;
+  tab.socket.close();
+  tab.item.remove();
+  tab.panel.remove();
+  if (active !== tab) return;
+  if (tabs.length) activate(tabs[i] ?? tabs[i - 1]);
+  else newTab();
+}
+
+strip.ondragover = e => {
+  if (!dragging) return;
+  e.preventDefault();
+  e.dataTransfer.dropEffect = 'move';
+  const before = tabs.find(t => {
+    const r = t.item.getBoundingClientRect();
+    return t !== dragging && e.clientX < r.left + r.width / 2;
+  });
+  tabs.splice(tabs.indexOf(dragging), 1);
+  tabs.splice(before ? tabs.indexOf(before) : tabs.length, 0, dragging);
+  const next = before?.item ?? null;
+  if (dragging.item.nextElementSibling !== next) strip.insertBefore(dragging.item, next);
+};
+strip.ondrop = e => e.preventDefault();
+
+function toolbar() {
+  const loc = active.loc;
+  document.title = active.title === 'Scout' ? 'Scout' : active.title + ' – Scout';
+  if (document.activeElement !== address) address.value = active.submitted ?? loc.URL;
+  for (const [command, enabled] of [['back', !!loc.Back], ['forward', !!loc.Forward]]) {
+    byId(command).disabled = !enabled;
+    dispatchEvent(new CustomEvent('shell:command-state', { detail: { command, enabled } }));
+  }
+  const reload = byId('reload');
+  reload.classList.toggle('loading', loc.Loading);
+  reload.title = loc.Loading ? 'Stop' : 'Reload';
+  reload.setAttribute('aria-label', reload.title);
+  byId('inspect').setAttribute('aria-pressed', !!active.inspector);
+}
+
+function focusAddress() {
+  address.focus();
+  address.select();
+}
+
+address.onfocus = () => address.select();
+address.onkeydown = e => {
+  if (e.key === 'Escape') {
+    active.page.view.focus();
+    toolbar();
+  }
+};
+address.form.onsubmit = e => {
+  e.preventDefault();
+  const Text = address.value.trim();
+  if (!Text) return;
+  active.submitted = Text;
+  active.send('navigate', { Text });
+  active.page.view.focus();
+};
+
+function command(name) {
+  switch (name) {
+    case 'new': return newTab();
+    case 'close': return closeTab(active);
+    case 'address': return focusAddress();
+    case 'inspect': return active.toggleInspector();
+    case 'back': case 'forward': case 'reload': case 'stop': case 'home':
+      active.send(name);
+      active.page.view.focus();
+  }
+}
+
+function shortcut(e) {
+  const key = e.key.toLowerCase();
+  let name;
+  if (e.ctrlKey && key === 'tab') {
+    const i = tabs.indexOf(active) + (e.shiftKey ? -1 : 1);
+    activate(tabs[(i + tabs.length) % tabs.length]);
+  } else if (key === 'f6' || (e.altKey && key === 'd')) name = 'address';
+  else if (key === 'f5') name = 'reload';
+  else if (key === 'f12' || ((e.metaKey && e.altKey || e.ctrlKey && e.shiftKey) && key === 'i')) name = 'inspect';
+  else if (e.altKey && key === 'arrowleft') name = 'back';
+  else if (e.altKey && key === 'arrowright') name = 'forward';
+  else if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey) {
+    if (/^[1-9]$/.test(key)) activate(tabs[key === '9' ? tabs.length - 1 : +key - 1] ?? active);
+    else {
+      name = { t: 'new', w: 'close', l: 'address', r: 'reload', '[': 'back', ']': 'forward' }[key];
+      if (!name) return;
+    }
+  } else return;
+  e.preventDefault();
+  if (name) command(name);
+}
+
+for (const button of document.querySelectorAll('header > button, nav > button')) {
+  button.onclick = () => command(button.id === 'reload' && active.loc.Loading ? 'stop' : button.id);
+}
+addEventListener('shell:command', e => command(e.detail));
+addEventListener('keydown', shortcut, true);
+document.addEventListener('visibilitychange', () => active.send('hidden', { Hidden: document.hidden }));
+const resize = new ResizeObserver(() => active.send('resize', active.page.size()));
+addEventListener('resize', () => active.send('resize', active.page.size()));
+
+// The native View menu can reload the entire window. Keep the open
+// addresses for that reload, scoped to this window's session.
+addEventListener('pagehide', () => {
+  sessionStorage.setItem('tabs', JSON.stringify({ urls: tabs.map(t => t.loc.URL), selected: tabs.indexOf(active) }));
+});
+const saved = JSON.parse(sessionStorage.getItem('tabs'));
+if (saved) {
+  sessionStorage.removeItem('tabs');
+  for (const url of saved.urls) newTab(url);
+  activate(tabs[saved.selected]);
+} else {
+  newTab(document.body.dataset.start);
+}
