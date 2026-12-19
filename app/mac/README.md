@@ -87,6 +87,15 @@ what is buffered; a click or a drag seeks) and mute. A video's shows
 while it is paused or the mouse is over it; a click on the picture plays
 or pauses it. No fullscreen yet.
 
+WebCodecs decodes the same way (`browser.CodecHost`, the `decoder_*`
+callbacks): a page's `VideoDecoder` and `AudioDecoder` hand the window
+their chunks as samples, and `MediaDecoder.swift` decodes them, the video
+with a `VTDecompressionSession` to NV12 pictures and the audio with an
+`AudioConverter` to float samples, which it gives back with the
+`scout_decoder_*` functions. The engine makes `VideoFrame`s and
+`AudioData` of them, in presentation order, for players that draw frames
+themselves (mediabunny and the like). It decodes what the window plays.
+
 ## Web Inspector
 
 The ⓘ button of the toolbar (or ⌥⌘I, the Develop menu) docks scout's web
