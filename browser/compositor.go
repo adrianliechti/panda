@@ -58,6 +58,8 @@ type Compositor struct {
 	layers   []*compLayer
 	scroll   []Scroller
 	liveHash map[liveKey]uint64
+
+	selection paint.TextSelection
 }
 
 // CompositeOptions say how to render a frame.
@@ -77,9 +79,8 @@ type CompositeOptions struct {
 	// 8ms). Tiles in view and what changed in view are painted whatever it
 	// takes, so that a frame never shows parts of two layouts.
 	Budget time.Duration
-	// Live repaints the canvases and videos in view, whose content scripts
-	// change without the layout showing it; the frame has those whose
-	// pixels changed.
+	// Live blinks the text caret and repaints canvases and videos in
+	// view. The frame includes those whose pixels changed.
 	Live bool
 	// Full renders the page afresh, as a new generation.
 	Full bool
@@ -290,6 +291,7 @@ func (cp *Compositor) Frame(o CompositeOptions) (CompositorFrame, error) {
 // frame renders the next frame on the event loop, and lists the images to
 // fetch.
 func (cp *Compositor) frame(c *Context, o CompositeOptions) (CompositorFrame, []string, error) {
+	selection := c.fieldSelection(o.Live)
 	tree := c.layoutTree() // (moves sticky boxes to the scroll position)
 	if tree == nil || tree.Root == nil {
 		return CompositorFrame{}, nil, errors.New("composite: no document")
@@ -333,16 +335,18 @@ func (cp *Compositor) frame(c *Context, o CompositeOptions) (CompositorFrame, []
 	f.Generation = cp.gen
 
 	opt := paint.Options{
-		Clip:     layout.Rect{W: w, H: h},
-		ScrollX:  sx,
-		ScrollY:  sy,
-		Scale:    scale,
-		Image:    c.paintImages(nil, scale, 0),
-		URLImage: c.lyState().paintable,
-		Checked:  c.isChecked,
+		Clip:      layout.Rect{W: w, H: h},
+		ScrollX:   sx,
+		ScrollY:   sy,
+		Scale:     scale,
+		Image:     c.paintImages(nil, scale, 0),
+		URLImage:  c.lyState().paintable,
+		Checked:   c.isChecked,
+		Selection: selection,
 	}
 	var fetch []string
-	relayered := f.Reset || tree != cp.tree || merged
+	relayered := f.Reset || tree != cp.tree || merged || cp.selection != selection
+	cp.selection = selection
 	if relayered {
 		fetch = cp.loader.missing(c)
 		cp.relayer(c, tree, opt, ts, pw, ph, &f)

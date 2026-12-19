@@ -63,8 +63,11 @@ type mouseState struct {
 	buttons int     // the buttons held down
 	// noCompat is the PREVENT MOUSE EVENT flag: pointerdown was canceled,
 	// so no mousedown, mousemove or mouseup until the buttons are up.
-	noCompat bool
-	capture  *html.Node // the element with pointer capture
+	noCompat  bool
+	capture   *html.Node // the element with pointer capture
+	selecting bool       // a primary press is selecting text in a control
+	collapse  bool       // collapse an existing selection on release unless dragged
+	anchor    int        // UTF-16 offset at the start of the drag
 }
 
 // mouseEv describes one trusted mouse or pointer event.
@@ -395,6 +398,9 @@ func (c *Context) mouseMove(hit *html.Node, m MouseInit) {
 	if !c.mouse.noCompat || m.Buttons == 0 {
 		c.fireMouse(mouseEv{typ: "mousemove", target: target, button: moveButton(m.Buttons), move: true}, m)
 	}
+	if c.mouse.selecting && m.Buttons&1 != 0 {
+		c.dragFieldSelection(m)
+	}
 	c.mouse.known, c.mouse.x, c.mouse.y = true, m.X, m.Y
 }
 
@@ -417,6 +423,7 @@ func (c *Context) mousePress(hit *html.Node, m MouseInit, in inputRoute) {
 		return
 	}
 	c.pressed = target
+	c.mouse.selecting, c.mouse.collapse = false, false
 	*in.root.dragSlot() = nil
 	ok := c.fireMouse(mouseEv{typ: "pointerdown", target: target, button: m.Button}, m)
 	if !ok {
@@ -425,11 +432,94 @@ func (c *Context) mousePress(hit *html.Node, m MouseInit, in inputRoute) {
 		ok = c.fireMouse(mouseEv{typ: "mousedown", target: target, button: m.Button, detail: m.ClickCount}, m)
 	}
 	if ok && !c.disposed && c.isConnected(target) {
-		c.dragPress(target, m, in)
 		c.mouseDownDefault(target)
+		if !c.disposed && c.isConnected(target) && !c.pressField(target, m) {
+			c.dragPress(target, m, in)
+		}
 	}
 	if m.Button == 2 && !c.contextMenuOnMouseUp() && !c.disposed {
 		c.fireMouse(mouseEv{typ: "contextmenu", target: target, button: 2}, m)
+	}
+}
+
+// fieldOffset maps a viewport point to the nearest insertion point in
+// the control, undoing its CSS transform and both levels of scrolling.
+func (c *Context) fieldOffset(n *html.Node, m MouseInit) (int, bool) {
+	b := c.lyBox(n)
+	if b == nil || b.Field == nil {
+		return 0, false
+	}
+	if b.Style.ControlPlaceholder {
+		return 0, true
+	}
+	x, y := m.X, m.Y
+	if !b.Fixed() {
+		sx, sy := c.windowScroll()
+		x, y = x+sx, y+sy
+	}
+	x, y, ok := b.Xform().Inverse(x, y)
+	if !ok {
+		return 0, false
+	}
+	r := b.ContentBox()
+	sx, sy := b.ScrollOffset()
+	index := 0
+	if b.Field.LineHeight > 0 {
+		index = int(math.Floor((y - r.Y + sy) / b.Field.LineHeight))
+	}
+	line := b.Field.Lines[max(0, min(index, len(b.Field.Lines)-1))]
+	return line.OffsetAt(x - r.X + sx), true
+}
+
+func (c *Context) pressField(n *html.Node, m MouseInit) bool {
+	if m.Button != 0 || n != c.focused || !hasSelectableText(n) {
+		return false
+	}
+	pos, ok := c.fieldOffset(n, m)
+	if !ok {
+		return false
+	}
+	anchor := pos
+	switch {
+	case m.ClickCount >= 3:
+		anchor, pos = 0, utf16Len(c.controlValue(n))
+	case m.ClickCount == 2:
+		value := toUTF16(c.controlValue(n))
+		for anchor > 0 {
+			r, size := unitBefore(value, anchor)
+			if !isWordRune(r) {
+				break
+			}
+			anchor -= size
+		}
+		for pos < len(value) {
+			r, size := unitAt(value, pos)
+			if !isWordRune(r) {
+				break
+			}
+			pos += size
+		}
+	case m.Modifiers&8 != 0:
+		anchor, _ = c.selectionEnds(n)
+	default:
+		// A press inside the selection can drag its text (dnd.go).
+		if start, end := c.textSelection(n); start <= pos && pos < end && inputType(n) != "password" {
+			c.mouse.anchor, c.mouse.collapse = pos, true
+			return false
+		}
+	}
+	c.mouse.anchor, c.mouse.selecting = anchor, m.ClickCount < 2
+	c.selectFrom(n, anchor, pos)
+	c.restartCaret(n)
+	return true
+}
+
+func (c *Context) dragFieldSelection(m MouseInit) {
+	if c.disposed || c.pressed == nil || c.pressed != c.focused {
+		return
+	}
+	if pos, ok := c.fieldOffset(c.pressed, m); ok {
+		c.selectFrom(c.pressed, c.mouse.anchor, pos)
 	}
 }
 
@@ -475,6 +565,17 @@ func (c *Context) contextMenuOnMouseUp() bool {
 // mouseRelease releases m.Button over hit; hover returns there when
 // pointer capture ends.
 func (c *Context) mouseRelease(hit *html.Node, m MouseInit, in inputRoute) {
+	if m.Button == 0 && c.mouse.collapse && c.pressed != nil && c.pressed == c.focused {
+		c.selectFrom(c.pressed, c.mouse.anchor, c.mouse.anchor)
+		c.mouse.collapse = false
+	}
+	if m.Button == 0 && c.mouse.selecting {
+		// The window can coalesce the last move into the release.
+		if m.X != c.mouse.x || m.Y != c.mouse.y {
+			c.dragFieldSelection(m)
+		}
+		c.mouse.selecting = false
+	}
 	c.processPendingCapture(m, -1)
 	target := c.pointerTarget(hit)
 	c.setHover(target, m, -1, moveButton(c.mouse.buttons))

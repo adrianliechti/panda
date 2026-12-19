@@ -109,6 +109,12 @@ func (lc *lctx) natural(b *Box) (w, h float64, hasW, hasH bool, ratio float64) {
 		return 160, 16, true, true, 0
 	case "textarea":
 		m := lc.metrics(st)
+		if st.FieldSizingContent {
+			for line := range strings.SplitSeq(st.ControlText, "\n") {
+				w = math.Max(w, lc.measureText(line, st))
+			}
+			return math.Max(1, math.Ceil(w)), m.lh, true, true, 0
+		}
 		avg, _ := lc.charWidths(st)
 		cols := intAttr(n, "cols", 20)
 		rows := intAttr(n, "rows", 2)
@@ -525,6 +531,10 @@ func (lc *lctx) layoutReplaced(b *Box, c cons) {
 		} else {
 			cw, ch = clampW(cw), clampH(ch)
 		}
+	}
+	b.Field = lc.textField(b, cw)
+	if !hok && st.FieldSizingContent && b.Field != nil {
+		ch = clampH(float64(len(b.Field.Lines)) * b.Field.LineHeight)
 	}
 	b.W, b.H = cw+bpH, ch+bpV
 	if !b.inlineLevel && c.w < 0 && c.cbW >= 0 && !c.shrink {

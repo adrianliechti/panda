@@ -7,8 +7,10 @@ package browser
 import (
 	"math"
 	"strings"
+	"time"
 
 	"github.com/adrianliechti/scout/js"
+	"github.com/adrianliechti/scout/paint"
 	"golang.org/x/net/html"
 )
 
@@ -81,11 +83,63 @@ func (c *Context) caretToEnd(n *html.Node) {
 	l := utf16Len(c.controlValue(n))
 	c.selection[n] = [2]int{l, l}
 	delete(c.hstate().selDir, n)
+	c.restartCaret(n)
+}
+
+func (c *Context) restartCaret(n *html.Node) {
+	if n == c.focused && hasSelectableText(n) {
+		c.caretSince = time.Now()
+		c.revealCaret = true
+	}
+}
+
+// fieldSelection is sampled once per frame. Renderers can repaint a blink
+// or a changed selection without changing the DOM or invalidating layout.
+func (c *Context) fieldSelection(live bool) paint.TextSelection {
+	n := c.focused
+	if n == nil || !hasSelectableText(n) || !c.isConnected(n) || c.isDisabled(n) {
+		return paint.TextSelection{}
+	}
+	start, end := c.selection[n][0], c.selection[n][1]
+	if c.revealCaret {
+		c.revealCaret = false
+		_, pos := c.selectionEnds(n)
+		if b := c.lyBox(n); b != nil && b.Field != nil {
+			field := b.Field
+			i := field.LineAt(pos)
+			x, y := field.Lines[i].XAt(pos), float64(i)*field.LineHeight
+			r := b.ContentBox()
+			sx, sy := b.ScrollOffset()
+			c.setElementScroll(n, max(x-r.W+1, min(sx, x)), max(y+field.LineHeight-r.H, min(sy, y)))
+		}
+	}
+	if start == end && (!live || hasAttr(n, "readonly") || time.Since(c.caretSince)/(500*time.Millisecond)%2 != 0) {
+		return paint.TextSelection{}
+	}
+	return paint.TextSelection{Node: n, Start: start, End: end}
+}
+
+// selectionEnds returns the stationary anchor and moving end, in that order.
+func (c *Context) selectionEnds(n *html.Node) (int, int) {
+	start, end := c.textSelection(n)
+	if c.selectionDirection(n) == "backward" {
+		return end, start
+	}
+	return start, end
+}
+
+func (c *Context) selectFrom(n *html.Node, anchor, pos int) {
+	dir := "forward"
+	if pos < anchor {
+		dir = "backward"
+	}
+	c.setTextSelection(n, min(anchor, pos), max(anchor, pos), dir)
 }
 
 // scheduleSelectionChange queues one selectionchange event for n, folding
 // changes made before it fires.
 func (c *Context) scheduleSelectionChange(n *html.Node) {
+	c.restartCaret(n)
 	hs := c.hstate()
 	if hs.selChange[n] {
 		return

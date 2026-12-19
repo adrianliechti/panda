@@ -67,8 +67,8 @@ func clearPaint(s *Style) {
 	s.ListStyleImage = ""
 	s.ObjectFit = ObjectFill
 	s.ObjectPosition = [2]Length{}
-	s.ControlPlaceholder = false
 	s.PlaceholderColor = color.NRGBA{}
+	s.CaretColor = color.NRGBA{}
 	s.NativeAppearance = false
 	if s.Transform != nil {
 		s.Transform = &Transform{}

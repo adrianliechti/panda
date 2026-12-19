@@ -558,6 +558,7 @@ func (s *lyStyler) compute(es *cssElemStyle, n *html.Node, pseudo string) *layou
 		st.TextOverflow = 1
 	}
 	st.Color = lyColor(get("color"))
+	st.VerticalRL = get("writing-mode") == "vertical-rl" && get("text-orientation") != "upright"
 	st.TextShadow = s.shadows(es, get("text-shadow"), fs, st.Color)
 	st.BoxShadow = s.shadows(es, get("box-shadow"), fs, st.Color)
 	s.outline(st, es, get, fs)
@@ -766,6 +767,15 @@ func (s *lyStyler) compute(es *cssElemStyle, n *html.Node, pseudo string) *layou
 			st.ObjectPosition = [2]layout.Length{s.position(es, op[0], fs), s.position(es, op[1], fs)}
 		}
 		if n.Namespace == "" {
+			if isTag(n, "textarea", "input") {
+				st.CaretColor = st.Color
+				if col := get("caret-color"); col != "auto" && col != "currentcolor" {
+					st.CaretColor = lyColor(col)
+				}
+			}
+			if isTag(n, "textarea") {
+				st.FieldSizingContent = get("field-sizing") == "content"
+			}
 			if !isTag(n, "button", "input", "select", "textarea") { // as in Chrome
 				st.ContentImage = lyContentImage(get("content"))
 			}

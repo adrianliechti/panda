@@ -1429,6 +1429,7 @@ func (c *Context) focusTo(n *html.Node, force bool) {
 	}
 	old := c.focused
 	c.focused = n
+	c.restartCaret(n)
 	if old != nil {
 		c.fireFocusEvent(old, "blur", false, n)
 		c.fireFocusEvent(old, "focusout", true, n)

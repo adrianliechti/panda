@@ -50,6 +50,8 @@ type Renderer struct {
 	live   bool      // it has live items in view
 	nonce  uint64
 	saved  []byte // the pixels of live areas, compared after repainting
+
+	selection paint.TextSelection
 }
 
 // RenderOptions say how to render a frame.
@@ -59,9 +61,8 @@ type RenderOptions struct {
 	Scale float64
 	// Full repaints the whole viewport.
 	Full bool
-	// Live repaints the canvases and videos in view, whose content
-	// scripts change without the layout showing it; the frame's damage
-	// has those whose pixels changed.
+	// Live blinks the text caret and repaints canvases and videos in
+	// view. The frame's damage includes those whose pixels changed.
 	Live bool
 }
 
@@ -121,6 +122,7 @@ func (r *Renderer) Render(o RenderOptions) (RenderFrame, error) {
 // frame paints the next frame on the event loop, and lists the images to
 // fetch.
 func (r *Renderer) frame(c *Context, o RenderOptions) (RenderFrame, []string, error) {
+	selection := c.fieldSelection(o.Live)
 	tree := c.layoutTree() // (moves sticky boxes to the scroll position)
 	if tree == nil || tree.Root == nil {
 		return RenderFrame{}, nil, errors.New("render: no document")
@@ -134,13 +136,14 @@ func (r *Renderer) frame(c *Context, o RenderOptions) (RenderFrame, []string, er
 	}
 	sx, sy := c.windowScroll()
 	opt := paint.Options{
-		ScrollX:  sx,
-		ScrollY:  sy,
-		Scale:    scale,
-		Image:    c.paintImages(nil, scale, 0),
-		URLImage: c.lyState().paintable,
-		Checked:  c.isChecked,
-		Parallel: r.parallel,
+		ScrollX:   sx,
+		ScrollY:   sy,
+		Scale:     scale,
+		Image:     c.paintImages(nil, scale, 0),
+		URLImage:  c.lyState().paintable,
+		Checked:   c.isChecked,
+		Selection: selection,
+		Parallel:  r.parallel,
 	}
 	w, h := paint.Size(tree, opt)
 	bounds := image.Rect(0, 0, w, h)
@@ -151,7 +154,8 @@ func (r *Renderer) frame(c *Context, o RenderOptions) (RenderFrame, []string, er
 		r.loader.forget()
 	}
 	full := o.Full || stale || r.img == nil || r.img.Bounds() != bounds || c != r.ctx || scale != r.scale
-	changed := tree != r.tree
+	changed := tree != r.tree || r.selection != selection
+	r.selection = selection
 	if !full && !changed && sx == r.sx && sy == r.sy {
 		// (sticky boxes move with the scroll position only)
 		f := RenderFrame{Image: r.img, Scale: scale}
@@ -435,6 +439,15 @@ func signItems(c *Context, t *layout.Tree, opt paint.Options, nonce *uint64, off
 				}
 			case layout.ItemReplaced:
 				replacedSig(&h, c, b, nonce)
+				if b.Field != nil {
+					sx, sy := b.ScrollOffset()
+					h.f64(sx)
+					h.f64(sy)
+					if sel := opt.Selection; sel.Node == b.Node {
+						h.u64(uint64(sel.Start))
+						h.u64(uint64(sel.End))
+					}
+				}
 				loaded(&h, b.Style.ContentImage)
 			}
 		}

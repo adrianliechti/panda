@@ -232,6 +232,8 @@ type docState struct {
 	checkedState   map[*html.Node]bool
 	selectedState  map[*html.Node]bool
 	focused        *html.Node
+	caretSince     time.Time
+	revealCaret    bool
 	currentScript  *html.Node
 	startedScripts map[*html.Node]bool
 	parserScripts  map[*html.Node]bool

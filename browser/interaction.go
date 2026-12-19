@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"unicode/utf16"
 
 	"github.com/adrianliechti/scout/js"
 	"golang.org/x/net/html"
@@ -229,8 +230,12 @@ func (c *Context) KeyDown(k KeyInit) {
 		c.enterKey(t)
 	case "Tab":
 		c.moveFocus(k.Modifiers&8 != 0)
-	case "ArrowLeft", "ArrowRight", "Home", "End":
-		c.moveCaret(t, k.Key)
+	case "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End":
+		c.moveCaret(t, k)
+	case "a", "A":
+		if k.Modifiers&(2|4) != 0 && hasSelectableText(t) {
+			c.selectFrom(t, 0, utf16Len(c.controlValue(t)))
+		}
 	}
 }
 
@@ -277,34 +282,25 @@ func (c *Context) insertTextAs(text, inputType, data string) {
 		if !c.fireInputEvent(t, "beforeinput", inputType, data) {
 			return
 		}
-		val := toUTF16(c.controlValue(t))
-		sel, ok := c.selection[t]
-		if !ok {
-			sel = [2]int{len(val), len(val)}
-		}
-		start, end := min(sel[0], len(val)), min(sel[1], len(val))
-		ins := text
+		start, end := c.textSelection(t)
+		ins := normalizeNewlines(text)
 		if isTag(t, "input") {
-			ins = strings.NewReplacer("\r", "", "\n", "").Replace(ins)
-			if ml, ok := parseHTMLInt(attr(t, "maxlength")); ok && ml >= 0 {
-				room := int(ml) - (len(val) - (end - start))
-				if room <= 0 {
-					return
-				}
-				if u := toUTF16(ins); len(u) > room {
-					ins = fromUTF16(u[:room])
+			ins = strings.ReplaceAll(ins, "\n", "")
+		}
+		if ml, ok := parseHTMLInt(attr(t, "maxlength")); ok && ml >= 0 {
+			room := int(ml) - (utf16Len(c.controlValue(t)) - (end - start))
+			if room <= 0 {
+				return
+			}
+			for i, r := range ins {
+				room -= utf16.RuneLen(r)
+				if room < 0 {
+					ins = ins[:i]
+					break
 				}
 			}
 		}
-		nv := fromUTF16(val[:start]) + ins + fromUTF16(val[end:])
-		c.values[t] = nv
-		pos := start + utf16Len(ins)
-		c.selection[t] = [2]int{pos, pos}
-		c.userValidity[t] = true
-		c.lyStateChanged(t)
-		c.fireInputEvent(t, "input", inputType, data)
-		c.dirty[t] = true
-		c.scheduleSelectionChange(t) // the caret moved
+		c.editField(t, start, end, ins, inputType, data)
 		return
 	}
 	if c.isEditable(t) {
@@ -321,21 +317,25 @@ func (c *Context) insertTextAs(text, inputType, data string) {
 }
 
 func (c *Context) deleteText(t *html.Node, backward bool) {
-	if !isTextLike(t) || hasAttr(t, "readonly") {
+	if !isTextLike(t) || hasAttr(t, "readonly") || c.isDisabled(t) {
 		return
 	}
-	val := toUTF16(c.controlValue(t))
-	sel, ok := c.selection[t]
-	if !ok {
-		sel = [2]int{len(val), len(val)}
-	}
-	start, end := min(sel[0], len(val)), min(sel[1], len(val))
+	start, end := c.textSelection(t)
 	if start == end {
-		if backward && start > 0 {
-			start--
-		} else if !backward && end < len(val) {
-			end++
+		if b := c.lyBox(t); b != nil && b.Field != nil && !b.Style.ControlPlaceholder {
+			other := b.Field.Step(start, !backward)
+			start, end = min(start, other), max(end, other)
 		} else {
+			val := toUTF16(c.controlValue(t))
+			if backward && start > 0 {
+				_, size := unitBefore(val, start)
+				start -= size
+			} else if !backward && end < len(val) {
+				_, size := unitAt(val, end)
+				end += size
+			}
+		}
+		if start == end {
 			return
 		}
 	}
@@ -346,42 +346,78 @@ func (c *Context) deleteText(t *html.Node, backward bool) {
 	if !c.fireInputEvent(t, "beforeinput", it, "") {
 		return
 	}
-	c.values[t] = fromUTF16(val[:start]) + fromUTF16(val[end:])
-	c.selection[t] = [2]int{start, start}
+	c.editField(t, start, end, "", it, "")
+}
+
+// editField replaces a UTF-16 range without re-encoding the whole value.
+func (c *Context) editField(t *html.Node, start, end int, text, inputType, data string) {
+	val := c.controlValue(t)
+	i := byteOffset16(val, start)
+	j := i + byteOffset16(val[i:], end-start)
+	c.values[t] = val[:i] + text + val[j:]
+	pos := start + utf16Len(text)
+	c.selection[t] = [2]int{pos, pos}
+	delete(c.hstate().selDir, t)
 	c.dirty[t] = true
+	c.userValidity[t] = true
 	c.lyStateChanged(t)
-	c.fireInputEvent(t, "input", it, "")
+	c.fireInputEvent(t, "input", inputType, data)
 	c.scheduleSelectionChange(t)
 }
 
-func (c *Context) moveCaret(t *html.Node, key string) {
-	if !isTextLike(t) {
+func (c *Context) moveCaret(t *html.Node, k KeyInit) {
+	if !hasSelectableText(t) {
 		return
 	}
-	l := utf16Len(c.controlValue(t))
-	sel, ok := c.selection[t]
-	if !ok {
-		sel = [2]int{l, l}
+	b := c.lyBox(t)
+	if b == nil || b.Field == nil || b.Style.ControlPlaceholder {
+		return
 	}
-	p := sel[1]
-	switch key {
-	case "ArrowLeft":
-		if p > 0 {
-			p--
+	field := b.Field
+	anchor, pos := c.selectionEnds(t)
+	extend := k.Modifiers&8 != 0
+	row := field.LineAt(pos)
+	line := field.Lines[row]
+	key := k.Key
+	if k.Modifiers&4 != 0 {
+		switch key {
+		case "ArrowLeft":
+			key = "Home"
+		case "ArrowRight":
+			key = "End"
 		}
-	case "ArrowRight":
-		if p < l {
-			p++
+	}
+	switch key {
+	case "ArrowLeft", "ArrowRight":
+		if extend || anchor == pos {
+			pos = field.Step(pos, key == "ArrowRight")
+		} else if key == "ArrowLeft" {
+			pos = min(anchor, pos)
+		} else {
+			pos = max(anchor, pos)
+		}
+	case "ArrowUp", "ArrowDown":
+		if key == "ArrowUp" {
+			row--
+		} else {
+			row++
+		}
+		if row < 0 || k.Modifiers&4 != 0 && key == "ArrowUp" {
+			pos = 0
+		} else if row >= len(field.Lines) || k.Modifiers&4 != 0 {
+			pos = field.Lines[len(field.Lines)-1].End
+		} else {
+			pos = field.Lines[row].OffsetAt(line.XAt(pos))
 		}
 	case "Home":
-		p = 0
+		pos = line.Start
 	case "End":
-		p = l
+		pos = line.End
 	}
-	if sel != [2]int{p, p} {
-		c.selection[t] = [2]int{p, p}
-		c.scheduleSelectionChange(t)
+	if !extend {
+		anchor = pos
 	}
+	c.selectFrom(t, anchor, pos)
 }
 
 func (c *Context) enterKey(t *html.Node) {

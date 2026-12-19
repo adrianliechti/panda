@@ -21,6 +21,13 @@ import (
 	"github.com/adrianliechti/scout/layout"
 )
 
+// TextSelection is the selection in a focused text control. A collapsed
+// selection paints a caret. A nil Node paints neither.
+type TextSelection struct {
+	Node       *html.Node
+	Start, End int
+}
+
 // Options control painting.
 type Options struct {
 	// Clip is the document area to paint in CSS px (default: the
@@ -44,7 +51,8 @@ type Options struct {
 	URLImage func(url string) image.Image
 	// Checked returns the checkedness of a checkbox or radio button
 	// (default: its checked attribute).
-	Checked func(n *html.Node) bool
+	Checked   func(n *html.Node) bool
+	Selection TextSelection
 	// MaxPixels bounds the image size (default 16384×16384); a larger
 	// area is cut at the bottom.
 	MaxPixels int
