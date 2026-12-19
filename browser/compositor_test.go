@@ -300,9 +300,18 @@ func TestCompositorChanges(t *testing.T) {
 		w.apply(f)
 		return f
 	}
-	frame()
+	// settle paints what frames leave to the next (More): a frame paints
+	// the tiles out of view as its budget allows, and those left would
+	// count as what a change repaints
+	settle := func(f CompositorFrame) {
+		t.Helper()
+		for f.More {
+			f = frame()
+		}
+	}
+	settle(frame())
 	scrollPage(t, p, 0, 300)
-	frame()
+	settle(frame())
 
 	// a word of the same width: a part of a tile or two
 	eval(t, p, `document.querySelectorAll('.card b')[2].textContent = 'Card 9.9'`)
@@ -315,6 +324,7 @@ func TestCompositorChanges(t *testing.T) {
 		t.Errorf("a word changed: %d tiles, %d pixels painted", len(f.Tiles), area)
 	}
 	w.check(p, "word changed")
+	settle(f)
 
 	// the fixed header's text: its layer only
 	eval(t, p, `document.querySelector('header').textContent = 'Another header'`)
