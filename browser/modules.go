@@ -36,7 +36,11 @@ func (p *Page) fetchModule(re *js.Realm, specifier, referrer string, done func(n
 		done("", "", js.TypeError("%s", err.Error()))
 		return
 	}
-	f := c.moduleSource(target)
+	cors := "anonymous"
+	if referrer == "" && c.importCredentials || c.credentialed[referrer] {
+		cors = "use-credentials"
+	}
+	f := c.moduleSource(target, cors)
 	finish := func() {
 		if f.err != nil {
 			done("", "", js.TypeError("Failed to fetch dynamically imported module: %s", target))
@@ -67,18 +71,28 @@ func (p *Page) fetchModule(re *js.Realm, specifier, referrer string, done func(n
 }
 
 // moduleSource returns the (pending) download of the module at u, shared by
-// every import of it in this realm.
-func (c *Context) moduleSource(u *url.URL) *scriptFetch {
+// every import of it in this realm: a cors request with the credentials of
+// the importing script's (scriptCORS).
+func (c *Context) moduleSource(u *url.URL, cors string) *scriptFetch {
 	if c.moduleSrc == nil {
 		c.moduleSrc = map[string]*scriptFetch{}
 	}
 	key := u.String()
 	f := c.moduleSrc[key]
 	if f == nil {
-		f = c.moduleFetch(u)
+		f = c.fetchScript(u, cors)
 		c.moduleSrc[key] = f
 	}
 	return f
+}
+
+// setCredentialed records that the script at URL or module name k was
+// fetched or run with crossorigin=use-credentials.
+func (c *Context) setCredentialed(k string) {
+	if c.credentialed == nil {
+		c.credentialed = map[string]bool{}
+	}
+	c.credentialed[k] = true
 }
 
 // importScheduler runs an import() from a task of its own: even a module
@@ -89,12 +103,16 @@ func (p *Page) importScheduler(re *js.Realm, cont func()) {
 		cont()
 		return
 	}
+	// An import() from a classic script uses its credentials mode.
+	cred := c.currentScript != nil && scriptCORS(c.currentScript) == "use-credentials"
 	p.post(func() {
 		if c.disposed {
 			// The fetcher rejects it ("inactive browsing context").
 			cont()
 			return
 		}
+		c.importCredentials = cred
+		defer func() { c.importCredentials = false }()
 		_, _ = c.guard(func() (js.Value, error) {
 			cont()
 			return js.Undefined, nil
@@ -288,8 +306,9 @@ func moduleClauseByte(b byte) bool {
 
 // loadModuleGraph fetches every module statically imported (transitively)
 // by code at base, then calls then: synchronously when nothing needs
-// downloading, else from a task once everything arrived.
-func (c *Context) loadModuleGraph(base *url.URL, code string, then func()) {
+// downloading, else from a task once everything arrived. The imports are
+// cors requests with credentials cors (scriptCORS), the root script's.
+func (c *Context) loadModuleGraph(base *url.URL, code, cors string, then func()) {
 	pending := 0
 	finished := false
 	visited := map[string]bool{}
@@ -311,7 +330,7 @@ func (c *Context) loadModuleGraph(base *url.URL, code string, then func()) {
 				continue
 			}
 			visited[key] = true
-			f := c.moduleSource(target)
+			f := c.moduleSource(target, cors)
 			select {
 			case <-f.done:
 				if f.err == nil {

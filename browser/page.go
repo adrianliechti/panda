@@ -124,6 +124,7 @@ type navRequest struct {
 	histEntry     *historyEntry // the entry a traversal goes to
 	initialBlank  bool          // the page's initial about:blank document
 	browserUI     bool          // started by the user agent (no navigate event)
+	userActivated bool          // its initiator had transient activation (Sec-Fetch-User)
 	emptyFragment bool          // the URL ends with an empty fragment ("#")
 	initiator     *Context      // the document that started the navigation
 	initiatorURL  *url.URL      // its URL when the fetch starts (Sec-Fetch-Site)
@@ -738,7 +739,8 @@ func (p *Page) navigate(req *navRequest) {
 		res = &fetchedDocument{url: u, body: []byte(*req.content), contentType: "text/html"}
 	} else {
 		if req.initiator != nil {
-			req.initiatorURL = req.initiator.url
+			req.initiatorURL = req.initiator.siteURL()
+			_, req.userActivated = req.initiator.activationState()
 		}
 		res, err = p.fetchDocument(req, loaderID)
 	}
@@ -852,7 +854,7 @@ func (p *Page) historyGo(delta int) {
 		c.traverseTo(&p.hist, e, true)
 		return
 	}
-	p.navigate(&navRequest{url: e.url, method: http.MethodGet, histEntry: e, histIndex: idx, browserUI: true})
+	p.navigate(&navRequest{url: e.url, method: http.MethodGet, histEntry: e, histIndex: idx, browserUI: true, userActivated: true})
 }
 
 func sameDocumentURL(a, b *url.URL) bool {

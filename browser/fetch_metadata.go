@@ -26,16 +26,18 @@ func setFetchMetadata(r *resourceRequest, h http.Header) {
 	initiator, dest, user := r.initiator, r.dest, r.userNav
 	site := ""
 	apply := func(h http.Header, u *url.URL) {
+		// Every URL of the chain counts, a hop to a URL that gets no
+		// headers (an http: one) as well.
+		if initiator == nil {
+			site = "none" // the user's own navigation, through every redirect
+		} else {
+			site = fetchSite(initiator, u, site)
+		}
 		if !metadataTarget(u) {
 			for _, k := range []string{"Sec-Fetch-Site", "Sec-Fetch-Mode", "Sec-Fetch-User", "Sec-Fetch-Dest"} {
 				h.Del(k)
 			}
 			return
-		}
-		if initiator == nil {
-			site = "none" // the user's own navigation, through every redirect
-		} else {
-			site = fetchSite(initiator, u, site)
 		}
 		h.Set("Sec-Fetch-Site", site)
 		h.Set("Sec-Fetch-Mode", mode)
@@ -74,8 +76,9 @@ func (req *navRequest) dest() string {
 }
 
 // userNav reports whether the navigation counts as user-activated for
-// Sec-Fetch-User: one the user agent started (an address typed, a reload)
-// or one a link or form submitter started.
+// Sec-Fetch-User: one the user agent started (an address typed, a reload,
+// its back button) or one whose initiator had transient activation (a
+// click or key press on the page), not a script's own navigation.
 func (req *navRequest) userNav() bool {
-	return req.browserUI || req.source != nil
+	return req.userActivated || req.browserUI && req.histEntry == nil
 }

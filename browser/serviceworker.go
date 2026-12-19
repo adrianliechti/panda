@@ -255,8 +255,8 @@ func (b *Browser) swStart(v *swVersion) bool {
 		v.ctx = c
 		c.install() // worker.js and serviceworker.js shape the global
 		if v.module {
-			c.loadModuleGraph(u, string(v.script), func() {
-				c.runModule(string(v.script), u, false)
+			c.loadModuleGraph(u, string(v.script), "anonymous", func() {
+				c.runModule(string(v.script), u, false, false)
 				ok <- true
 			})
 			return
