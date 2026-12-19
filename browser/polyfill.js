@@ -991,10 +991,14 @@
   // onX accessors for JS-implemented EventTargets: the handler is wrapped in a
   // listener registered when first set (so it runs in registration order).
   const handlerStore = new WeakMap();
+  const isProtoOf = Function.prototype.call.bind(Object.prototype.isPrototypeOf);
   function defineEventHandler(proto, name, onSet) {
+    // (the receiver must be an instance, not the prototype: TypeError)
+    const check = (that) => { if (that === proto || !isProtoOf(proto, that)) throw new TypeError('Illegal invocation'); };
     Object.defineProperty(proto, 'on' + name, {
-      get() { const h = handlerStore.get(this); return (h && h[name] && h[name].fn) || null; },
+      get() { check(this); const h = handlerStore.get(this); return (h && h[name] && h[name].fn) || null; },
       set(fn) {
+        check(this);
         let h = handlerStore.get(this);
         if (!h) handlerStore.set(this, (h = {}));
         fn = typeof fn === 'function' || (typeof fn === 'object' && fn !== null) ? fn : null;

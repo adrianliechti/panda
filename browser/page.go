@@ -893,6 +893,7 @@ func (p *Page) SetViewport(w, h int) {
 		p.viewportW, p.viewportH = w, h
 		if c != nil {
 			c.layoutCache = nil
+			c.viewportChanged(c.viewport())
 		}
 	})
 }

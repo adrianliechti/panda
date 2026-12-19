@@ -257,6 +257,10 @@ type docState struct {
 	shadowHosts                    map[*html.Node]*html.Node
 	mutationVersion                int
 	layoutCache                    *layoutState
+	viewportSeen                   [2]float64 // the viewport size the rendering update last saw (viewportChanged)
+	viewportKnown                  bool
+	viewportQueued                 bool
+	framesCheckQueued              bool                      // a check of the child frames' viewports is queued
 	ly                             *lyState                  // layout inputs and caches (layout.go)
 	cvColors                       map[cvColorKey][4]float64 // parsed canvas colors (canvas2d.go)
 	// css is the style sheet and cascade state (css_cascade.go).
@@ -863,7 +867,7 @@ var idlMethodLength = map[string]int{
 	"namedItem": 1, "getNamedItem": 1, "getNamedItemNS": 2, "setNamedItem": 1,
 	"setNamedItemNS": 1, "removeNamedItem": 1, "removeNamedItemNS": 2, "appendData": 1,
 	"insertData": 2, "deleteData": 2, "replaceData": 3, "substringData": 2, "splitText": 1,
-	"moveBefore": 2, "setHTMLUnsafe": 1, "elementFromPoint": 2, "elementsFromPoint": 2,
+	"moveBefore": 2, "setHTMLUnsafe": 1, "elementFromPoint": 2, "elementsFromPoint": 2, "caretPositionFromPoint": 2,
 	"createDocumentType": 3, "createDocument": 2, "createHTMLDocument": 0,
 	"setStart": 2, "setEnd": 2, "setStartBefore": 1, "setStartAfter": 1, "setEndBefore": 1,
 	"setEndAfter": 1, "selectNode": 1, "selectNodeContents": 1, "compareBoundaryPoints": 2,
