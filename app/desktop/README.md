@@ -1,8 +1,8 @@
 # Scout Desktop
 
 A tabbed browser for macOS 14+ and Windows 11. Scout loads, runs and
-paints the pages. The desktop window uses the platform web view for
-the controls, the page canvases and Scout's web inspector.
+paints the pages. Native surfaces display the page pixels. The platform
+web view supplies the controls and Scout's web inspector.
 
 Use Go 1.27.5+ with [Task](https://taskfile.dev). Install the Xcode
 command line tools on macOS or the WebView2 runtime on Windows.
@@ -29,11 +29,17 @@ one `browser.Browser`, with separate history, scroll positions and
 inspectors. A hidden tab stops painting. Closing its socket releases the
 page. Closing the last tab opens the start page.
 
-[`web/page.js`](web/page.js) displays the layers in canvases.
-Each binary frame has a line of JSON describing the layers and the
-updated rectangles followed by their RGBA pixels. The web view scrolls
-locally, sends input to Scout and acknowledges each frame after applying
-it. Only the window interface and the inspector run in the web view.
+[`native.go`](native.go) maps Scout's tiles, fixed content and sticky
+content to ordered go-shell image layers. Only changed rectangles need
+pixels. Scrolling moves retained images. Core Animation presents IOSurfaces
+on macOS and DirectComposition presents Direct3D 11 surfaces on Windows.
+
+[`web/page.js`](web/page.js) reports the viewport, device scale, input and
+scroll position. In native mode the socket carries page metrics without
+pixel data. If native rendering is unavailable or fails, the tab uses
+HTML canvases and receives RGBA updates over its socket. To force that
+path for comparison, run `SCOUT_RENDERER=canvas go run .` in this directory
+(on PowerShell set `$env:SCOUT_RENDERER = "canvas"` before `go run .`).
 
 | Action | macOS | Windows |
 |---|---|---|
