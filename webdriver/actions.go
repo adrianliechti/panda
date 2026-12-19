@@ -1,7 +1,8 @@
 package webdriver
 
 import (
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"math"
 	"sync"
 	"time"
@@ -9,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/adrianliechti/scout/browser"
+	"github.com/adrianliechti/scout/internal/wire"
 )
 
 // inputState holds the session's input sources (Perform Actions).
@@ -57,19 +59,19 @@ type actionSeq struct {
 }
 
 // parseActions validates an actions payload ("extract an action sequence").
-func parseActions(raw json.RawMessage) ([]actionSeq, error) {
+func parseActions(raw jsontext.Value) ([]actionSeq, error) {
 	bad := func(format string, args ...any) error {
 		return errorf(errInvalidArgument, "invalid argument: "+format, args...)
 	}
-	var seqs []map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &seqs); err != nil {
+	var seqs []map[string]jsontext.Value
+	if err := json.Unmarshal(raw, &seqs, wire.Decode); err != nil {
 		return nil, bad("actions must be an array of objects")
 	}
 	var out []actionSeq
 	for _, s := range seqs {
 		var seq actionSeq
-		_ = json.Unmarshal(s["type"], &seq.typ)
-		_ = json.Unmarshal(s["id"], &seq.id)
+		_ = json.Unmarshal(s["type"], &seq.typ, wire.Decode)
+		_ = json.Unmarshal(s["id"], &seq.id, wire.Decode)
 		switch seq.typ {
 		case "none", "key", "pointer", "wheel":
 		default:
@@ -84,7 +86,7 @@ func parseActions(raw json.RawMessage) ([]actionSeq, error) {
 				PointerType string `json:"pointerType"`
 			}
 			if p, ok := s["parameters"]; ok && string(p) != "null" {
-				if err := json.Unmarshal(p, &params); err != nil {
+				if err := json.Unmarshal(p, &params, wire.Decode); err != nil {
 					return nil, bad("pointer parameters must be an object")
 				}
 				if params.PointerType != "" {
@@ -95,8 +97,8 @@ func parseActions(raw json.RawMessage) ([]actionSeq, error) {
 				return nil, bad("unknown pointer type %q", seq.pointerType)
 			}
 		}
-		var items []map[string]json.RawMessage
-		if err := json.Unmarshal(s["actions"], &items); err != nil {
+		var items []map[string]jsontext.Value
+		if err := json.Unmarshal(s["actions"], &items, wire.Decode); err != nil {
 			return nil, bad("the actions of %s must be an array of objects", seq.id)
 		}
 		for _, it := range items {
@@ -111,19 +113,19 @@ func parseActions(raw json.RawMessage) ([]actionSeq, error) {
 	return out, nil
 }
 
-func parseAction(srcType string, it map[string]json.RawMessage) (action, error) {
+func parseAction(srcType string, it map[string]jsontext.Value) (action, error) {
 	bad := func(format string, args ...any) (action, error) {
 		return action{}, errorf(errInvalidArgument, "invalid argument: "+format, args...)
 	}
 	var a action
-	_ = json.Unmarshal(it["type"], &a.typ)
+	_ = json.Unmarshal(it["type"], &a.typ, wire.Decode)
 	num := func(k string, integer bool) (float64, bool, error) {
 		raw, ok := it[k]
 		if !ok || string(raw) == "null" {
 			return 0, false, nil
 		}
 		var v float64
-		if err := json.Unmarshal(raw, &v); err != nil || (integer && v != math.Trunc(v)) {
+		if err := json.Unmarshal(raw, &v, wire.Decode); err != nil || (integer && v != math.Trunc(v)) {
 			return 0, false, errorf(errInvalidArgument, "invalid argument: %s must be a number", k)
 		}
 		return v, true, nil
@@ -151,7 +153,7 @@ func parseAction(srcType string, it map[string]json.RawMessage) (action, error) 
 	}
 	switch a.typ {
 	case "keyDown", "keyUp":
-		if err := json.Unmarshal(it["value"], &a.value); err != nil || !singleGrapheme(a.value) {
+		if err := json.Unmarshal(it["value"], &a.value, wire.Decode); err != nil || !singleGrapheme(a.value) {
 			return bad("the value of a %s action must be a single key", a.typ)
 		}
 	case "pointerDown", "pointerUp":
@@ -180,7 +182,7 @@ func parseAction(srcType string, it map[string]json.RawMessage) (action, error) 
 		if raw, ok := it["origin"]; ok && string(raw) != "null" {
 			var s string
 			var ref map[string]any
-			if json.Unmarshal(raw, &s) == nil {
+			if json.Unmarshal(raw, &s, wire.Decode) == nil {
 				if s != "viewport" && s != "pointer" {
 					return bad("unknown origin %q", s)
 				}
@@ -188,7 +190,7 @@ func parseAction(srcType string, it map[string]json.RawMessage) (action, error) 
 					return bad("a scroll cannot have the pointer as origin")
 				}
 				a.origin = s
-			} else if json.Unmarshal(raw, &ref) == nil {
+			} else if json.Unmarshal(raw, &ref, wire.Decode) == nil {
 				id, _ := ref[elementKey].(string)
 				if ref["type"] == "element" { // BiDi: {type: "element", element: {sharedId}}
 					el, _ := ref["element"].(map[string]any)

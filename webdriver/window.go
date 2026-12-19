@@ -1,12 +1,13 @@
 package webdriver
 
 import (
-	"encoding/json"
+	"encoding/json/v2"
 	"math"
 
 	"golang.org/x/net/html"
 
 	"github.com/adrianliechti/scout/browser"
+	"github.com/adrianliechti/scout/internal/wire"
 )
 
 func windowHandle(_ *Server, ss *Session, _ *request) (any, error) {
@@ -119,12 +120,12 @@ func switchToFrame(_ *Server, ss *Session, r *request) (any, error) {
 	}
 	var idx float64
 	var ref map[string]any
-	byIndex := json.Unmarshal(raw, &idx) == nil
+	byIndex := json.Unmarshal(raw, &idx, wire.Decode) == nil
 	if byIndex {
 		if idx < 0 || idx > math.MaxUint16 || idx != math.Trunc(idx) {
 			return nil, errorf(errInvalidArgument, "frame index must be an integer between 0 and 65535")
 		}
-	} else if json.Unmarshal(raw, &ref) != nil || ref[elementKey] == nil {
+	} else if json.Unmarshal(raw, &ref, wire.Decode) != nil || ref[elementKey] == nil {
 		return nil, errorf(errInvalidArgument, "frame id must be null, a number or an element reference")
 	}
 	var next browser.Frame
@@ -213,7 +214,7 @@ func setWindowRect(_ *Server, ss *Session, r *request) (any, error) {
 			return 0, false, nil
 		}
 		var v float64
-		if err := json.Unmarshal(raw, &v); err != nil || v < lo || v > hi {
+		if err := json.Unmarshal(raw, &v, wire.Decode); err != nil || v < lo || v > hi {
 			return 0, false, errorf(errInvalidArgument, "%s must be a number between %v and %v", k, lo, hi)
 		}
 		return v, true, nil

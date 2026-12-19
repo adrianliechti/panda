@@ -2,7 +2,7 @@ package main
 
 import (
 	"bytes"
-	"encoding/json"
+	"encoding/json/v2"
 	"fmt"
 	"image"
 	"image/color"
@@ -16,6 +16,8 @@ import (
 	"golang.org/x/image/font"
 	"golang.org/x/image/font/basicfont"
 	"golang.org/x/image/math/fixed"
+
+	"github.com/adrianliechti/scout/internal/wire"
 )
 
 // ---------------------------------------------------------------------------
@@ -108,7 +110,7 @@ type elem struct {
 
 func parseDump(s string) ([]elem, error) {
 	var es []elem
-	if err := json.Unmarshal([]byte(s), &es); err != nil {
+	if err := json.Unmarshal([]byte(s), &es, wire.Decode); err != nil {
 		return nil, err
 	}
 	return es, nil

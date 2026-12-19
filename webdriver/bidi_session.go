@@ -1,10 +1,12 @@
 package webdriver
 
 import (
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"sort"
 
 	"github.com/adrianliechti/scout/browser"
+	"github.com/adrianliechti/scout/internal/wire"
 )
 
 func init() {
@@ -118,8 +120,8 @@ func init() {
 			State         string
 			Width, Height *int
 		}
-		raw, _ := json.Marshal(r.params)
-		_ = json.Unmarshal(raw, &p)
+		raw, _ := json.Marshal(r.params, wire.Encode)
+		_ = json.Unmarshal(raw, &p, wire.Decode)
 		if p.State == "normal" && p.Width != nil && p.Height != nil && *p.Width > 0 && *p.Height > 0 {
 			b.ps.page.SetViewport(*p.Width, *p.Height)
 		}
@@ -139,7 +141,7 @@ func bidiNewSession(ss *Session, r *bidiRequest) (any, error) {
 	}
 	req := &request{body: r.params}
 	if !req.has("capabilities") {
-		req.body = map[string]json.RawMessage{"capabilities": json.RawMessage(`{}`)}
+		req.body = map[string]jsontext.Value{"capabilities": jsontext.Value(`{}`)}
 		for k, v := range r.params {
 			req.body[k] = v
 		}

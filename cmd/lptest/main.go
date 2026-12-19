@@ -13,7 +13,8 @@ import (
 	"crypto/sha1"
 	"encoding/base64"
 	"encoding/binary"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"flag"
 	"fmt"
 	"io"
@@ -31,6 +32,7 @@ import (
 	"time"
 
 	"github.com/adrianliechti/scout/browser"
+	"github.com/adrianliechti/scout/internal/wire"
 )
 
 const testRoot = "src/browser/tests"
@@ -143,7 +145,7 @@ func main() {
 	}
 	fmt.Printf("\n%d/%d passed (%.1f%%)\n", pass, len(tests), 100*float64(pass)/float64(max(1, len(tests))))
 	if *jsonOut != "" {
-		b, _ := json.MarshalIndent(results, "", "  ")
+		b, _ := json.Marshal(results, wire.Encode, jsontext.WithIndent("  "))
 		if err := os.WriteFile(*jsonOut, b, 0o644); err != nil {
 			fatal(err)
 		}

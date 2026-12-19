@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"github.com/adrianliechti/scout/browser"
+	"github.com/adrianliechti/scout/internal/wire"
 	"github.com/adrianliechti/scout/js"
 )
 
@@ -214,7 +215,7 @@ func (in *Inspector) Connect(send func(messages []byte)) *Frontend {
 // handled.
 func (f *Frontend) Handle(message []byte) {
 	var r request
-	if err := json.Unmarshal(message, &r); err != nil || r.Method == "" {
+	if err := json.Unmarshal(message, &r, wire.Decode); err != nil || r.Method == "" {
 		f.reply(r.ID, nil, errors.New("malformed message"))
 		return
 	}
@@ -360,20 +361,15 @@ func (f *Frontend) event(method string, params any) {
 	f.queue(map[string]any{"method": method, "params": params})
 }
 
-// jsonOptions encode messages: map keys in order, and strings that are
-// not UTF-8 (a server's header in Latin-1) with replacement characters, as
-// encoding/json v1 did, rather than failing.
-var jsonOptions = json.JoinOptions(json.Deterministic(true), jsontext.AllowInvalidUTF8(true))
-
 func (f *Frontend) queue(m map[string]any) {
-	b, err := json.Marshal(m, jsonOptions)
+	b, err := json.Marshal(m, wire.Encode)
 	if err != nil {
 		// a reply still answers its request
 		failed := map[string]any{"method": "Inspector.error", "params": map[string]string{"message": err.Error()}}
 		if id, ok := m["id"]; ok {
 			failed = map[string]any{"id": id, "error": "the reply could not be encoded: " + err.Error()}
 		}
-		b, _ = json.Marshal(failed, jsonOptions)
+		b, _ = json.Marshal(failed, wire.Encode)
 	}
 	f.outMu.Lock()
 	if !f.closed {
@@ -419,7 +415,7 @@ var methods = map[string]handler{}
 func decode[T any](r *request) (T, error) {
 	var p T
 	if len(r.Params) > 0 && string(r.Params) != "null" {
-		if err := json.Unmarshal(r.Params, &p, json.MatchCaseInsensitiveNames(true)); err != nil {
+		if err := json.Unmarshal(r.Params, &p, wire.Decode); err != nil {
 			return p, fmt.Errorf("invalid parameters: %v", err)
 		}
 	}

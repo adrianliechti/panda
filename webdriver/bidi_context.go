@@ -3,7 +3,8 @@ package webdriver
 import (
 	"context"
 	"encoding/base64"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"net/url"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"github.com/adrianliechti/scout/ax"
 	"github.com/adrianliechti/scout/browser"
 	"github.com/adrianliechti/scout/internal/jsport"
+	"github.com/adrianliechti/scout/internal/wire"
 	"github.com/adrianliechti/scout/js"
 )
 
@@ -494,7 +496,7 @@ func bidiScreenshot(ss *Session, r *bidiRequest) (any, error) {
 	default:
 		return nil, errorf(errUnsupportedOperation, "unsupported image format %s", format.Type)
 	}
-	var clip map[string]json.RawMessage
+	var clip map[string]jsontext.Value
 	if err := r.decode("clip", &clip, false); err != nil {
 		return nil, err
 	}
@@ -510,12 +512,12 @@ func bidiScreenshot(ss *Session, r *bidiRequest) (any, error) {
 			return nil
 		}
 		var typ string
-		_ = json.Unmarshal(clip["type"], &typ)
+		_ = json.Unmarshal(clip["type"], &typ, wire.Decode)
 		switch typ {
 		case "box":
 			var x, y, w, h float64
 			for k, p := range map[string]*float64{"x": &x, "y": &y, "width": &w, "height": &h} {
-				if err := json.Unmarshal(clip[k], p); err != nil {
+				if err := json.Unmarshal(clip[k], p, wire.Decode); err != nil {
 					return errorf(errInvalidArgument, "clip.%s must be a number", k)
 				}
 			}
@@ -634,7 +636,7 @@ func bidiLocateNodes(ss *Session, r *bidiRequest) (any, error) {
 	}
 	var loc struct {
 		Type  string
-		Value json.RawMessage
+		Value jsontext.Value
 		// innerText options
 		IgnoreCase bool
 		MatchType  string
@@ -649,7 +651,7 @@ func bidiLocateNodes(ss *Session, r *bidiRequest) (any, error) {
 			return nil, errorf(errInvalidArgument, "maxNodeCount must be a positive integer")
 		}
 	}
-	var starts []json.RawMessage
+	var starts []jsontext.Value
 	if err := r.decode("startNodes", &starts, false); err != nil {
 		return nil, err
 	}
@@ -684,19 +686,19 @@ func bidiLocateNodes(ss *Session, r *bidiRequest) (any, error) {
 		switch loc.Type {
 		case "css":
 			var sel string
-			if json.Unmarshal(loc.Value, &sel) != nil {
+			if json.Unmarshal(loc.Value, &sel, wire.Decode) != nil {
 				return errorf(errInvalidArgument, "the css locator needs a string")
 			}
 			res, err = w.CallFunction(locateCSSJS, js.Undefined, rootArr, js.Str(sel), js.Int(int64(maxCount)))
 		case "xpath":
 			var expr string
-			if json.Unmarshal(loc.Value, &expr) != nil {
+			if json.Unmarshal(loc.Value, &expr, wire.Decode) != nil {
 				return errorf(errInvalidArgument, "the xpath locator needs a string")
 			}
 			res, err = w.CallFunction(locateXPathJS, js.Undefined, rootArr, js.Str(expr), js.Int(int64(maxCount)))
 		case "innerText":
 			var text string
-			if json.Unmarshal(loc.Value, &text) != nil || text == "" {
+			if json.Unmarshal(loc.Value, &text, wire.Decode) != nil || text == "" {
 				return errorf(errInvalidArgument, "the innerText locator needs a non-empty string")
 			}
 			depth := -1
@@ -707,13 +709,13 @@ func bidiLocateNodes(ss *Session, r *bidiRequest) (any, error) {
 				js.Bool(loc.IgnoreCase), js.Int(int64(depth)), js.Int(int64(maxCount)))
 		case "accessibility":
 			var v struct{ Role, Name string }
-			if json.Unmarshal(loc.Value, &v) != nil || (v.Role == "" && v.Name == "") {
+			if json.Unmarshal(loc.Value, &v, wire.Decode) != nil || (v.Role == "" && v.Name == "") {
 				return errorf(errInvalidArgument, "the accessibility locator needs a role or a name")
 			}
 			res, err = ss.locateAX(w, rootArr, v.Role, v.Name, maxCount)
 		case "context":
 			var v struct{ Context string }
-			if json.Unmarshal(loc.Value, &v) != nil {
+			if json.Unmarshal(loc.Value, &v, wire.Decode) != nil {
 				return errorf(errInvalidArgument, "the context locator needs a context")
 			}
 			child := ss.contextByID(v.Context)

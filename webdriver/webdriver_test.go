@@ -3,7 +3,7 @@ package webdriver
 import (
 	"bytes"
 	"encoding/base64"
-	"encoding/json"
+	"encoding/json/v2"
 	"image/png"
 	"io"
 	"net/http"
@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/adrianliechti/scout/browser"
+	"github.com/adrianliechti/scout/internal/wire"
 )
 
 const indexHTML = `<!doctype html>
@@ -77,7 +78,7 @@ func (d *wd) raw(method, path string, body any) (int, map[string]any) {
 	d.t.Helper()
 	var rd io.Reader
 	if body != nil {
-		b, _ := json.Marshal(body)
+		b, _ := json.Marshal(body, wire.Encode)
 		rd = bytes.NewReader(b)
 	}
 	req, _ := http.NewRequest(method, d.base+path, rd)
@@ -90,7 +91,7 @@ func (d *wd) raw(method, path string, body any) (int, map[string]any) {
 	}
 	defer resp.Body.Close()
 	var m map[string]any
-	if err := json.NewDecoder(resp.Body).Decode(&m); err != nil {
+	if err := json.UnmarshalRead(resp.Body, &m, wire.Decode); err != nil {
 		d.t.Fatalf("%s %s: bad response: %v", method, path, err)
 	}
 	return resp.StatusCode, m

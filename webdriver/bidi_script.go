@@ -1,7 +1,8 @@
 package webdriver
 
 import (
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"strconv"
 	"strings"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/adrianliechti/scout/browser"
 	"github.com/adrianliechti/scout/internal/jsport"
+	"github.com/adrianliechti/scout/internal/wire"
 	"github.com/adrianliechti/scout/js"
 	"github.com/adrianliechti/scout/js/parser"
 )
@@ -31,17 +33,17 @@ func serializationOpts(r *bidiRequest) (serOpts, error) {
 	return parseSerOpts(r.params["serializationOptions"])
 }
 
-func parseSerOpts(raw json.RawMessage) (serOpts, error) {
+func parseSerOpts(raw jsontext.Value) (serOpts, error) {
 	o := defaultSerOpts
 	var p struct {
-		MaxDomDepth       *json.RawMessage
-		MaxObjectDepth    *json.RawMessage
+		MaxDomDepth       *jsontext.Value
+		MaxObjectDepth    *jsontext.Value
 		IncludeShadowTree string
 	}
-	if err := json.Unmarshal(raw, &p); err != nil {
+	if err := json.Unmarshal(raw, &p, wire.Decode); err != nil {
 		return o, errorf(errInvalidArgument, "serializationOptions: %v", jsonErrText(err))
 	}
-	depth := func(raw *json.RawMessage, def int) (int, error) {
+	depth := func(raw *jsontext.Value, def int) (int, error) {
 		if raw == nil {
 			return def, nil
 		}
@@ -49,7 +51,7 @@ func parseSerOpts(raw json.RawMessage) (serOpts, error) {
 			return -1, nil
 		}
 		var n int
-		if json.Unmarshal(*raw, &n) != nil || n < 0 {
+		if json.Unmarshal(*raw, &n, wire.Decode) != nil || n < 0 {
 			return 0, errorf(errInvalidArgument, "serialization depths must be non-negative integers or null")
 		}
 		return n, nil
@@ -127,9 +129,9 @@ func (ss *Session) sharedNode(c *browser.Context, id string) (*html.Node, error)
 }
 
 // nodeRef resolves a SharedReference parameter in document c.
-func (ss *Session) nodeRef(c *browser.Context, raw json.RawMessage) (*html.Node, error) {
+func (ss *Session) nodeRef(c *browser.Context, raw jsontext.Value) (*html.Node, error) {
 	var ref struct{ SharedID string }
-	if err := json.Unmarshal(raw, &ref); err != nil || ref.SharedID == "" {
+	if err := json.Unmarshal(raw, &ref, wire.Decode); err != nil || ref.SharedID == "" {
 		return nil, errorf(errInvalidArgument, "expected a node reference ({sharedId})")
 	}
 	return ss.sharedNode(c, ref.SharedID)
@@ -140,10 +142,10 @@ func (ss *Session) nodeRef(c *browser.Context, raw json.RawMessage) (*html.Node,
 func (ss *Session) channelFn(c *browser.Context, re *realm, spec string) (js.Value, error) {
 	var ch struct {
 		Channel              string
-		SerializationOptions json.RawMessage
+		SerializationOptions jsontext.Value
 		Ownership            string
 	}
-	if err := json.Unmarshal([]byte(spec), &ch); err != nil || ch.Channel == "" {
+	if err := json.Unmarshal([]byte(spec), &ch, wire.Decode); err != nil || ch.Channel == "" {
 		return js.Undefined, errorf(errInvalidArgument, "a channel value needs a channel id")
 	}
 	o := defaultSerOpts
@@ -241,7 +243,7 @@ func init() {
 		if err != nil {
 			return nil, err
 		}
-		var args []json.RawMessage
+		var args []jsontext.Value
 		if err := r.decode("arguments", &args, false); err != nil {
 			return nil, err
 		}
@@ -330,7 +332,7 @@ func init() {
 		}
 		for _, a := range p.args {
 			var x struct{ Type string }
-			if json.Unmarshal(a, &x) != nil || x.Type != "channel" {
+			if json.Unmarshal(a, &x, wire.Decode) != nil || x.Type != "channel" {
 				return nil, errorf(errInvalidArgument, "preload script arguments must be channels")
 			}
 		}
@@ -580,7 +582,7 @@ func parseStack(s string) []any {
 type preloadScript struct {
 	id       string
 	fn       string
-	args     []json.RawMessage // channels
+	args     []jsontext.Value // channels
 	sandbox  string
 	contexts map[string]bool // top-level browsing contexts; nil: all
 	users    map[string]bool

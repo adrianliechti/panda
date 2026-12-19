@@ -1,9 +1,11 @@
 package webdriver
 
 import (
-	"encoding/json"
+	"encoding/json/v2"
 	"strings"
 	"testing"
+
+	"github.com/adrianliechti/scout/internal/wire"
 )
 
 // Serializing results and console arguments, and deserializing arguments,
@@ -42,7 +44,7 @@ func TestBiDiSerializationInvisible(t *testing.T) {
 
 	r := c.call("script.evaluate", map[string]any{"expression": "big", "target": map[string]any{"context": id},
 		"awaitPromise": false, "serializationOptions": map[string]any{"maxObjectDepth": 3, "maxDomDepth": 1}})
-	got, _ := json.Marshal(r["result"])
+	got, _ := json.Marshal(r["result"], wire.Encode)
 	for _, want := range []string{
 		`["n",{"type":"number","value":1}]`,
 		`{"type":"map","value":[[{"type":"number","value":1},{"type":"string","value":"one"}],["k",{"type":"object","value":[["deep",{"type":"boolean","value":true}]]}]]}`,

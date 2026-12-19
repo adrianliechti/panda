@@ -21,7 +21,8 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -36,6 +37,7 @@ import (
 
 	"github.com/adrianliechti/scout"
 	"github.com/adrianliechti/scout/browser"
+	"github.com/adrianliechti/scout/internal/wire"
 )
 
 // Options configures a Server.
@@ -191,8 +193,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if len(strings.TrimSpace(string(body))) == 0 {
 			body = []byte("{}")
 		}
-		var obj map[string]json.RawMessage
-		if err := json.Unmarshal(body, &obj); err != nil || obj == nil {
+		var obj map[string]jsontext.Value
+		if err := json.Unmarshal(body, &obj, wire.Decode); err != nil || obj == nil {
 			writeErr(w, errorf(errInvalidArgument, "the request body must be a JSON object"))
 			return
 		}
@@ -300,10 +302,10 @@ func writeError(w http.ResponseWriter, e *Error, status int) {
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
-	b, err := json.Marshal(v)
+	b, err := json.Marshal(v, wire.Encode)
 	if err != nil {
 		b, _ = json.Marshal(map[string]any{"value": map[string]any{
-			"error": errUnknown, "message": "cannot encode the result: " + err.Error(), "stacktrace": ""}})
+			"error": errUnknown, "message": "cannot encode the result: " + err.Error(), "stacktrace": ""}}, wire.Encode)
 		status = http.StatusInternalServerError
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")

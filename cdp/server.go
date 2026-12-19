@@ -5,7 +5,8 @@ package cdp
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -21,6 +22,7 @@ import (
 
 	"github.com/adrianliechti/scout"
 	"github.com/adrianliechti/scout/browser"
+	"github.com/adrianliechti/scout/internal/wire"
 )
 
 // Options configures a Server.
@@ -235,9 +237,9 @@ func (s *Server) jsonTarget(t *target, host string) map[string]any {
 
 func writeJSON(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=UTF-8")
-	enc := json.NewEncoder(w)
-	enc.SetIndent("", "   ")
-	_ = enc.Encode(v)
+	if json.MarshalWrite(w, v, wire.Encode, jsontext.WithIndent("   ")) == nil {
+		_, _ = io.WriteString(w, "\n")
+	}
 }
 
 // ---------------------------------------------------------------------------

@@ -1,13 +1,14 @@
 package cdp
 
 import (
-	"encoding/json"
+	"encoding/json/v2"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/adrianliechti/scout/browser"
+	"github.com/adrianliechti/scout/internal/wire"
 )
 
 // Describing values for Runtime.consoleAPICalled and evaluate results runs
@@ -22,7 +23,7 @@ func TestRemoteObjectsInvisible(t *testing.T) {
 		t.Fatal(err)
 	}
 	var ver map[string]string
-	_ = json.NewDecoder(resp.Body).Decode(&ver)
+	_ = json.UnmarshalRead(resp.Body, &ver, wire.Decode)
 	resp.Body.Close()
 	c := dial(t, ver["webSocketDebuggerUrl"])
 	defer c.ws.CloseNow()

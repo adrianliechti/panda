@@ -2,7 +2,8 @@ package webdriver
 
 import (
 	"crypto/tls"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"math"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/adrianliechti/scout/browser"
+	"github.com/adrianliechti/scout/internal/wire"
 	"github.com/adrianliechti/scout/js"
 )
 
@@ -772,11 +774,11 @@ func setTimeouts(_ *Server, ss *Session, r *request) (any, error) {
 
 // parseTimeouts applies a timeouts object to t. The legacy JSON Wire form
 // {"type": "implicit", "ms": 1000} is accepted too.
-func parseTimeouts(obj map[string]json.RawMessage, t timeouts) (timeouts, error) {
+func parseTimeouts(obj map[string]jsontext.Value, t timeouts) (timeouts, error) {
 	if typ, ok := obj["type"]; ok {
 		var k string
 		var ms float64
-		if json.Unmarshal(typ, &k) == nil && json.Unmarshal(obj["ms"], &ms) == nil {
+		if json.Unmarshal(typ, &k, wire.Decode) == nil && json.Unmarshal(obj["ms"], &ms, wire.Decode) == nil {
 			switch k {
 			case "implicit":
 				t.implicit = int64(ms)
@@ -801,7 +803,7 @@ func parseTimeouts(obj map[string]json.RawMessage, t timeouts) (timeouts, error)
 			continue
 		}
 		var v float64
-		if err := json.Unmarshal(raw, &v); err != nil || v < 0 || v > 1<<53-1 || v != math.Trunc(v) {
+		if err := json.Unmarshal(raw, &v, wire.Decode); err != nil || v < 0 || v > 1<<53-1 || v != math.Trunc(v) {
 			return t, errorf(errInvalidArgument, "%s timeout must be an integer between 0 and 2^53 - 1", k)
 		}
 		switch k {
@@ -826,23 +828,23 @@ var browserNames = map[string]bool{"scout": true, "chrome": true, "chromium": tr
 // processCapabilities validates and merges the requested capabilities and
 // returns the first set scout matches.
 func processCapabilities(r *request) (map[string]any, error) {
-	var always map[string]json.RawMessage
-	var first []map[string]json.RawMessage
+	var always map[string]jsontext.Value
+	var first []map[string]jsontext.Value
 	if raw, ok := r.body["capabilities"]; ok && string(raw) != "null" {
 		var c struct {
-			AlwaysMatch json.RawMessage `json:"alwaysMatch"`
-			FirstMatch  json.RawMessage `json:"firstMatch"`
+			AlwaysMatch jsontext.Value `json:"alwaysMatch"`
+			FirstMatch  jsontext.Value `json:"firstMatch"`
 		}
-		if err := json.Unmarshal(raw, &c); err != nil {
+		if err := json.Unmarshal(raw, &c, wire.Decode); err != nil {
 			return nil, errorf(errInvalidArgument, "capabilities must be a JSON object")
 		}
 		if len(c.AlwaysMatch) > 0 && string(c.AlwaysMatch) != "null" {
-			if err := json.Unmarshal(c.AlwaysMatch, &always); err != nil {
+			if err := json.Unmarshal(c.AlwaysMatch, &always, wire.Decode); err != nil {
 				return nil, errorf(errInvalidArgument, "alwaysMatch must be a JSON object")
 			}
 		}
 		if len(c.FirstMatch) > 0 && string(c.FirstMatch) != "null" {
-			if err := json.Unmarshal(c.FirstMatch, &first); err != nil {
+			if err := json.Unmarshal(c.FirstMatch, &first, wire.Decode); err != nil {
 				return nil, errorf(errInvalidArgument, "firstMatch must be an array of JSON objects")
 			}
 			if len(first) == 0 {
@@ -851,9 +853,9 @@ func processCapabilities(r *request) (map[string]any, error) {
 		}
 	} else if raw, ok := r.body["desiredCapabilities"]; ok {
 		// JSON Wire Protocol clients: keep the W3C capabilities.
-		var legacy map[string]json.RawMessage
-		if err := json.Unmarshal(raw, &legacy); err == nil {
-			always = map[string]json.RawMessage{}
+		var legacy map[string]jsontext.Value
+		if err := json.Unmarshal(raw, &legacy, wire.Decode); err == nil {
+			always = map[string]jsontext.Value{}
 			for k, v := range legacy {
 				if _, err := validateCap(k, v); err == nil {
 					always[k] = v
@@ -862,7 +864,7 @@ func processCapabilities(r *request) (map[string]any, error) {
 		}
 	}
 	if len(first) == 0 {
-		first = []map[string]json.RawMessage{{}}
+		first = []map[string]jsontext.Value{{}}
 	}
 	base, err := validateCaps(always)
 	if err != nil {
@@ -893,7 +895,7 @@ func processCapabilities(r *request) (map[string]any, error) {
 	return nil, errorf(errSessionNotCreated, "session not created: no matching capabilities found (%s)", strings.Join(errs, "; "))
 }
 
-func validateCaps(m map[string]json.RawMessage) (map[string]any, error) {
+func validateCaps(m map[string]jsontext.Value) (map[string]any, error) {
 	out := map[string]any{}
 	for k, raw := range m {
 		if string(raw) == "null" {
@@ -908,10 +910,10 @@ func validateCaps(m map[string]json.RawMessage) (map[string]any, error) {
 	return out, nil
 }
 
-func validateCap(name string, raw json.RawMessage) (any, error) {
+func validateCap(name string, raw jsontext.Value) (any, error) {
 	bad := func(what string) error { return errorf(errInvalidArgument, "capability %s must be %s", name, what) }
 	var v any
-	if err := json.Unmarshal(raw, &v); err != nil {
+	if err := json.Unmarshal(raw, &v, wire.Decode); err != nil {
 		return nil, bad("valid JSON")
 	}
 	switch name {
@@ -943,8 +945,8 @@ func validateCap(name string, raw json.RawMessage) (any, error) {
 		}
 		return m, nil
 	case "timeouts":
-		var obj map[string]json.RawMessage
-		if json.Unmarshal(raw, &obj) != nil {
+		var obj map[string]jsontext.Value
+		if json.Unmarshal(raw, &obj, wire.Decode) != nil {
 			return nil, bad("an object")
 		}
 		return parseTimeouts(obj, timeouts{script: 30000, pageLoad: 300000})
