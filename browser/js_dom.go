@@ -471,6 +471,37 @@ func (c *Context) validateElementName(name string) {
 	}
 }
 
+// validateAndExtract is DOM "validate and extract" for createElementNS,
+// setAttributeNS and the like: the prefix (before the first colon) must
+// be a valid namespace prefix and the rest a valid element (or attribute)
+// local name, else InvalidCharacterError; a prefix needs a namespace, and
+// xml and xmlns their own, else NamespaceError. ns is the namespace URI
+// ("" for null).
+func (c *Context) validateAndExtract(ns, qname string, element bool) (prefix, local string) {
+	local = qname
+	i := strings.IndexByte(qname, ':')
+	if i >= 0 {
+		prefix, local = qname[:i], qname[i+1:]
+		if prefix == "" || strings.ContainsAny(prefix, "\t\n\f\r />\x00") {
+			c.throwDOM("InvalidCharacterError", "The string contains invalid characters.")
+		}
+	}
+	if element {
+		c.validateElementName(local)
+	} else {
+		c.validateAttrName(local)
+	}
+	const xmlNS, xmlnsNS = "http://www.w3.org/XML/1998/namespace", "http://www.w3.org/2000/xmlns/"
+	switch {
+	case i >= 0 && ns == "":
+		c.throwDOM("NamespaceError", "The namespace URI provided ('') is not valid for the qualified name provided ('"+qname+"').")
+	case prefix == "xml" && ns != xmlNS,
+		(qname == "xmlns" || prefix == "xmlns") != (ns == xmlnsNS):
+		c.throwDOM("NamespaceError", "The namespace URI provided ('"+ns+"') is not valid for the qualified name provided ('"+qname+"').")
+	}
+	return prefix, local
+}
+
 func (c *Context) validateName(name string) {
 	if !nameStartRe.MatchString(name) {
 		c.throwDOM("InvalidCharacterError", "The string contains invalid characters.")
@@ -1328,11 +1359,7 @@ func (c *Context) installElement(elem *class) {
 		n := c.thisElement(call.This())
 		ns := nsAttr(call.Arg(0))
 		qname := call.String(1)
-		c.validateName(qname)
-		local := qname
-		if i := strings.IndexByte(qname, ':'); i >= 0 {
-			local = qname[i+1:]
-		}
+		_, local := c.validateAndExtract(nsArg(call.Arg(0)), qname, false)
 		val := call.String(2)
 		if ns == "" {
 			c.setAttribute(n, local, val)
@@ -1796,6 +1823,11 @@ func (c *Context) installAttr(node *class) {
 		}
 		dt := &html.Node{Type: html.DoctypeNode, Data: name}
 		dt.Attr = []html.Attribute{{Key: "public", Val: call.String(1)}, {Key: "system", Val: call.String(2)}}
+		if o, ok := asObj(call.This()); ok {
+			if d := c.implDocs[o]; d != nil && d != c.doc {
+				c.nodeDocs[dt] = d // its node document is the implementation's
+			}
+		}
 		return c.wrap(dt), nil
 	})
 }
@@ -2140,10 +2172,17 @@ func (c *Context) installDocument(document *class) {
 		return v, nil
 	})
 	document.getter("implementation", func(this js.Value) (js.Value, error) {
-		if c.domImpl == nil {
-			c.domImpl = c.classes["DOMImplementation"].instance()
+		// one per document: the nodes it creates belong to that document
+		d := docOf(this)
+		if c.domImpls == nil {
+			c.domImpls, c.implDocs = map[*html.Node]*js.Object{}, map[*js.Object]*html.Node{}
 		}
-		return c.domImpl.Value(), nil
+		impl := c.domImpls[d]
+		if impl == nil {
+			impl = c.classes["DOMImplementation"].instance()
+			c.domImpls[d], c.implDocs[impl] = impl, d
+		}
+		return impl.Value(), nil
 	})
 	document.getter("fonts", func(this js.Value) (js.Value, error) {
 		if c.fonts.IsUndefined() {
@@ -2190,7 +2229,7 @@ func (c *Context) installDocument(document *class) {
 	document.method("createElementNS", func(call *js.Call) (js.Value, error) {
 		ns := nsFromURI(nsArg(call.Arg(0)))
 		qname := call.String(1)
-		c.validateName(qname)
+		c.validateAndExtract(nsArg(call.Arg(0)), qname, true)
 		var n *html.Node
 		if ns == "" && nsArg(call.Arg(0)) == nsHTML {
 			// No lowercasing: createElementNS(HTML, "DIV") is an unknown element.

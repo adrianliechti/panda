@@ -1076,6 +1076,9 @@ func (r *Runtime) arrayJoin(o *Object, sepv Value) *String {
 		if !v.IsNullish() {
 			b.writeString(r.toString(v))
 		}
+		if b.len() > maxStringLength {
+			panic(r.newRangeError("Invalid string length"))
+		}
 	}
 	return b.String()
 }

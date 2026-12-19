@@ -223,6 +223,20 @@ func (s *String) Compare(o *String) int {
 }
 
 // concatStrings concatenates two strings.
+// maxStringLength is the longest string V8 makes (String::kMaxLength on
+// 64-bit): longer ones throw a RangeError, where holding them could run
+// the process out of memory.
+const maxStringLength = 1<<29 - 24
+
+// concat is concatStrings for script: a result longer than maxStringLength
+// throws RangeError.
+func (r *Runtime) concat(a, b *String) *String {
+	if a.n+b.n > maxStringLength {
+		panic(r.newRangeError("Invalid string length"))
+	}
+	return concatStrings(a, b)
+}
+
 func concatStrings(a, b *String) *String {
 	if a.n == 0 {
 		return b

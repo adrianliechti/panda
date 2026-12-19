@@ -608,12 +608,12 @@ func (r *Runtime) addValues(a, b Value) Value {
 		return Number(a.n + b.n)
 	}
 	if a.k == KindString && b.k == KindString {
-		return strVal(concatStrings(a.str(), b.str()))
+		return strVal(r.concat(a.str(), b.str()))
 	}
 	pa := r.toPrimitive(a, hintDefault)
 	pb := r.toPrimitive(b, hintDefault)
 	if pa.k == KindString || pb.k == KindString {
-		return strVal(concatStrings(r.toString(pa), r.toString(pb)))
+		return strVal(r.concat(r.toString(pa), r.toString(pb)))
 	}
 	na := r.toNumeric(pa)
 	nb := r.toNumeric(pb)
