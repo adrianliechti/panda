@@ -266,6 +266,9 @@ type compLayer struct {
 	// the parts of frames' documents its frame elements show, where a
 	// frame's video cuts it (media_frames.go)
 	frameParts map[*html.Node]framePart
+	// what it paints of videos with a layer and controls: their poster
+	// (below the layer), or their controls (above it)
+	videoParts map[*html.Node]videoPart
 
 	// a fixed or sticky layer's content: the area its items paint
 	// (device px), the image's top left corner and size (device px), and
@@ -380,14 +383,15 @@ func (cp *Compositor) frame(c *Context, o CompositeOptions) (CompositorFrame, []
 	f.Generation = cp.gen
 
 	opt := paint.Options{
-		Clip:      layout.Rect{W: w, H: h},
-		ScrollX:   sx,
-		ScrollY:   sy,
-		Scale:     scale,
-		Image:     c.paintImages(nil, scale, 0),
-		URLImage:  c.lyState().paintable,
-		Checked:   c.isChecked,
-		Selection: selection,
+		Clip:          layout.Rect{W: w, H: h},
+		ScrollX:       sx,
+		ScrollY:       sy,
+		Scale:         scale,
+		Image:         c.paintImages(nil, scale, 0),
+		URLImage:      c.lyState().paintable,
+		MediaControls: c.mediaControls,
+		Checked:       c.isChecked,
+		Selection:     selection,
 	}
 	var fetch []string
 	images := c.sampleImages(time.Now(), 0)
@@ -570,18 +574,39 @@ func (cp *Compositor) relayer(c *Context, tree *layout.Tree, opt paint.Options, 
 		}
 		l.add(list, open, it, sig)
 		cur = l
+		// the layer above a video layer, for what is painted after it
+		upper := func(b *layout.Box) *compLayer {
+			switch {
+			case b.Fixed() && len(fixed) < maxFixedLayers:
+				return add(layerKey{kind: FixedLayer, n: len(fixed)}, FixedLayer)
+			case b.Fixed():
+				return fixed[len(fixed)-1]
+			case len(docs) < maxDocLayers:
+				return add(layerKey{kind: DocumentLayer, n: len(docs)}, DocumentLayer)
+			}
+			return docs[len(docs)-1]
+		}
 		// a video the host plays: its frames go in a layer of their own,
-		// above its poster, what is painted after it above that
+		// above its poster, what is painted after it above that, its
+		// controls first
 		if it.Kind == layout.ItemReplaced && b != nil && b.Pseudo == "" && isHTMLTag(b.Node, "video") && videos < maxVideoLayers {
 			if v, ok := c.videoPlacement(b); ok {
 				vl := add(layerKey{kind: VideoLayer, node: b.Node}, VideoLayer)
-				if r := stuck[b]; r != nil {
+				r := stuck[b]
+				if r != nil {
 					vl.Sticky, _ = r.Sticky()
 					v.Stuck = true
 				}
 				vl.Video = v
 				videos++
 				cur = vl
+				if hasControls(b.Node) && r == nil {
+					l.setVideoPart(b.Node, videoPoster)
+					up := upper(b)
+					up.add(list, open, it, sig)
+					up.setVideoPart(b.Node, videoControls)
+					cur = up
+				}
 			}
 		}
 		// a frame whose videos the host plays: it is painted in parts, the
@@ -599,17 +624,7 @@ func (cp *Compositor) relayer(c *Context, tree *layout.Tree, opt paint.Options, 
 					vl.Video = fv.v
 					videos++
 					// the rest of the frame, up to its next video, above
-					var up *compLayer
-					switch {
-					case b.Fixed() && len(fixed) < maxFixedLayers:
-						up = add(layerKey{kind: FixedLayer, n: len(fixed)}, FixedLayer)
-					case b.Fixed():
-						up = fixed[len(fixed)-1]
-					case len(docs) < maxDocLayers:
-						up = add(layerKey{kind: DocumentLayer, n: len(docs)}, DocumentLayer)
-					default:
-						up = docs[len(docs)-1]
-					}
+					up := upper(b)
 					up.add(list, open, it, sig)
 					part := framePart{cc: cc, from: fv.node}
 					if k+1 < len(fvs) {
@@ -686,6 +701,21 @@ func (l *compLayer) add(list []layout.DisplayItem, open []int, it *layout.Displa
 	if sig.live {
 		l.live = append(l.live, sig.area)
 	}
+}
+
+// videoPart is what a layer paints of a video with a video layer.
+type videoPart uint8
+
+const (
+	videoPoster   videoPart = iota + 1 // its poster, not its controls
+	videoControls                      // its controls alone
+)
+
+func (l *compLayer) setVideoPart(n *html.Node, p videoPart) {
+	if l.videoParts == nil {
+		l.videoParts = map[*html.Node]videoPart{}
+	}
+	l.videoParts[n] = p
 }
 
 func (l *compLayer) setFramePart(n *html.Node, p framePart) {
@@ -989,12 +1019,24 @@ func (cp *Compositor) run(jobs []compJob, tree *layout.Tree, opt paint.Options, 
 		}
 		o := opt
 		o.Items = j.l.items
-		if p := parts[j.l]; p != nil {
+		if p := parts[j.l]; p != nil || j.l.videoParts != nil {
+			vp := j.l.videoParts
 			o.Image = func(n *html.Node) image.Image {
 				if im, ok := p[n]; ok {
 					return im
 				}
+				if vp[n] == videoControls {
+					return nil
+				}
 				return opt.Image(n)
+			}
+			if opt.MediaControls != nil && vp != nil {
+				o.MediaControls = func(n *html.Node) *paint.MediaControls {
+					if vp[n] == videoPoster {
+						return nil
+					}
+					return opt.MediaControls(n)
+				}
 			}
 		}
 		o.NoCanvas = !j.l.Opaque
@@ -1111,6 +1153,13 @@ func serializeCallbacks(opt paint.Options) paint.Options {
 			mu.Lock()
 			defer mu.Unlock()
 			return fn(u)
+		}
+	}
+	if fn := opt.MediaControls; fn != nil {
+		opt.MediaControls = func(n *html.Node) *paint.MediaControls {
+			mu.Lock()
+			defer mu.Unlock()
+			return fn(n)
 		}
 	}
 	if fn := opt.Checked; fn != nil {

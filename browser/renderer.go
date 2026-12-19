@@ -138,14 +138,15 @@ func (r *Renderer) frame(c *Context, o RenderOptions) (RenderFrame, []string, er
 	}
 	sx, sy := c.windowScroll()
 	opt := paint.Options{
-		ScrollX:   sx,
-		ScrollY:   sy,
-		Scale:     scale,
-		Image:     c.paintImages(nil, scale, 0),
-		URLImage:  c.lyState().paintable,
-		Checked:   c.isChecked,
-		Selection: selection,
-		Parallel:  r.parallel,
+		ScrollX:       sx,
+		ScrollY:       sy,
+		Scale:         scale,
+		Image:         c.paintImages(nil, scale, 0),
+		URLImage:      c.lyState().paintable,
+		MediaControls: c.mediaControls,
+		Checked:       c.isChecked,
+		Selection:     selection,
+		Parallel:      r.parallel,
 	}
 	w, h := paint.Size(tree, opt)
 	bounds := image.Rect(0, 0, w, h)
@@ -494,6 +495,9 @@ func replacedSig(h *sigHash, c *Context, b *layout.Box, nonce *uint64) {
 			h.f64(y)
 		}
 	default:
+		if isMediaElement(n) {
+			c.signControls(h, n)
+		}
 		u := c.replacedURL(n)
 		h.str(u)
 		if u != "" {

@@ -18,13 +18,14 @@ import (
 	"sync"
 	"time"
 
+	"github.com/adrianliechti/scout/internal/mp3"
 	"github.com/adrianliechti/scout/internal/mp4"
 	"github.com/adrianliechti/scout/internal/webm"
 	"github.com/adrianliechti/scout/js"
 )
 
 // segmentParser parses a byte stream of segments: fragmented MP4
-// (mp4.SegmentParser) or WebM (webm.Parser).
+// (mp4.SegmentParser), WebM (webm.Parser) or MP3 frames (mp3.Parser).
 type segmentParser interface {
 	Append(data []byte) ([]*mp4.Init, []mp4.Frame, error)
 	Reset()
@@ -34,8 +35,11 @@ type segmentParser interface {
 // container.
 func newSegmentParser(typ string) (segmentParser, string) {
 	mime, _, _ := parseMediaType(typ)
-	if strings.HasSuffix(mime, "/webm") {
+	switch {
+	case strings.HasSuffix(mime, "/webm"):
 		return &webm.Parser{}, "webm"
+	case mime == "audio/mpeg" || mime == "audio/mp3":
+		return &mp3.Parser{}, "mp3"
 	}
 	return &mp4.SegmentParser{}, "mp4"
 }
@@ -1109,6 +1113,7 @@ func (c *Context) msChanged(m *msObj) {
 		el.feed.signal()
 	}
 	c.msUpdateReadyState(el)
+	c.mediaControlsChanged(el) // (what is buffered)
 }
 
 // ---------------------------------------------------------------------------

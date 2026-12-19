@@ -81,7 +81,8 @@ final class MediaPlayer {
 
     /// players are what the window plays, for scout_set_players: H.264,
     /// HEVC, AAC and MP3 in MP4; VP9 (Apple's supplemental decoder) and
-    /// AV1 where the Mac decodes them in hardware, in MP4 and WebM; Opus.
+    /// AV1 where the Mac decodes them in hardware, in MP4 and WebM; Opus;
+    /// MP3 files.
     static func players() -> (video: String, audio: String) {
         VTRegisterSupplementalVideoDecoderIfAvailable(vp9)
         let audio = ["mp4a.40.2", "mp4a.40.5", "mp4a.40.29", "mp4a.40.34", "mp3", "opus"]
@@ -100,7 +101,7 @@ final class MediaPlayer {
         if !webm.isEmpty {
             video += ";video/webm:\(list(webm + ["opus"]))"
         }
-        return (video, "audio/mp4:\(list(audio));audio/x-m4a;audio/webm:opus")
+        return (video, "audio/mp4:\(list(audio));audio/x-m4a;audio/webm:opus;audio/mpeg;audio/mp3")
     }
 
     /// reformat changes the format of a track's samples, from the next
@@ -172,11 +173,11 @@ final class MediaPlayer {
                 }
             case 0x69, 0x6B: // MPEG audio
                 asbd.mFormatID = kAudioFormatMPEGLayer3
-                asbd.mFramesPerPacket = 1152
+                asbd.mFramesPerPacket = asbd.mSampleRate < 32000 ? 576 : 1152 // (MPEG-2's frames are half as long)
             default:
                 guard codec == "mp3" else { return nil }
                 asbd.mFormatID = kAudioFormatMPEGLayer3
-                asbd.mFramesPerPacket = 1152
+                asbd.mFramesPerPacket = asbd.mSampleRate < 32000 ? 576 : 1152
             }
         }
         var desc: CMFormatDescription?

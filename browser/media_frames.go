@@ -180,9 +180,14 @@ func (c *Context) framePartImage(n *html.Node, part framePart, scale float64) im
 			}
 		}
 	}
+	// the video the part starts after: its controls are above its layer
+	if part.from != nil && start > 0 && hasControls(part.from) {
+		items = append(items, list[start-1])
+	}
 	items = append(items, list[start:end]...)
 	ly := cc.lyState()
 	sx, sy := cc.windowScroll()
+	images := cc.paintImages(nil, scale, 1)
 	return paint.Paint(tree, paint.Options{
 		Clip:       layout.Rect{X: sx, Y: sy, W: cb.W, H: cb.H},
 		ScrollX:    sx,
@@ -191,8 +196,19 @@ func (c *Context) framePartImage(n *html.Node, part framePart, scale float64) im
 		Background: color.NRGBA{},
 		Items:      items,
 		NoCanvas:   part.from != nil,
-		Image:      cc.paintImages(nil, scale, 1),
-		URLImage:   ly.paintable,
-		Checked:    cc.isChecked,
+		Image: func(n *html.Node) image.Image {
+			if n == part.from {
+				return nil // (its poster is below its layer)
+			}
+			return images(n)
+		},
+		MediaControls: func(n *html.Node) *paint.MediaControls {
+			if n == part.to {
+				return nil // (its controls are above its layer)
+			}
+			return cc.mediaControls(n)
+		},
+		URLImage: ly.paintable,
+		Checked:  cc.isChecked,
 	})
 }

@@ -30,7 +30,7 @@ func (c *Context) hasActivationBehavior(n *html.Node) bool {
 	case isSVGAnchor(n):
 		return true
 	case isMediaElement(n) && hasAttr(n, "controls"):
-		return true // (scout draws no controls: a click plays or pauses)
+		return true // (its controls: media_controls.go)
 	}
 	return false
 }
@@ -87,7 +87,15 @@ func (c *Context) runActivation(act, target *html.Node, checkedChanged bool) {
 		return
 	}
 	if isMediaElement(act) {
-		c.mediaToggle(act)
+		// where the click was, when it was the user's
+		var x, y float64
+		at := false
+		if e := c.clickEvent; e != nil && e.trusted {
+			if cx, ok := e.fields["clientX"]; ok {
+				x, y, at = toNum(cx), toNum(e.fields["clientY"]), true
+			}
+		}
+		c.mediaControlsClick(act, x, y, at)
 		return
 	}
 	c.activate(act, target, checkedChanged) // interaction.go

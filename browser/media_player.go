@@ -20,6 +20,7 @@ import (
 
 	"golang.org/x/net/html"
 
+	"github.com/adrianliechti/scout/internal/mp3"
 	"github.com/adrianliechti/scout/internal/mp4"
 	"github.com/adrianliechti/scout/internal/webm"
 	"github.com/adrianliechti/scout/js"
@@ -95,6 +96,11 @@ type mediaState struct {
 	fs       *fileSource // a segmented file read into ms (media_file.go)
 	hadData  bool        // loadeddata fired
 	limit    float64     // the clock stops here: where a media source's data ends
+
+	// the controls (media_controls.go)
+	hoverUntil time.Time // the mouse moved over the video: its controls show until then
+	hoverTimer *time.Timer
+	scrubbing  bool // its timeline is dragged
 }
 
 func (c *Context) media(n *html.Node) *mediaState {
@@ -497,6 +503,11 @@ func fetchMedia(ctx context.Context, p *Page, req resourceRequest, plays func(co
 		}
 		cues, _ := webm.Index(res, res.size)
 		return mediaFound{res: res, typ: kind(video, "webm"), cues: cues}, mediaOK
+	case mp3.Sniff(head):
+		if !plays("mp3", "mp3") {
+			return fail(mediaUnsupported)
+		}
+		return mediaFound{res: res, typ: "audio/mpeg", cues: mp3.Index(res, res.size)}, mediaOK
 	}
 	return fail(mediaUnsupported)
 }
@@ -596,11 +607,15 @@ func (c *Context) mediaReady(m *mediaState) {
 // mediaShown relays a video out when what its video layer shows may have
 // changed: the compositor places the layers anew.
 func (c *Context) mediaShown(m *mediaState) {
-	if !isHTMLTag(m.n, "video") {
-		return
+	if isHTMLTag(m.n, "video") {
+		c.mediaBump(m.n)
 	}
-	c.lyImageChanged(m.n)
-	// a frame's: the page's layers change too
+}
+
+// mediaBump relays out a media element whose painting changed (a frame's:
+// the page's layers change too).
+func (c *Context) mediaBump(n *html.Node) {
+	c.lyImageChanged(n)
 	for f := c.bctx(); f != nil && f.parent != nil && f.owner != nil && f.element != nil && !f.owner.disposed; f = f.owner.bctx() {
 		f.owner.lyImageChanged(f.element)
 	}
@@ -660,6 +675,7 @@ func (c *Context) mediaClock(m *mediaState) {
 		m.feed.setPlayback(MediaPlayback{Time: m.pos, Rate: m.rateIf(run), Volume: m.volume, Muted: m.muted})
 	}
 	c.mediaScheduleTick(m)
+	c.mediaControlsChanged(m)
 }
 
 func (m *mediaState) rateIf(run bool) float64 {
@@ -839,6 +855,9 @@ func (c *Context) mediaTick(m *mediaState) {
 		}
 	}
 	gen := m.gen
+	if m.controlsShown() {
+		c.mediaControlsChanged(m) // (the time moved on)
+	}
 	if time.Since(m.lastTick) >= 15*time.Millisecond {
 		m.lastTick = time.Now()
 		c.dispatchSimple(c.wrap(m.n), "timeupdate", false, false)
@@ -982,8 +1001,7 @@ func walkElements(n *html.Node, fn func(*html.Node)) {
 	}
 }
 
-// mediaToggle is a click on a media element with controls: it plays or
-// pauses (scout draws no controls).
+// mediaToggle plays or pauses a media element.
 func (c *Context) mediaToggle(n *html.Node) {
 	m := c.media(n)
 	if m.paused || m.endedPlayback() {

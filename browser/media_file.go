@@ -1,7 +1,8 @@
 package browser
 
 // Segmented files: a fragmented MP4 file or a WebM file has its samples in
-// segments (movie fragments, clusters) that its header doesn't list. The
+// segments (movie fragments, clusters) that its header doesn't list, an
+// MP3 file in frames that no header lists at all. The
 // browser reads such a file as a player builds a media source: it appends
 // the file's bytes, from its start, to a source buffer of its own, a few
 // seconds ahead of the element's position, and jumps to the segment a
@@ -41,6 +42,9 @@ var (
 func (c *Context) fsStart(m *mediaState, res *mediaResource, typ string, cues []mp4.Cue, src string) {
 	ms := &msObj{c: c, readyState: "open", duration: math.NaN(), live: [2]float64{0, -1}, file: true}
 	s := newSourceBuffer(ms, nil, typ)
+	if p, ok := s.parser.(interface{ SetSize(int64) }); ok {
+		p.SetSize(res.size) // (an MP3 file's duration, at its bitrate)
+	}
 	ms.buffers, ms.active = []*sbObj{s}, nil
 	fs := &fileSource{c: c, m: m, ms: ms, sb: s, res: res, cues: cues}
 	ms.el, m.ms, m.fs = m, ms, fs
@@ -122,7 +126,7 @@ func (c *Context) fsPump(fs *fileSource) {
 // buffered: to the segment the index has for it; without an index, on
 // from where it is when pos is after what is buffered, else from the start.
 func (c *Context) fsSeek(fs *fileSource, pos float64, buffered []float64) {
-	to := fs.pos
+	to, at := fs.pos, 0.0
 	if len(fs.cues) > 0 {
 		i := 0
 		for k, cue := range fs.cues {
@@ -135,7 +139,7 @@ func (c *Context) fsSeek(fs *fileSource, pos float64, buffered []float64) {
 			next = fs.cues[i+1].Offset
 		}
 		if fs.pos < fs.cues[i].Offset || fs.pos > next {
-			to = fs.cues[i].Offset
+			to, at = fs.cues[i].Offset, fs.cues[i].Time
 		}
 	} else if len(buffered) > 0 && pos < buffered[len(buffered)-1] {
 		to = 0
@@ -147,6 +151,9 @@ func (c *Context) fsSeek(fs *fileSource, pos float64, buffered []float64) {
 	fs.gen++
 	fs.reading = false
 	fs.sb.parser.Reset()
+	if p, ok := fs.sb.parser.(interface{ SeekTime(float64) }); ok {
+		p.SeekTime(at) // (an MP3 frame doesn't say its time)
+	}
 	ms := fs.ms
 	ms.mu.Lock()
 	for _, tb := range fs.sb.tracks() {

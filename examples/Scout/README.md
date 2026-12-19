@@ -82,10 +82,15 @@ What plays is what the Mac decodes, which the app tells the engine as it
 starts (`scout_set_players`, from `MediaPlayer.players`): H.264 and HEVC
 with AAC, MP3 or Opus, in MP4; VP9 (with Apple's supplemental decoder)
 and AV1 where the Mac decodes them in hardware, in MP4 and WebM, with
-Opus. `canPlayType` and `MediaSource.isTypeSupported` say so, and
-players that offer other types fall back to these. No VP8 or Vorbis, and
-no encrypted media. scout draws no media controls: a click on a video
-with `controls` plays or pauses it.
+Opus; MP3 files. `canPlayType` and `MediaSource.isTypeSupported` say
+so, and players that offer other types fall back to these. No VP8 or
+Vorbis, and no encrypted media.
+
+An element with `controls` shows Chrome's bar, which the engine paints
+above the video's layer: play and pause, the time, the timeline (with
+what is buffered; a click or a drag seeks) and mute. A video's shows
+while it is paused or the mouse is over it; a click on the picture plays
+or pauses it. No fullscreen yet.
 
 ## Web Inspector
 

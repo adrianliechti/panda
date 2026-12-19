@@ -51,6 +51,9 @@ func newMediaServer(t *testing.T) *mediaServer {
 			data, err = os.ReadFile("../internal/webm/testdata/" + name)
 		}
 		if err != nil {
+			data, err = os.ReadFile("../internal/mp3/testdata/" + name)
+		}
+		if err != nil {
 			http.NotFound(w, r)
 			return
 		}

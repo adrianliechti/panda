@@ -357,3 +357,27 @@ func TestMSEWebM(t *testing.T) {
 		t.Errorf("host: %+v, %d and %d samples", tracks, len(samples[0]), len(samples[1]))
 	}
 }
+
+// MP3 files play through the file source: their duration from their Xing
+// header or bitrate, their seeks at estimated offsets.
+func TestMP3Files(t *testing.T) {
+	ms := newMediaServer(t)
+	for _, file := range []string{"cbr.mp3", "vbr.mp3", "mpeg2.mp3"} {
+		t.Run(file, func(t *testing.T) {
+			p, host := newHostPage(t)
+			loadHTML(t, p, mediaLog+`<audio id=a src="`+ms.URL+`/`+file+`"></audio>`)
+			waitFor(t, p, `log.includes('a:canplaythrough')`, "true")
+			if got := eval(t, p, `[a.duration > 2 && a.duration < 2.1, a.error, a.canPlayType('audio/mpeg')].join()`); got != "true,,probably" {
+				t.Errorf("metadata: %s (%s)", got, eval(t, p, `a.duration`))
+			}
+			eval(t, p, `log = []; a.currentTime = 1; 0`)
+			waitFor(t, p, `log.includes('a:seeked')`, "true")
+			eval(t, p, `a.play(); 0`)
+			waitFor(t, p, `log.includes('a:ended')`, "true")
+			_, tracks, samples, _, _, _ := host.player()
+			if len(tracks) != 1 || tracks[0].Codec != "mp3" || tracks[0].ObjectType != 0x6B || len(samples[0]) < 20 {
+				t.Errorf("host: %+v, %d samples", tracks, len(samples[0]))
+			}
+		})
+	}
+}
