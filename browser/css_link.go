@@ -240,7 +240,7 @@ func (c *Context) cssStartFetch(u *url.URL, parser bool) *cssFetch {
 		return f
 	}
 	p.requestStarted()
-	referrer, docURL := c.url.String(), c.url
+	referrer, docURL := c.url.String(), c.siteURL()
 	loaderID := c.loaderID
 	timeout := p.b.opts.NavigationTimeout
 	if timeout <= 0 {

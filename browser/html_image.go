@@ -528,9 +528,9 @@ func (c *Context) imgFetch(n *html.Node, gen int, u *url.URL) {
 	}
 	delayed := c.delayLoad()
 	p.requestStarted()
-	req := c.imgRequest(u)
-	pre := c.imgPreloads[u.String()] // the speculative parser's download
-	delete(c.imgPreloads, u.String())
+	req := c.imgRequest(u, n)
+	pre := c.imgPreloads[preloadKey(u, n)] // the speculative parser's download
+	delete(c.imgPreloads, preloadKey(u, n))
 	c.noteFetched(u.String())
 	timeout := p.resourceTimeout()
 	go func() {

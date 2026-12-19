@@ -434,7 +434,7 @@ func (ws *workerState) dropOwner(c *Context) {
 func (ws *workerState) fetch() {
 	p := ws.page
 	p.requestStarted()
-	referrer, docURL := ws.owner.url.String(), ws.owner.url
+	referrer, docURL := ws.owner.url.String(), ws.owner.siteURL()
 	u := ws.url
 	go func() {
 		defer p.post(p.requestFinished)
@@ -487,11 +487,11 @@ func (ws *workerState) start(src string, u *url.URL) {
 	}
 	c.install() // worker.js reshapes the global for a worker realm
 	if ws.module {
-		c.loadModuleGraph(u, src, func() {
+		c.loadModuleGraph(u, src, "anonymous", func() {
 			if ws.terminated {
 				return
 			}
-			c.runModule(src, u, false)
+			c.runModule(src, u, false, false)
 			ws.scriptRan()
 		})
 		return

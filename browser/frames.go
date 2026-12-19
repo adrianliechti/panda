@@ -180,6 +180,18 @@ func (c *Context) originOverride() (string, bool) {
 	return "", false
 }
 
+// siteURL is the URL standing for c's origin as a request's initiator
+// (Sec-Fetch-Site): its URL, or for about:blank and srcdoc documents, the
+// origin they inherit.
+func (c *Context) siteURL() *url.URL {
+	if o, ok := c.originOverride(); ok && o != "null" {
+		if u, err := url.Parse(o + "/"); err == nil {
+			return u
+		}
+	}
+	return c.url
+}
+
 // fallbackBaseURL is the base URL of a document without <base>: its URL, or
 // its creator's base for about:blank and srcdoc documents.
 func (c *Context) fallbackBaseURL() *url.URL {
@@ -401,11 +413,13 @@ func (f *frame) navigate(req *navRequest, initiator *Context) {
 	}
 	switch {
 	case initiator != nil:
-		req.initiatorURL = initiator.url
+		req.initiatorURL = initiator.siteURL()
+		_, req.userActivated = initiator.activationState()
 	case req.initiator != nil:
-		req.initiatorURL = req.initiator.url
+		req.initiatorURL = req.initiator.siteURL()
+		_, req.userActivated = req.initiator.activationState()
 	case f.owner != nil:
-		req.initiatorURL = f.owner.url
+		req.initiatorURL = f.owner.siteURL()
 	}
 	go func() {
 		res, err := p.fetchDocument(req, loaderID)

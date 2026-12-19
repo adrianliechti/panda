@@ -145,6 +145,8 @@ type docState struct {
 	sp                      *parserState
 	orderedScripts          []*scriptRun
 	preloads                map[string]*scriptFetch // URL -> unconsumed speculative fetch
+	credentialed            map[string]bool         // scripts of crossorigin=use-credentials (URLs, module names): their imports send cookies
+	importCredentials       bool                    // an import() from a use-credentials classic script is being fetched
 	cssPreloads             map[string]*cssFetch    // URL -> unconsumed speculative style sheet fetch
 	imgPreloads             map[string]*imgPrefetch // URL -> unconsumed speculative image fetch
 	specURLs                map[string]bool         // URLs fetched while parsing (speculate.go)

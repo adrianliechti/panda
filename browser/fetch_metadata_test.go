@@ -2,6 +2,7 @@ package browser
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -30,7 +31,8 @@ func TestFetchMetadata(t *testing.T) {
 		case "/":
 			w.Header().Set("Content-Type", "text/html")
 			w.Write([]byte(`<!doctype html><link rel=stylesheet href=/s.css><script src=/a.js></script>
-<img src=/i.png><iframe src=/f></iframe><a id=go href=/next>next</a>`))
+<img src=/i.png><img src=/c.png crossorigin><script type=module src=/m.js></script>
+<iframe src=/f></iframe><a id=go href=/next>next</a> <a id=go2 href=/next2>next</a>`))
 		case "/s.css":
 			w.Header().Set("Content-Type", "text/css")
 		case "/a.js":
@@ -81,6 +83,9 @@ func TestFetchMetadata(t *testing.T) {
 	check("/s.css", "same-origin", "no-cors", "", "style")
 	check("/a.js", "same-origin", "no-cors", "", "script")
 	check("/i.png", "same-origin", "no-cors", "", "image")
+	// crossorigin images and module scripts are CORS requests.
+	check("/c.png", "same-origin", "cors", "", "image")
+	check("/m.js", "same-origin", "cors", "", "script")
 	check("/f", "same-origin", "navigate", "", "iframe")
 	doc := wait("/")
 	if g := doc.Get("Accept"); g != "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7" {
@@ -92,13 +97,32 @@ func TestFetchMetadata(t *testing.T) {
 	if wait("/f").Get("Upgrade-Insecure-Requests") != "1" {
 		t.Error("iframe navigation lacks Upgrade-Insecure-Requests")
 	}
-	// A link the user clicks is user-activated; a script navigation that
-	// redirects to another origin of the same site widens the site.
-	eval(t, p, `document.getElementById('go').click()`)
+	// A link in a blank popup navigates from the popup's inherited origin.
+	eval(t, p, `{ const w = window.open(), a = w.document.createElement('a');
+a.href = location.origin + '/from-blank'; w.document.body.append(a); a.click(); }`)
+	check("/from-blank", "same-origin", "navigate", "", "document")
+	// A link clicked from script is no user activation; one the user
+	// clicks is.
+	eval(t, p, `document.getElementById('go2').click()`)
+	check("/next2", "same-origin", "navigate", "", "document")
+	if err := p.Navigate(ctx, srv.URL+"/"); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.WaitIdle(ctx, 50*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	var x, y float64
+	fmt.Sscan(eval(t, p, `{ const r = document.getElementById('go').getBoundingClientRect(); (r.x + 2) + ' ' + (r.y + 2) }`), &x, &y)
+	_ = p.Do(func(c *Context) {
+		c.MouseEvent("mousePressed", MouseInit{X: x, Y: y, Button: 0, Buttons: 1, ClickCount: 1})
+		c.MouseEvent("mouseReleased", MouseInit{X: x, Y: y, Button: 0, ClickCount: 1})
+	})
 	check("/next", "same-origin", "navigate", "?1", "document")
 	if err := p.WaitIdle(ctx, 50*time.Millisecond); err != nil {
 		t.Fatal(err)
 	}
+	// A script navigation that redirects to another origin of the same
+	// site widens the site.
 	eval(t, p, `location.href = '/away'`)
 	check("/away", "same-origin", "navigate", "", "document")
 	check("other/landed", "same-site", "navigate", "", "document")

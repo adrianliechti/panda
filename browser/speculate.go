@@ -108,7 +108,7 @@ func (c *Context) speculativeFetches(found []*html.Node) {
 				continue
 			}
 			if u := c.specURL(src, base); u != nil && c.specFirst(u) {
-				c.preload(u)
+				c.preload(u, scriptCORS(n))
 			}
 		case "link":
 			rel := " " + strings.ToLower(strings.Join(strings.Fields(attr(n, "rel")), " ")) + " "
@@ -119,7 +119,7 @@ func (c *Context) speculativeFetches(found []*html.Node) {
 			switch {
 			case strings.Contains(rel, " modulepreload ") || strings.Contains(rel, " preload ") && strings.EqualFold(strings.TrimSpace(attr(n, "as")), "script"):
 				if u := c.specURL(href, base); u != nil && c.specFirst(u) {
-					c.preload(u)
+					c.preload(u, scriptCORS(n))
 				}
 			case strings.Contains(rel, " stylesheet ") && !strings.Contains(rel, " alternate ") && !hasAttr(n, "disabled"):
 				if t := strings.TrimSpace(attr(n, "type")); t != "" && !strings.EqualFold(t, "text/css") {
@@ -147,7 +147,7 @@ func (c *Context) speculativeFetches(found []*html.Node) {
 				continue
 			}
 			if u := c.specImageURL(sel, base); u != nil && c.specFirst(u) {
-				c.imgPreload(u)
+				c.imgPreload(u, n)
 			}
 		}
 	}
@@ -237,9 +237,9 @@ type imgPrefetch struct {
 }
 
 // imgPreload starts the speculative download of image u.
-func (c *Context) imgPreload(u *url.URL) {
+func (c *Context) imgPreload(u *url.URL, n *html.Node) {
 	p := c.page
-	k := u.String()
+	k := preloadKey(u, n)
 	if c.imgPreloads[k] != nil {
 		return
 	}
@@ -249,7 +249,7 @@ func (c *Context) imgPreload(u *url.URL) {
 	f := &imgPrefetch{done: make(chan struct{})}
 	c.imgPreloads[k] = f
 	p.requestStarted()
-	req := c.imgRequest(u)
+	req := c.imgRequest(u, n)
 	go func() {
 		defer p.post(p.requestFinished)
 		defer close(f.done)
@@ -266,10 +266,36 @@ func (c *Context) imgPreload(u *url.URL) {
 	}()
 }
 
-// imgRequest is the request for image u of the document.
-func (c *Context) imgRequest(u *url.URL) resourceRequest {
-	return resourceRequest{url: u, typ: "Image", loaderID: c.loaderID, referrer: c.url.String(),
-		dest: "image", mode: "no-cors", initiator: c.url, headers: http.Header{"Accept": {"image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"}}, client: c}
+// imgRequest is the request for image u of element n: a CORS request when
+// n has a crossorigin attribute.
+func (c *Context) imgRequest(u *url.URL, n *html.Node) resourceRequest {
+	r := resourceRequest{url: u, typ: "Image", loaderID: c.loaderID, referrer: c.url.String(),
+		dest: "image", mode: "no-cors", initiator: c.siteURL(), headers: http.Header{"Accept": {"image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"}}, client: c}
+	if v, ok := getAttr(n, "crossorigin"); ok {
+		c.corsRequest(&r, v)
+	}
+	return r
+}
+
+// corsRequest makes r the CORS request of an element's crossorigin
+// attribute value (HTML's "create a potential-CORS request"): one to
+// another origin carries an Origin header, and cookies only for
+// use-credentials.
+func (c *Context) corsRequest(r *resourceRequest, crossorigin string) {
+	r.mode = "cors"
+	if o := c.origin(); o != urlOrigin(r.url) {
+		r.headers.Set("Origin", o)
+		r.noCookie = !strings.EqualFold(strings.TrimSpace(crossorigin), "use-credentials")
+	}
+}
+
+// preloadKey keys a speculative image download: its URL, and whether it
+// is a CORS request, which a later request must match to adopt it.
+func preloadKey(u *url.URL, n *html.Node) string {
+	if hasAttr(n, "crossorigin") {
+		return u.String() + "\x00cors"
+	}
+	return u.String()
 }
 
 // resourceTimeout is how long a subresource download may take.
