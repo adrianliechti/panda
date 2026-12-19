@@ -210,6 +210,8 @@ final class EngineTab {
     // close them; the page view shows their video
     private let mediaLock = NSLock()
     private var players: [Int32: MediaPlayer] = [:]
+    // the WebCodecs decoders, by id (the engine's goroutines too)
+    private var decoders: [Int32: MediaDecoder] = [:]
 
     // the tiles' pixels (on the engine's goroutine that renders frames)
     private let lock = NSLock()
@@ -316,6 +318,30 @@ final class EngineTab {
             guard let ctx else { return }
             Unmanaged<CallbackBox>.fromOpaque(ctx).takeUnretainedValue().tab?.removePlayer(id)?.close()
         }
+        cb.decoder_supported = { _, t in
+            guard let t else { return 0 }
+            return MediaDecoder.decodes(t.pointee) ? 1 : 0
+        }
+        cb.decoder_open = { ctx, id, t in
+            guard let ctx, let t else { return }
+            Unmanaged<CallbackBox>.fromOpaque(ctx).takeUnretainedValue().tab?.addDecoder(MediaDecoder(id: id, track: t.pointee))
+        }
+        cb.decoder_reformat = { ctx, id, t in
+            guard let ctx, let t else { return }
+            Unmanaged<CallbackBox>.fromOpaque(ctx).takeUnretainedValue().tab?.decoder(id)?.reformat(t.pointee)
+        }
+        cb.decoder_decode = { ctx, id, sample in
+            guard let ctx, let sample else { return }
+            Unmanaged<CallbackBox>.fromOpaque(ctx).takeUnretainedValue().tab?.decoder(id)?.decode(sample.pointee)
+        }
+        cb.decoder_flush = { ctx, id in
+            guard let ctx else { return }
+            Unmanaged<CallbackBox>.fromOpaque(ctx).takeUnretainedValue().tab?.decoder(id)?.flush()
+        }
+        cb.decoder_close = { ctx, id in
+            guard let ctx else { return }
+            Unmanaged<CallbackBox>.fromOpaque(ctx).takeUnretainedValue().tab?.removeDecoder(id)?.close()
+        }
         _ = EngineTab.players
         handle = input.withCString { scout_tab_new(cb, width, height, scale, $0) }
     }
@@ -332,10 +358,12 @@ final class EngineTab {
             handle = 0
         }
         mediaLock.lock()
-        let open = Array(players.values)
+        let open = Array(players.values), openDecoders = Array(decoders.values)
         players.removeAll()
+        decoders.removeAll()
         mediaLock.unlock()
         open.forEach { $0.close() }
+        openDecoders.forEach { $0.close() }
     }
 
     // MARK: Media
@@ -357,6 +385,24 @@ final class EngineTab {
         mediaLock.lock()
         defer { mediaLock.unlock() }
         return players.removeValue(forKey: id)
+    }
+
+    fileprivate func decoder(_ id: Int32) -> MediaDecoder? {
+        mediaLock.lock()
+        defer { mediaLock.unlock() }
+        return decoders[id]
+    }
+
+    fileprivate func addDecoder(_ d: MediaDecoder) {
+        mediaLock.lock()
+        decoders[d.id] = d
+        mediaLock.unlock()
+    }
+
+    fileprivate func removeDecoder(_ id: Int32) -> MediaDecoder? {
+        mediaLock.lock()
+        defer { mediaLock.unlock() }
+        return decoders.removeValue(forKey: id)
     }
 
     deinit { close() }

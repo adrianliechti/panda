@@ -172,6 +172,30 @@ typedef struct {
     int32_t sync, preroll;
 } scout_media_sample;
 
+// WebCodecs (browser.CodecHost): the page's VideoDecoders and
+// AudioDecoders hand the window their samples, as tracks and samples of
+// the media above (times in microseconds: the timescale is 1000000), and
+// it reports each sample once, from any thread, with scout_decoder_picture,
+// scout_decoder_audio or scout_decoder_skipped (pictures in any order:
+// the engine puts them in presentation order).
+
+// A decoded picture. Its planes are copied during the call.
+typedef struct {
+    int64_t timestamp;          // its sample's pts
+    const char *format;         // a VideoPixelFormat: "NV12", "I420", "BGRA"...
+    int32_t width, height;      // its coded size
+    int32_t visible[4];         // the part shown: x, y, width, height (width 0: all)
+    int32_t display_width, display_height; // the size to show that at (0: as is)
+    int32_t planes;
+    const uint8_t *data[4];
+    int32_t stride[4];          // a row's bytes
+    int32_t size[4];            // the plane's bytes
+    // its color space, as VideoColorSpace names it ("bt709",
+    // "smpte170m"...; "" unknown)
+    const char *matrix, *primaries, *transfer;
+    int32_t full_range;
+} scout_picture;
+
 // The tab calls these from its goroutines; context is the callbacks'.
 typedef struct {
     void *context;
@@ -214,6 +238,24 @@ typedef struct {
     void (*media_playback)(void *context, int32_t player, double time, double rate, double volume, int32_t muted);
     // media_close closes it.
     void (*media_close)(void *context, int32_t player);
+
+    // WebCodecs, for each decoder in order: decoder_open first,
+    // decoder_close last. The tracks and samples are valid during the call.
+    // decoder_supported says whether the window decodes a track's samples
+    // (1) or not (0); its config may be missing (an H.264 stream whose
+    // parameter sets come with its key frames: decoder_open has them);
+    int32_t (*decoder_supported)(void *context, const scout_media_track *t);
+    // decoder_open opens a decoder of a track's samples;
+    void (*decoder_open)(void *context, int32_t decoder, const scout_media_track *t);
+    // decoder_reformat changes their format, from the next sample;
+    void (*decoder_reformat)(void *context, int32_t decoder, const scout_media_track *t);
+    // decoder_decode gives it a sample, in decoding order;
+    void (*decoder_decode)(void *context, int32_t decoder, const scout_media_sample *sample);
+    // decoder_flush asks it to report the samples given, then call
+    // scout_decoder_flushed;
+    void (*decoder_flush)(void *context, int32_t decoder);
+    // decoder_close closes it: it reports nothing more.
+    void (*decoder_close)(void *context, int32_t decoder);
 } scout_callbacks;
 
 // (The Go side includes this file for its types, and exports the
@@ -226,6 +268,16 @@ typedef struct {
 // "audio/mp4:mp4a.40.2;audio/x-m4a" for audio (NULL or "": none). Pages
 // play those, and canPlayType and MediaSource.isTypeSupported say so.
 void scout_set_players(const char *video, const char *audio);
+
+// A decoder's reports (WebCodecs), from any thread: a sample decoded to a
+// picture, to audio (frames of float samples, planar: each channel's
+// after the one before), or to nothing; the samples given before
+// decoder_flush reported; a decoding error (the decoder is done).
+void scout_decoder_picture(int32_t decoder, const scout_picture *picture);
+void scout_decoder_audio(int32_t decoder, int64_t timestamp, double sample_rate, int32_t channels, const float *data, int32_t frames);
+void scout_decoder_skipped(int32_t decoder);
+void scout_decoder_flushed(int32_t decoder);
+void scout_decoder_failed(int32_t decoder, const char *reason);
 
 // scout_tab_new opens a tab of width × height CSS px at scale device px
 // per CSS px, showing input (a URL, a host name or words to search for;

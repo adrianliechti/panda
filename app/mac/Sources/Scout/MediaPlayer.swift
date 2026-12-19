@@ -76,8 +76,8 @@ final class MediaPlayer {
     // MARK: Formats
 
     /// The codec types VideoToolbox decodes VP9 and AV1 as.
-    private static let vp9: CMVideoCodecType = 0x7670_3039 // 'vp09'
-    private static let av1: CMVideoCodecType = 0x6176_3031 // 'av01'
+    static let vp9: CMVideoCodecType = 0x7670_3039 // 'vp09'
+    static let av1: CMVideoCodecType = 0x6176_3031 // 'av01'
 
     /// players are what the window plays, for scout_set_players: H.264,
     /// HEVC, AAC and MP3 in MP4; VP9 (Apple's supplemental decoder) and
@@ -118,7 +118,7 @@ final class MediaPlayer {
 
     /// The format description of a video track: its decoder configuration
     /// record as the sample description's extension atom.
-    private static func videoFormat(_ t: scout_media_track) -> CMFormatDescription? {
+    static func videoFormat(_ t: scout_media_track) -> CMFormatDescription? {
         guard let format = t.format.map({ String(cString: $0) }), let box = t.config_box.map({ String(cString: $0) }),
               let config = t.config, t.config_size > 0 else { return nil }
         let codec: CMVideoCodecType
@@ -140,7 +140,7 @@ final class MediaPlayer {
 
     /// The format description of an audio track: AAC, whose magic cookie
     /// is the track's ES_Descriptor, MP3, or Opus.
-    private static func audioFormat(_ t: scout_media_track) -> CMFormatDescription? {
+    static func audioFormat(_ t: scout_media_track) -> CMFormatDescription? {
         let codec = t.codec.map { String(cString: $0) } ?? ""
         var asbd = AudioStreamBasicDescription()
         asbd.mSampleRate = t.sample_rate > 0 ? t.sample_rate : 44100
@@ -207,7 +207,7 @@ final class MediaPlayer {
         var buffers: [CMSampleBuffer] = []
         buffers.reserveCapacity(samples.count)
         for s in samples {
-            if let b = MediaPlayer.sampleBuffer(s, track) {
+            if let format = track.format, let b = MediaPlayer.sampleBuffer(s, format: format, timescale: track.timescale, video: track.video) {
                 buffers.append(b)
             }
         }
@@ -227,8 +227,10 @@ final class MediaPlayer {
         }
     }
 
-    private static func sampleBuffer(_ s: scout_media_sample, _ t: PlayerTrack) -> CMSampleBuffer? {
-        guard let format = t.format, let data = s.data, s.size > 0 else { return nil }
+    /// sampleBuffer copies a sample (valid during the engine's call) into
+    /// a sample buffer of a format, its times in timescale units.
+    static func sampleBuffer(_ s: scout_media_sample, format: CMFormatDescription, timescale: Int32, video: Bool) -> CMSampleBuffer? {
+        guard let data = s.data, s.size > 0 else { return nil }
         let size = Int(s.size)
         var block: CMBlockBuffer?
         guard CMBlockBufferCreateWithMemoryBlock(allocator: kCFAllocatorDefault, memoryBlock: nil, blockLength: size,
@@ -238,9 +240,9 @@ final class MediaPlayer {
               let block,
               CMBlockBufferReplaceDataBytes(with: data, blockBuffer: block, offsetIntoDestination: 0, dataLength: size) == kCMBlockBufferNoErr
         else { return nil }
-        var timing = CMSampleTimingInfo(duration: CMTime(value: CMTimeValue(s.duration), timescale: t.timescale),
-                                        presentationTimeStamp: CMTime(value: s.pts, timescale: t.timescale),
-                                        decodeTimeStamp: CMTime(value: s.dts, timescale: t.timescale))
+        var timing = CMSampleTimingInfo(duration: CMTime(value: CMTimeValue(s.duration), timescale: timescale),
+                                        presentationTimeStamp: CMTime(value: s.pts, timescale: timescale),
+                                        decodeTimeStamp: CMTime(value: s.dts, timescale: timescale))
         var sampleSize = size
         var buffer: CMSampleBuffer?
         guard CMSampleBufferCreateReady(allocator: kCFAllocatorDefault, dataBuffer: block, formatDescription: format,
@@ -248,7 +250,7 @@ final class MediaPlayer {
                                         sampleSizeEntryCount: 1, sampleSizeArray: &sampleSize, sampleBufferOut: &buffer) == noErr,
               let buffer
         else { return nil }
-        if t.video {
+        if video {
             if s.sync == 0 || s.preroll != 0,
                let attachments = CMSampleBufferGetSampleAttachmentsArray(buffer, createIfNecessary: true) as NSArray?,
                let dict = attachments.firstObject as? NSMutableDictionary {
