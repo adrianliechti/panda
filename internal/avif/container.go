@@ -1,0 +1,291 @@
+package avif
+
+// ISO BMFF boxes and HEIF item locations. Every cursor is restricted to
+// the parent box, and every extent is checked against its data source.
+type cursor []byte
+
+func (c *cursor) take(n int) cursor {
+	if n < 0 || n > len(*c) {
+		panic(invalid)
+	}
+	v := (*c)[:n]
+	*c = (*c)[n:]
+	return v
+}
+
+func (c *cursor) uint(n int) uint64 {
+	if n > 8 {
+		panic(invalid)
+	}
+	var v uint64
+	for _, b := range c.take(n) {
+		v = v<<8 | uint64(b)
+	}
+	return v
+}
+
+func (c *cursor) fullBox() (int, int) {
+	return int(c.uint(1)), int(c.uint(3))
+}
+
+type box struct {
+	kind string
+	body cursor
+}
+
+func (c *cursor) box() box {
+	size := c.uint(4)
+	kind := string(c.take(4))
+	header := uint64(8)
+	if size == 1 {
+		size = c.uint(8)
+		header = 16
+	}
+	if size == 0 && header == 8 {
+		size = uint64(len(*c)) + header
+	}
+	if size < header || size-header > uint64(len(*c)) {
+		panic(invalid)
+	}
+	return box{kind, c.take(int(size - header))}
+}
+
+type item struct {
+	width, height, rotation, mirror int
+	config, payload                 cursor
+	codec, alpha, nclx, full        bool
+	matrix                          int
+}
+
+type picture struct{ main, alpha *item }
+
+func parse(data cursor) picture {
+	if len(data) > 64<<20 {
+		panic(unsupported)
+	}
+	file := data
+	ft := data.box()
+	if ft.kind != "ftyp" {
+		panic(invalid)
+	}
+	avif := string(ft.body.take(4)) == "avif"
+	ft.body.take(4)
+	for len(ft.body) > 0 {
+		if string(ft.body.take(4)) == "avif" {
+			avif = true
+		}
+	}
+	if !avif {
+		panic(unsupported)
+	}
+	var meta cursor
+	for len(data) > 0 {
+		b := data.box()
+		if b.kind == "meta" {
+			meta = b.body
+			break
+		}
+	}
+	if v, _ := meta.fullBox(); v != 0 {
+		panic(unsupported)
+	}
+	var primary uint64
+	var idat, iloc, iprp, iref, iinf cursor
+	for len(meta) > 0 {
+		b := meta.box()
+		switch b.kind {
+		case "pitm":
+			v, _ := b.body.fullBox()
+			primary = b.body.uint(2 + 2*v)
+		case "iloc":
+			iloc = b.body
+		case "idat":
+			idat = b.body
+		case "iprp":
+			iprp = b.body
+		case "iref":
+			iref = b.body
+		case "iinf":
+			iinf = b.body
+		}
+	}
+	if primary == 0 {
+		panic(invalid)
+	}
+	items := make(map[uint64]*item)
+	version, _ := iinf.fullBox()
+	count := iinf.uint(2 + 2*btoi(version != 0))
+	if count > 1024 {
+		panic(unsupported)
+	}
+	for range count {
+		b := iinf.box()
+		if b.kind != "infe" {
+			continue
+		}
+		v, _ := b.body.fullBox()
+		if v != 2 && v != 3 {
+			continue
+		}
+		id := b.body.uint(2 + 2*(v-2))
+		if b.body.uint(2) == 0 && string(b.body.take(4)) == "av01" {
+			items[id] = &item{}
+		}
+	}
+	main := items[primary]
+	if main == nil {
+		panic(unsupported)
+	}
+	properties(iprp, items)
+	pic := picture{main: main}
+	if len(iref) > 0 {
+		version, _ := iref.fullBox()
+		size := 2 + 2*version
+		for len(iref) > 0 {
+			ref := iref.box()
+			if ref.kind != "auxl" && ref.kind != "prem" {
+				continue
+			}
+			id := ref.body.uint(size)
+			if ref.kind == "prem" && id == primary {
+				panic(unsupported)
+			}
+			for range ref.body.uint(2) {
+				if ref.body.uint(size) == primary && items[id] != nil && items[id].alpha {
+					pic.alpha = items[id]
+				}
+			}
+		}
+	}
+	locations(iloc, file, idat, items, pic)
+	for _, it := range []*item{pic.main, pic.alpha} {
+		if it == nil {
+			continue
+		}
+		if !it.codec || it.width <= 0 || it.height <= 0 || len(it.payload) == 0 {
+			panic(invalid)
+		}
+		// AV1's maximum single-tile width and area, checked before allocation.
+		if it.width > 4096 || it.height > 65536 || it.width > 4096*2304/it.height {
+			panic(unsupported)
+		}
+	}
+	return pic
+}
+
+func properties(iprp cursor, items map[uint64]*item) {
+	props := []box{{}}
+	for len(iprp) > 0 {
+		b := iprp.box()
+		switch b.kind {
+		case "ipco":
+			for len(b.body) > 0 {
+				if len(props) > 32767 {
+					panic(invalid)
+				}
+				props = append(props, b.body.box())
+			}
+		case "ipma":
+			v, flags := b.body.fullBox()
+			size := 1 + flags&1
+			mask := uint64(1) << (8*size - 1)
+			for range b.body.uint(4) {
+				it := items[b.body.uint(2+2*v)]
+				for range b.body.uint(1) {
+					a := b.body.uint(size)
+					i := a & (mask - 1)
+					if it == nil || i == 0 {
+						continue
+					}
+					if i >= uint64(len(props)) {
+						panic(invalid)
+					}
+					prop := props[i]
+					d := prop.body
+					switch prop.kind {
+					case "ispe":
+						d.take(4)
+						it.width, it.height = int(d.uint(4)), int(d.uint(4))
+					case "av1C":
+						if d.uint(1) != 129 {
+							panic(invalid)
+						}
+						d.take(3)
+						it.codec, it.config = true, d
+					case "colr":
+						if string(d.take(4)) == "nclx" {
+							d.take(4)
+							it.nclx, it.matrix, it.full = true, int(d.uint(2)), d.uint(1)&128 != 0
+						}
+					case "irot":
+						if it.mirror != 0 {
+							panic(unsupported)
+						}
+						it.rotation = int(d.uint(1) & 3)
+					case "imir":
+						it.mirror = int(d.uint(1)&1) + 1
+					case "auxC":
+						d.take(4)
+						const alpha = "urn:mpeg:mpegB:cicp:systems:auxiliary:alpha\x00"
+						it.alpha = len(d) >= len(alpha) && string(d[:len(alpha)]) == alpha
+					case "pixi", "pasp":
+					default:
+						if a&mask != 0 {
+							panic(unsupported)
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+func locations(c, file, idat cursor, items map[uint64]*item, pic picture) {
+	v, _ := c.fullBox()
+	if v > 2 {
+		panic(unsupported)
+	}
+	sizes := c.uint(2)
+	offset, length, base, index := int(sizes>>12), int(sizes>>8&15), int(sizes>>4&15), int(sizes&15)
+	idSize := 2 + 2*btoi(v == 2)
+	for range c.uint(idSize) {
+		it := items[c.uint(idSize)]
+		src := file
+		if v != 0 {
+			switch c.uint(2) & 15 {
+			case 0:
+			case 1:
+				src = idat
+			default:
+				panic(unsupported)
+			}
+		}
+		if c.uint(2) != 0 {
+			panic(unsupported)
+		}
+		start := c.uint(base)
+		if start > uint64(len(src)) {
+			panic(invalid)
+		}
+		src = src[start:]
+		count := c.uint(2)
+		if count > 1 {
+			panic(unsupported)
+		}
+		for range count {
+			if v != 0 {
+				c.uint(index)
+			}
+			off, n := c.uint(offset), c.uint(length)
+			if off > uint64(len(src)) || n > uint64(len(src))-off {
+				panic(invalid)
+			}
+			if n == 0 {
+				n = uint64(len(src)) - off
+			}
+			if it != nil && (it == pic.main || it == pic.alpha) {
+				it.payload = src[off : off+n]
+			}
+		}
+	}
+}

@@ -363,8 +363,8 @@ func (c *Context) imgSelectSource(n *html.Node) (string, bool) {
 }
 
 // imgPaintFallback returns, for an img whose selected source is an AVIF
-// image (which scout cannot decode), the image the img would show without
-// its AVIF sources: what screenshots paint in its place ("" when none).
+// image, the alternative to paint if its coding tools are unsupported.
+// Select again without AVIF sources ("" when there is no alternative).
 func (c *Context) imgPaintFallback(n *html.Node) string {
 	if !isHTMLTag(n.Parent, "picture") {
 		return ""

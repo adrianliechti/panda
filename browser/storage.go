@@ -446,6 +446,11 @@ const (
 	opfsNoModification = "NoModificationAllowedError"
 	opfsAccessHandle   = "AccessHandleLocked"
 	opfsInvalidState   = "InvalidStateError"
+	opfsQuotaExceeded  = "QuotaExceededError"
+
+	// Files and their writable copies live in memory. Bound a single
+	// allocation even when a page probes free space by growing a file.
+	maxOPFSFileSize = 64 << 20
 )
 
 func (s *originStorage) root() *opfsNode {
@@ -694,11 +699,15 @@ func (s *originStorage) opfsWrite(id, position int64, data []byte) string {
 	if w == nil {
 		return opfsInvalidState
 	}
-	if position >= 0 {
-		w.pos = position
+	if position < 0 {
+		position = w.pos
 	}
-	w.data = writeAt(w.data, w.pos, data)
-	w.pos += int64(len(data))
+	if position > maxOPFSFileSize-int64(len(data)) {
+		s.discardWritable(id, w)
+		return opfsQuotaExceeded
+	}
+	w.data = writeAt(w.data, position, data)
+	w.pos = position + int64(len(data))
 	return ""
 }
 
@@ -735,11 +744,24 @@ func (s *originStorage) opfsTruncate(id, size int64) string {
 	if w == nil {
 		return opfsInvalidState
 	}
+	if size > maxOPFSFileSize {
+		s.discardWritable(id, w)
+		return opfsQuotaExceeded
+	}
 	w.data = truncateTo(w.data, size)
 	if w.pos > size {
 		w.pos = size
 	}
 	return ""
+}
+
+// A failed write errors the stream, so it will no longer close or abort.
+// Release the shared lock and swap copy on failure as well as on close.
+func (s *originStorage) discardWritable(id int64, w *opfsWritable) {
+	delete(s.writes, id)
+	if s.writeIDs[w.node]--; s.writeIDs[w.node] <= 0 {
+		delete(s.writeIDs, w.node)
+	}
 }
 
 // opfsCloseWritable ends a writable stream: commit replaces the file's
@@ -751,10 +773,7 @@ func (s *originStorage) opfsCloseWritable(id int64, commit bool) string {
 	if w == nil {
 		return ""
 	}
-	delete(s.writes, id)
-	if s.writeIDs[w.node]--; s.writeIDs[w.node] <= 0 {
-		delete(s.writeIDs, w.node)
-	}
+	s.discardWritable(id, w)
 	if !commit {
 		return ""
 	}
@@ -812,6 +831,9 @@ func (s *originStorage) opfsSyncWrite(id, at int64, data []byte) string {
 	if h == nil {
 		return opfsInvalidState
 	}
+	if at > maxOPFSFileSize-int64(len(data)) {
+		return opfsQuotaExceeded
+	}
 	h.node.data = writeAt(h.node.data, at, data)
 	h.node.modified = time.Now()
 	return ""
@@ -823,6 +845,9 @@ func (s *originStorage) opfsSyncTruncate(id, size int64) string {
 	h := s.syncs[id]
 	if h == nil {
 		return opfsInvalidState
+	}
+	if size > maxOPFSFileSize {
+		return opfsQuotaExceeded
 	}
 	h.node.data = truncateTo(h.node.data, size)
 	h.node.modified = time.Now()

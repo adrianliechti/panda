@@ -274,6 +274,31 @@ func TestReplacedDefaults(t *testing.T) {
 	}
 }
 
+// TestAVIFPaint exercises an AVIF img without a picture fallback, as on
+// globus.ch. The fixture is a solid red 64x64 still encoded with SVT-AV1.
+func TestAVIFPaint(t *testing.T) {
+	_, p := newTestPage(t)
+	const src = "data:image/avif;base64," +
+		"AAAAIGZ0eXBhdmlmAAAAAGF2aWZtaWYxbWlhZk1BMUIAAAD5bWV0YQAAAAAAAAAvaGRscgAAAAAAAAAA" +
+		"cGljdAAAAAAAAAAAAAAAAFBpY3R1cmVIYW5kbGVyAAAAAA5waXRtAAAAAAABAAAAHmlsb2MAAAAARAAA" +
+		"AQABAAAAAQAAASEAAAAeAAAAKGlpbmYAAAAAAAEAAAAaaW5mZQIAAAAAAQAAYXYwMUNvbG9yAAAAAGpp" +
+		"cHJwAAAAS2lwY28AAAAUaXNwZQAAAAAAAABAAAAAQAAAABBwaXhpAAAAAAMICAgAAAAMYXYxQ4EADAAA" +
+		"AAATY29scm5jbHgAAgACAAIAAAAAF2lwbWEAAAAAAAAAAQABBAECgwQAAAAmbWRhdAoGGBV//CAIMhQU" +
+		"gAQQIIEEEkuqtJBfYBLB14D9DA=="
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := p.SetContent(ctx, `<!DOCTYPE html><body style="margin:0"><img style="display:block" src="`+src+`">`); err != nil {
+		t.Fatal(err)
+	}
+	img, err := p.ScreenshotImage(ctx, ScreenshotOptions{Clip: &Rect{Width: 64, Height: 64}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c := img.RGBAAt(32, 32); c.R < 245 || c.G > 10 || c.B > 10 || c.A != 255 {
+		t.Errorf("AVIF center = %v, want opaque red", c)
+	}
+}
+
 // TestAVIFSize: the natural size of an AVIF image comes from its largest
 // ispe property, turned by irot.
 func TestAVIFSize(t *testing.T) {

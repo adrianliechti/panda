@@ -177,6 +177,22 @@ func TestOPFS(t *testing.T) {
 			for await (const [n, h] of d) names.push(n + ':' + h.kind);
 			return [names.join(), (await root.resolve(await d.getFileHandle('a.txt'))).join('/'), await d.isSameEntry(await root.getDirectoryHandle('docs'))].join(' ');
 		})()`, "a.txt:file docs/a.txt true"},
+		// Free-space probes must fail before allocating the requested bytes.
+		{`(async () => {
+			const root = await navigator.storage.getDirectory();
+			const f = await root.getFileHandle('probe', {create:true});
+			const errors = [];
+			for (const op of [w => w.truncate(2 ** 43 - 1), async w => {
+				await w.seek(Number.MAX_SAFE_INTEGER);
+				await w.write("x");
+			}]) {
+				const w = await f.createWritable();
+				try { await op(w); } catch (e) { errors.push(e.name); }
+			}
+			const size = (await f.getFile()).size;
+			await root.removeEntry('probe');
+			return errors.join() + " " + size;
+		})()`, "QuotaExceededError,QuotaExceededError 0"},
 	} {
 		if got := await(t, p, c[0]); got != c[1] {
 			t.Errorf("%s\n got %s\nwant %s", c[0], got, c[1])
@@ -191,6 +207,8 @@ func TestOPFS(t *testing.T) {
 			'const h = await f.createSyncAccessHandle();' +
 			'const b = new Uint8Array(5); r.push(h.read(b, { at: 0 }), new TextDecoder().decode(b), h.getSize());' +
 			'h.write(new Uint8Array([33]), { at: 8 }); r.push(h.getSize());' +
+			'try { h.truncate(2 ** 43); } catch (e) { r.push(e.name); }' +
+			'try { h.write(b, { at: Number.MAX_SAFE_INTEGER }); } catch (e) { r.push(e.name); }' +
 			'try { await f.createWritable(); } catch (e) { r.push(e.name); }' +
 			'h.close(); try { h.getSize(); } catch (e) { r.push(e.name); }' +
 			'} catch (e) { r.push("ERR " + e.name + ": " + e.message); } postMessage(r.join(" ")); };';
@@ -198,7 +216,7 @@ func TestOPFS(t *testing.T) {
 		w.onmessage = (e) => resolve(e.data);
 		w.postMessage(1);
 	})`)
-	if want := "5 hello 8 9 NoModificationAllowedError InvalidStateError"; got != want {
+	if want := "5 hello 8 9 QuotaExceededError QuotaExceededError NoModificationAllowedError InvalidStateError"; got != want {
 		t.Errorf("worker: %s, want %s", got, want)
 	}
 	if got := await(t, p, `navigator.storage.getDirectory().then((r) => r.getDirectoryHandle('docs')).then((d) => d.getFileHandle('a.txt')).then((f) => f.getFile()).then((f) => f.text())`); got != "hello WO!" {
