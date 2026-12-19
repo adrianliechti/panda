@@ -4,7 +4,9 @@ package wasm
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
+	"math"
 	"math/rand/v2"
 	"testing"
 	"time"
@@ -18,6 +20,10 @@ func TestNativeRandom(t *testing.T) {
 	if testing.Short() {
 		n = 50
 	}
+	checkRandom(t, n)
+}
+
+func checkRandom(t *testing.T, n int) {
 	for seed := range uint64(n) {
 		mod := randomModule(seed)
 		run := func(interp bool) ([]uint64, []byte) {
@@ -58,14 +64,20 @@ func TestNativeRandom(t *testing.T) {
 	}
 }
 
-// A function's locals: 0-2 i32 and 3 i64 parameters, then nI32 i32s, nI64
-// i64s and the loops' counters.
+// A function's locals: 0-2 i32 and 3 i64 parameters, then rI32 i32s,
+// rI64 i64s, the loops' counters, rF64 f64s and rF32 f32s. Floats reach
+// the results only through saturating truncations, which make any NaN 0:
+// a NaN's bits may differ.
 const (
 	rParams  = 4
 	rI32     = 8
 	rI64     = 5
 	rLoops   = 3
 	rCounter = rParams + rI32 + rI64
+	rF64     = 4
+	rF32     = 3
+	rFloats  = rCounter + rLoops
+	rLocals  = rFloats + rF64 + rF32
 )
 
 type randGen struct {
@@ -111,6 +123,121 @@ func (g *randGen) local(wide bool) uint32 {
 	return rParams + uint32(g.r.IntN(rI32))
 }
 
+// flocal is a random local of type f64 (double) or f32.
+func (g *randGen) flocal(double bool) uint32 {
+	if double {
+		return rFloats + uint32(g.r.IntN(rF64))
+	}
+	return rFloats + rF64 + uint32(g.r.IntN(rF32))
+}
+
+// fexpr puts a value of type f64 (double) or f32 on the stack.
+func (g *randGen) fexpr(double bool, d int) {
+	k := g.r.IntN(11)
+	if d <= 0 || !g.main {
+		k %= 2
+	}
+	base := byte(0x8b) // the f32 operations; f64's follow 14 later
+	if double {
+		base = 0x99
+	}
+	switch k {
+	case 0:
+		vals := []float64{0, -0.5, 1, 2.5, -3, 1e10, -1e-3, 65536.25, 1e300}
+		v := vals[g.r.IntN(len(vals))]
+		if double {
+			g.emit(0x44)
+			g.b = binary.LittleEndian.AppendUint64(g.b, math.Float64bits(v))
+		} else {
+			g.emit(0x43)
+			g.b = binary.LittleEndian.AppendUint32(g.b, math.Float32bits(float32(v)))
+		}
+	case 1:
+		if !g.main {
+			g.fexpr(double, 0)
+			return
+		}
+		g.emit(0x20)
+		g.uleb(g.flocal(double))
+	case 2, 3, 4: // add sub mul div min max
+		g.fexpr(double, d-1)
+		g.fexpr(double, d-1)
+		g.emit(base + 7 + byte(g.r.IntN(6)))
+	case 5: // abs neg ceil floor trunc nearest sqrt
+		g.fexpr(double, d-1)
+		g.emit(base + byte(g.r.IntN(7)))
+	case 6: // from an integer, or the other float
+		switch g.r.IntN(3) {
+		case 0:
+			g.expr(false, d-1)
+			if double {
+				g.emit(0xb7 + byte(g.r.IntN(2)))
+			} else {
+				g.emit(0xb2 + byte(g.r.IntN(2)))
+			}
+		case 1:
+			g.expr(true, d-1)
+			if double {
+				g.emit(0xb9 + byte(g.r.IntN(2)))
+			} else {
+				g.emit(0xb4 + byte(g.r.IntN(2)))
+			}
+		default:
+			g.fexpr(!double, d-1)
+			if double {
+				g.emit(0xbb)
+			} else {
+				g.emit(0xb6)
+			}
+		}
+	case 7: // a load
+		g.addr(d)
+		if double {
+			g.emit(0x2b, 3, 0)
+		} else {
+			g.emit(0x2a, 2, 8)
+		}
+	case 8: // select
+		g.fexpr(double, d-1)
+		g.fexpr(double, d-1)
+		g.expr(false, d-1)
+		g.emit(0x1b)
+	case 9: // local.tee
+		g.fexpr(double, d-1)
+		g.emit(0x22)
+		g.uleb(g.flocal(double))
+	case 10: // if with a result
+		g.expr(false, d-1)
+		g.emit(0x04, ft(double))
+		g.fexpr(double, d-1)
+		g.emit(0x05)
+		g.fexpr(double, d-1)
+		g.emit(0x0b)
+	}
+}
+
+func ft(double bool) byte {
+	if double {
+		return 0x7c
+	}
+	return 0x7d
+}
+
+// trunc puts a float, truncated with saturation, on the stack: an i64
+// (wide) or an i32.
+func (g *randGen) trunc(wide bool, d int) {
+	double := g.r.IntN(2) == 0
+	g.fexpr(double, d)
+	op := byte(g.r.IntN(2)) // signed, unsigned
+	if double {
+		op += 2
+	}
+	if wide {
+		op += 4
+	}
+	g.emit(0xfc, op)
+}
+
 func (g *randGen) constant(wide bool) {
 	vals := []int64{0, 1, -1, 2, 7, 31, 63, 64, 255, 1 << 31, -1 << 31, 1<<32 + 5, int64(g.r.Uint64())}
 	v := vals[g.r.IntN(len(vals))]
@@ -125,7 +252,7 @@ func (g *randGen) constant(wide bool) {
 
 // expr puts a value of type i64 (wide) or i32 on the stack.
 func (g *randGen) expr(wide bool, d int) {
-	k := g.r.IntN(14)
+	k := g.r.IntN(16)
 	if d <= 0 {
 		k %= 2
 	}
@@ -235,6 +362,20 @@ func (g *randGen) expr(wide bool, d int) {
 		if !wide {
 			g.emit(0xa7)
 		}
+	case 14: // a float, truncated
+		g.trunc(wide, d-1)
+	case 15: // floats compared
+		double := g.r.IntN(2) == 0
+		g.fexpr(double, d-1)
+		g.fexpr(double, d-1)
+		if double {
+			g.emit(0x61 + byte(g.r.IntN(6)))
+		} else {
+			g.emit(0x5b + byte(g.r.IntN(6)))
+		}
+		if wide {
+			g.emit(0xad)
+		}
 	}
 }
 
@@ -260,11 +401,16 @@ func (g *randGen) stmts(n, d int) {
 }
 
 func (g *randGen) stmt(d int) {
-	k := g.r.IntN(10)
+	k := g.r.IntN(12)
 	if d <= 0 {
 		k %= 3
 	}
 	switch k {
+	case 10, 11: // a float local
+		double := g.r.IntN(2) == 0
+		g.fexpr(double, 3)
+		g.emit(0x21)
+		g.uleb(g.flocal(double))
 	case 0, 1: // local.set
 		wide := g.r.IntN(2) == 0
 		g.expr(wide, 3)
@@ -338,21 +484,33 @@ func randomModule(seed uint64) []byte {
 	helper.expr(true, 4)
 	helper.emit(0x20, 1, 0x7c, 0x0b) // + y
 	main := &randGen{r: r, main: true}
-	main.emit(3)
+	main.emit(5)
 	main.uleb(rI32)
 	main.emit(0x7f)
 	main.uleb(rI64)
 	main.emit(0x7e)
 	main.uleb(rLoops)
 	main.emit(0x7f)
+	main.uleb(rF64)
+	main.emit(0x7c)
+	main.uleb(rF32)
+	main.emit(0x7d)
 	main.stmts(6+r.IntN(10), 3)
 	// the result: all the locals and the global, mixed
 	main.emit(0x23, 0)
-	for l := range uint32(rCounter) {
+	for l := range uint32(rLocals) {
+		if l >= rCounter && l < rFloats {
+			continue
+		}
 		main.emit(0x20)
 		main.uleb(l)
-		if l < 3 || l >= rParams && l < rParams+rI32 {
+		switch {
+		case l < 3 || l >= rParams && l < rParams+rI32:
 			main.emit(0xad)
+		case l >= rFloats+rF64:
+			main.emit(0xfc, 4) // i64.trunc_sat_f32_s
+		case l >= rFloats:
+			main.emit(0xfc, 6) // i64.trunc_sat_f64_s
 		}
 		main.emit(0x42, 31, 0x89, 0x85) // rotl 31, xor
 	}

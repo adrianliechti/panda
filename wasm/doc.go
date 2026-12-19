@@ -29,7 +29,10 @@
 // frames, in code that runs on a stack of its own and leaves for the host
 // through the thread's state block, with a word that says why and from
 // where (exitWord). It compiles a large module in pieces on all CPUs and
-// joins them. It calls compiled functions directly, those of other
+// joins them. Each function keeps the slots it uses most in registers,
+// integers in general ones and floats in vector ones, and the floats of
+// its operand stack in a few more until they are needed in the frame
+// (regs.go). It calls compiled functions directly, those of other
 // instances too, checks every access of the memory, and has the vector
 // instructions as SSE (up to 4.2) and NEON (native_simd_*.go). It leaves
 // for the host to call anything else, for the rare instructions (atomics,

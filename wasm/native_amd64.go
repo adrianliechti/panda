@@ -18,8 +18,11 @@ import (
 // or from the registers that hold slots, and write its result there. R12
 // is the thread's state block, R15 the instance's context, R13 the
 // memory's descriptor and R14 its base, which the code loads again after
-// every call. RBX counts the fuel down. R8 to R11, RSI and RDI hold slots
-// (regs.go); RAX, RCX, RDX and XMM0 to XMM7 are scratch.
+// every call. RBX counts the fuel down. R8 to R11, RSI and RDI hold
+// integer slots, XMM8 to XMM15 float slots (regs.go). RAX, RCX, RDX and
+// XMM0 to XMM7 are scratch; a function without vector instructions uses
+// XMM0 and XMM1 alone, and XMM2 to XMM5 for the temps' cache and XMM6 and
+// XMM7 for floats too.
 //
 // Every access of the memory is checked: its end against the length in
 // the descriptor, which for a shared memory another goroutine may change.
@@ -127,6 +130,23 @@ type gen struct {
 
 // slotRegs are the registers that hold slots.
 var slotRegs = [...]uint32{r8, r9, r10, r11, rsi, rdi}
+
+// floatRegs are the XMM registers that hold floats: XMM8 to XMM15, and in
+// a function without vector instructions, which use XMM2 to XMM7 as
+// scratch, XMM6 and XMM7 too; XMM2 to XMM5 are then the temps' cache.
+var floatRegs = [...]uint32{8, 9, 10, 11, 12, 13, 14, 15, 6, 7}
+
+var cacheRegs = [...]uint32{xmm2, xmm3, xmm4, xmm5}
+
+// usesSIMD says whether fc has vector instructions.
+func usesSIMD(fc *funcCode) bool {
+	for _, in := range fc.ins {
+		if in.op >= opSIMD && in.op < opSIMD+0x100 {
+			return true
+		}
+	}
+	return false
+}
 
 // genModule compiles the module's functions into code mapped to run.
 func genModule(m *Module, exitAddr uintptr) (nc *nativeCode, err error) {
@@ -318,7 +338,12 @@ func (g *gen) function(fc *funcCode) {
 	g.start = g.pos()
 	g.pcOff = make([]uint32, len(fc.ins)+1)
 	g.branches, g.tables, g.sites = g.branches[:0], g.tables[:0], nil
-	g.assign(fc, slotRegs[:])
+	g.caching, g.cregs, g.regs.store = !usesSIMD(fc), cacheRegs[:], g.store
+	if g.caching {
+		g.assign(fc, slotRegs[:], floatRegs[:])
+	} else {
+		g.assign(fc, slotRegs[:], floatRegs[:8])
+	}
 	// the prologue: fuel, room on the stacks, locals zero
 	g.fuel(0)
 	g.lea(true, rax, slot(uint32(fc.frameSize)))
@@ -342,12 +367,18 @@ func (g *gen) function(fc *funcCode) {
 	for _, h := range g.held {
 		switch {
 		case int(h.s) < fc.paramSlots:
-			g.mov(true, uint8(h.r), slot(h.s))
-		case int(h.s) < fc.localSlots:
+			g.load(h)
+		case int(h.s) >= fc.localSlots:
+		case h.kind == kGP:
 			g.ins(0, false, uint8(h.r), xr(uint8(h.r)), false, 0x33) // xor r32, r32
+		default:
+			g.sse(0, false, uint8(h.r), xr(uint8(h.r)), 0x57) // xorps
 		}
 	}
 	for pc := range fc.ins {
+		if g.targets[pc] {
+			g.storeCache()
+		}
 		if g.catches[pc] {
 			g.flush()
 		}
@@ -372,16 +403,59 @@ func (g *gen) function(fc *funcCode) {
 	fc.classes = nil
 }
 
-// rg is the register that holds slot s.
+// rg is the general register that holds slot s.
 func (g *gen) rg(s uint32) (uint8, bool) {
 	r, ok := g.reg(s)
 	return uint8(r), ok
 }
 
+// xg is the XMM register that holds slot s, an f64 (double) or an f32.
+func (g *gen) xg(s uint32) (x uint8, double, ok bool) {
+	r, double, ok := g.freg(s)
+	return uint8(r), double, ok
+}
+
+// store writes held slot h's register to the frame.
+func (g *gen) store(h heldReg) {
+	switch h.kind {
+	case kGP:
+		g.movTo(true, slot(h.s), uint8(h.r))
+	case kF64:
+		g.sse(0xf2, false, uint8(h.r), slot(h.s), 0x11) // movsd
+	default:
+		g.sse(0xf3, false, uint8(h.r), slot(h.s), 0x11) // movss
+		g.ins(0, false, 0, xm(rbp, int32(8*h.s)+4), false, 0xc7)
+		g.imm32(0)
+	}
+}
+
+// load loads held slot h's register from the frame.
+func (g *gen) load(h heldReg) {
+	switch h.kind {
+	case kGP:
+		g.mov(true, uint8(h.r), slot(h.s))
+	case kF64:
+		g.sse(0xf2, false, uint8(h.r), slot(h.s), 0x10) // movsd
+	default:
+		g.sse(0xf3, false, uint8(h.r), slot(h.s), 0x10) // movss
+	}
+}
+
 // flush stores the registers that may differ from the frame.
 func (g *gen) flush() {
-	g.each(g.dirty, func(h heldReg) { g.movTo(true, slot(h.s), uint8(h.r)) })
+	g.storeCache()
+	g.each(g.dirty, g.store)
 	g.dirty = 0
+}
+
+// toCache keeps XMM r's float of slot s in the temps' cache; false if it
+// cannot.
+func (g *gen) toCache(s uint32, r uint8, kind uint8) bool {
+	c, ok := g.cacheFor(s, kind)
+	if ok && uint8(c) != r {
+		g.sse(0, false, uint8(c), xr(r), 0x28) // movaps
+	}
+	return ok
 }
 
 // reload loads the registers of the slots below limit from the frame.
@@ -391,7 +465,7 @@ func (g *gen) reload(limit uint32) {
 			if g.dirty&(1<<i) != 0 {
 				panic(errHeld)
 			}
-			g.mov(true, uint8(h.r), slot(h.s))
+			g.load(h)
 		}
 	}
 }
@@ -405,37 +479,55 @@ func (g *gen) label(pc int) {
 	g.atLabel(pc)
 }
 
-// toCatch stores the registers before a branch to where caught exceptions
-// go on.
-func (g *gen) toCatch(in *instr) {
+// branching stores the temps' cache before a branch, and the registers
+// before one to where caught exceptions go on.
+func (g *gen) branching(in *instr) {
 	switch op := in.op; {
 	case op == opJmp, op == opBrIf, op == opBrIfNot, op == opBrIfZero64, op == opBrIfNonZero64,
 		op >= opBrCmp && op < opBrCmp+10, op >= opBrCmpI && op < opBrCmpI+10:
+		g.storeCache()
 		if g.catches[in.imm] {
 			g.flush()
 		}
 	case op == opBrTable:
+		g.storeCache()
 		for _, t := range g.fn.brTables[in.imm] {
 			if g.catches[t] {
 				g.flush()
 				return
 			}
 		}
+	case op == opCheck:
+		g.storeCache()
 	}
 }
 
-// src is the operand to read slot s from.
+// src is the operand to read integer slot s from.
 func (g *gen) src(s uint32) xop {
 	if r, ok := g.rg(s); ok {
 		return xr(r)
 	}
+	g.noReg(s)
+	g.uncache(s, true)
 	return slot(s)
 }
 
-// fslot is the frame operand of slot s, which no register holds: a float
-// or a vector.
+// fsrc is the operand to read float slot s from.
+func (g *gen) fsrc(s uint32) xop {
+	if x, _, ok := g.xg(s); ok {
+		return xr(x)
+	}
+	if x, _, ok := g.cached(s); ok {
+		return xr(uint8(x))
+	}
+	g.noReg(s)
+	return slot(s)
+}
+
+// fslot is the frame operand of slot s, which no register holds.
 func (g *gen) fslot(s uint32) xop {
 	g.noReg(s)
+	g.uncache(s, true)
 	return slot(s)
 }
 
@@ -443,11 +535,19 @@ func (g *gen) fslot(s uint32) xop {
 func (g *gen) vlane(s uint32, off int32) xop {
 	g.noReg(s)
 	g.noReg(s + 1)
+	g.uncache(s, true)
+	g.uncache(s+1, true)
 	return xm(rbp, int32(8*s)+off)
 }
 
 // stImm stores the word v to slot s.
 func (g *gen) stImm(s uint32, v uint64) {
+	g.uncache(s, false)
+	if _, _, ok := g.xg(s); ok {
+		g.movImm(rax, v)
+		g.st64(s, rax)
+		return
+	}
 	r, ok := g.rg(s)
 	if !ok {
 		g.storeImm(slot(s), v)
@@ -461,9 +561,34 @@ func (g *gen) stImm(s uint32, v uint64) {
 
 // Operands.
 
-func (g *gen) ld32(r uint8, s uint32) { g.mov(false, r, g.src(s)) }
+// ld32 puts the low half of slot s in r, the upper half zero.
+func (g *gen) ld32(r uint8, s uint32) {
+	if x, ok := g.floatReg(s); ok {
+		g.sse(0x66, false, x, xr(r), 0x7e) // movd r32, xmm
+		return
+	}
+	g.mov(false, r, g.src(s))
+}
 
+// floatReg is the XMM register, held or cached, that has float slot s.
+func (g *gen) floatReg(s uint32) (uint8, bool) {
+	if x, _, ok := g.xg(s); ok {
+		return x, true
+	}
+	x, _, ok := g.cached(s)
+	return uint8(x), ok
+}
+
+// ld64 puts slot s in r.
 func (g *gen) ld64(r uint8, s uint32) {
+	if x, double, ok := g.xg(s); ok {
+		g.sse(0x66, double, x, xr(r), 0x7e) // movq r, xmm (movd for an f32)
+		return
+	}
+	if x, kind, ok := g.cached(s); ok {
+		g.sse(0x66, kind == kF64, uint8(x), xr(r), 0x7e)
+		return
+	}
 	if h, ok := g.rg(s); !ok || h != r {
 		g.mov(true, r, g.src(s))
 	}
@@ -471,6 +596,14 @@ func (g *gen) ld64(r uint8, s uint32) {
 
 // st64 writes register r to slot s, to its register if it has one.
 func (g *gen) st64(s uint32, r uint8) {
+	g.uncache(s, false)
+	if x, double, ok := g.xg(s); ok {
+		g.sse(0x66, double, x, xr(r), 0x6e) // movq xmm, r (movd for an f32)
+		if g.wrote(s) {
+			g.movTo(true, slot(s), r)
+		}
+		return
+	}
 	h, ok := g.rg(s)
 	if !ok {
 		g.movTo(true, slot(s), r)
@@ -484,15 +617,63 @@ func (g *gen) st64(s uint32, r uint8) {
 	}
 }
 
-// stF32 stores XMM r's f32 to slot s, its upper half zero.
+// stF32 writes XMM r's f32 to slot s, its upper half zero in the frame.
 func (g *gen) stF32(s uint32, r uint8) {
+	if x, _, ok := g.xg(s); ok {
+		if x != r {
+			g.sse(0, false, x, xr(r), 0x28) // movaps
+		}
+		if g.wrote(s) {
+			g.store(heldReg{s: s, r: uint32(x), kind: kF32})
+		}
+		return
+	}
+	if g.toCache(s, r, kF32) {
+		return
+	}
 	g.sse(0x66, false, r, xr(rax), 0x7e) // movd eax, xmm
 	g.st64(s, rax)
 }
 
-func (g *gen) ldF32(r uint8, s uint32) { g.sse(0xf3, false, r, g.fslot(s), 0x10) }
-func (g *gen) ldF64(r uint8, s uint32) { g.sse(0xf2, false, r, g.fslot(s), 0x10) }
-func (g *gen) stF64(s uint32, r uint8) { g.sse(0xf2, false, r, g.fslot(s), 0x11) }
+// stF64 writes XMM r's f64 to slot s.
+func (g *gen) stF64(s uint32, r uint8) {
+	if x, _, ok := g.xg(s); ok {
+		if x != r {
+			g.sse(0, false, x, xr(r), 0x28) // movaps
+		}
+		if g.wrote(s) {
+			g.sse(0xf2, false, x, slot(s), 0x11)
+		}
+		return
+	}
+	if g.toCache(s, r, kF64) {
+		return
+	}
+	g.uncache(s, false)
+	g.noReg(s)
+	g.sse(0xf2, false, r, slot(s), 0x11)
+}
+
+// ldF32 and ldF64 put float slot s in XMM r.
+func (g *gen) ldF32(r uint8, s uint32) {
+	if x, ok := g.floatReg(s); ok {
+		if x != r {
+			g.sse(0, false, r, xr(x), 0x28)
+		}
+		return
+	}
+	g.sse(0xf3, false, r, g.fslot(s), 0x10)
+}
+
+func (g *gen) ldF64(r uint8, s uint32) {
+	if x, ok := g.floatReg(s); ok {
+		if x != r {
+			g.sse(0, false, r, xr(x), 0x28)
+		}
+		return
+	}
+	g.sse(0xf2, false, r, g.fslot(s), 0x10)
+}
 
 // copySlots copies n slots from src on to dst on.
 func (g *gen) copySlots(dst, src uint32, n int) {
@@ -512,9 +693,10 @@ func (g *gen) copySlots(dst, src uint32, n int) {
 // below them, which may live on after it; what is above them is dead.
 func (g *gen) callFlush(in *instr) {
 	n := uint32(slotCount(g.fnType(in).Params))
+	g.cacheBelow(in.a + n)
 	g.each(g.dirty, func(h heldReg) {
 		if h.s < in.a+n {
-			g.movTo(true, slot(h.s), uint8(h.r))
+			g.store(h)
 		}
 	})
 	g.dirty = 0
@@ -523,9 +705,10 @@ func (g *gen) callFlush(in *instr) {
 // flushRange stores the registers of the n slots from s on that may
 // differ from the frame.
 func (g *gen) flushRange(s uint32, n int) {
+	g.cacheIn(s, n)
 	g.each(g.dirty, func(h heldReg) {
 		if h.s >= s && h.s < s+uint32(n) {
-			g.movTo(true, slot(h.s), uint8(h.r))
+			g.store(h)
 			i, _ := g.idx(h.s)
 			g.dirty &^= 1 << i
 		}
@@ -545,7 +728,7 @@ func (g *gen) zeroEDX() { g.ins(0, false, rdx, xr(rdx), false, 0x33) }
 func fits32(v uint64) bool { return int64(v) == int64(int32(v)) }
 
 func (g *gen) instr(pc int, in *instr) {
-	g.toCatch(in)
+	g.branching(in)
 	switch op := in.op; {
 	case op == opUnreachable:
 		g.trapAlways(TrapUnreachable)
@@ -663,8 +846,15 @@ func (g *gen) instr(pc int, in *instr) {
 		if n == 2 {
 			g.ld64(rcx, in.b+1)
 		}
+		var c xop
+		if _, _, ok := g.xg(in.c); ok { // a float in an XMM register
+			g.ld64(rdx, in.c)
+			c = xr(rdx)
+		} else {
+			c = g.src(in.c)
+		}
 		g.aluImm(xCmp, false, g.src(uint32(in.imm)), 0)
-		g.ins(0, true, rax, g.src(in.c), false, 0x0f, 0x44) // cmove
+		g.ins(0, true, rax, c, false, 0x0f, 0x44) // cmove
 		if n == 2 {
 			g.ins(0, true, rcx, g.fslot(in.c+1), false, 0x0f, 0x44)
 		}
@@ -825,6 +1015,25 @@ func (g *gen) dest(a uint32) uint8 {
 func (g *gen) access(in *instr, op byte) {
 	sizes := [...]int32{4, 8, 4, 8, 1, 1, 2, 2, 1, 1, 2, 2, 4, 4, 4, 8, 4, 8, 1, 2, 1, 2, 4}
 	m := g.addr(in.b, in.imm, sizes[op-0x28])
+	if op == 0x38 || op == 0x39 { // a float from its XMM register
+		if x, ok := g.floatReg(in.c); ok {
+			g.sse(0xf3-byte(op-0x38), false, x, m, 0x11) // movss, movsd
+			return
+		}
+	}
+	if op == 0x2a || op == 0x2b { // a float to its XMM register
+		x := uint8(xmm0)
+		if r, ok := g.floatReg(in.a); ok {
+			x = r
+		}
+		g.sse(0xf3-byte(op-0x2a), false, x, m, 0x10)
+		if op == 0x2a {
+			g.stF32(in.a, x)
+		} else {
+			g.stF64(in.a, x)
+		}
+		return
+	}
 	if op >= 0x36 { // stores
 		v, ok := g.rg(in.c)
 		if !ok {
@@ -1176,7 +1385,7 @@ func (g *gen) floatCmp(in *instr, w byte) {
 	switch k {
 	case 0, 1: // eq, ne
 		load(xmm0, in.b)
-		g.sse(pre, false, xmm0, g.fslot(in.c), 0x2e)
+		g.sse(pre, false, xmm0, g.fsrc(in.c), 0x2e)
 		if k == 0 {
 			g.setcc(ccE, rax)
 			g.setcc(ccNP, rcx)
@@ -1188,7 +1397,7 @@ func (g *gen) floatCmp(in *instr, w byte) {
 		}
 	case 2, 4: // lt, le: the other way round
 		load(xmm0, in.c)
-		g.sse(pre, false, xmm0, g.fslot(in.b), 0x2e)
+		g.sse(pre, false, xmm0, g.fsrc(in.b), 0x2e)
 		cc := ccA
 		if k == 4 {
 			cc = ccAE
@@ -1196,7 +1405,7 @@ func (g *gen) floatCmp(in *instr, w byte) {
 		g.setcc(cc, rax)
 	default: // gt, ge
 		load(xmm0, in.b)
-		g.sse(pre, false, xmm0, g.fslot(in.c), 0x2e)
+		g.sse(pre, false, xmm0, g.fsrc(in.c), 0x2e)
 		cc := ccA
 		if k == 5 {
 			cc = ccAE
@@ -1256,16 +1465,22 @@ func (g *gen) floatOp(in *instr, w byte) bool {
 		if double {
 			op = 0x0b
 		}
-		g.ins(0x66, false, xmm0, g.fslot(in.b), false, 0x0f, 0x3a, op)
+		g.ins(0x66, false, xmm0, g.fsrc(in.b), false, 0x0f, 0x3a, op)
 		g.raw(mode)
 		store(xmm0)
 	case 6: // sqrt
-		g.sse(pre, false, xmm0, g.fslot(in.b), 0x51)
+		g.sse(pre, false, xmm0, g.fsrc(in.b), 0x51)
 		store(xmm0)
-	case 7, 8, 9, 10: // add sub mul div
-		load(xmm0, in.b)
-		g.sse(pre, false, xmm0, g.fslot(in.c), [...]byte{0x58, 0x5c, 0x59, 0x5e}[k-7])
-		store(xmm0)
+	case 7, 8, 9, 10: // add sub mul div, in the result's register if it is safe
+		d := uint8(xmm0)
+		if r, ok := g.floatReg(in.a); ok {
+			if c, ok := g.floatReg(in.c); !ok || c != r || in.b == in.a {
+				d = r
+			}
+		}
+		load(d, in.b)
+		g.sse(pre, false, d, g.fsrc(in.c), [...]byte{0x58, 0x5c, 0x59, 0x5e}[k-7])
+		store(d)
 	case 11, 12: // min, max
 		load(xmm0, in.b)
 		load(xmm1, in.c)
@@ -1322,7 +1537,7 @@ func (g *gen) floatOp(in *instr, w byte) bool {
 // an f64.
 func (g *gen) loadDouble(s uint32, f bool) {
 	if f {
-		g.sse(0xf3, false, xmm0, g.fslot(s), 0x5a) // cvtss2sd
+		g.sse(0xf3, false, xmm0, g.fsrc(s), 0x5a) // cvtss2sd
 	} else {
 		g.ldF64(xmm0, s)
 	}
@@ -1400,10 +1615,10 @@ func (g *gen) convert(in *instr, w byte) bool {
 			g.stF32(in.a, xmm0)
 		}
 	case 0xb6: // demote
-		g.sse(0xf2, false, xmm0, g.fslot(in.b), 0x5a)
+		g.sse(0xf2, false, xmm0, g.fsrc(in.b), 0x5a)
 		g.stF32(in.a, xmm0)
 	case 0xbb: // promote
-		g.sse(0xf3, false, xmm0, g.fslot(in.b), 0x5a)
+		g.sse(0xf3, false, xmm0, g.fsrc(in.b), 0x5a)
 		g.stF64(in.a, xmm0)
 	case 0xc0, 0xc1: // i32.extend8_s, extend16_s
 		op := byte(0xbe)

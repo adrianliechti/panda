@@ -17,8 +17,9 @@ import (
 // loads them from the frame (X23 + 8*slot), computes and writes its
 // result. X19 is the thread's state block, X20 the instance's context, X21
 // the memory's descriptor and X22 its base; X24 counts the fuel down. X4
-// to X15 and X25 to X27 hold slots (regs.go); X0 to X3, X16, X17 and V0 to
-// V3, V16 are scratch; X18 and X28 (g) are never touched. The encodings follow roomette's
+// to X15 and X25 to X27 hold integer slots, V4 to V15 and V17 to V19 float
+// slots, and V20 to V23 are the temps' cache (regs.go); X0 to X3, X16, X17
+// and V0 to V3, V16 are scratch; X18 and X28 (g) are never touched. The encodings follow roomette's
 // (internal/kernel/machine_arm64.go).
 //
 // A call pushes the caller's X20 and X23 as a pair; the callee pushes its
@@ -72,7 +73,12 @@ var aIntConds = [...]acond{aEQ, aNE, aLT, aLO, aGT, aHI, aLE, aLS, aGE, aHS}
 // for an unordered pair but ne.
 var aFloatConds = [...]acond{aEQ, aNE, aMI, aGT, aLS, aGE}
 
-type a64 struct{ w []uint32 }
+// An a64 assembles ARM64 code; far makes its conditional branches reach
+// as far as b does, as the opposite condition over a b.
+type a64 struct {
+	w   []uint32
+	far bool
+}
 
 func (a *a64) emit(w uint32) { a.w = append(a.w, w) }
 func (a *a64) pos() int      { return len(a.w) }
@@ -146,14 +152,26 @@ func (a *a64) ret()                       { a.emit(0xd65f03c0) }
 func (a *a64) blr(n uint32)               { a.emit(0xd63f0000 | n<<5) }
 func (a *a64) br(n uint32)                { a.emit(0xd61f0000 | n<<5) }
 func (a *a64) brk()                       { a.emit(0xd4200000) }
-func (a *a64) bcond(cc acond) int         { a.emit(0x54000000 | uint32(cc)); return a.pos() - 1 }
-func (a *a64) b() int                     { a.emit(0x14000000); return a.pos() - 1 }
+func (a *a64) bcond(cc acond) int {
+	if a.far {
+		a.emit(0x54000000 | 2<<5 | uint32(cc^1)) // over the b
+		return a.b()
+	}
+	a.emit(0x54000000 | uint32(cc))
+	return a.pos() - 1
+}
+
+func (a *a64) b() int { a.emit(0x14000000); return a.pos() - 1 }
 
 // cbz and cbnz branch on a register being zero.
 func (a *a64) cbz(w64, nz bool, t uint32) int {
 	op := uint32(0x34000000) | sf(w64)
 	if nz {
 		op |= 1 << 24
+	}
+	if a.far {
+		a.emit(op ^ 1<<24 | 2<<5 | t) // over the b
+		return a.b()
 	}
 	a.emit(op | t)
 	return a.pos() - 1
@@ -266,8 +284,13 @@ type agen struct {
 	cold []func() // code out of the way, after the function's
 }
 
-// slotRegs are the registers that hold slots.
-var slotRegs = [...]uint32{4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 25, 26, 27}
+// slotRegs are the registers that hold slots; floatRegs those that hold
+// floats, and cacheRegs those of the temps' cache.
+var (
+	slotRegs  = [...]uint32{4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 25, 26, 27}
+	floatRegs = [...]uint32{4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 18, 19}
+	cacheRegs = [...]uint32{20, 21, 22, 23}
+)
 
 func genModule(m *Module, _ uintptr) (nc *nativeCode, err error) {
 	defer func() {
@@ -385,13 +408,42 @@ func (g *agen) fuel(pc int) {
 	})
 }
 
+// alwaysFar makes every branch reach far (for tests).
+var alwaysFar = false
+
+// function compiles fc, again with branches that reach further if those
+// of its code do not.
 func (g *agen) function(fc *funcCode) {
+	at, calls := g.pos(), len(g.calls)
+	if !alwaysFar && g.compileFunc(fc) {
+		return
+	}
+	g.w, g.calls = g.w[:at], g.calls[:calls]
+	g.far = true
+	defer func() { g.far = false }()
+	g.compileFunc(fc)
+}
+
+// compileFunc compiles fc; false if a branch does not reach.
+func (g *agen) compileFunc(fc *funcCode) (ok bool) {
+	if !g.far {
+		defer func() {
+			if r := recover(); r != nil {
+				if r != errFar {
+					panic(r)
+				}
+				ok = false
+			}
+		}()
+	}
+	g.cold = g.cold[:0]
 	g.fn = fc
 	g.start = g.pos()
 	g.pcOff = make([]uint32, len(fc.ins)+1)
 	g.branches, g.tables, g.sites = nil, nil, nil
 	g.traps = map[TrapCode][]int{}
-	g.assign(fc, slotRegs[:])
+	g.caching, g.cregs, g.regs.store = true, cacheRegs[:], g.storeHeld
+	g.assign(fc, slotRegs[:], floatRegs[:])
 	g.emit(pushLR)
 	g.fuel(0)
 	g.addImm(x16, xFrame, 8*uint64(fc.frameSize))
@@ -419,12 +471,18 @@ func (g *agen) function(fc *funcCode) {
 	for _, h := range g.held {
 		switch {
 		case int(h.s) < fc.paramSlots:
-			g.ldr(h.r, xFrame, 8*uint64(h.s))
-		case int(h.s) < fc.localSlots:
+			g.loadHeld(h)
+		case int(h.s) >= fc.localSlots:
+		case h.kind == kGP:
 			g.movR(true, h.r, xZR)
+		default:
+			g.emit(0x2f00e400 | h.r) // movi d, #0
 		}
 	}
 	for pc := range fc.ins {
+		if g.targets[pc] {
+			g.storeCache()
+		}
 		if g.catches[pc] {
 			g.flush()
 		}
@@ -461,17 +519,68 @@ func (g *agen) function(fc *funcCode) {
 	fc.pcOff = g.pcOff
 	fc.sites = g.sites
 	fc.classes = nil
+	return true
 }
 
-// rg is the register that holds slot s.
+const x0, x1, x2, x3 uint32 = 0, 1, 2, 3
+
+// rg is the general register that holds slot s.
 func (g *agen) rg(s uint32) (uint32, bool) { return g.reg(s) }
+
+// vreg is the vector register, held or cached, that has float slot s, and
+// whether it holds an f64.
+func (g *agen) vreg(s uint32) (uint32, bool, bool) {
+	if v, double, ok := g.freg(s); ok {
+		return v, double, true
+	}
+	v, kind, ok := g.cached(s)
+	return v, kind == kF64, ok
+}
+
+// frameOp emits a load or store with an unsigned offset (enc, scaled by
+// size) of register r and the frame at off.
+func (g *agen) frameOp(enc, r uint32, off, size uint64) {
+	if off%size == 0 && off/size < 4096 {
+		g.emit(enc | uint32(off/size)<<10 | xFrame<<5 | r)
+		return
+	}
+	g.addImm(x17, xFrame, off)
+	g.emit(enc | x17<<5 | r)
+}
+
+// storeHeld writes held slot h's register to the frame.
+func (g *agen) storeHeld(h heldReg) {
+	off := 8 * uint64(h.s)
+	switch h.kind {
+	case kGP:
+		g.str(h.r, xFrame, off)
+	case kF64:
+		g.frameOp(0xfd000000, h.r, off, 8) // str d
+	default:
+		g.frameOp(0xbd000000, h.r, off, 4)   // str s
+		g.frameOp(0xb9000000, xZR, off+4, 4) // str wzr
+	}
+}
+
+// loadHeld loads held slot h's register from the frame.
+func (g *agen) loadHeld(h heldReg) {
+	off := 8 * uint64(h.s)
+	switch h.kind {
+	case kGP:
+		g.ldr(h.r, xFrame, off)
+	case kF64:
+		g.frameOp(0xfd400000, h.r, off, 8) // ldr d
+	default:
+		g.frameOp(0xbd400000, h.r, off, 4) // ldr s
+	}
+}
 
 // use is the register that has slot s: its own, or r, which it loads.
 func (g *agen) use(r, s uint32) uint32 {
 	if h, ok := g.reg(s); ok {
 		return h
 	}
-	g.ldr(r, xFrame, 8*uint64(s))
+	g.ld(r, s)
 	return r
 }
 
@@ -485,7 +594,8 @@ func (g *agen) dst(a, r uint32) uint32 {
 
 // flush stores the registers that may differ from the frame.
 func (g *agen) flush() {
-	g.each(g.dirty, func(h heldReg) { g.str(h.r, xFrame, 8*uint64(h.s)) })
+	g.storeCache()
+	g.each(g.dirty, g.storeHeld)
 	g.dirty = 0
 }
 
@@ -493,9 +603,10 @@ func (g *agen) flush() {
 // below them, which may live on after it; what is above them is dead.
 func (g *agen) callFlush(in *instr) {
 	n := uint32(slotCount(g.fnType(in).Params))
+	g.cacheBelow(in.a + n)
 	g.each(g.dirty, func(h heldReg) {
 		if h.s < in.a+n {
-			g.str(h.r, xFrame, 8*uint64(h.s))
+			g.storeHeld(h)
 		}
 	})
 	g.dirty = 0
@@ -504,9 +615,10 @@ func (g *agen) callFlush(in *instr) {
 // flushRange stores the registers of the n slots from s on that may
 // differ from the frame.
 func (g *agen) flushRange(s uint32, n int) {
+	g.cacheIn(s, n)
 	g.each(g.dirty, func(h heldReg) {
 		if h.s >= s && h.s < s+uint32(n) {
-			g.str(h.r, xFrame, 8*uint64(h.s))
+			g.storeHeld(h)
 			i, _ := g.idx(h.s)
 			g.dirty &^= 1 << i
 		}
@@ -520,7 +632,7 @@ func (g *agen) reload(limit uint32) {
 			if g.dirty&(1<<i) != 0 {
 				panic(errHeld)
 			}
-			g.ldr(h.r, xFrame, 8*uint64(h.s))
+			g.loadHeld(h)
 		}
 	}
 }
@@ -534,40 +646,63 @@ func (g *agen) label(pc int) {
 	g.atLabel(pc)
 }
 
-// toCatch stores the registers before a branch to where caught exceptions
-// go on.
-func (g *agen) toCatch(in *instr) {
+// branching stores the temps' cache before a branch, and the registers
+// before one to where caught exceptions go on.
+func (g *agen) branching(in *instr) {
 	switch op := in.op; {
 	case op == opJmp, op == opBrIf, op == opBrIfNot, op == opBrIfZero64, op == opBrIfNonZero64,
 		op >= opBrCmp && op < opBrCmp+10, op >= opBrCmpI && op < opBrCmpI+10:
+		g.storeCache()
 		if g.catches[in.imm] {
 			g.flush()
 		}
 	case op == opBrTable:
+		g.storeCache()
 		for _, t := range g.fn.brTables[in.imm] {
 			if g.catches[t] {
 				g.flush()
 				return
 			}
 		}
+	case op == opCheck:
+		g.storeCache()
 	}
 }
 
-const x0, x1, x2, x3 uint32 = 0, 1, 2, 3
-
 // ld puts slot s in register r.
 func (g *agen) ld(r uint32, s uint32) {
+	if v, double, ok := g.vreg(s); ok {
+		if double {
+			g.emit(0x9e660000 | v<<5 | r) // fmov x, d
+		} else {
+			g.emit(0x1e260000 | v<<5 | r) // fmov w, s
+		}
+		return
+	}
 	if h, ok := g.reg(s); ok {
 		if h != r {
 			g.movR(true, r, h)
 		}
 		return
 	}
+	g.noReg(s)
 	g.ldr(r, xFrame, 8*uint64(s))
 }
 
 // st writes register r to slot s, to its register if it has one.
 func (g *agen) st(s uint32, r uint32) {
+	g.uncache(s, false)
+	if v, double, ok := g.freg(s); ok {
+		if double {
+			g.emit(0x9e670000 | r<<5 | v) // fmov d, x
+		} else {
+			g.emit(0x1e270000 | r<<5 | v) // fmov s, w
+		}
+		if g.wrote(s) {
+			g.str(r, xFrame, 8*uint64(s))
+		}
+		return
+	}
 	h, ok := g.reg(s)
 	if !ok {
 		g.str(r, xFrame, 8*uint64(s))
@@ -595,22 +730,45 @@ func (g *agen) copySlots(dst, src uint32, n int) {
 
 // ldF puts slot s in V r as an f32 or an f64.
 func (g *agen) ldF(double bool, r, s uint32) {
-	g.ld(x16, s)
+	if v, _, ok := g.vreg(s); ok {
+		if v != r {
+			g.emit(0x1e204000 | ftype(double) | v<<5 | r) // fmov
+		}
+		return
+	}
+	g.noReg(s)
 	if double {
-		g.emit(0x9e670000 | x16<<5 | r) // fmov d, x16
+		g.frameOp(0xfd400000, r, 8*uint64(s), 8)
 	} else {
-		g.emit(0x1e270000 | x16<<5 | r) // fmov s, w16
+		g.frameOp(0xbd400000, r, 8*uint64(s), 4)
 	}
 }
 
-// stF stores V r, an f32 (its upper half zero) or an f64, to slot s.
+// stF writes V r, an f32 or an f64, to slot s; an f32 keeps the slot's
+// upper half zero in the frame.
 func (g *agen) stF(double bool, s, r uint32) {
+	kind := uint8(kF32)
 	if double {
-		g.emit(0x9e660000 | r<<5 | x16) // fmov x16, d
-	} else {
-		g.emit(0x1e260000 | r<<5 | x16) // fmov w16, s
+		kind = kF64
 	}
-	g.st(s, x16)
+	if v, _, ok := g.freg(s); ok {
+		if v != r {
+			g.emit(0x1e204000 | ftype(double) | r<<5 | v)
+		}
+		if g.wrote(s) {
+			g.storeHeld(heldReg{s: s, r: v, kind: kind})
+		}
+		return
+	}
+	if c, ok := g.cacheFor(s, kind); ok {
+		if c != r {
+			g.emit(0x1e204000 | ftype(double) | r<<5 | c)
+		}
+		return
+	}
+	g.uncache(s, false)
+	g.noReg(s)
+	g.storeHeld(heldReg{s: s, r: r, kind: kind})
 }
 
 func ftype(double bool) uint32 {
@@ -621,7 +779,7 @@ func ftype(double bool) uint32 {
 }
 
 func (g *agen) instr(pc int, in *instr) {
-	g.toCatch(in)
+	g.branching(in)
 	switch op := in.op; {
 	case op == opUnreachable:
 		g.trapAlways(TrapUnreachable)
@@ -863,6 +1021,21 @@ func (g *agen) access(in *instr, op byte) {
 		2<<30 | 2<<22, 2<<30 | 1<<22,
 		2 << 30, 3 << 30, 2 << 30, 3 << 30, 0, 1 << 30,
 		0, 1 << 30, 2 << 30,
+	}
+	switch op {
+	case 0x2a, 0x2b: // to the float's vector register
+		v, _, ok := g.vreg(in.a)
+		if !ok {
+			v = 0
+		}
+		g.emit([2]uint32{0xbc606800, 0xfc606800}[op-0x2a] | x<<16 | xMem<<5 | v) // ldr s, d
+		g.stF(op == 0x2b, in.a, v)
+		return
+	case 0x38, 0x39: // from it
+		if v, _, ok := g.vreg(in.c); ok {
+			g.emit([2]uint32{0xbc206800, 0xfc206800}[op-0x38] | x<<16 | xMem<<5 | v) // str s, d
+			return
+		}
 	}
 	enc := 0x38200800 | kinds[op-0x28] | x<<16 | 3<<13 | xMem<<5
 	if op >= 0x36 {

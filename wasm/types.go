@@ -1,6 +1,7 @@
 package wasm
 
 import (
+	"encoding/binary"
 	"fmt"
 	"strings"
 	"sync"
@@ -80,8 +81,11 @@ func (t FuncType) String() string {
 	return b.String()
 }
 
+// key is t as a string, the number of its parameters first (a separator
+// would be some type's byte).
 func (t FuncType) key() string {
-	return string(typeBytes(t.Params)) + "|" + string(typeBytes(t.Results))
+	b := binary.AppendUvarint(nil, uint64(len(t.Params)))
+	return string(b) + string(typeBytes(t.Params)) + string(typeBytes(t.Results))
 }
 
 func typeBytes(ts []ValType) []byte {

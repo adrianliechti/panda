@@ -200,3 +200,26 @@ func TestAtomics(t *testing.T) {
 		t.Fatalf("sum = %d", r[0])
 	}
 }
+
+// TestTypeIDs checks that function types that differ have ids that do.
+func TestTypeIDs(t *testing.T) {
+	types := []FuncType{
+		{Params: []ValType{F64, F64}},
+		{Params: []ValType{F64}, Results: []ValType{F64}},
+		{Results: []ValType{F64, F64}},
+		{Params: []ValType{F64}},
+		{Results: []ValType{F64}},
+		{},
+	}
+	seen := map[uint32]int{}
+	for i, ft := range types {
+		id := typeID(ft)
+		if j, ok := seen[id]; ok {
+			t.Errorf("types %d and %d have id %d", j, i, id)
+		}
+		seen[id] = i
+		if typeID(FuncType{Params: append([]ValType{}, ft.Params...), Results: append([]ValType{}, ft.Results...)}) != id {
+			t.Errorf("type %d has two ids", i)
+		}
+	}
+}
