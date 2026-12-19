@@ -28,7 +28,7 @@ func (f *frame) readPalette(b *block, a, l neighbor, y, w, h int, chroma bool) {
 			cache = append(cache, a.palette[p]...)
 		}
 		slices.Sort(cache)
-		colors := make([]byte, 0, n)
+		colors := make([]sample, 0, n)
 		for _, v := range slices.Compact(cache) {
 			if len(colors) == n {
 				break
@@ -38,33 +38,33 @@ func (f *frame) readPalette(b *block, a, l neighbor, y, w, h int, chroma bool) {
 			}
 		}
 		if len(colors) < n {
-			colors = append(colors, byte(f.literal(8)))
+			colors = append(colors, sample(f.literal(f.depth)))
 		}
 		if len(colors) < n {
-			bits := 5 + f.literal(2)
+			bits := f.depth - 3 + f.literal(2)
 			for len(colors) < n {
-				v := clip(int(colors[len(colors)-1]) + 1 - p + f.literal(bits))
+				v := clipSample(int(colors[len(colors)-1])+1-p+f.literal(bits), f.depth)
 				colors = append(colors, v)
-				bits = min(bits, log2(max(0, 254+p-int(v)))+1)
+				bits = min(bits, log2(max(0, (1<<f.depth)-2+p-int(v)))+1)
 			}
 		}
 		slices.Sort(colors)
 		b.palette[p] = colors
 		if p == 1 {
-			v := make([]byte, n)
+			v := make([]sample, n)
 			if f.bit() == 0 {
 				for i := range v {
-					v[i] = byte(f.literal(8))
+					v[i] = sample(f.literal(f.depth))
 				}
 			} else {
-				bits := 4 + f.literal(2)
-				v[0] = byte(f.literal(8))
+				bits := f.depth - 4 + f.literal(2)
+				v[0] = sample(f.literal(f.depth))
 				for i := 1; i < n; i++ {
 					d := f.literal(bits)
 					if d != 0 && f.bit() != 0 {
 						d = -d
 					}
-					v[i] = v[i-1] + byte(d)
+					v[i] = (v[i-1] + sample(d)) & ((1 << f.depth) - 1)
 				}
 			}
 			b.palette[2] = v

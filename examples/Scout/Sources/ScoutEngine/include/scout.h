@@ -118,9 +118,9 @@ typedef struct {
     void *context;
     // a frame: the frame and its pixels are valid during the call
     void (*frame)(void *context, const scout_frame *frame);
-    // the toolbar: address, title, history buttons, loading
+    // The tab icon is 32x32 premultiplied RGBA, valid during the call, or NULL.
     void (*location)(void *context, const char *url, const char *title,
-                     int32_t can_go_back, int32_t can_go_forward, int32_t loading);
+                     int32_t can_go_back, int32_t can_go_forward, int32_t loading, const uint8_t *icon);
     // a CSS cursor name ("default", "pointer", "text"...) and the link
     // under the mouse ("" none)
     void (*hover)(void *context, const char *cursor, const char *link);

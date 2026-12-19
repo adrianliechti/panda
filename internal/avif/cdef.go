@@ -6,10 +6,11 @@ import "slices"
 // comes from luma and is shared by the planes. Always read the unfiltered
 // neighbors, even if their output block has already been written.
 func (f *frame) enhance() {
-	var dst [3][]byte
+	var dst [3][]sample
 	for p := range f.channels() {
 		dst[p] = slices.Clone(f.planes[p].pix)
 	}
+	shift := f.depth - 8
 	luma := &f.planes[0]
 	for y := 0; y < luma.h; y += 8 {
 		for x := 0; x < luma.w; x += 8 {
@@ -32,6 +33,8 @@ func (f *frame) enhance() {
 				if sec == 3 {
 					sec = 4
 				}
+				pri <<= shift
+				sec <<= shift
 				if p == 0 {
 					gain := max(0, min(12, log2(variance>>6)))
 					pri = (pri*(4+gain) + 8) >> 4
@@ -43,7 +46,7 @@ func (f *frame) enhance() {
 					continue
 				}
 				s := chroma * f.sub
-				f.planes[p].enhanceBlock(dst[p], x>>s, y>>s, 8>>s, angle, pri, sec, f.damping-chroma)
+				f.planes[p].enhanceBlock(dst[p], x>>s, y>>s, 8>>s, angle, pri, sec, f.damping+shift-chroma)
 			}
 		}
 	}
@@ -56,7 +59,7 @@ func (p *plane) direction(x, y int) (int, int) {
 	var sums, counts [8][15]int
 	for i := range 8 {
 		for j := range 8 {
-			v := int(p.pix[(y+i)*p.stride+x+j]) - 128
+			v := int(p.pix[(y+i)*p.stride+x+j])>>(p.depth-8) - 128
 			for d, k := range [...]int{i + j, i + j/2, i, 3 + i - j/2, 7 + i - j, 3 - i/2 + j, j, i/2 + j} {
 				sums[d][k] += v
 				counts[d][k]++
@@ -78,7 +81,7 @@ func (p *plane) direction(x, y int) (int, int) {
 	return best, (score[best] - score[best^4]) >> 10
 }
 
-func (p *plane) enhanceBlock(dst []byte, x0, y0, n, dir, pri, sec, damping int) {
+func (p *plane) enhanceBlock(dst []sample, x0, y0, n, dir, pri, sec, damping int) {
 	offsets := [8][2][2]int{
 		{{-1, 1}, {-2, 2}}, {{0, 1}, {-1, 2}}, {{0, 1}, {0, 2}}, {{0, 1}, {1, 2}},
 		{{1, 1}, {2, 2}}, {{1, 0}, {2, 1}}, {{1, 0}, {2, 0}}, {{1, 0}, {2, -1}},
@@ -92,7 +95,7 @@ func (p *plane) enhanceBlock(dst []byte, x0, y0, n, dir, pri, sec, damping int) 
 				weights := [2]int{2, 1}
 				if d == dir {
 					strength = pri
-					weights = [2]int{4 - (pri & 1), 2 + (pri & 1)}
+					weights = [2]int{4 - ((pri >> (p.depth - 8)) & 1), 2 + ((pri >> (p.depth - 8)) & 1)}
 				}
 				shift := max(0, damping-log2(strength))
 				for k, t := range offsets[d] {
@@ -112,7 +115,7 @@ func (p *plane) enhanceBlock(dst []byte, x0, y0, n, dir, pri, sec, damping int) 
 					}
 				}
 			}
-			dst[y*p.stride+x] = byte(max(lo, min(hi, v+((sum+8-btoi(sum < 0))>>4))))
+			dst[y*p.stride+x] = sample(max(lo, min(hi, v+((sum+8-btoi(sum < 0))>>4))))
 		}
 	}
 }

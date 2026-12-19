@@ -24,15 +24,15 @@ func rotate(t []int, a, b, angle int, flip bool) {
 	t[a], t[b] = (c*x-s*y+2048)>>12, (s*x+c*y+2048)>>12
 }
 
-func clamp16(x int) int { return min(32767, max(-32768, x)) }
+func clampSigned(x, limit int) int { return min(limit-1, max(-limit, x)) }
 
-func butterfly(t []int, a, b int) {
-	t[a], t[b] = clamp16(t[a]+t[b]), clamp16(t[a]-t[b])
+func butterfly(t []int, limit, a, b int) {
+	t[a], t[b] = clampSigned(t[a]+t[b], limit), clampSigned(t[a]-t[b], limit)
 }
 
 func reverse(x, n int) int { return int(bits.Reverse8(byte(x))) >> (8 - log2(n)) }
 
-func inverseDCT(t []int) {
+func inverseDCT(t []int, limit int) {
 	for i := range t {
 		j := reverse(i, len(t))
 		if i < j {
@@ -53,7 +53,7 @@ func inverseDCT(t []int) {
 					if i%2 != 0 {
 						a, b = b, a
 					}
-					butterfly(t, a, b)
+					butterfly(t, limit, a, b)
 				}
 			}
 			for i := range max(1, n/(8*k)) {
@@ -68,12 +68,12 @@ func inverseDCT(t []int) {
 			}
 		}
 		for i := range n / 2 {
-			butterfly(t, i, n-1-i)
+			butterfly(t, limit, i, n-1-i)
 		}
 	}
 }
 
-func inverseADST(t []int) {
+func inverseADST(t []int, limit int) {
 	n := len(t)
 	if n == 4 {
 		a, b, c, d := t[0], t[1], t[2], t[3]
@@ -90,7 +90,7 @@ func inverseADST(t []int) {
 	}
 	if n == 16 {
 		for i := range 8 {
-			butterfly(t, i, i+8)
+			butterfly(t, limit, i, i+8)
 		}
 		for i := range 2 {
 			rotate(t, 8+2*i, 9+2*i, 56-32*i, true)
@@ -99,14 +99,14 @@ func inverseADST(t []int) {
 	}
 	for j := 0; j < n; j += 8 {
 		for i := range 4 {
-			butterfly(t, j+i, j+i+4)
+			butterfly(t, limit, j+i, j+i+4)
 		}
 		rotate(t, j+4, j+5, 48, true)
 		rotate(t, j+7, j+6, 16, true)
 	}
 	for j := 0; j < n; j += 4 {
-		butterfly(t, j, j+2)
-		butterfly(t, j+1, j+3)
+		butterfly(t, limit, j, j+2)
+		butterfly(t, limit, j+1, j+3)
 		rotate(t, j+2, j+3, 32, true)
 	}
 	copy(tmp[:], t)
@@ -118,7 +118,7 @@ func inverseADST(t []int) {
 	}
 }
 
-func inverse(t []int, typ int, row, lossless bool) {
+func inverse(t []int, typ, limit int, row, lossless bool) {
 	if lossless {
 		if row {
 			for i := range t {
@@ -135,14 +135,16 @@ func inverse(t []int, typ int, row, lossless bool) {
 			t[i] = (scale*t[i] + 2048) >> 12
 		}
 	} else if typ == adstADST || row && typ == dctADST || !row && typ == adstDCT {
-		inverseADST(t)
+		inverseADST(t, limit)
 	} else {
-		inverseDCT(t)
+		inverseDCT(t, limit)
 	}
 }
 
 func (f *frame) reconstruct(q []int, typ, p, x, y, w, h int) {
 	var coeff [64 * 64]int
+	rowLimit := 1 << (7 + f.depth)
+	matrix := f.quantMatrix(typ, p, w, h)
 	// Transforms with a 64-point axis code only its first 32 frequencies.
 	shift := btoi(w*h > 256) + btoi(w*h > 1024)
 	rowShift, colShift := min(2, log2(min(w, h))-2), 4
@@ -167,19 +169,22 @@ func (f *frame) reconstruct(q []int, typ, p, x, y, w, h int) {
 			if idx == 0 {
 				scale = f.dc[p]
 			}
-			u := ((abs(v) * scale) & 0xffffff) >> shift
+			if matrix != "" {
+				scale = (scale*int(matrix[idx]) + 16) >> 5
+			}
+			u := int(((uint64(abs(v)) * uint64(scale)) & 0xffffff) >> shift)
 			if v < 0 {
 				u = -u
 			}
-			u = clamp16(u)
+			u = clampSigned(u, rowLimit)
 			if max(w, h) == 2*min(w, h) {
 				u = (2896*u + 2048) >> 12
 			}
 			row[i] = u
 		}
-		inverse(row, typ, true, f.lossless)
+		inverse(row, typ, rowLimit, true, f.lossless)
 		for i, v := range row {
-			row[i] = clamp16((v + ((1 << rowShift) >> 1)) >> rowShift)
+			row[i] = clampSigned((v+((1<<rowShift)>>1))>>rowShift, 32768)
 		}
 	}
 	pl := &f.planes[p]
@@ -188,10 +193,10 @@ func (f *frame) reconstruct(q []int, typ, p, x, y, w, h int) {
 		for j := range h {
 			col[j] = coeff[j*w+i]
 		}
-		inverse(col[:h], typ, false, f.lossless)
+		inverse(col[:h], typ, 32768, false, f.lossless)
 		for j := range h {
 			k := (y+j)*pl.stride + x + i
-			pl.pix[k] = clip(int(pl.pix[k]) + ((col[j] + ((1 << colShift) >> 1)) >> colShift))
+			pl.pix[k] = clipSample(int(pl.pix[k])+((col[j]+((1<<colShift)>>1))>>colShift), f.depth)
 		}
 	}
 }

@@ -268,3 +268,16 @@ func TestTabCloseLoading(t *testing.T) {
 	}
 	time.Sleep(2 * time.Second)
 }
+
+// A tab's icon follows the document and is cleared on navigation.
+func TestTabIcon(t *testing.T) {
+	b := browser.New(browser.Options{})
+	defer b.Close()
+	v := newTestView()
+	page := "<!doctype html><title>Icon</title><link rel=icon href='data:image/x-icon;base64,AAABAAEAAQEAAAEAIAAwAAAAFgAAACgAAAABAAAAAgAAAAEAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAP//AAAAAA=='>"
+	tab := NewTab(b, v, 400, 300, 1, dataURL(page))
+	defer tab.Close()
+	v.waitFor(t, "tab icon", func() bool { return v.loc.Icon != nil && v.loc.Icon.RGBAAt(16, 16).R == 255 })
+	tab.Navigate(dataURL("<!doctype html><title>Next</title>"))
+	v.waitFor(t, "next tab location without stale icon", func() bool { return v.loc.Title == "Next" && !v.loc.Loading && v.loc.Icon == nil })
+}

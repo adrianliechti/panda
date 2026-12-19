@@ -19,7 +19,8 @@ func (f *frame) predict(b *block, p, x, y, w, h int) {
 	pl := &f.planes[p]
 	dst := pl.pix[y*pl.stride+x:]
 	var top, left edge
-	corner, a, l := 128, 127, 129
+	mid := 1 << (f.depth - 1)
+	corner, a, l := mid, mid-1, mid+1
 	if x > 0 {
 		a = int(pl.pix[y*pl.stride+x-1])
 		corner = a
@@ -50,7 +51,7 @@ func (f *frame) predict(b *block, p, x, y, w, h int) {
 		top[i+2], left[i+2] = a, l
 	}
 	if p == 0 && b.filter != 0 {
-		recursive(dst, pl.stride, w, h, b.filter-1, &top, &left)
+		f.recursive(dst, pl.stride, w, h, b.filter-1, &top, &left)
 		return
 	}
 	mode := b.mode[min(1, p)]
@@ -59,7 +60,7 @@ func (f *frame) predict(b *block, p, x, y, w, h int) {
 		pl.directional(dst, x, y, w, h, angle, &top, &left, f.edge, b.smooth[min(1, p)])
 		return
 	}
-	dc := 128
+	dc := mid
 	if mode == 0 || mode == 13 {
 		sum, n := 0, 0
 		if x > 0 {
@@ -110,12 +111,12 @@ func (f *frame) predict(b *block, p, x, y, w, h int) {
 					v = corner
 				}
 			}
-			dst[j*pl.stride+i] = byte(v)
+			dst[j*pl.stride+i] = sample(v)
 		}
 	}
 }
 
-func recursive(dst []byte, stride, w, h, mode int, top, left *edge) {
+func (f *frame) recursive(dst []sample, stride, w, h, mode int, top, left *edge) {
 	sample := func(i, j int) int {
 		if j < 0 {
 			return top[i+2]
@@ -137,13 +138,13 @@ func recursive(dst []byte, stride, w, h, mode int, top, left *edge) {
 				for m, t := range taps {
 					sum += v[m] * t
 				}
-				dst[(j+k/4)*stride+i+k%4] = clip((sum + 8) >> 4)
+				dst[(j+k/4)*stride+i+k%4] = clipSample((sum+8)>>4, f.depth)
 			}
 		}
 	}
 }
 
-func (f *frame) cfl(stride int, dst []byte, x, y, w, h, dc, alpha int) {
+func (f *frame) cfl(stride int, dst []sample, x, y, w, h, dc, alpha int) {
 	var luma [1024]int
 	sum := 0
 	pl := &f.planes[0]
@@ -162,7 +163,7 @@ func (f *frame) cfl(stride int, dst []byte, x, y, w, h, dc, alpha int) {
 	for j := range h {
 		for i := range w {
 			v := (luma[j*w+i] - avg) * alpha
-			dst[j*stride+i] = clip(dc + ((v + 32 - btoi(v < 0)) >> 6))
+			dst[j*stride+i] = clipSample(dc+((v+32-btoi(v < 0))>>6), f.depth)
 		}
 	}
 }
@@ -194,7 +195,7 @@ func strength(n, d int, smooth bool) int {
 	}
 }
 
-func (e *edge) prepare(d, n, size, limit int, available, smooth bool) int {
+func (e *edge) prepare(depth, d, n, size, limit int, available, smooth bool) int {
 	if available {
 		s := strength(n, d, smooth)
 		if s != 0 {
@@ -216,19 +217,19 @@ func (e *edge) prepare(d, n, size, limit int, available, smooth bool) int {
 	orig[0], orig[size+2] = orig[1], orig[size+1]
 	e[0] = orig[1]
 	for i := range size {
-		e[2*i+1] = int(clip((9*(orig[i+1]+orig[i+2]) - orig[i] - orig[i+3] + 8) >> 4))
+		e[2*i+1] = int(clipSample((9*(orig[i+1]+orig[i+2])-orig[i]-orig[i+3]+8)>>4, depth))
 		e[2*i+2] = orig[i+2]
 	}
 	return 1
 }
 
-func (e *edge) interpolate(pos, up, n int) byte {
+func (e *edge) interpolate(pos, up, n int) sample {
 	pos = max(-64, min(pos, (n-1)*64)) << up
 	i, t := 2+(pos>>6), (pos>>1)&31
-	return byte((e[i]*(32-t) + e[i+1]*t + 16) >> 5)
+	return sample((e[i]*(32-t) + e[i+1]*t + 16) >> 5)
 }
 
-func (pl *plane) directional(dst []byte, x, y, w, h, angle int, top, left *edge, filter, smooth bool) {
+func (pl *plane) directional(dst []sample, x, y, w, h, angle int, top, left *edge, filter, smooth bool) {
 	tu, lu := 0, 0
 	n := w + h
 	if filter && angle != 90 && angle != 180 {
@@ -237,17 +238,17 @@ func (pl *plane) directional(dst []byte, x, y, w, h, angle int, top, left *edge,
 			top[1], left[1] = c, c
 		}
 		right, below := h*btoi(angle < 90), w*btoi(angle > 180)
-		tu = top.prepare(abs(angle-90), n, w+right, min(w, pl.w-x)+right, y > 0, smooth)
-		lu = left.prepare(abs(angle-180), n, h+below, min(h, pl.h-y)+below, x > 0, smooth)
+		tu = top.prepare(pl.depth, abs(angle-90), n, w+right, min(w, pl.w-x)+right, y > 0, smooth)
+		lu = left.prepare(pl.depth, abs(angle-180), n, h+below, min(h, pl.h-y)+below, x > 0, smooth)
 	}
 	for j := range h {
 		for i := range w {
-			var v byte
+			var v sample
 			switch {
 			case angle == 90:
-				v = byte(top[2+i])
+				v = sample(top[2+i])
 			case angle == 180:
-				v = byte(left[2+j])
+				v = sample(left[2+j])
 			case angle < 90:
 				v = top.interpolate(i*64+(j+1)*derivative[angle], tu, n)
 			case angle > 180:

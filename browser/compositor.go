@@ -45,19 +45,20 @@ type Compositor struct {
 	workers int
 
 	// the frame before (on the page's event loop)
-	ctx      *Context
-	gen      uint64
-	tree     *layout.Tree
-	scale    float64
-	tile     int
-	pw, ph   int // the document's size in device pixels
-	sx, sy   float64
-	dir      float64 // where the viewport scrolled last: 1 down, -1 up
-	nonce    uint64
-	nextID   int
-	layers   []*compLayer
-	scroll   []Scroller
-	liveHash map[liveKey]uint64
+	ctx                  *Context
+	gen                  uint64
+	images, canvasImages uint64
+	tree                 *layout.Tree
+	scale                float64
+	tile                 int
+	pw, ph               int // the document's size in device pixels
+	sx, sy               float64
+	dir                  float64 // where the viewport scrolled last: 1 down, -1 up
+	nonce                uint64
+	nextID               int
+	layers               []*compLayer
+	scroll               []Scroller
+	liveHash             map[liveKey]uint64
 
 	selection paint.TextSelection
 }
@@ -345,11 +346,21 @@ func (cp *Compositor) frame(c *Context, o CompositeOptions) (CompositorFrame, []
 		Selection: selection,
 	}
 	var fetch []string
-	relayered := f.Reset || tree != cp.tree || merged || cp.selection != selection
+	images := c.sampleImages(time.Now(), 0)
+	layoutChanged := f.Reset || tree != cp.tree || merged || cp.selection != selection
+	relayered := layoutChanged || cp.images != images
+	cp.images = images
 	cp.selection = selection
-	if relayered {
+	if layoutChanged {
 		fetch = cp.loader.missing(c)
+	}
+	if relayered {
 		cp.relayer(c, tree, opt, ts, pw, ph, &f)
+		// The root background can cover tiles outside its box.
+		if sig := canvasImages(c.lyState(), tree); sig != cp.canvasImages {
+			cp.canvasImages = sig
+			cp.layers[0].damage(image.Rect(0, 0, pw, ph), ts)
+		}
 		if sc := c.scrollers(tree); f.Reset || !slices.Equal(sc, cp.scroll) {
 			f.ScrollersChanged, f.Scrollers, cp.scroll = true, sc, sc
 		}

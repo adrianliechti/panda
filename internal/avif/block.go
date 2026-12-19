@@ -4,7 +4,7 @@ package avif
 // region. Block/transform sizes and coordinates themselves are in pixels.
 type neighbor struct {
 	size, tx, mode, skip int
-	palette              [2][]byte
+	palette              [2][]sample
 }
 
 type context struct{ level, sign int }
@@ -14,16 +14,22 @@ type txInfo struct {
 	skip       bool
 }
 
+// Samples retain their coded precision until RGB conversion.
+type sample uint16
+
+func clipSample(x, depth int) sample { return sample(max(0, min((1<<depth)-1, x))) }
+
 type plane struct {
+	depth        int
 	w, h, stride int
-	pix          []byte
+	pix          []sample
 	top, left    []context
 	blocks       []txInfo
 }
 
 type block struct {
 	smooth      [2]bool
-	palette     [3][]byte
+	palette     [3][]sample
 	mode, angle [2]int
 	filter      int
 	alpha       [3]int
@@ -228,10 +234,10 @@ func (f *frame) block(x, y, w, h int) {
 		}
 	}
 	for i := x / 4; i < (x+w)/4; i++ {
-		f.top[i] = neighbor{w, tw, b.mode[0], skip, [2][]byte{b.palette[0], b.palette[1]}}
+		f.top[i] = neighbor{w, tw, b.mode[0], skip, [2][]sample{b.palette[0], b.palette[1]}}
 	}
 	for i := y / 4; i < (y+h)/4; i++ {
-		f.left[i] = neighbor{h, th, b.mode[0], skip, [2][]byte{b.palette[0], b.palette[1]}}
+		f.left[i] = neighbor{h, th, b.mode[0], skip, [2][]sample{b.palette[0], b.palette[1]}}
 	}
 	// Residuals are interleaved by 64x64 luma region, then by plane.
 	for cy := y; cy < y+h; cy += 64 {

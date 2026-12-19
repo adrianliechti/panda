@@ -43,7 +43,7 @@ func (f *frame) filterFrame() {
 						}
 					}
 					for i := range 4 {
-						deblock(pl.pix, y*pl.stride+x+i*along, step, radius, level, limit)
+						deblock(pl.pix, y*pl.stride+x+i*along, step, radius, level, limit, f.depth)
 					}
 				}
 			}
@@ -51,24 +51,27 @@ func (f *frame) filterFrame() {
 	}
 }
 
-func deblock(pix []byte, off, step, radius, level, limit int) {
+func deblock(pix []sample, off, step, radius, level, limit, depth int) {
+	unit := 1 << (depth - 8)
+	mid := 1 << (depth - 1)
+	clip := func(v int) sample { return clipSample(v, depth) }
 	at := func(i int) int { return int(pix[off+i*step]) }
 	a, b, c, d := at(-2), at(-1), at(0), at(1)
-	if abs(b-c)*2+abs(a-d)/2 > 2*(level+2)+limit {
+	if abs(b-c)*2+abs(a-d)/2 > (2*(level+2)+limit)*unit {
 		return
 	}
 	flat := radius > 1
 	for i := 1; i <= min(3, radius); i++ {
-		if abs(at(i)-at(i-1)) > limit || abs(at(-i)-at(-i-1)) > limit {
+		if abs(at(i)-at(i-1)) > limit*unit || abs(at(-i)-at(-i-1)) > limit*unit {
 			return
 		}
-		if abs(at(i)-c) > 1 || abs(at(-i-1)-b) > 1 {
+		if abs(at(i)-c) > unit || abs(at(-i-1)-b) > unit {
 			flat = false
 		}
 	}
 	if !flat {
-		hev := max(abs(a-b), abs(c-d)) > level>>4
-		clamp := func(i int) int { return min(127, max(-128, i)) }
+		hev := max(abs(a-b), abs(c-d)) > (level>>4)*unit
+		clamp := func(i int) int { return min(mid-1, max(-mid, i)) }
 		delta := clamp(3*(c-b) + btoi(hev)*clamp(a-d))
 		adjust := clamp(delta+4) >> 3
 		pix[off] = clip(c - adjust)
@@ -81,13 +84,13 @@ func deblock(pix []byte, off, step, radius, level, limit int) {
 	}
 	if radius == 6 {
 		for i := 4; i <= 6; i++ {
-			if abs(at(i)-c) > 1 || abs(at(-i-1)-b) > 1 {
+			if abs(at(i)-c) > unit || abs(at(-i-1)-b) > unit {
 				radius = 3
 				break
 			}
 		}
 	}
-	var result [12]byte
+	var result [12]sample
 	shift := 3 + btoi(radius == 6)
 	for i := -radius; i < radius; i++ {
 		sum := at(i)
@@ -97,7 +100,7 @@ func deblock(pix []byte, off, step, radius, level, limit int) {
 		for j := -radius; j <= radius; j++ {
 			sum += at(max(-radius-1, min(radius, i+j)))
 		}
-		result[i+radius] = byte((sum + (1 << (shift - 1))) >> shift)
+		result[i+radius] = sample((sum + (1 << (shift - 1))) >> shift)
 	}
 	for i := -radius; i < radius; i++ {
 		pix[off+i*step] = result[i+radius]

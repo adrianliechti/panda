@@ -41,13 +41,15 @@ type lyState struct {
 	styled int
 	// layouts and restyles count the layouts computed, anew or
 	// incrementally, and the updates that kept the layout (tests)
-	layouts, restyles int
-	scroll            map[*html.Node][2]float64 // element scroll offsets
-	images            map[string]image.Image    // decoded images (screenshots)
-	cvSurfaces        map[*html.Node]*cvSurface // canvas elements' 2D surfaces (canvas2d.go)
-	cvDecoded         map[*byte]*cvImage        // images decoded for drawImage, by their data
-	styles            map[*html.Node]lyEntry
-	pseudo            map[cssStyleKey]lyEntry
+	layouts, restyles              int
+	scroll                         map[*html.Node][2]float64 // element scroll offsets
+	images                         map[string]image.Image    // decoded images (screenshots)
+	animations                     map[string]*imagePlayback
+	imageRevision, subtreeRevision uint64
+	cvSurfaces                     map[*html.Node]*cvSurface // canvas elements' 2D surfaces (canvas2d.go)
+	cvDecoded                      map[*byte]*cvImage        // images decoded for drawImage, by their data
+	styles                         map[*html.Node]lyEntry
+	pseudo                         map[cssStyleKey]lyEntry
 
 	// incremental layout (layout_incr.go): the last layout computed, and
 	// the changes since, which the next layout updates it with

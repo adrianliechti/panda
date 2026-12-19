@@ -19,17 +19,19 @@ func fixture(t testing.TB, name string) []byte {
 	return data
 }
 
-// The two synthetic patterns are FFmpeg testsrc and testsrc2, encoded as
-// 8-bit 4:2:0 stills with SVT-AV1. Compare the visible planes with the
+// The synthetic patterns are FFmpeg testsrc and testsrc2, encoded as
+// 4:2:0 stills with SVT-AV1. Compare the visible planes with the
 // hashes of the raw YUV from an independent decoder (dav1d).
 func TestDecode(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		w, h   int
-		digest string
+		name               string
+		w, h, depth, tiles int
+		digest             string
 	}{
-		{"bars", 64, 64, "7fbff74d21945ecc735b88518db84a071a779c499ab408194d7cf7939b02e97f"},
-		{"pattern", 98, 126, "19dfe0e9aa8cad866e51104be6cae3e4a4eaa0467934d73d07b7c89a9c24b136"},
+		{"bars", 64, 64, 8, 1, "7fbff74d21945ecc735b88518db84a071a779c499ab408194d7cf7939b02e97f"},
+		{"pattern", 98, 126, 8, 1, "19dfe0e9aa8cad866e51104be6cae3e4a4eaa0467934d73d07b7c89a9c24b136"},
+		{"tiled", 320, 256, 8, 4, "18d16513b33ebe9e2d3f372eec13f667cb2214ce2ad6a587abdb56363114b230"},
+		{"tiled10", 640, 480, 10, 4, "b181677bc3236ea0b64e2fbc4f379f06f327448c1bdafdf17d39c3cfab694db9"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			data := fixture(t, tc.name)
@@ -45,12 +47,27 @@ func TestDecode(t *testing.T) {
 				t.Fatalf("bounds = %v", img.Bounds())
 			}
 			f := parse(data).main.decode()
+			if f.depth != tc.depth || f.tiles.next != tc.tiles {
+				t.Fatalf("got depth %d, %d tiles", f.depth, f.tiles.next)
+			}
+			if tc.name == "tiled10" && f.qm[0] == 15 {
+				t.Fatal("expected quantization matrices")
+			}
 			sum := sha256.New()
 			for i := range 3 {
 				p := f.planes[i]
 				sub := min(1, i)
+				row := make([]byte, 0, tc.w*2)
 				for j := range tc.h >> sub {
-					sum.Write(p.pix[j*p.stride : j*p.stride+(tc.w>>sub)])
+					row = row[:0]
+					for _, v := range p.pix[j*p.stride : j*p.stride+(tc.w>>sub)] {
+						if f.depth == 10 {
+							row = binary.LittleEndian.AppendUint16(row, uint16(v))
+						} else {
+							row = append(row, byte(v))
+						}
+					}
+					sum.Write(row)
 				}
 			}
 			if got := fmt.Sprintf("%x", sum.Sum(nil)); got != tc.digest {
@@ -90,6 +107,7 @@ func TestBadData(t *testing.T) {
 func FuzzDecode(f *testing.F) {
 	f.Add(fixture(f, "bars"))
 	f.Add(fixture(f, "pattern"))
+	f.Add(fixture(f, "tiled10"))
 	f.Fuzz(func(t *testing.T, data []byte) {
 		cfg, err := DecodeConfig(data)
 		if err != nil {

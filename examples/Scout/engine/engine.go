@@ -11,8 +11,8 @@ package main
 static void callFrame(scout_callbacks *cb, const scout_frame *f) {
 	if (cb->frame) cb->frame(cb->context, f);
 }
-static void callLocation(scout_callbacks *cb, const char *url, const char *title, int32_t back, int32_t forward, int32_t loading) {
-	if (cb->location) cb->location(cb->context, url, title, back, forward, loading);
+static void callLocation(scout_callbacks *cb, const char *url, const char *title, int32_t back, int32_t forward, int32_t loading, const uint8_t *icon) {
+	if (cb->location) cb->location(cb->context, url, title, back, forward, loading, icon);
 }
 static void callHover(scout_callbacks *cb, const char *cursor, const char *link) {
 	if (cb->hover) cb->hover(cb->context, cursor, link);
@@ -427,7 +427,9 @@ func (v *cView) ShowLocation(loc Location) {
 	u, title := C.CString(loc.URL), C.CString(loc.Title)
 	defer C.free(unsafe.Pointer(u))
 	defer C.free(unsafe.Pointer(title))
-	C.callLocation(v.cb, u, title, cbool(loc.CanGoBack), cbool(loc.CanGoForward), cbool(loc.Loading))
+	var pin runtime.Pinner
+	defer pin.Unpin()
+	C.callLocation(v.cb, u, title, cbool(loc.CanGoBack), cbool(loc.CanGoForward), cbool(loc.Loading), pixels(&pin, loc.Icon))
 }
 
 func (v *cView) ShowHover(cursor, link string) {

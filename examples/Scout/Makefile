@@ -11,7 +11,7 @@ URL     ?= https://en.wikipedia.org/wiki/Giant_panda
 
 # the engine and the scout packages it is built from (and the web
 # inspector's frontend, which it embeds)
-GO_SOURCES := $(wildcard engine/*.go engine/*.svg ../../devtools/frontend/*) $(shell find ../.. -path ../../examples -prune -o -name '*.go' -not -name '*_test.go' -print)
+GO_SOURCES := $(wildcard engine/*.go engine/*.svg ../../internal/avif/quant.bin ../../devtools/frontend/*) $(shell find ../.. -path ../../examples -prune -o -name '*.go' -not -name '*_test.go' -print)
 SWIFT_SOURCES := $(wildcard Sources/Scout/*.swift) Sources/ScoutEngine/include/scout.h Package.swift
 
 .PHONY: all engine run bench test clean

@@ -30,6 +30,7 @@ struct PageHighlight {
 struct PageLocation: Equatable {
     var url = "", title = ""
     var canGoBack = false, canGoForward = false, loading = false
+    var icon: Data?
 }
 
 struct TileKey: Hashable {
@@ -207,10 +208,11 @@ final class EngineTab {
             guard let ctx, let frame else { return }
             Unmanaged<CallbackBox>.fromOpaque(ctx).takeUnretainedValue().tab?.receive(frame.pointee)
         }
-        cb.location = { ctx, url, title, back, forward, loading in
+        cb.location = { ctx, url, title, back, forward, loading, icon in
             guard let ctx else { return }
             let loc = PageLocation(url: url.map { String(cString: $0) } ?? "", title: title.map { String(cString: $0) } ?? "",
-                                   canGoBack: back != 0, canGoForward: forward != 0, loading: loading != 0)
+                                   canGoBack: back != 0, canGoForward: forward != 0, loading: loading != 0,
+                                   icon: icon.map { Data(bytes: $0, count: 32 * 32 * 4) })
             let box = Unmanaged<CallbackBox>.fromOpaque(ctx).takeUnretainedValue()
             DispatchQueue.main.async {
                 if let tab = box.tab { tab.delegate?.tab(tab, location: loc) }

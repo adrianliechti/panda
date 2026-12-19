@@ -1,6 +1,6 @@
 // Package avif decodes a subset of AVIF still pictures in pure Go.
 //
-// It supports single-tile, reduced-header 8-bit AV1 intra frames. Unsupported
+// It supports tiled, reduced-header 8- and 10-bit AV1 intra frames. Unsupported
 // coding tools and derived items are errors so callers can use a fallback.
 // See https://aomediacodec.github.io/av1-avif/ and
 // https://aomediacodec.github.io/av1-spec/av1-spec.pdf.
@@ -102,15 +102,16 @@ func (it *item) decode() *frame {
 					if r.read((-r.pos)&7) != 0 {
 						panic(invalid)
 					}
-					f.tile(r.data[r.pos/8:])
-					done = true
+					done = f.tileGroup(r.data[r.pos/8:])
+					if !done {
+						panic(invalid)
+					}
 				}
 			case 4:
 				if !haveHeader || done {
 					panic(unsupported)
 				}
-				f.tile(r.data)
-				done = true
+				done = f.tileGroup(r.data)
 			case 2, 5, 15: // temporal delimiter, metadata, padding
 			default:
 				panic(unsupported)
@@ -120,6 +121,7 @@ func (it *item) decode() *frame {
 	if !done {
 		panic(invalid)
 	}
+	f.postprocess()
 	return f
 }
 
@@ -147,9 +149,15 @@ func (f *frame) render(it *item, alpha *plane) *image.NRGBA {
 	default:
 		panic(unsupported)
 	}
-	y0, ys, cs := 0, 65536, 65536.0
+	// Scale the entire coded range to eight display bits, including
+	// the two extra bits of a 10-bit sample in the matrix multiplication.
+	shift := f.depth - 8
+	mid := 128 << shift
+	maxValue := (1 << f.depth) - 1
+	fullScale := 65536.0 * 255 / float64(maxValue)
+	y0, ys, cs := 0, int(fullScale+0.5), fullScale
 	if !f.full {
-		y0, ys, cs = 16, 76309, 65536.0*255/224
+		y0, ys, cs = 16<<shift, 76309>>shift, 65536.0*255/float64(int(224)<<shift)
 	}
 	rv, bu := int(2*(1-kr)*cs+0.5), int(2*(1-kb)*cs+0.5)
 	gu, gv := int(2*kb*(1-kb)/(1-kr-kb)*cs+0.5), int(2*kr*(1-kr)/(1-kr-kb)*cs+0.5)
@@ -159,16 +167,17 @@ func (f *frame) render(it *item, alpha *plane) *image.NRGBA {
 			u, v := 0, 0
 			if !f.mono {
 				i := (y>>f.sub)*f.planes[1].stride + (x >> f.sub)
-				u, v = int(f.planes[1].pix[i])-128, int(f.planes[2].pix[i])-128
+				u, v = int(f.planes[1].pix[i])-mid, int(f.planes[2].pix[i])-mid
 			}
 			yy := (l-y0)*ys + 32768
 			r, g, b := clip((yy+rv*v)>>16), clip((yy-gu*u-gv*v)>>16), clip((yy+bu*u)>>16)
 			if !f.mono && f.matrix == 0 {
-				r, g, b = byte(v+128), byte(l), byte(u+128)
+				r, g, b = clip(((v+mid)*ys+32768)>>16), clip((l*ys+32768)>>16), clip(((u+mid)*ys+32768)>>16)
 			}
 			a := byte(255)
 			if alpha != nil {
-				a = alpha.pix[y*alpha.stride+x]
+				maxAlpha := (1 << alpha.depth) - 1
+				a = byte((int(alpha.pix[y*alpha.stride+x])*255 + maxAlpha/2) / maxAlpha)
 			}
 			i, j := x, y
 			switch it.rotation {

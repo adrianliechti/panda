@@ -165,8 +165,8 @@ func parse(data cursor) picture {
 		if !it.codec || it.width <= 0 || it.height <= 0 || len(it.payload) == 0 {
 			panic(invalid)
 		}
-		// AV1's maximum single-tile width and area, checked before allocation.
-		if it.width > 4096 || it.height > 65536 || it.width > 4096*2304/it.height {
+		// Bound decoded memory independently of the number of tiles.
+		if it.width > 16384 || it.height > 16384 || it.width > 16_777_216/it.height {
 			panic(unsupported)
 		}
 	}

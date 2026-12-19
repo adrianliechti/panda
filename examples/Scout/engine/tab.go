@@ -1,8 +1,10 @@
 package main
 
 import (
+	"context"
 	"encoding/base64"
 	"html"
+	"image"
 	"log"
 	"math"
 	"net"
@@ -62,6 +64,7 @@ type ScrollState struct {
 // Location is what the toolbar shows.
 type Location struct {
 	URL, Title              string
+	Icon                    *image.RGBA // 32x32, or nil while unavailable
 	CanGoBack, CanGoForward bool
 	Loading                 bool
 }
@@ -116,6 +119,7 @@ type Tab struct {
 	locMu         sync.Mutex
 	loc           Location // the location shown
 	locShown      bool
+	icon          tabIcon     // owned by the paint goroutine
 	navigated     atomic.Bool // the location may have changed
 	frameInterval time.Duration
 }
@@ -557,6 +561,7 @@ const (
 )
 
 func (t *Tab) paint() {
+	defer t.icon.stop()
 	comp := t.page.NewCompositor(func() { t.signal(t.repaint) }) // images loaded
 	timer := time.NewTimer(0)
 	defer timer.Stop()
@@ -640,11 +645,15 @@ func (t *Tab) scrollState(f *browser.CompositorFrame) (s ScrollState) {
 func (t *Tab) location() (Location, bool) {
 	urls, current := t.page.HistoryEntries()
 	var read Location
+	var iconURL string
 	var ran bool // (the page has a document)
 	if !t.do(func(c *browser.Context) {
 		ran = true
 		navigating, loaded, _ := c.LoadState()
 		read = Location{URL: c.URL().String(), Title: c.Title(), Loading: navigating || !loaded}
+		if !read.Loading {
+			iconURL = c.FaviconURL()
+		}
 	}) || !ran {
 		return Location{}, false
 	}
@@ -659,7 +668,46 @@ func (t *Tab) location() (Location, bool) {
 	if loc.URL == "about:blank" {
 		loc.URL = ""
 	}
+	loc.Icon = t.icon.get(t.page, iconURL)
 	return loc, true
+}
+
+// Each request gets its own result channel. A late response after
+// navigation cannot replace the next page's icon or block the painter.
+type tabIcon struct {
+	url    string
+	cancel context.CancelFunc
+	ready  <-chan *image.RGBA
+	image  *image.RGBA
+}
+
+func (i *tabIcon) stop() {
+	if i.cancel != nil {
+		i.cancel()
+	}
+	*i = tabIcon{}
+}
+
+func (i *tabIcon) get(p *browser.Page, url string) *image.RGBA {
+	if url != i.url {
+		i.stop()
+		if url != "" {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			ready := make(chan *image.RGBA, 1)
+			i.url, i.cancel, i.ready = url, cancel, ready
+			go func() {
+				defer cancel()
+				icon, _ := p.LoadFavicon(ctx, url)
+				ready <- icon
+			}()
+		}
+	}
+	select {
+	case i.image = <-i.ready:
+		i.ready = nil
+	default:
+	}
+	return i.image
 }
 
 func (t *Tab) showLocation(loc Location) {

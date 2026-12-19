@@ -268,6 +268,18 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSToo
 
     // MARK: The page
 
+    private func tabIcon(_ pixels: Data) -> NSImageView? {
+        guard let provider = CGDataProvider(data: pixels as CFData),
+              let image = CGImage(width: 32, height: 32, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: 128,
+                                  space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                                  provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
+        else { return nil }
+        let view = NSImageView(image: NSImage(cgImage: image, size: NSSize(width: 16, height: 16)))
+        view.setContentHuggingPriority(.required, for: .horizontal)
+        return view
+    }
+
     func page(_ page: PageView, location: PageLocation) {
         if window?.firstResponder != address.currentEditor() || address.currentEditor() == nil {
             address.stringValue = location.url
@@ -275,6 +287,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSToo
         let title = location.title.isEmpty ? (location.url.isEmpty ? "New Tab" : location.url) : location.title
         window?.title = title
         window?.tab.title = title
+        window?.tab.accessoryView = location.icon.flatMap(tabIcon)
         updateButtons()
         Bench.shared?.location(location, of: page)
     }

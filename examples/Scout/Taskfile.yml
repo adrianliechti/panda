@@ -39,6 +39,7 @@ tasks:
       # frontend, which it embeds
       - ../../**/*.go
       - ../../devtools/frontend/*
+      - ../../internal/avif/quant.bin
       - exclude: ../../**/*_test.go
       - exclude: ../../examples/desktop/**
     generates:

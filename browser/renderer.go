@@ -45,9 +45,10 @@ type Renderer struct {
 	sx, sy float64
 	scale  float64
 	items  []itemSig // its display items
-	canvas uint64    // its canvas background's signature
-	sticky bool      // its layout has sticky boxes
-	live   bool      // it has live items in view
+	images uint64
+	canvas uint64 // its canvas background's signature
+	sticky bool   // its layout has sticky boxes
+	live   bool   // it has live items in view
 	nonce  uint64
 	saved  []byte // the pixels of live areas, compared after repainting
 
@@ -154,7 +155,10 @@ func (r *Renderer) frame(c *Context, o RenderOptions) (RenderFrame, []string, er
 		r.loader.forget()
 	}
 	full := o.Full || stale || r.img == nil || r.img.Bounds() != bounds || c != r.ctx || scale != r.scale
-	changed := tree != r.tree || r.selection != selection
+	images := c.sampleImages(time.Now(), 0)
+	layoutChanged := tree != r.tree || r.selection != selection
+	changed := layoutChanged || images != r.images
+	r.images = images
 	r.selection = selection
 	if !full && !changed && sx == r.sx && sy == r.sy {
 		// (sticky boxes move with the scroll position only)
@@ -165,7 +169,7 @@ func (r *Renderer) frame(c *Context, o RenderOptions) (RenderFrame, []string, er
 		return f, nil, nil
 	}
 	var fetch []string
-	if full || changed {
+	if full || layoutChanged {
 		fetch = r.loader.missing(c)
 	}
 
@@ -180,7 +184,7 @@ func (r *Renderer) frame(c *Context, o RenderOptions) (RenderFrame, []string, er
 	}
 
 	var items []itemSig
-	canvas := canvasSig(tree)
+	canvas := canvasSig(tree) ^ canvasImages(c.lyState(), tree)
 	if !full && !changed && !r.sticky {
 		// the same layout, scrolled: the same items, moved along
 		items = make([]itemSig, len(r.items))
@@ -353,11 +357,7 @@ func signItems(c *Context, t *layout.Tree, opt paint.Options, nonce *uint64, off
 	list := t.DisplayList()
 	areas := paint.ItemAreas(t, opt)
 	ly := c.lyState()
-	loaded := func(h *sigHash, u string) {
-		if u != "" {
-			h.bool(ly.paintable(u) != nil)
-		}
-	}
+	loaded := ly.signImage
 	out := make([]itemSig, len(areas))
 	for k, a := range areas {
 		it := &list[a.Index]
@@ -465,7 +465,7 @@ func signItems(c *Context, t *layout.Tree, opt paint.Options, nonce *uint64, off
 }
 
 // replacedSig adds what a replaced element shows to its signature: the
-// image of a URL (loaded images do not change) and whether it is loaded,
+// image of a URL, its animation frame and whether it is loaded,
 // the checkedness of a control, the layout of a frame's document, an
 // inline SVG document's elements and their styles; canvases, videos and
 // very large SVG documents, painted from what the layout does not show,
@@ -485,6 +485,7 @@ func replacedSig(h *sigHash, c *Context, b *layout.Box, nonce *uint64) {
 			cc := f.ctx
 			h.ptr(cc)
 			h.ptr(cc.layoutTree())
+			h.u64(cc.lyState().subtreeRevision)
 			x, y := cc.windowScroll()
 			h.f64(x)
 			h.f64(y)
@@ -493,7 +494,11 @@ func replacedSig(h *sigHash, c *Context, b *layout.Box, nonce *uint64) {
 		u := c.replacedURL(n)
 		h.str(u)
 		if u != "" {
-			h.bool(c.lyState().paintable(u) != nil)
+			ly := c.lyState()
+			ly.signImage(h, u)
+			if _, fallback := ly.images[u].(undecodedImage); fallback {
+				ly.signImage(h, c.imgPaintFallback(n))
+			}
 		}
 		h.bool(c.isChecked(n))
 	}

@@ -8,6 +8,9 @@ var (
 )
 
 type frame struct {
+	depth                                          int
+	qm                                             [3]int
+	tiles                                          tileLayout
 	lumaW, lumaH                                   int
 	width, height, sb, sub, matrix                 int
 	full, mono, separateUV                         bool
@@ -41,9 +44,7 @@ func (f *frame) sequence(r *reader) {
 	f.sb = 64 << r.read(1)
 	f.filter, f.edge = r.flag(), r.flag()
 	f.superres, f.cdef, f.restoration = r.flag(), r.flag(), r.flag()
-	if r.flag() { // high bit depth
-		panic(unsupported)
-	}
+	f.depth = 8 + 2*r.read(1)
 	f.mono = profile == 0 && r.flag()
 	prim, tr := 2, 2
 	f.matrix = 2
@@ -71,7 +72,7 @@ func (f *frame) sequence(r *reader) {
 	}
 }
 
-// frameHeader reads a single uniform tile, with no inter-frame tools.
+// frameHeader reads an intra frame with no inter-frame tools.
 func (f *frame) frameHeader(r *reader) {
 	f.frozen = r.flag()
 	f.screen = r.flag()
@@ -86,12 +87,7 @@ func (f *frame) frameHeader(r *reader) {
 		r.read(16)
 	}
 	f.intrabc = f.screen && r.flag()
-	if !r.flag() {
-		panic(unsupported)
-	}
-	if f.width > f.sb && r.flag() || f.height > f.sb && r.flag() {
-		panic(unsupported)
-	}
+	f.tileInfo(r)
 	q := r.read(8)
 	f.dc[0] = r.delta()
 	if !f.mono {
@@ -102,13 +98,25 @@ func (f *frame) frameHeader(r *reader) {
 			f.dc[2], f.ac[2] = r.delta(), r.delta()
 		}
 	}
-	if r.flag() || r.flag() || q > 0 && r.flag() { // matrices, segmentation, delta q
+	f.qm = [3]int{15, 15, 15}
+	if r.flag() {
+		f.qm[0], f.qm[1] = r.read(4), r.read(4)
+		f.qm[2] = f.qm[1]
+		if f.separateUV {
+			f.qm[2] = r.read(4)
+		}
+	}
+	if r.flag() || q > 0 && r.flag() { // segmentation, delta q
 		panic(unsupported)
 	}
 	f.lossless = q == 0 && f.dc == [3]int{} && f.ac == [3]int{}
+	dc, ac := &dcQuant, &acQuant
+	if f.depth == 10 {
+		dc, ac = &dcQuant10, &acQuant10
+	}
 	for p := range 3 {
-		f.dc[p] = dcQuant[max(0, min(255, q+f.dc[p]))]
-		f.ac[p] = acQuant[max(0, min(255, q+f.ac[p]))]
+		f.dc[p] = dc[max(0, min(255, q+f.dc[p]))]
+		f.ac[p] = ac[max(0, min(255, q+f.ac[p]))]
 	}
 	if !f.lossless && !f.intrabc {
 		f.level[0], f.level[1] = r.read(6), r.read(6)
@@ -160,7 +168,7 @@ func (f *frame) channels() int {
 	return 3
 }
 
-func (f *frame) tile(data []byte) {
+func (f *frame) allocate() {
 	w, h := (f.width+7)&^7, (f.height+7)&^7
 	f.top = make([]neighbor, w/4+32)
 	f.left = make([]neighbor, h/4+32)
@@ -171,13 +179,18 @@ func (f *frame) tile(data []byte) {
 	for i := range f.channels() {
 		s := min(1, i) * f.sub
 		p := &f.planes[i]
+		p.depth = f.depth
 		p.w, p.h = w>>s, h>>s
 		p.stride = p.w + 64
-		p.pix = make([]byte, p.stride*(p.h+64))
+		p.pix = make([]sample, p.stride*(p.h+64))
 		p.top = make([]context, p.w/4+16)
 		p.left = make([]context, p.h/4+16)
 		p.blocks = make([]txInfo, (p.w/4)*(p.h/4))
 	}
+}
+
+func (f *frame) decodeTile(data []byte) {
+	w, h := f.planes[0].w, f.planes[0].h
 	f.start(data)
 	for y := 0; y < h; y += f.sb {
 		clear(f.left[y/4 : y/4+f.sb/4])
@@ -189,6 +202,9 @@ func (f *frame) tile(data []byte) {
 		}
 	}
 	f.finish()
+}
+
+func (f *frame) postprocess() {
 	f.filterFrame()
 	if f.damping != 0 {
 		f.enhance()

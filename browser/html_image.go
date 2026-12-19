@@ -18,8 +18,10 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/adrianliechti/scout/js"
 	"golang.org/x/net/html"
+
+	"github.com/adrianliechti/scout/internal/ico"
+	"github.com/adrianliechti/scout/js"
 )
 
 // imgState is an img element's current image request.
@@ -693,6 +695,9 @@ func imageSize(b []byte, contentType string) (int, int, bool) {
 			return 0, 0, false
 		}
 		return int(binary.BigEndian.Uint32(b[16:])), int(binary.BigEndian.Uint32(b[20:])), true
+	case ico.IsIcon(b):
+		cfg, err := ico.DecodeConfig(b)
+		return cfg.Width, cfg.Height, err == nil
 	case bytes.HasPrefix(b, []byte("GIF87a")), bytes.HasPrefix(b, []byte("GIF89a")):
 		if len(b) < 10 {
 			return 0, 0, false

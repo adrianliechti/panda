@@ -115,6 +115,7 @@ func (p *Page) DeviceScaleFactor() float64 {
 // screenshot paints the document on the event loop.
 func (c *Context) screenshot(o ScreenshotOptions, fetched map[string]image.Image) (*image.RGBA, error) {
 	c.mergeImages(fetched)
+	c.sampleImages(time.Now(), 0)
 	selection := c.fieldSelection(false)
 	ly := c.lyState()
 	tree := c.layoutTree()
@@ -184,7 +185,7 @@ func (c *Context) mergeImages(fetched map[string]image.Image) {
 	changed := false
 	for _, u := range c.missingImageURLs() {
 		if im, ok := fetched[u]; ok {
-			ly.images[u] = im
+			ly.installImage(u, im, time.Now())
 			changed = true
 		}
 	}

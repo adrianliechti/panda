@@ -8,13 +8,11 @@ import (
 	"io"
 	"strings"
 
-	// decoders for images handed to Options.Image/URLImage via Decode
-	_ "image/gif"
-
 	_ "golang.org/x/image/bmp"
-	_ "golang.org/x/image/webp"
 
+	"github.com/adrianliechti/scout/internal/animation"
 	"github.com/adrianliechti/scout/internal/avif"
+	"github.com/adrianliechti/scout/internal/ico"
 )
 
 // Encode writes an image as PNG or JPEG (format "jpeg"/"jpg"; quality
@@ -58,8 +56,15 @@ func opaque(img image.Image) image.Image {
 	return out
 }
 
-// Decode decodes a PNG, JPEG, GIF, WebP, AVIF or BMP image.
+// Decode decodes a PNG, JPEG, GIF, WebP, AVIF, ICO or BMP image.
+// Animated images present their first frame until sampled by the browser.
 func Decode(data []byte) (image.Image, error) {
+	if ico.IsIcon(data) {
+		return ico.Decode(data, 0)
+	}
+	if im, err := animation.Decode(data); im != nil || err != nil {
+		return im, err
+	}
 	if len(data) >= 12 && string(data[4:8]) == "ftyp" {
 		return avif.Decode(data)
 	}
@@ -69,6 +74,9 @@ func Decode(data []byte) (image.Image, error) {
 
 // DecodeConfig returns the dimensions of an encoded image.
 func DecodeConfig(data []byte) (image.Config, error) {
+	if ico.IsIcon(data) {
+		return ico.DecodeConfig(data)
+	}
 	if len(data) >= 12 && string(data[4:8]) == "ftyp" {
 		return avif.DecodeConfig(data)
 	}
