@@ -61,7 +61,7 @@ var svgTagClass = map[string]string{
 	"desc": "SVGDescElement", "metadata": "SVGMetadataElement", "linearGradient": "SVGLinearGradientElement",
 	"radialGradient": "SVGRadialGradientElement", "clipPath": "SVGClipPathElement", "mask": "SVGMaskElement",
 	"marker": "SVGMarkerElement", "pattern": "SVGPatternElement", "stop": "SVGStopElement",
-	"tspan": "SVGTSpanElement", "textPath": "SVGTextPathElement",
+	"tspan": "SVGTSpanElement", "textPath": "SVGTextPathElement", "script": "SVGScriptElement",
 }
 
 // ---------------------------------------------------------------------------
