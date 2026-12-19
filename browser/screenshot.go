@@ -635,6 +635,11 @@ func (c *Context) inlineSVG(n *html.Node) image.Image {
 			if e.Type != html.ElementNode || !c.isConnected(e) {
 				return ""
 			}
+			if e == n {
+				// the root's computed values: it inherits paint from its
+				// HTML ancestors (fill set on a wrapping icon element)
+				return c.cssGet(c.cssStyleOf(e, ""), name)
+			}
 			spec, _, inherit := c.cssSpecified(c.cssStyleOf(e, ""), name)
 			if inherit {
 				return ""
@@ -658,6 +663,21 @@ func (c *Context) inlineSVG(n *html.Node) image.Image {
 				return nil, nil
 			}
 			return s.Lookup(frag), s
+		},
+		// a <use> of a symbol in another <svg> of the page (an icon
+		// sprite): ids resolve in the <svg>'s tree, as svgUseResolves does
+		ByID: func(id string) *html.Node {
+			if f, err := url.PathUnescape(id); err == nil {
+				id = f
+			}
+			root := n
+			for root.Parent != nil {
+				root = root.Parent
+			}
+			if id == "" || root == n {
+				return nil
+			}
+			return c.elementByID(root, id)
 		},
 	}
 }

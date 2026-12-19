@@ -2,6 +2,7 @@ package browser
 
 import (
 	"context"
+	"image/color"
 	"strconv"
 	"testing"
 	"time"
@@ -646,5 +647,53 @@ func TestButtonContentMargins(t *testing.T) {
 	got := eval(t, p, `["a", "b", "c", "d"].map(i => { const r = document.getElementById(i).getBoundingClientRect(); return i + " " + r.y + " " + r.height }).join("; ")`)
 	if want := "a 0 89; b 89 36; c 125 28; d 153 28"; got != want {
 		t.Errorf("got %s, want %s", got, want)
+	}
+}
+
+// Icons that <use> a symbol of a separate, hidden sprite <svg> paint it
+// (www.hermes.com's logo and header icons), sized by the <svg> when the
+// <use> has no size.
+func TestSVGSpriteUse(t *testing.T) {
+	_, p := newTestPage(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := p.SetContent(ctx, `<!DOCTYPE html><body style="margin:0">
+		<svg style="display:none"><symbol id="sq" viewBox="0 0 10 10"><rect width="10" height="10" fill="#ff0000"/></symbol></svg>
+		<div style="width:100px;height:50px"><svg width="100%" height="100%" preserveAspectRatio="none"><use href="#sq"/></svg></div>`); err != nil {
+		t.Fatal(err)
+	}
+	img, err := p.ScreenshotImage(ctx, ScreenshotOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// a square symbol, centred in the 100×50 box (meet)
+	for _, pt := range [][2]int{{50, 25}, {30, 5}, {70, 45}} {
+		if c := img.RGBAAt(pt[0], pt[1]); c != (color.RGBA{0xff, 0, 0, 0xff}) {
+			t.Errorf("%v: %v, want red", pt, c)
+		}
+	}
+	if c := img.RGBAAt(10, 25); c != (color.RGBA{0xff, 0xff, 0xff, 0xff}) {
+		t.Errorf("left of the square: %v, want white", c)
+	}
+
+	// Paint inherits from the HTML around the <svg> (fill set on the icon's
+	// wrapper), and a used symbol inherits from the <use>, not from where
+	// the sprite is: currentColor is the <use>'s color, not the sprite's.
+	if err := p.SetContent(ctx, `<!DOCTYPE html><body style="margin:0">
+		<span id=w style="display:block;width:20px;height:20px;fill:#0000ff"><svg width=20 height=20><use href="#a"/></svg></span>
+		<span id=c style="display:block;width:20px;height:20px;color:#00ff00"><svg width=20 height=20><use href="#b"/></svg></span>
+		<div style="color:#ff0000;fill:#ff0000"><svg style="display:none">
+		<symbol id="a" viewBox="0 0 10 10"><rect width="10" height="10"/></symbol>
+		<symbol id="b" viewBox="0 0 10 10"><rect width="10" height="10" fill="currentColor"/></symbol></svg></div>`); err != nil {
+		t.Fatal(err)
+	}
+	if img, err = p.ScreenshotImage(ctx, ScreenshotOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if c := img.RGBAAt(10, 10); c != (color.RGBA{0, 0, 0xff, 0xff}) {
+		t.Errorf("fill from the wrapper: %v, want blue", c)
+	}
+	if c := img.RGBAAt(10, 30); c != (color.RGBA{0, 0xff, 0, 0xff}) {
+		t.Errorf("currentColor from the <use>: %v, want green", c)
 	}
 }
