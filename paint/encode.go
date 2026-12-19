@@ -13,6 +13,8 @@ import (
 
 	_ "golang.org/x/image/bmp"
 	_ "golang.org/x/image/webp"
+
+	"github.com/adrianliechti/scout/internal/avif"
 )
 
 // Encode writes an image as PNG or JPEG (format "jpeg"/"jpg"; quality
@@ -56,14 +58,20 @@ func opaque(img image.Image) image.Image {
 	return out
 }
 
-// Decode decodes a PNG, JPEG, GIF, WebP or BMP image.
+// Decode decodes a PNG, JPEG, GIF, WebP, AVIF or BMP image.
 func Decode(data []byte) (image.Image, error) {
+	if len(data) >= 12 && string(data[4:8]) == "ftyp" {
+		return avif.Decode(data)
+	}
 	img, _, err := image.Decode(bytes.NewReader(data))
 	return img, err
 }
 
 // DecodeConfig returns the dimensions of an encoded image.
 func DecodeConfig(data []byte) (image.Config, error) {
+	if len(data) >= 12 && string(data[4:8]) == "ftyp" {
+		return avif.DecodeConfig(data)
+	}
 	c, _, err := image.DecodeConfig(bytes.NewReader(data))
 	return c, err
 }
