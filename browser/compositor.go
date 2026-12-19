@@ -33,7 +33,10 @@ import (
 //     paint order, as Renderer finds them);
 //   - fixed layers stay in the viewport;
 //   - sticky layers the window moves by their StickyConstraint as it
-//     scrolls, as layout would.
+//     scrolls, as layout would;
+//   - video layers show the frames of a video that the page's MediaHost
+//     plays, where the window draws them itself: what the page paints
+//     after the video is in the layers above.
 //
 // A frame that only scrolled paints the tiles that came near the viewport
 // and nothing else. Images are fetched in the background: a frame shows
@@ -80,8 +83,8 @@ type CompositeOptions struct {
 	// 8ms). Tiles in view and what changed in view are painted whatever it
 	// takes, so that a frame never shows parts of two layouts.
 	Budget time.Duration
-	// Live blinks the text caret and repaints canvases and videos in
-	// view. The frame includes those whose pixels changed.
+	// Live blinks the text caret and repaints canvases in view. The
+	// frame includes those whose pixels changed.
 	Live bool
 	// Full renders the page afresh, as a new generation.
 	Full bool
@@ -98,6 +101,10 @@ const (
 	// StickyLayer scrolls with the document and moves by the offset of
 	// its Sticky constraint at the viewport's scroll position.
 	StickyLayer
+	// VideoLayer shows a video's frames, which the window gets from the
+	// page's MediaHost, where its Video placement says. It has no tiles
+	// or content of its own.
+	VideoLayer
 )
 
 // CompositorLayer is a layer of the page.
@@ -109,8 +116,31 @@ type CompositorLayer struct {
 	// they paint nothing.
 	Opaque bool
 	// Sticky is a StickyLayer's constraint: its content is drawn moved by
-	// Sticky.Offset at the viewport's scroll position.
+	// Sticky.Offset at the viewport's scroll position. (Also a
+	// VideoLayer's, whose video is in a sticky box: Video.Stuck.)
 	Sticky layout.StickyConstraint
+	// Video is a VideoLayer's placement.
+	Video VideoPlacement
+}
+
+// VideoPlacement says where a VideoLayer shows its video's frames.
+type VideoPlacement struct {
+	// Player is the MediaHost's player of the video.
+	Player int
+	// Rect is the video's content box, in CSS px: of the document, or of
+	// the viewport when Fixed. A video in a sticky box (Stuck) moves by
+	// the layer's Sticky constraint.
+	Rect  layout.Rect
+	Fixed bool
+	Stuck bool
+	// Fit is its object-fit: contain, cover, fill, none or scale-down.
+	Fit string
+	// Clip, unless empty, is the part of the page the video shows in (its
+	// ancestors' overflow clips), in Rect's coordinates.
+	Clip layout.Rect
+	// Show: the video shows its frames; else what is painted below it
+	// (its poster) shows.
+	Show bool
 }
 
 // TileRef names a tile of a document layer: its column and row, so that
@@ -214,6 +244,7 @@ func (f *CompositorFrame) Changed() bool {
 const (
 	maxDocLayers   = 4
 	maxFixedLayers = 8
+	maxVideoLayers = 8
 	maxLayerPixels = 16384
 )
 
@@ -459,6 +490,7 @@ func (cp *Compositor) relayer(c *Context, tree *layout.Tree, opt paint.Options, 
 	list := tree.DisplayList()
 	view := image.Pt(int(math.Round(sx*s)), int(math.Round(sy*s)))
 	var layers, docs, fixed []*compLayer
+	videos := 0
 	sticky := map[*layout.Box]*compLayer{}
 	add := func(key layerKey, kind LayerKind) *compLayer {
 		l := &compLayer{CompositorLayer: CompositorLayer{Kind: kind}, key: key}
@@ -524,6 +556,20 @@ func (cp *Compositor) relayer(c *Context, tree *layout.Tree, opt paint.Options, 
 		}
 		l.add(list, open, it, sig)
 		cur = l
+		// a video the host plays: its frames go in a layer of their own,
+		// above its poster, what is painted after it above that
+		if it.Kind == layout.ItemReplaced && b != nil && b.Pseudo == "" && isHTMLTag(b.Node, "video") && videos < maxVideoLayers {
+			if v, ok := c.videoPlacement(b); ok {
+				vl := add(layerKey{kind: VideoLayer, node: b.Node}, VideoLayer)
+				if r := stuck[b]; r != nil {
+					vl.Sticky, _ = r.Sticky()
+					v.Stuck = true
+				}
+				vl.Video = v
+				videos++
+				cur = vl
+			}
+		}
 	}
 
 	// match the layers with those of the frame before, and find what
@@ -534,7 +580,7 @@ func (cp *Compositor) relayer(c *Context, tree *layout.Tree, opt paint.Options, 
 	}
 	same := len(layers) == len(cp.layers)
 	for i, l := range layers {
-		if l.Kind != DocumentLayer {
+		if l.Kind == FixedLayer || l.Kind == StickyLayer {
 			l.rect = l.bounds(pw, ph, int(math.Round(f.ViewportWidth*s)), int(math.Round(f.ViewportHeight*s)))
 			l.place(s)
 		}
@@ -633,10 +679,10 @@ func (l *compLayer) place(s float64) {
 // sameLayer reports whether the window has a layer as it is (NaN insets
 // are equal).
 func sameLayer(a, b *CompositorLayer) bool {
-	if a.ID != b.ID || a.Kind != b.Kind || a.Opaque != b.Opaque {
+	if a.ID != b.ID || a.Kind != b.Kind || a.Opaque != b.Opaque || a.Video != b.Video {
 		return false
 	}
-	if a.Kind != StickyLayer {
+	if a.Kind != StickyLayer && !a.Video.Stuck {
 		return true
 	}
 	sa, sb := &a.Sticky, &b.Sticky
@@ -751,6 +797,9 @@ func (cp *Compositor) jobs(o CompositeOptions, ts int, vw, vh float64, f *Compos
 
 	var jobs []compJob
 	for _, l := range cp.layers {
+		if l.Kind == VideoLayer {
+			continue // (the window draws it)
+		}
 		if l.Kind != DocumentLayer {
 			if l.stale {
 				jobs = append(jobs, compJob{l: l, rect: l.rect})

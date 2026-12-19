@@ -32,6 +32,21 @@ static void callHighlight(scout_callbacks *cb, const scout_highlight *h) {
 static void callInspectMode(scout_callbacks *cb, int32_t on) {
 	if (cb->inspect_mode) cb->inspect_mode(cb->context, on);
 }
+static void callMediaOpen(scout_callbacks *cb, int32_t player, const scout_media_track *tracks, int32_t n) {
+	if (cb->media_open) cb->media_open(cb->context, player, tracks, n);
+}
+static void callMediaEnqueue(scout_callbacks *cb, int32_t player, int32_t track, const scout_media_sample *samples, int32_t n) {
+	if (cb->media_enqueue) cb->media_enqueue(cb->context, player, track, samples, n);
+}
+static void callMediaFlush(scout_callbacks *cb, int32_t player) {
+	if (cb->media_flush) cb->media_flush(cb->context, player);
+}
+static void callMediaPlayback(scout_callbacks *cb, int32_t player, double time, double rate, double volume, int32_t muted) {
+	if (cb->media_playback) cb->media_playback(cb->context, player, time, rate, volume, muted);
+}
+static void callMediaClose(scout_callbacks *cb, int32_t player) {
+	if (cb->media_close) cb->media_close(cb->context, player);
+}
 */
 import "C"
 
@@ -358,6 +373,14 @@ func (v *cView) ShowFrame(f browser.CompositorFrame, s ScrollState) {
 		cl.container = [4]C.double{C.double(sc.Container.X), C.double(sc.Container.Y), C.double(sc.Container.W), C.double(sc.Container.H)}
 		cl.inset = [4]C.double{C.double(sc.Inset[0]), C.double(sc.Inset[1]), C.double(sc.Inset[2]), C.double(sc.Inset[3])}
 		cl.view_width, cl.view_height = C.double(sc.Width), C.double(sc.Height)
+		if l.Kind == browser.VideoLayer {
+			v := &l.Video
+			cl.player = C.int32_t(v.Player)
+			cl.video_rect = [4]C.double{C.double(v.Rect.X), C.double(v.Rect.Y), C.double(v.Rect.W), C.double(v.Rect.H)}
+			cl.video_clip = [4]C.double{C.double(v.Clip.X), C.double(v.Clip.Y), C.double(v.Clip.W), C.double(v.Clip.H)}
+			cl.video_fixed, cl.video_stuck, cl.video_show = cbool(v.Fixed), cbool(v.Stuck), cbool(v.Show)
+			cl.video_fit = videoFit(v.Fit)
+		}
 	}
 	cf.nlayers = C.int32_t(len(layers))
 	if len(layers) > 0 {
@@ -477,3 +500,88 @@ func (v *cView) ShowHighlight(h *devtools.Highlight) {
 func (v *cView) ShowInspectMode(on bool) {
 	C.callInspectMode(v.cb, cbool(on))
 }
+
+// videoFit is an object-fit's SCOUT_FIT_ value.
+func videoFit(fit string) C.int32_t {
+	switch fit {
+	case "cover":
+		return C.SCOUT_FIT_COVER
+	case "fill":
+		return C.SCOUT_FIT_FILL
+	case "none":
+		return C.SCOUT_FIT_NONE
+	case "scale-down":
+		return C.SCOUT_FIT_SCALE_DOWN
+	}
+	return C.SCOUT_FIT_CONTAIN
+}
+
+// The window plays the page's media (browser.MediaHost): the callbacks
+// get the tracks and samples, valid during the call.
+
+func (v *cView) OpenPlayer(id int, tracks []browser.MediaTrack) {
+	var pin runtime.Pinner
+	defer pin.Unpin()
+	ct, freeTracks := calloc[C.scout_media_track](len(tracks))
+	defer freeTracks()
+	var strs []*C.char
+	defer func() {
+		for _, s := range strs {
+			C.free(unsafe.Pointer(s))
+		}
+	}()
+	cstr := func(s string) *C.char {
+		p := C.CString(s)
+		strs = append(strs, p)
+		return p
+	}
+	for i, t := range tracks {
+		c := &ct[i]
+		c.kind = C.SCOUT_TRACK_VIDEO
+		if t.Kind == "audio" {
+			c.kind = C.SCOUT_TRACK_AUDIO
+		}
+		c.format, c.codec, c.config_box = cstr(t.Format), cstr(t.Codec), cstr(t.ConfigBox)
+		if len(t.Config) > 0 {
+			pin.Pin(&t.Config[0])
+			c.config, c.config_size = (*C.uint8_t)(unsafe.Pointer(&t.Config[0])), C.int32_t(len(t.Config))
+		}
+		c.object_type, c.timescale = C.int32_t(t.ObjectType), C.uint32_t(t.Timescale)
+		c.width, c.height = C.int32_t(t.Width), C.int32_t(t.Height)
+		c.coded_width, c.coded_height = C.int32_t(t.CodedWidth), C.int32_t(t.CodedHeight)
+		c.sample_rate, c.channels = C.double(t.SampleRate), C.int32_t(t.Channels)
+	}
+	var first *C.scout_media_track
+	if len(ct) > 0 {
+		first = &ct[0]
+	}
+	C.callMediaOpen(v.cb, C.int32_t(id), first, C.int32_t(len(ct)))
+}
+
+func (v *cView) Enqueue(id, track int, samples []browser.MediaSample) {
+	if len(samples) == 0 {
+		return
+	}
+	var pin runtime.Pinner
+	defer pin.Unpin()
+	cs, free := calloc[C.scout_media_sample](len(samples))
+	defer free()
+	for i, s := range samples {
+		c := &cs[i]
+		if len(s.Data) > 0 {
+			pin.Pin(&s.Data[0])
+			c.data, c.size = (*C.uint8_t)(unsafe.Pointer(&s.Data[0])), C.int32_t(len(s.Data))
+		}
+		c.dts, c.pts, c.duration = C.int64_t(s.DTS), C.int64_t(s.PTS), C.uint32_t(s.Duration)
+		c.sync, c.preroll = cbool(s.Sync), cbool(s.Preroll)
+	}
+	C.callMediaEnqueue(v.cb, C.int32_t(id), C.int32_t(track), &cs[0], C.int32_t(len(cs)))
+}
+
+func (v *cView) Flush(id int) { C.callMediaFlush(v.cb, C.int32_t(id)) }
+
+func (v *cView) SetPlayback(id int, p browser.MediaPlayback) {
+	C.callMediaPlayback(v.cb, C.int32_t(id), C.double(p.Time), C.double(p.Rate), C.double(p.Volume), cbool(p.Muted))
+}
+
+func (v *cView) ClosePlayer(id int) { C.callMediaClose(v.cb, C.int32_t(id)) }

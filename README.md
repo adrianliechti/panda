@@ -342,7 +342,12 @@ go run ./tools/pagecompare -snapshot -font Arial https://www.blick.ch/
   five to twenty times slower. No GC, typed function references,
   memory64, multiple memories or relaxed SIMD. Workers share the page's
   event loop, so `memory.atomic.wait` cannot block.
-- No audio or video decoding.
+- No audio or video decoding. With `browser.Options.LoadMedia`, `<audio>`
+  and `<video>` read MP4 files for their duration and video size and play
+  on a clock, with their events; a `browser.MediaHost` (the
+  [Scout app](examples/Scout)'s) decodes and presents them. Other formats
+  play on the clock alone, for an unknown duration. No Media Source
+  Extensions, which most streaming sites need.
 
 ## License
 

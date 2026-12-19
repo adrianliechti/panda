@@ -62,8 +62,8 @@ type RenderOptions struct {
 	Scale float64
 	// Full repaints the whole viewport.
 	Full bool
-	// Live blinks the text caret and repaints canvases and videos in
-	// view. The frame's damage includes those whose pixels changed.
+	// Live blinks the text caret and repaints canvases in view. The
+	// frame's damage includes those whose pixels changed.
 	Live bool
 }
 
@@ -459,7 +459,7 @@ func signItems(c *Context, t *layout.Tree, opt paint.Options, nonce *uint64, off
 			area = area.Sub(image.Pt(int(math.Round(dx*opt.Scale)), int(math.Round(dy*opt.Scale))))
 		}
 		out[k] = itemSig{sig: h.h, area: area, index: a.Index, fixed: b != nil && b.Fixed(),
-			live: it.Kind == layout.ItemReplaced && b != nil && b.Pseudo == "" && b.Node != nil && (isHTMLTag(b.Node, "canvas") || isHTMLTag(b.Node, "video"))}
+			live: it.Kind == layout.ItemReplaced && b != nil && b.Pseudo == "" && b.Node != nil && isHTMLTag(b.Node, "canvas")}
 	}
 	return out
 }
@@ -467,9 +467,10 @@ func signItems(c *Context, t *layout.Tree, opt paint.Options, nonce *uint64, off
 // replacedSig adds what a replaced element shows to its signature: the
 // image of a URL, its animation frame and whether it is loaded,
 // the checkedness of a control, the layout of a frame's document, an
-// inline SVG document's elements and their styles; canvases, videos and
-// very large SVG documents, painted from what the layout does not show,
-// differ in every frame.
+// inline SVG document's elements and their styles (a video: its poster, or
+// nothing while a video layer shows its frames); canvases and very large
+// SVG documents, painted from what the layout does not show, differ in
+// every frame.
 func replacedSig(h *sigHash, c *Context, b *layout.Box, nonce *uint64) {
 	n := b.Node
 	if n == nil || b.Pseudo != "" {
@@ -477,7 +478,7 @@ func replacedSig(h *sigHash, c *Context, b *layout.Box, nonce *uint64) {
 	}
 	switch {
 	case n.Namespace == "svg" && svgSig(h, c, n):
-	case isHTMLTag(n, "canvas"), isHTMLTag(n, "video"), n.Namespace == "svg":
+	case isHTMLTag(n, "canvas"), n.Namespace == "svg":
 		*nonce++
 		h.u64(*nonce)
 	case isFrameElement(n):

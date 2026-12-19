@@ -29,6 +29,8 @@ func (c *Context) hasActivationBehavior(n *html.Node) bool {
 		return d != nil && isTag(d, "details") && firstChildTag(d, "summary") == n
 	case isSVGAnchor(n):
 		return true
+	case isMediaElement(n) && hasAttr(n, "controls"):
+		return true // (scout draws no controls: a click plays or pauses)
 	}
 	return false
 }
@@ -82,6 +84,10 @@ func (c *Context) runActivation(act, target *html.Node, checkedChanged bool) {
 	}
 	if isSVGAnchor(act) {
 		c.followSVGLink(act)
+		return
+	}
+	if isMediaElement(act) {
+		c.mediaToggle(act)
 		return
 	}
 	c.activate(act, target, checkedChanged) // interaction.go

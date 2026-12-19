@@ -52,6 +52,26 @@ moves them itself; the page never draws the window's frames.
 Each window is a tab (native window tabs: ⌘T, the tab bar's +); ⌘L, ⌘R,
 ⌘[ ⌘], ⌘+ ⌘− ⌘0 do what they do in Safari.
 
+## Video and audio
+
+The engine reads a media element's MP4 file through the page's network
+(range requests, with its cookies) and the window decodes it, as WebKit
+splits the work: `browser.MediaHost`, through the `media_*` callbacks of
+`scout.h`. The engine gives a player the coded samples of its tracks, a
+few seconds ahead of the element's clock, flushes them when the page
+seeks, and sets the player's clock as the page plays and pauses
+(`MediaPlayer.swift`). AVFoundation decodes them in hardware and presents
+them on that clock: an `AVSampleBufferAudioRenderer` plays the audio, and
+an `AVSampleBufferDisplayLayer` shows the video where the compositor's
+video layer puts it, in paint order (what the page paints over the video,
+its own controls say, is in the layers above), clipped as the page clips
+it and fitted by its `object-fit`. Until a video plays, its poster shows.
+
+It plays H.264, HEVC (and AV1 where the Mac decodes it) with AAC or MP3,
+in progressive MP4 files: no Media Source Extensions yet, which most
+streaming sites need, no WebM, and no media in frames. scout draws no
+media controls: a click on a video with `controls` plays or pauses it.
+
 ## Web Inspector
 
 The ⓘ button of the toolbar (or ⌥⌘I, the Develop menu) docks scout's web

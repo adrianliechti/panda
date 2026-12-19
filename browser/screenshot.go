@@ -417,6 +417,9 @@ func (c *Context) replacedURL(n *html.Node) string {
 			}
 		}
 	case "video":
+		if c.videoShowsFrames(n) {
+			return "" // (its video layer shows its frames)
+		}
 		if p := attr(n, "poster"); p != "" {
 			if u := c.parseURLW(p); u != nil {
 				return u.String()
