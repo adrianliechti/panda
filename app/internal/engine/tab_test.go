@@ -155,7 +155,10 @@ func TestTabDevTools(t *testing.T) {
 	tab.MouseUp(50, 50, 0, 1, 0)
 	v.waitFor(t, "the element picked", has(`"method":"DOM.inspect"`))
 	v.waitFor(t, "the picker off", func() bool { return len(v.modes) == 2 && !v.modes[1] })
-	if has(`"text":"clicked"`)() {
+	v.mu.Lock()
+	clicked := has(`"text":"clicked"`)()
+	v.mu.Unlock()
+	if clicked {
 		t.Error("the page got the picker's click")
 	}
 	// a click now goes to the page
