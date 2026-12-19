@@ -1,7 +1,14 @@
 // Package markdown converts the visible content of a scout document to
 // Markdown for language models: headings, paragraphs, lists, links, tables,
-// code and quotes. Hidden elements, scripts and styles are skipped and open
-// shadow roots are rendered in place of their host's children.
+// code and quotes.
+//
+// The HTML gives the meaning (headings, links, lists, emphasis) and the
+// layout what is shown and how: block or inline from the computed display,
+// not the tag; text out of sight (visibility: hidden, clipped to nothing,
+// off the page) left out; a space between pieces of text that render
+// apart; tables that lay out the page told from tables of data. Hidden
+// elements, scripts and styles are skipped and open shadow roots are
+// rendered in place of their host's children.
 //
 // Convert must run on the page's event loop (inside Page.Do).
 package markdown
@@ -21,19 +28,64 @@ type Options struct {
 	Links  bool // [text](url); otherwise only the text
 	Images bool // ![alt](src); otherwise alt text in brackets, if any
 	Plain  bool // no Markdown syntax at all: just text with line breaks
+	// Meta starts the Markdown with YAML front matter: the page's title,
+	// site, author, publication date, language and description, from its
+	// metadata (JSON-LD, Open Graph and other meta tags). Not in Plain.
+	Meta bool
+	// NoLayout converts the DOM alone, without reading the layout: block
+	// or inline by tag, and all rendered text, seen or not.
+	NoLayout bool
 }
+
+// Converter converts parts of one document, reading its layout once for
+// all of them. Use it on the page's event loop, and not after the
+// document changed.
+type Converter struct {
+	c     *browser.Context
+	f     *facts
+	fRead bool
+}
+
+// New returns a converter for the context's current document.
+func New(c *browser.Context) *Converter { return &Converter{c: c} }
 
 // Convert renders root (nil means the document body) as Markdown.
 func Convert(c *browser.Context, root *html.Node, o Options) string {
+	return New(c).Convert(root, o)
+}
+
+// Convert renders root (nil means the document body) as Markdown.
+func (cv *Converter) Convert(root *html.Node, o Options) string {
+	c := cv.c
 	if root == nil {
 		root = body(c.Document())
 		if root == nil {
 			root = c.Document()
 		}
 	}
-	w := &writer{c: c, o: o, base: c.URL()}
+	var f *facts
+	if !o.NoLayout {
+		if !cv.fRead {
+			cv.f, cv.fRead = newFacts(c.LayoutTree()), true
+		}
+		f = cv.f
+	}
+	w := newWriter(c, o, f, f != nil)
 	w.block(root)
-	return strings.TrimSpace(w.sb.String()) + "\n"
+	// Like Readability, which retries with fewer filters when too little
+	// is left: when the layout would hide more than it shows, it is more
+	// likely wrong than the page, so show it all.
+	if w.filter && w.stats.dropped >= 200 && w.stats.dropped > 2*w.stats.kept {
+		w = newWriter(c, o, f, false)
+		w.block(root)
+	}
+	out := strings.TrimSpace(w.sb.String())
+	if o.Meta && !o.Plain {
+		if fm := frontMatter(c); fm != "" {
+			out = strings.TrimSpace(fm + "\n" + out)
+		}
+	}
+	return out + "\n"
 }
 
 func body(doc *html.Node) *html.Node {
@@ -52,10 +104,19 @@ func body(doc *html.Node) *html.Node {
 	return find(doc)
 }
 
+// stats count the text kept and the text the layout left out (bytes).
+type stats struct{ kept, dropped int }
+
 type writer struct {
 	c    *browser.Context
 	o    Options
 	base *url.URL
+
+	f      *facts
+	filter bool // leave out text a reader can't see
+	label  bool // keep visually hidden text: the label of an icon link or button
+	inCell bool // in a Markdown table's cell: tables in it are flattened
+	stats  *stats
 
 	sb       strings.Builder
 	prefix   []string // line prefixes (blockquote "> ", list indentation)
@@ -63,13 +124,30 @@ type writer struct {
 	lineOpen bool     // text has been written on the current line
 	space    bool     // a space is owed before the next inline text
 	pre      int
+	fresh    bool // the line holds only a list marker or a heading's #s
+
+	// where the first and the last text written on the current line were
+	// painted
+	first, last place
+}
+
+func newWriter(c *browser.Context, o Options, f *facts, filter bool) *writer {
+	return &writer{c: c, o: o, base: c.URL(), f: f, filter: filter, stats: &stats{}}
+}
+
+// sub returns a writer for a part rendered on its own (a link's text, a
+// table cell), with the same options and layout.
+func (w *writer) sub() *writer {
+	return &writer{c: w.c, o: w.o, base: w.base, f: w.f, filter: w.filter, label: w.label, inCell: w.inCell, stats: w.stats}
 }
 
 // ---------------------------------------------------------------------------
 // Output primitives
 
 func (w *writer) newlines(n int) {
-	if w.sb.Len() == 0 {
+	if w.sb.Len() == 0 || w.fresh {
+		// (a block that starts a list item or heading stays on the
+		// marker's line)
 		return
 	}
 	if n > w.pending {
@@ -117,6 +195,46 @@ func (w *writer) raw(s string) {
 		w.space = false
 	}
 	w.sb.WriteString(s)
+	w.fresh = false
+}
+
+// marker writes a list marker or heading prefix, which the item's content
+// follows on the same line.
+func (w *writer) marker(s string) {
+	w.raw(s)
+	w.space = false
+	w.fresh = true
+}
+
+// sep separates text painted at p from the text written before it as the
+// page does: a space when they were painted apart on a line, and one line
+// for blocks painted side by side (table cells, flex items) rather than a
+// line each.
+func (w *writer) sep(p place) {
+	if !p.ok || !w.last.ok || w.space || w.fresh || !w.lineOpen {
+		return
+	}
+	switch w.pending {
+	case 0:
+		if apart(w.last, p) {
+			w.space = true
+		}
+	case 1:
+		if sameLine(w.last, p) {
+			w.pending = 0
+			w.space = true
+		}
+	}
+}
+
+// painted records where what was just written was painted.
+func (w *writer) painted(first, last place) {
+	if first.ok && !w.first.ok {
+		w.first = first
+	}
+	if last.ok {
+		w.last = last
+	}
 }
 
 func (w *writer) text(s string) {
@@ -135,14 +253,11 @@ func (w *writer) text(s string) {
 	lead := len(s) > 0 && isSpace(s[0])
 	trail := len(s) > 0 && isSpace(s[len(s)-1])
 	f := strings.Fields(s)
-	if len(f) == 0 {
-		if lead && w.lineOpen && w.pending == 0 {
-			w.space = true
-		}
-		return
+	if lead {
+		w.owe()
 	}
-	if lead && w.lineOpen && w.pending == 0 {
-		w.space = true
+	if len(f) == 0 {
+		return
 	}
 	t := strings.Join(f, " ")
 	if !w.o.Plain {
@@ -152,6 +267,57 @@ func (w *writer) text(s string) {
 	if trail {
 		w.space = true
 	}
+}
+
+// textNode writes a text node, unless the layout says it is out of sight:
+// what a reader sees is kept, and the text written for readers who can't
+// see the page (screen-reader only), which a language model is too.
+func (w *writer) textNode(n *html.Node) {
+	var tf *textFacts
+	if w.f != nil {
+		tf = w.f.text[n]
+	}
+	content := strings.TrimSpace(n.Data)
+	if tf != nil && content != "" && w.filter && !w.keep(tf.shown) {
+		w.stats.dropped += len(content)
+		return
+	}
+	if tf != nil && content != "" && w.pre == 0 {
+		w.sep(tf.first)
+	}
+	if tf != nil && tf.shown == srOnly && w.pre == 0 {
+		// where screen-reader text is painted says nothing: it is a
+		// word or note of its own
+		w.text(" " + n.Data + " ")
+		w.stats.kept += len(content)
+		return
+	}
+	w.text(n.Data)
+	if content != "" {
+		w.stats.kept += len(content)
+		if tf != nil {
+			w.painted(tf.first, tf.last)
+		}
+	}
+}
+
+// owe owes a space before the next text on the line (none at its start,
+// or after a list marker).
+func (w *writer) owe() {
+	if w.lineOpen && w.pending == 0 && !w.fresh {
+		w.space = true
+	}
+}
+
+// keep reports whether text so shown is written.
+func (w *writer) keep(s shown) bool {
+	switch s {
+	case hidden:
+		return w.label
+	case invisible:
+		return false
+	}
+	return true
 }
 
 func isSpace(b byte) bool { return b == ' ' || b == '\n' || b == '\t' || b == '\r' || b == '\f' }
@@ -179,6 +345,15 @@ var blocks = map[string]int{ // newlines around the element
 	"hgroup": 1, "search": 1, "caption": 1, "option": 1, "output": 1,
 }
 
+// inline are the elements rendered inline by their own rules; laid out as
+// blocks (display: block, flex or grid items, floats), they get lines of
+// their own.
+var inline = map[string]bool{
+	"a": true, "img": true, "strong": true, "b": true, "em": true, "i": true, "del": true, "s": true,
+	"strike": true, "code": true, "kbd": true, "samp": true, "tt": true, "input": true, "textarea": true,
+	"button": true,
+}
+
 func (w *writer) children(n *html.Node) {
 	kids := n.FirstChild
 	if root, _ := w.c.ShadowRoot(n); root != nil {
@@ -201,10 +376,20 @@ func (w *writer) visible(n *html.Node) bool {
 	return !w.c.IsConnected(n) || w.c.IsVisible(n)
 }
 
+// seen reports whether an element's box (an image, a control) is where a
+// reader can see it, or it has none to tell.
+func (w *writer) seen(n *html.Node) bool {
+	if !w.filter {
+		return true
+	}
+	s := w.f.elemShown(n)
+	return s == unknown || s == drawn
+}
+
 func (w *writer) node(n *html.Node) {
 	switch n.Type {
 	case html.TextNode:
-		w.text(n.Data)
+		w.textNode(n)
 		return
 	case html.ElementNode:
 	default:
@@ -214,20 +399,28 @@ func (w *writer) node(n *html.Node) {
 	if skip[tag] || !w.visible(n) || attr(n, "aria-hidden") == "true" {
 		return
 	}
+	blk, laid := w.f.block(n)
 	if w.o.Plain {
-		w.plain(n, tag)
+		w.plain(n, tag, blk, laid)
 		return
+	}
+	if laid && blk && inline[tag] {
+		w.newlines(1)
+		defer w.newlines(1)
 	}
 	switch tag {
 	case "h1", "h2", "h3", "h4", "h5", "h6":
-		w.newlines(2)
-		w.raw(strings.Repeat("#", int(tag[1]-'0')) + " ")
-		w.space = false
-		w.children(n)
-		w.newlines(2)
+		sub := w.sub()
+		sub.children(n)
+		if t := strings.Join(strings.Fields(sub.sb.String()), " "); t != "" {
+			w.newlines(2)
+			w.raw(strings.Repeat("#", int(tag[1]-'0')) + " " + t)
+			w.newlines(2)
+		}
 	case "br":
 		w.startLine()
 		w.sb.WriteString("  ")
+		w.fresh = false
 		w.pending = 1
 	case "hr":
 		w.newlines(2)
@@ -248,13 +441,19 @@ func (w *writer) node(n *html.Node) {
 			w.children(n)
 			return
 		}
+		if w.filter && !w.drawnText(n) {
+			return
+		}
 		t := strings.Join(strings.Fields(textContent(n)), " ")
 		if t != "" {
 			fence := "`"
 			if strings.Contains(t, "`") {
 				fence = "``"
 			}
+			first, last := w.f.span(n)
+			w.sep(first)
 			w.raw(fence + t + fence)
+			w.painted(first, last)
 		}
 	case "pre":
 		w.newlines(2)
@@ -278,25 +477,36 @@ func (w *writer) node(n *html.Node) {
 	case "li":
 		// li outside a list
 		w.newlines(1)
-		w.raw("- ")
-		w.space = false
+		w.marker("- ")
 		w.children(n)
+		w.fresh = false
 		w.newlines(1)
 	case "table":
-		w.table(n)
+		if w.inCell || !w.dataTable(n) {
+			w.layoutTable(n)
+		} else {
+			w.table(n)
+		}
 	case "input":
 		switch strings.ToLower(attr(n, "type")) {
 		case "submit", "button", "reset":
-			if v := attr(n, "value"); v != "" {
+			if v := attr(n, "value"); v != "" && w.seen(n) {
 				w.text(" " + v + " ")
 			}
 		}
 	case "textarea", "button":
 		w.text(" ")
-		w.children(n)
+		w.labelled(n)
 		w.text(" ")
 	default:
-		if nl, ok := blocks[tag]; ok {
+		nl, ok := blocks[tag]
+		if laid {
+			ok = blk
+			if blk && nl == 0 {
+				nl = 1
+			}
+		}
+		if ok {
 			w.newlines(nl)
 			w.children(n)
 			w.newlines(nl)
@@ -306,12 +516,12 @@ func (w *writer) node(n *html.Node) {
 	}
 }
 
-func (w *writer) plain(n *html.Node, tag string) {
+func (w *writer) plain(n *html.Node, tag string, blk, laid bool) {
 	switch {
 	case tag == "br":
 		w.pending = max(w.pending, 1)
 	case tag == "img":
-		if alt := strings.TrimSpace(attr(n, "alt")); alt != "" {
+		if alt := strings.TrimSpace(attr(n, "alt")); alt != "" && w.seen(n) {
 			w.text(" " + alt + " ")
 		}
 	case tag == "pre":
@@ -332,6 +542,9 @@ func (w *writer) plain(n *html.Node, tag string) {
 				nl, ok = 1, true
 			}
 		}
+		if laid {
+			ok = blk
+		}
 		if ok {
 			w.newlines(max(nl, 1))
 			w.children(n)
@@ -342,21 +555,65 @@ func (w *writer) plain(n *html.Node, tag string) {
 	}
 }
 
-func (w *writer) wrapInline(n *html.Node, mark string) {
-	t := strings.TrimSpace(textContent(n))
-	if t == "" {
-		return
+// drawnText reports whether some text in n's subtree is drawn where a
+// reader sees it, or has no box to tell (or n has no text at all).
+func (w *writer) drawnText(n *html.Node) bool {
+	any := false
+	var walk func(x *html.Node) bool
+	walk = func(x *html.Node) bool {
+		if x.Type == html.TextNode {
+			if strings.TrimSpace(x.Data) == "" {
+				return false
+			}
+			any = true
+			s := w.f.textShown(x)
+			return s == unknown || s == drawn
+		}
+		for ch := x.FirstChild; ch != nil; ch = ch.NextSibling {
+			if walk(ch) {
+				return true
+			}
+		}
+		return false
 	}
-	if hasElementChild(n, "a", "img", "br", "code") {
+	return walk(n) || !any
+}
+
+// asLabel reports whether n's visually hidden text is kept as its label:
+// none of its text is drawn, but n is (an icon link or button).
+func (w *writer) asLabel(n *html.Node) bool {
+	return w.filter && !w.label && !w.drawnText(n) && w.f.paintedIn(n)
+}
+
+// labelled renders n's children, keeping visually hidden text as its
+// label when asLabel says so.
+func (w *writer) labelled(n *html.Node) {
+	if w.asLabel(n) {
+		w.label = true
+		defer func() { w.label = false }()
+	}
+	w.children(n)
+}
+
+func (w *writer) wrapInline(n *html.Node, mark string) {
+	if hasElementChild(n, "br") {
 		w.children(n)
 		return
 	}
-	lead := len(textContent(n)) > 0 && isSpace(textContent(n)[0])
-	if lead && w.lineOpen {
-		w.space = true
+	sub := w.sub()
+	sub.children(n)
+	t := strings.Join(strings.Fields(sub.sb.String()), " ")
+	if t == "" {
+		return
 	}
-	w.raw(mark + escape(strings.Join(strings.Fields(t), " ")) + mark)
-	if s := textContent(n); isSpace(s[len(s)-1]) {
+	s := textContent(n)
+	if len(s) > 0 && isSpace(s[0]) {
+		w.owe()
+	}
+	w.sep(sub.first)
+	w.raw(mark + t + mark)
+	w.painted(sub.first, sub.last)
+	if len(s) > 0 && isSpace(s[len(s)-1]) {
 		w.space = true
 	}
 }
@@ -375,14 +632,24 @@ func (w *writer) resolve(ref string) string {
 
 func (w *writer) link(n *html.Node) {
 	href := attr(n, "href")
+	if w.filter && strings.HasPrefix(strings.TrimSpace(href), "#") && !w.drawnText(n) && !w.f.paintedIn(n) {
+		return // a skip link ("Skip to content"), shown when focused
+	}
 	if !w.o.Links || href == "" || strings.HasPrefix(strings.ToLower(strings.TrimSpace(href)), "javascript:") {
-		w.children(n)
+		w.labelled(n)
 		return
 	}
-	sub := &writer{c: w.c, o: w.o, base: w.base}
+	sub := w.sub()
+	sub.label = w.label || w.asLabel(n)
 	sub.children(n)
 	t := strings.Join(strings.Fields(sub.sb.String()), " ")
 	if t == "" {
+		// a link without text, named by its attributes: when it shows
+		// something (an icon) or covers a card (a transparent link over
+		// it), not when it is a hover-only anchor
+		if w.filter && !w.f.paintedIn(n) && !w.covers(n) {
+			return
+		}
 		t = strings.TrimSpace(attr(n, "aria-label"))
 		if t == "" {
 			t = strings.TrimSpace(attr(n, "title"))
@@ -393,25 +660,52 @@ func (w *writer) link(n *html.Node) {
 		t = escape(t)
 	}
 	u := w.resolve(href)
-	if lead := textContent(n); len(lead) > 0 && isSpace(lead[0]) && w.lineOpen {
-		w.space = true
+	if lead := textContent(n); len(lead) > 0 && isSpace(lead[0]) {
+		w.owe()
 	}
+	w.sep(sub.first)
 	w.raw("[" + t + "](" + strings.ReplaceAll(u, ")", "%29") + ")")
+	w.painted(sub.first, sub.last)
 	if s := textContent(n); len(s) > 0 && isSpace(s[len(s)-1]) {
 		w.space = true
 	}
 }
 
+// covers reports whether a link is the size of a card, not of an icon:
+// a transparent link laid over a card's content is the card's link.
+func (w *writer) covers(n *html.Node) bool {
+	if !w.seen(n) {
+		return false
+	}
+	b := w.f.t.Box(n)
+	if b == nil {
+		return false
+	}
+	r := b.BorderBox()
+	return r.W >= 48 && r.H >= 48
+}
+
 func (w *writer) image(n *html.Node) {
+	if !w.seen(n) {
+		return
+	}
+	p := w.f.boxPlace(n)
+	if p.ok && p.r.W <= 2 && p.r.H <= 2 {
+		return // a tracking pixel
+	}
 	alt := strings.Join(strings.Fields(attr(n, "alt")), " ")
 	if w.o.Images {
 		if src := attr(n, "src"); src != "" && !strings.HasPrefix(src, "data:") {
+			w.sep(p)
 			w.raw("![" + escape(alt) + "](" + w.resolve(src) + ")")
+			w.painted(p, p)
 			return
 		}
 	}
 	if alt != "" {
+		w.sep(p)
 		w.raw("[image: " + escape(alt) + "]")
+		w.painted(p, p)
 	}
 }
 
@@ -442,7 +736,13 @@ func (w *writer) list(n *html.Node, ordered bool) {
 			w.node(ch)
 			continue
 		}
-		if !w.visible(ch) {
+		if !w.visible(ch) || attr(ch, "aria-hidden") == "true" {
+			continue
+		}
+		// an item with nothing a reader can see, like the items of a
+		// collapsed menu, has no marker either
+		if w.filter && !w.drawnText(ch) && !w.f.paintedIn(ch) {
+			w.stats.dropped += len(strings.TrimSpace(textContent(ch)))
 			continue
 		}
 		marker := "- "
@@ -451,12 +751,12 @@ func (w *writer) list(n *html.Node, ordered bool) {
 			i++
 		}
 		w.newlines(1)
-		w.raw(marker)
-		w.space = false
+		w.marker(marker)
 		w.prefix = append(w.prefix, strings.Repeat(" ", len(marker)))
 		// The first line already carries the marker.
 		w.lineOpen = true
 		w.children(ch)
+		w.fresh = false
 		w.prefix = w.prefix[:len(w.prefix)-1]
 		w.newlines(1)
 	}
@@ -477,100 +777,6 @@ func itoa(i int) string {
 		i /= 10
 	}
 	return string(b[p:])
-}
-
-func (w *writer) table(n *html.Node) {
-	var rows [][]string
-	var header = -1
-	var walk func(x *html.Node, inHead bool)
-	walk = func(x *html.Node, inHead bool) {
-		for ch := x.FirstChild; ch != nil; ch = ch.NextSibling {
-			if ch.Type != html.ElementNode || !w.visible(ch) {
-				continue
-			}
-			switch strings.ToLower(ch.Data) {
-			case "thead":
-				walk(ch, true)
-			case "tbody", "tfoot":
-				walk(ch, false)
-			case "caption":
-				sub := &writer{c: w.c, o: Options{Links: w.o.Links}, base: w.base}
-				sub.children(ch)
-				w.newlines(2)
-				w.raw(strings.Join(strings.Fields(sub.sb.String()), " "))
-				w.newlines(1)
-			case "tr":
-				var cells []string
-				allTH := true
-				for td := ch.FirstChild; td != nil; td = td.NextSibling {
-					if td.Type != html.ElementNode || (!strings.EqualFold(td.Data, "td") && !strings.EqualFold(td.Data, "th")) {
-						continue
-					}
-					if !strings.EqualFold(td.Data, "th") {
-						allTH = false
-					}
-					sub := &writer{c: w.c, o: w.o, base: w.base}
-					sub.children(td)
-					cell := strings.Join(strings.Fields(sub.sb.String()), " ")
-					cells = append(cells, strings.ReplaceAll(cell, "|", "\\|"))
-					if span := attr(td, "colspan"); span != "" {
-						for k := 1; k < atoi(span) && k < 50; k++ {
-							cells = append(cells, "")
-						}
-					}
-				}
-				if len(cells) == 0 {
-					continue
-				}
-				if header < 0 && (inHead || (allTH && len(rows) == 0)) {
-					header = len(rows)
-				}
-				rows = append(rows, cells)
-			}
-		}
-	}
-	walk(n, false)
-	if len(rows) == 0 {
-		return
-	}
-	cols := 0
-	for _, r := range rows {
-		cols = max(cols, len(r))
-	}
-	// Layout tables (one column) read better as text.
-	if cols == 1 {
-		w.newlines(2)
-		for _, r := range rows {
-			w.raw(r[0])
-			w.newlines(1)
-		}
-		w.newlines(2)
-		return
-	}
-	if header < 0 {
-		header = 0
-	}
-	w.newlines(2)
-	emit := func(r []string) {
-		for len(r) < cols {
-			r = append(r, "")
-		}
-		w.raw("| " + strings.Join(r, " | ") + " |")
-		w.newlines(1)
-	}
-	emit(rows[header])
-	sep := make([]string, cols)
-	for i := range sep {
-		sep[i] = "---"
-	}
-	w.raw("| " + strings.Join(sep, " | ") + " |")
-	w.newlines(1)
-	for i, r := range rows {
-		if i != header {
-			emit(r)
-		}
-	}
-	w.newlines(2)
 }
 
 func atoi(s string) int {
@@ -594,6 +800,15 @@ func attr(n *html.Node, k string) string {
 		}
 	}
 	return ""
+}
+
+func hasAttr(n *html.Node, k string) bool {
+	for _, a := range n.Attr {
+		if a.Namespace == "" && a.Key == k {
+			return true
+		}
+	}
+	return false
 }
 
 func textContent(n *html.Node) string {

@@ -247,6 +247,12 @@ func (b *Box) IsText() bool { return b.kind == kText }
 // line break), whose geometry is its fragments.
 func (b *Box) IsInline() bool { return b.kind == kInline || b.kind == kText || b.kind == kBreak }
 
+// IsInlineLevel reports whether b is inline-level: an inline box, text, a
+// line break or an atomic inline (inline-block, an image, a control). A
+// box laid out as a flex or grid item, a float or an absolutely
+// positioned box is block-level, whatever its display.
+func (b *Box) IsInlineLevel() bool { return b.inlineLevel }
+
 // UsedInsets returns the used top, right, bottom and left of a
 // relatively, absolutely or fixed positioned box (getComputedStyle's
 // resolved values); ok is false for other boxes.

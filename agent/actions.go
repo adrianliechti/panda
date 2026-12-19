@@ -526,6 +526,10 @@ type MarkdownOptions struct {
 	Links     bool   // include link URLs
 	Images    bool   // include image URLs
 	Selector  string // restrict to the first element matching this CSS selector
+	// Meta starts the whole page's Markdown with front matter: its
+	// title, site, author, publication date, language and description.
+	// Not with a Selector.
+	Meta bool
 }
 
 // Markdown returns the visible page content as Markdown, in chunks: next is
@@ -541,7 +545,7 @@ func (s *Session) Markdown(ctx context.Context, o MarkdownOptions) (chunk string
 		if err != nil {
 			return err
 		}
-		full = markdown.Convert(c, root, markdown.Options{Links: o.Links, Images: o.Images})
+		full = markdown.Convert(c, root, markdown.Options{Links: o.Links, Images: o.Images, Meta: o.Meta && root == nil})
 		return nil
 	})
 	if err != nil {
@@ -713,6 +717,7 @@ func (s *Session) Find(ctx context.Context, selector string, attrs []string, max
 		}
 		sb.WriteString(":\n")
 		var ids []int
+		md := markdown.New(c)
 		for i, n := range nodes {
 			if i >= maxResults {
 				break
@@ -733,7 +738,7 @@ func (s *Session) Find(ctx context.Context, selector string, attrs []string, max
 			if !c.IsVisible(n) {
 				sb.WriteString(" (hidden)")
 			}
-			if txt := oneLine(markdown.Convert(c, n, markdown.Options{Plain: true}), 120); txt != "" {
+			if txt := oneLine(md.Convert(n, markdown.Options{Plain: true}), 120); txt != "" {
 				sb.WriteString(" " + quote(txt, 120))
 			}
 			sb.WriteByte('\n')

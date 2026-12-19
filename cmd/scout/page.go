@@ -28,7 +28,7 @@ type options struct {
 	selector, waitFor, until, userAgent, timeZone, viewport, logLevel, cpuProfile string
 	traceProbes                                                                   string
 	out                                                                           string
-	links, images, verbose, noJS, full                                            bool
+	links, images, meta, verbose, noJS, full                                      bool
 	wait, timeout                                                                 time.Duration
 	max, quality                                                                  int
 	scale                                                                         float64
@@ -124,6 +124,7 @@ func newFlags(o *options) *flag.FlagSet {
 	fs.IntVar(&o.quality, "quality", 85, "screenshot: JPEG quality (1-100)")
 	fs.BoolVar(&o.links, "links", true, "markdown: include link URLs")
 	fs.BoolVar(&o.images, "images", false, "markdown: include images")
+	fs.BoolVar(&o.meta, "meta", true, "markdown: start with the page's metadata (title, author, date, description) as front matter")
 	fs.IntVar(&o.max, "max", 0, "state: character budget (default 6000)")
 	fs.StringVar(&o.waitFor, "wait-for", "", "wait until an element matching this CSS selector exists")
 	fs.StringVar(&o.until, "until", "dcl", "when the page counts as loaded: dcl (DOMContentLoaded), load, or idle (network quiet too); then up to 500ms for scripts to render, unless idle")
@@ -218,7 +219,7 @@ func run(ctx context.Context, cmd string, pos []string, o options) (string, erro
 
 	switch cmd {
 	case "markdown":
-		md, _, _, err := s.Markdown(ctx, agent.MarkdownOptions{Max: math.MaxInt32, Links: o.links, Images: o.images, Selector: o.selector})
+		md, _, _, err := s.Markdown(ctx, agent.MarkdownOptions{Max: math.MaxInt32, Links: o.links, Images: o.images, Selector: o.selector, Meta: o.meta})
 		return md, err
 	case "text":
 		return t.Text(o.selector)
