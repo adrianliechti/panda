@@ -11,12 +11,9 @@ import (
 	"encoding/hex"
 	"log/slog"
 	"net/http"
-	"net/http/cookiejar"
 	"os"
 	"sync"
 	"time"
-
-	"golang.org/x/net/publicsuffix"
 
 	"github.com/adrianliechti/scout"
 )
@@ -68,6 +65,7 @@ type Options struct {
 type Browser struct {
 	opts      Options
 	client    *http.Client
+	jar       *CookieJar      // the cookie store of the default client (cookies.go)
 	transport *http.Transport // only the pool owned by this browser
 	log       *slog.Logger
 
@@ -104,10 +102,10 @@ func New(opts Options) *Browser {
 		opts.Logger = slog.New(slog.DiscardHandler)
 	}
 	var transport *http.Transport
+	var jar *CookieJar
 	client := opts.HTTPClient
 	if client == nil {
-		jar, _ := cookiejar.New(&cookiejar.Options{PublicSuffixList: publicsuffix.List})
-		client = &http.Client{Jar: newCookieJar(jar), Timeout: opts.NavigationTimeout, Transport: opts.Transport}
+		client = &http.Client{Timeout: opts.NavigationTimeout, Transport: opts.Transport}
 		if tr, ok := http.DefaultTransport.(*http.Transport); ok && opts.Transport == nil {
 			// A large module graph can otherwise open hundreds of sockets
 			// at once and overwhelm an HTTP/1.1 server's accept queue.
@@ -116,10 +114,15 @@ func New(opts Options) *Browser {
 			transport.MaxIdleConnsPerHost = transport.MaxConnsPerHost
 			client.Transport = transport
 		}
+		// Cookies travel as raw headers (cookies.go), past net/http's
+		// cookie parsing.
+		jar = newCookieJar()
+		client.Transport = &cookieTransport{next: client.Transport, jar: jar}
 	}
 	return &Browser{
 		opts:      opts,
 		client:    client,
+		jar:       jar,
 		transport: transport,
 		log:       opts.Logger,
 		origins:   map[string]*originStorage{},

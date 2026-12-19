@@ -215,6 +215,9 @@ func (p *Page) roundTrip(ctx context.Context, r resourceRequest, headers http.He
 	if r.body != nil {
 		body = bytes.NewReader(r.body)
 	}
+	if r.noCookie {
+		ctx = withoutCookies(ctx)
+	}
 	hreq, err := http.NewRequestWithContext(ctx, r.method, r.url.String(), body)
 	if err != nil {
 		return nil, err

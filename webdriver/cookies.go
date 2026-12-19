@@ -191,7 +191,7 @@ func addCookie(_ *Server, ss *Session, r *request) (any, error) {
 	if name == "" && strings.Contains(value, "=") {
 		return nil, errorf(errUnableToSetCookie, "unable to set cookie")
 	}
-	j := ss.b.Client().Jar
+	j := ss.b.Jar()
 	if j == nil {
 		return nil, errorf(errUnableToSetCookie, "unable to set cookie: the browser has no cookie jar")
 	}
