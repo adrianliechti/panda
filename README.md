@@ -354,8 +354,13 @@ go run ./tools/pagecompare -snapshot -font Arial https://www.blick.ch/
   duration and video size, and play on a clock, with their events; a
   `browser.MediaHost` (the [Scout app](app/mac)'s) decodes and
   presents them. `controls` show Chrome's bar (play, time, timeline,
-  mute), in screenshots too. No WebCodecs decoding, and Web Audio is
-  silent.
+  mute), in screenshots too. WebCodecs' `VideoDecoder` and
+  `AudioDecoder` decode through a `browser.CodecHost` (H.264, HEVC, VP9,
+  AV1, AAC, MP3, Opus, as the host does; H.264 Annex B and ADTS AAC are
+  converted first), their frames in presentation order; without one,
+  only PCM audio decodes. `VideoFrame` and `AudioData` work in full
+  (copyTo, canvas `drawImage`, `createImageBitmap`). No encoders, and
+  Web Audio is silent.
 
 ## License
 
