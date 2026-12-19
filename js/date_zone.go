@@ -122,6 +122,19 @@ var icuZoneIDs = map[string]string{
 	"US/Aleutian": "America/Adak", "Mexico/General": "America/Mexico_City",
 }
 
+// ZoneLongName returns the English metazone name of a zone ("Central
+// European Summer Time" when dst), or "" for a zone without one.
+func ZoneLongName(zone string, dst bool) string {
+	n, ok := zoneNames[canonicalZone(zone)]
+	if !ok {
+		return ""
+	}
+	if dst && n[1] != "" {
+		return n[1]
+	}
+	return n[0]
+}
+
 // zoneDisplayName is the long name V8 prints in parentheses after
 // Date.prototype.toString's offset ("Central European Summer Time"): the
 // CLDR metazone name in English, standard or daylight as dst says, else

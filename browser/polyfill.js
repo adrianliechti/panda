@@ -1216,6 +1216,7 @@
       format(n) {
         const o = this.o; n = Number(n);
         if (!isFinite(n)) return String(n);
+        if (o.notation === 'compact') return this.compact(n);
         let max = o.maximumFractionDigits ?? (o.style === 'percent' ? 0 : o.style === 'currency' ? 2 : 3);
         let min = o.minimumFractionDigits ?? (o.style === 'currency' ? 2 : 0);
         if (max < min) max = min;
@@ -1228,6 +1229,30 @@
         if (o.style === 'percent') out += '%';
         if (o.style === 'unit' && o.unit) out += ' ' + o.unit;
         return (v < 0 ? '-' : '') + out;
+      }
+      // compact notation, as en-US writes it: 1.2K, 15K, 1.3M (or 1.2
+      // thousand): two significant digits under 100 and whole numbers above,
+      // unless fraction digits are given; a value that rounds to 1000 takes
+      // the next unit; no grouping
+      compact(n) {
+        const o = this.o, a = Math.abs(n);
+        const units = o.compactDisplay === 'long' ? ['', ' thousand', ' million', ' billion', ' trillion'] : ['', 'K', 'M', 'B', 'T'];
+        const frac = o.minimumFractionDigits !== undefined || o.maximumFractionDigits !== undefined;
+        const min = o.minimumFractionDigits ?? 0, max = Math.max(min, o.maximumFractionDigits ?? (frac ? 3 : 0));
+        // decimal rounding to f fraction digits, half up, from x's shortest
+        // decimal form (9950 / 1000 is 9.95, not the float 9.9499…)
+        const dround = (x, f) => /e/.test(String(x)) ? Number(x.toFixed(Math.max(0, f))) : Number(Math.round(Number(x + 'e' + f)) + 'e-' + f);
+        const round = (x) => {
+          if (!frac) return String(x === 0 ? 0 : x < 100 ? dround(x, 1 - Math.floor(Math.log10(x))) : dround(x, 0));
+          let t = dround(x, max).toFixed(max);
+          if (t.includes('.')) { const [i, f] = t.split('.'); const g = f.replace(/0+$/, '').padEnd(min, '0'); t = g ? i + '.' + g : i; }
+          return t;
+        };
+        let e = a < 1000 ? 0 : Math.min(4, Math.floor(Math.log10(a) / 3));
+        let t = round(a / 1000 ** e);
+        if (parseFloat(t) >= 1000 && e < 4) t = round(a / 1000 ** ++e);
+        const sym = o.style === 'currency' ? { USD: '$', EUR: '€', GBP: '£', JPY: '¥', CHF: 'CHF ' }[o.currency] ?? (o.currency + ' ') : '';
+        return (n < 0 ? '-' : '') + sym + t + units[e] + (o.style === 'percent' ? '%' : '');
       }
       // the parts of format()'s string, typed as ECMA-402 types them
       formatToParts(n) {
@@ -1253,9 +1278,14 @@
       en: { months: ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'],
         days: ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'] },
       de: { months: ['Januar', 'Februar', 'März', 'April', 'Mai', 'Juni', 'Juli', 'August', 'September', 'Oktober', 'November', 'Dezember'],
+        short: ['Jan.', 'Feb.', 'März', 'Apr.', 'Mai', 'Juni', 'Juli', 'Aug.', 'Sept.', 'Okt.', 'Nov.', 'Dez.'],
         days: ['Sonntag', 'Montag', 'Dienstag', 'Mittwoch', 'Donnerstag', 'Freitag', 'Samstag'] },
       fr: { months: ['janvier', 'février', 'mars', 'avril', 'mai', 'juin', 'juillet', 'août', 'septembre', 'octobre', 'novembre', 'décembre'],
+        short: ['janv.', 'févr.', 'mars', 'avr.', 'mai', 'juin', 'juil.', 'août', 'sept.', 'oct.', 'nov.', 'déc.'],
         days: ['dimanche', 'lundi', 'mardi', 'mercredi', 'jeudi', 'vendredi', 'samedi'] },
+      sv: { months: ['januari', 'februari', 'mars', 'april', 'maj', 'juni', 'juli', 'augusti', 'september', 'oktober', 'november', 'december'],
+        short: ['jan.', 'feb.', 'mars', 'apr.', 'maj', 'juni', 'juli', 'aug.', 'sep.', 'okt.', 'nov.', 'dec.'],
+        days: ['söndag', 'måndag', 'tisdag', 'onsdag', 'torsdag', 'fredag', 'lördag'] },
       it: { months: ['gennaio', 'febbraio', 'marzo', 'aprile', 'maggio', 'giugno', 'luglio', 'agosto', 'settembre', 'ottobre', 'novembre', 'dicembre'],
         days: ['domenica', 'lunedì', 'martedì', 'mercoledì', 'giovedì', 'venerdì', 'sabato'] },
     };
@@ -1264,9 +1294,56 @@
       for (const l of locales === undefined ? [] : [].concat(locales)) {
         const [lang = '', region = ''] = String(l).split(/[-_]/);
         const k = lang.toLowerCase(), r = /^[a-z]{2}$/i.test(region) ? region.toUpperCase() : '';
-        if (NAMES[k]) return { tag: r ? k + '-' + r : k === 'en' ? 'en-US' : k, lang: k, region: r, us: k === 'en' && (r === '' || r === 'US') };
+        // Swedish and Canadian English and French write numeric dates as
+        // ISO (2026-12-05): pages use them for that ("en-CA", "sv-SE").
+        // Swedish has English names here; en-CA writes months first and
+        // a 12-hour clock with a.m. and p.m.
+        if (k === 'sv') return { tag: r ? 'sv-' + r : 'sv', lang: 'sv', region: r, us: false, iso: true, sep: ' ' };
+        if (NAMES[k]) {
+          const ca = r === 'CA' && (k === 'en' || k === 'fr');
+          return { tag: r ? k + '-' + r : k === 'en' ? 'en-US' : k, lang: k, region: r, us: k === 'en' && (r === '' || r === 'US'),
+            iso: ca, mdy: k === 'en' && r === 'CA', h12: k === 'en' && r === 'CA', ampm: k === 'en' && r === 'CA' ? ['a.m.', 'p.m.'] : undefined };
+        }
       }
       return { tag: 'en-US', lang: 'en', region: 'US', us: true };
+    };
+    // US zone abbreviations, which en-US uses for timeZoneName: 'short'
+    const US_ABBR = {
+      'Eastern Standard Time': 'EST', 'Eastern Daylight Time': 'EDT', 'Central Standard Time': 'CST',
+      'Central Daylight Time': 'CDT', 'Mountain Standard Time': 'MST', 'Mountain Daylight Time': 'MDT',
+      'Pacific Standard Time': 'PST', 'Pacific Daylight Time': 'PDT', 'Alaska Standard Time': 'AKST',
+      'Alaska Daylight Time': 'AKDT', 'Hawaii-Aleutian Standard Time': 'HST', 'Hawaii-Aleutian Daylight Time': 'HDT',
+    };
+    // European abbreviations of en-GB and German
+    const EU_ABBR = {
+      en: { 'Greenwich Mean Time': 'GMT', 'British Summer Time': 'BST', 'Irish Standard Time': 'IST',
+        'Central European Standard Time': 'CET', 'Central European Summer Time': 'CEST', 'Eastern European Standard Time': 'EET',
+        'Eastern European Summer Time': 'EEST', 'Western European Standard Time': 'WET', 'Western European Summer Time': 'WEST' },
+      de: { 'Central European Standard Time': 'MEZ', 'Central European Summer Time': 'MESZ', 'Eastern European Standard Time': 'OEZ',
+        'Eastern European Summer Time': 'OESZ', 'Western European Standard Time': 'WEZ', 'Western European Summer Time': 'WESZ' },
+    };
+    // zoneName names a zone the way timeZoneName's style asks: off is the
+    // offset in minutes, z the fields of N.zonedFields (with the zone's
+    // ID and English name), L the locale. Long names are English; other
+    // languages get the offset (GMT+1, in French UTC+1).
+    const zoneName = (style, off, z, L) => {
+      const id = z ? z[8] : '', en = z ? z[10] || '' : '', long = L.lang === 'en' ? en : '';
+      const utc = id === 'UTC' || /^Etc\/(UTC|UCT|Universal|Zulu)$/.test(id);
+      const gmt = L.lang === 'fr' ? 'UTC' : 'GMT', a = Math.abs(off), sign = off < 0 ? (L.lang === 'fr' ? '\u2212' : '-') : '+';
+      const shortOff = gmt + sign + Math.floor(a / 60) + (a % 60 ? ':' + pad(a % 60) : '');
+      const longOff = gmt + sign + pad(Math.floor(a / 60)) + ':' + pad(a % 60);
+      const abbr = L.us ? US_ABBR[en] : L.lang === 'en' && L.region === 'GB' ? EU_ABBR.en[en] : L.lang === 'de' ? EU_ABBR.de[en] : undefined;
+      switch (style) {
+        case 'shortOffset': return shortOff;
+        case 'longOffset': return longOff;
+        case 'long': return long || (utc && L.lang === 'en' ? 'Coordinated Universal Time' : longOff);
+        case 'longGeneric': return !utc && L.lang === 'en' && L.us && US_ABBR[en] ? en.replace(/ (Standard|Daylight) Time$/, ' Time') : longOff;
+        case 'shortGeneric': {
+          const g = L.us && US_ABBR[en];
+          return g ? (g[0] === 'H' || g[0] === 'A' ? g.slice(0, -2) : g[0]) + 'T' : shortOff;
+        }
+        default: return utc ? 'UTC' : abbr || (L.lang === 'en' && en === 'Greenwich Mean Time' ? 'GMT' : shortOff);
+      }
     };
     class DateTimeFormat {
       constructor(locale, opts = {}) {
@@ -1315,8 +1392,9 @@
           }
           if (textual) {
             const mname = month === 'long' ? names.months[M] : month === 'narrow' ? names.months[M][0]
+              : names.short ? names.short[M]
               : L.lang === 'en' ? names.months[M].slice(0, 3) : names.months[M].slice(0, names.months[M].length > 4 ? 3 : 4) + (names.months[M].length > 4 && L.lang !== 'it' ? '.' : '');
-            if (L.us) {
+            if (L.us || L.mdy) {
               add('month', mname);
               if (day) { add('literal', ' '); add('day', dd); }
               if (year) { add('literal', day ? ', ' : ' '); add('year', y); }
@@ -1325,6 +1403,12 @@
               add('month', mname);
               if (year) { add('literal', ' '); add('year', y); }
             }
+          } else if (L.iso && month && day) {
+            // ISO dates (2026-12-05); without the year en-CA writes 12-05
+            // and Swedish 05/12
+            if (year) { add('year', y); add('literal', '-'); add('month', pad(M + 1)); add('literal', '-'); add('day', pad(D)); }
+            else if (L.lang === 'sv') { add('day', pad(D)); add('literal', '/'); add('month', pad(M + 1)); }
+            else { add('month', pad(M + 1)); add('literal', '-'); add('day', pad(D)); }
           } else {
             const mm = month === '2-digit' || month && padNum ? pad(M + 1) : M + 1;
             const sep = L.lang === 'de' || L.lang === 'fr' && L.region === 'CH' ? '.' : '/';
@@ -1339,26 +1423,32 @@
           }
         }
         if (anyTime) {
-          if (parts.length) add('literal', L.lang === 'fr' ? ' ' : ', ');
-          const h12 = o.hour12 !== undefined ? !!o.hour12 : o.hourCycle ? o.hourCycle === 'h11' || o.hourCycle === 'h12' : L.us;
+          if (parts.length) add('literal', L.sep ?? (L.lang === 'fr' ? ' ' : ', '));
+          const h12 = o.hour12 !== undefined ? !!o.hour12 : o.hourCycle ? o.hourCycle === 'h11' || o.hourCycle === 'h12' : L.us || !!L.h12;
           const showMin = o.minute || ts || o.second;
-          const hv = h12 ? (o.hour === '2-digit' ? pad((h % 12) || 12) : (h % 12) || 12) : pad(h);
+          const hv = h12 ? (o.hour === '2-digit' ? pad((h % 12) || 12) : (h % 12) || 12)
+            : o.hour === 'numeric' && !ts && !o.timeZoneName ? h : pad(h);
+          // Canadian French: 13 h 05 min 09 s
+          const frCA = L.lang === 'fr' && L.region === 'CA' && !h12, showSec = o.second || ts === 'medium' || ts === 'long' || ts === 'full';
           if (o.hour || ts) add('hour', hv);
           if (showMin) {
-            if (o.hour || ts) add('literal', ':');
+            if (o.hour || ts) add('literal', frCA ? ' h ' : ':');
             add('minute', pad(m));
           }
-          if (o.second || ts === 'medium' || ts === 'long' || ts === 'full') {
-            if (showMin) add('literal', ':');
+          if (showSec) {
+            if (showMin) add('literal', frCA ? ' min ' : ':');
             add('second', pad(s));
+            if (frCA) add('literal', ' s');
           }
           if (o.hour && !showMin && L.lang === 'de' && !h12) add('literal', ' Uhr');
-          if (h12 && (o.hour || ts)) { add('literal', ' '); add('dayPeriod', h < 12 ? 'AM' : 'PM'); }
-          if (o.timeZoneName || ts === 'long' || ts === 'full') {
-            const a = Math.abs(off);
-            add('literal', ' ');
-            add('timeZoneName', off === 0 ? 'GMT' : 'GMT' + (off < 0 ? '-' : '+') + Math.floor(a / 60) + (a % 60 ? ':' + pad(a % 60) : ''));
-          }
+          if (h12 && (o.hour || ts)) { add('literal', ' '); add('dayPeriod', (L.ampm || ['AM', 'PM'])[h < 12 ? 0 : 1]); }
+        }
+        // the zone's name: after the time, or after a date with a comma
+        // ("12/19/2026, GMT+1"), as Chrome writes it
+        if (o.timeZoneName || ts === 'long' || ts === 'full') {
+          const numericDate = !(month === 'long' || month === 'short' || month === 'narrow');
+          add('literal', anyTime || L.lang === 'fr' && numericDate ? ' ' : ', ');
+          add('timeZoneName', zoneName(o.timeZoneName || (ts === 'full' ? 'long' : 'short'), off, z, L));
         }
         return parts;
       }
@@ -1376,9 +1466,37 @@
       select(n) { if (this.o.type === 'ordinal') { const t = n % 10, h = n % 100; return t === 1 && h !== 11 ? 'one' : t === 2 && h !== 12 ? 'two' : t === 3 && h !== 13 ? 'few' : 'other'; } return n === 1 ? 'one' : 'other'; }
       resolvedOptions() { return { locale: 'en-US', pluralCategories: ['one', 'other'] }; }
     }
+    // English relative times as Chrome writes them, in the long, short
+    // and narrow styles; numeric: 'auto' names yesterday, last week, now…
+    const REL_UNITS = ['second', 'minute', 'hour', 'day', 'week', 'month', 'quarter', 'year'];
+    const REL_SHORT = { second: ['sec.', 'sec.'], minute: ['min.', 'min.'], hour: ['hr.', 'hr.'], day: ['day', 'days'],
+      week: ['wk.', 'wk.'], month: ['mo.', 'mo.'], quarter: ['qtr.', 'qtrs.'], year: ['yr.', 'yr.'] };
+    const REL_NARROW = { second: 's', minute: 'm', hour: 'h', day: 'd', week: 'w', month: 'mo', quarter: 'q', year: 'y' };
+    const REL_AUTO = { second: [, 'now'], minute: [, 'this minute'], hour: [, 'this hour'], day: ['yesterday', 'today', 'tomorrow'] };
     class RelativeTimeFormat {
-      constructor(l, o = {}) { this.o = o; }
-      format(v, unit) { unit = String(unit).replace(/s$/, ''); const a = Math.abs(v); const u = a === 1 ? unit : unit + 's'; if (this.o.numeric === 'auto' && v === 0 && unit === 'day') return 'today'; return v < 0 ? `${a} ${u} ago` : `in ${a} ${u}`; }
+      constructor(l, o = {}) {
+        o = o === undefined ? {} : Object(o);
+        this.o = { style: o.style === 'short' || o.style === 'narrow' ? o.style : 'long', numeric: o.numeric === 'auto' ? 'auto' : 'always' };
+      }
+      formatToParts(v, unit) {
+        v = Number(v); unit = String(unit).replace(/s$/, '');
+        if (!REL_UNITS.includes(unit)) throw new RangeError('Invalid unit argument for format() \'' + String(arguments[1]) + '\'');
+        if (!isFinite(v)) throw new RangeError('Invalid number value');
+        const st = this.o.style, past = v < 0 || Object.is(v, -0);
+        if (this.o.numeric === 'auto' && (v === -1 || v === 0 || v === 1)) {
+          const named = REL_AUTO[unit] ? REL_AUTO[unit][v + 1]
+            : (v < 0 ? 'last ' : v > 0 ? 'next ' : 'this ') + (st === 'long' ? unit : REL_SHORT[unit][0]);
+          if (named) return [{ type: 'literal', value: named }];
+        }
+        const a = Math.abs(v), one = a === 1;
+        const word = st === 'narrow' ? REL_NARROW[unit] : st === 'short' ? REL_SHORT[unit][one ? 0 : 1] : one ? unit : unit + 's';
+        const sp = st === 'narrow' ? '' : ' ';
+        const num = new NumberFormat('en-US').formatToParts(a).map((p) => Object.assign(p, { unit }));
+        return past ? [...num, { type: 'literal', value: sp + word + ' ago' }] : [{ type: 'literal', value: 'in ' }, ...num, { type: 'literal', value: sp + word }];
+      }
+      format(v, unit) { return this.formatToParts(v, unit).map((p) => p.value).join(''); }
+      resolvedOptions() { return { locale: 'en-US', style: this.o.style, numeric: this.o.numeric, numberingSystem: 'latn' }; }
+      static supportedLocalesOf(l) { return [].concat(l || []); }
     }
     class ListFormat {
       constructor(l, o = {}) { this.o = o; }
