@@ -353,7 +353,11 @@ func setCookie(s *Server, p cookieParam, fallbackURL string) error {
 	case "none":
 		ck.SameSite = http.SameSiteNoneMode
 	}
-	s.b.Client().Jar.SetCookies(u, []*http.Cookie{ck})
+	j := s.b.Jar()
+	if j == nil {
+		return invalidParams("No cookie store")
+	}
+	j.SetCookies(u, []*http.Cookie{ck})
 	return nil
 }
 

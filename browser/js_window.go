@@ -1113,8 +1113,14 @@ func mediaFeature(f string, vw, vh float64) bool {
 // Cookies
 
 func (c *Context) getCookie() string {
-	jar := c.page.b.client.Jar
-	if jar == nil || (c.url.Scheme != "http" && c.url.Scheme != "https") {
+	if c.url.Scheme != "http" && c.url.Scheme != "https" {
+		return ""
+	}
+	if j := c.page.b.Jar(); j != nil {
+		return j.header(c.url, false)
+	}
+	jar := c.page.b.client.Jar // a custom client's
+	if jar == nil {
 		return ""
 	}
 	var parts []string
@@ -1128,8 +1134,15 @@ func (c *Context) getCookie() string {
 }
 
 func (c *Context) setCookie(s string) {
-	jar := c.page.b.client.Jar
-	if jar == nil || (c.url.Scheme != "http" && c.url.Scheme != "https") {
+	if c.url.Scheme != "http" && c.url.Scheme != "https" {
+		return
+	}
+	if j := c.page.b.Jar(); j != nil {
+		j.SetCookieString(c.url, s, false)
+		return
+	}
+	jar := c.page.b.client.Jar // a custom client's
+	if jar == nil {
 		return
 	}
 	// Whitespace around the name and the value is not part of them.
